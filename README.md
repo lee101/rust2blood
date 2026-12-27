@@ -558,6 +558,22 @@ The generated accessors do not implement sensitive flags, tracing,
 summary formatting or forwarding of duplicate headers.
 
 
+### Bounded HTTP response bodies
+
+`rust2blood response-limit "$root/http-client/src/transport.rs" demo.response_limit`
+translates the Codex try_unfold stream and its byte collector together.
+It checks both function bodies, including the remaining-byte subtraction,
+error path and order of collection. The declared length and chunk guards
+can independently use strict or inclusive comparisons.
+
+Call `bounded_response_stream(length, maximum)` once per response, then
+`accept_chunk(mut budget, size)` before consuming each chunk. Stop at the
+first rejection. A missing declared length still enforces the observed limit.
+The generated `bounded_response_bytes` reads from a Blood IoChild and returns
+None on overflow. The caller aborts the child on rejection or I/O failure and
+closes it on success. The adapter uses Blood's process errors. The rest
+of reqwest and the route-aware pool are outside this translation.
+
 ### HTTP retry deadlines
 
 `rust2blood retry-after "$root/http-client/src/retry_after.rs" demo.retry_after`

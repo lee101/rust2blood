@@ -1,0 +1,172 @@
+//! Lower an HTTP try_unfold byte budget to a pull reader. The caller owns
+//! the transport, so reading stops at the first rejected chunk or IO error.
+use quote::ToTokens;
+use std::collections::BTreeMap;
+use syn::{Item, ItemFn};
+
+fn functions(file: &syn::File, name: &str) -> Result<ItemFn, String> {
+    let mut found = file.items.iter().filter_map(|item| match item {
+        Item::Fn(f) if f.sig.ident == name => Some(f.clone()),
+        _ => None,
+    });
+    let mut function = found.next().ok_or_else(|| format!("missing {name}"))?;
+    if found.next().is_some() {
+        return Err(format!("ambiguous {name}"));
+    }
+    function.attrs.retain(|a| !a.path().is_ident("doc"));
+    Ok(function)
+}
+
+// Adapted from OpenAI Codex http-client/src/transport.rs, Apache-2.0.
+// Keep both guards independent. Header checks never replace observed lengths.
+fn stream_pattern(header: &str, chunk: &str) -> proc_macro2::TokenStream {
+    let header: syn::BinOp = syn::parse_str(header).unwrap();
+    let chunk: syn::BinOp = syn::parse_str(chunk).unwrap();
+    quote::quote! {
+        fn bounded_response_stream(__input: HttpResponse, __max: usize,)
+            -> Result<ByteStream, TransportError> {
+            if __input.content_length().is_some_and(|__length| __length #header __max as u64) {
+                return Err(TransportError::ResponseTooLarge { max_bytes: __max });
+            }
+            let __stream = futures::stream::try_unfold(
+                (__input, __max),
+                move |(mut __input, __remaining)| async move {
+                    match __input.chunk().await.map_err(|__error| ReqwestTransport::map_error(__error.without_url()))? {
+                        Some(__chunk) if __chunk.len() #chunk __remaining => {
+                            let __remaining = __remaining - __chunk.len();
+                            Ok(Some((__chunk, (__input, __remaining))))
+                        }
+                        Some(_) => Err(TransportError::ResponseTooLarge { max_bytes: __max }),
+                        None => Ok(None),
+                    }
+                },
+            );
+            Ok(Box::pin(__stream))
+        }
+    }
+}
+
+fn collector_pattern() -> proc_macro2::TokenStream {
+    quote::quote! {
+        pub async fn bounded_response_bytes(__input: HttpResponse, __max: usize,)
+            -> Result<Bytes, TransportError> {
+            let mut __stream = bounded_response_stream(__input, __max)?;
+            let mut __body = BytesMut::new();
+            while let Some(__chunk) = __stream.next().await {
+                __body.extend_from_slice(&__chunk?);
+            }
+            Ok(__body.freeze())
+        }
+    }
+}
+
+fn normalize(mut f: ItemFn) -> proc_macro2::TokenStream {
+    // Expand shorthand error fields so a rename cannot change their meaning.
+    use syn::visit_mut::VisitMut;
+    struct Fields;
+    impl VisitMut for Fields {
+        fn visit_field_value_mut(&mut self, node: &mut syn::FieldValue) {
+            node.colon_token.get_or_insert_with(Default::default);
+            syn::visit_mut::visit_field_value_mut(self, node);
+        }
+    }
+    Fields.visit_item_fn_mut(&mut f);
+    if !f.sig.inputs.is_empty() && !f.sig.inputs.trailing_punct() {
+        f.sig.inputs.push_punct(Default::default());
+    }
+    f.into_token_stream()
+}
+
+pub fn translate(source: &str, ns: &str) -> Result<String, String> {
+    let file = syn::parse_file(source).map_err(|e| e.to_string())?;
+    let stream = normalize(functions(&file, "bounded_response_stream")?);
+    let collect = normalize(functions(&file, "bounded_response_bytes")?);
+    if !crate::pattern::fits(collector_pattern(), collect, &mut BTreeMap::new()) {
+        return Err("unsupported bounded body collector".into());
+    }
+    for header in [">", ">="] {
+        for chunk in ["<=", "<"] {
+            if crate::pattern::fits(
+                stream_pattern(header, chunk),
+                stream.clone(),
+                &mut BTreeMap::new(),
+            ) {
+                return Ok(format!(
+                    r#"namespace {ns}
+
+pub struct Budget {{ maximum: u64, remaining: u64 }}
+
+pub fn bounded_response_stream(length: Option<u64>, maximum: u64) -> Option<Budget> {{
+    if length is .Some(n) {{ if n {header} maximum {{ return .None }} }}
+    .Some(Budget {{ maximum, remaining: maximum }})
+}}
+
+pub fn accept_chunk(mut budget: Budget, size: u64) -> bool {{
+    if size {chunk} budget.remaining {{
+        budget.remaining -= size
+        return true
+    }}
+    false
+}}
+
+pub fn bounded_response_bytes(mut child: std.sys.IoChild, length: Option<u64>, maximum: u64) -> Option<std.bytes.Bytes> needs {{ std.sys.Process }} fails {{ std.sys.IoError }} {{
+    let .Some(budget) = bounded_response_stream(length, maximum) else {{ return .None }}
+    let body = std.bytes.Bytes.new()
+    let chunk = std.bytes.Bytes.new()
+    loop {{
+        chunk.clear()
+        let n = child.read_stdout_some(mut chunk)?
+        if n == 0 {{ return .Some(move body) }}
+        if !accept_chunk(mut budget, n) {{ return .None }}
+        body.push_bytes(chunk.view_of())
+    }}
+}}
+"#
+                ));
+            }
+        }
+    }
+    Err("unsupported bounded stream, byte accounting or transport error mapping".into())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn source() -> String {
+        let mut s = stream_pattern(">", "<=").to_string();
+        s.push_str(&collector_pattern().to_string());
+        s.replace("max_bytes : __max", "max_bytes")
+            .replace("__max", "max_bytes")
+    }
+
+    #[test]
+    fn guard_inclusivity_comes_from_the_source() {
+        let code = translate(&source(), "demo").unwrap();
+        assert!(code.contains("n > maximum") && code.contains("size <= budget.remaining"));
+        let src = source()
+            .replace("<= __remaining", "< __remaining")
+            .replace("> max_bytes as", ">= max_bytes as");
+        let code = translate(&src, "demo").unwrap();
+        assert!(code.contains("n >= maximum") && code.contains("size < budget.remaining"));
+    }
+
+    #[test]
+    fn reject_changed_replay_or_error_semantics() {
+        for (from, to) in [
+            ("- __chunk", "+ __chunk"),
+            ("without_url", "with_url"),
+            ("extend_from_slice", "clear"),
+            ("__chunk ?", "__chunk . unwrap ()"),
+            ("__input , __remaining", "__input , max_bytes"),
+            (
+                "fn bounded_response_stream",
+                "#[cfg(windows)] fn bounded_response_stream",
+            ),
+        ] {
+            let src = source().replace(from, to);
+            assert_ne!(src, source());
+            assert!(translate(&src, "demo").is_err(), "{from}");
+        }
+    }
+}
