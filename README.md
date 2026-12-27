@@ -162,3 +162,10 @@ await a second selected helper with pure arguments. The compiler inlines
 that single level and rejects recursive calls, unsupported fields, and
 conditional declarations. Input types and helpers must resolve unambiguously
 by name. Use a type-checked Rust input.
+
+The Cargo driver resolves inline and file modules, including nested
+`mod.rs` trees, before lowering. It follows simple local imports and
+re-export chains and applies the target configuration before loading
+children. The generated namespace is flat, so colliding definitions,
+ambiguous module files, path overrides, wildcard imports, and cycles
+are rejected. Rust visibility boundaries are not reproduced in Blood.

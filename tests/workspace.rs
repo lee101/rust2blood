@@ -45,5 +45,43 @@ fn cargo_uses_manifest_targets_and_never_partially_emits_a_package() {
         let blocked = run(&["package", ".", name, "demo"]);
         assert!(!blocked.status.success() && blocked.stdout.is_empty());
     }
+    let a = root.join("a");
+    fs::create_dir(a.join("nested")).unwrap();
+    fs::write(
+        a.join("custom.rs"),
+        "mod nested; pub use nested::enabled; #[cfg(test)] mod absent; pub fn always()->bool{true}",
+    )
+    .unwrap();
+    fs::write(
+        a.join("nested/mod.rs"),
+        "mod check; pub use self::check::enabled;",
+    )
+    .unwrap();
+    fs::write(
+        a.join("nested/check.rs"),
+        "use crate::always; pub fn enabled()->bool{always()}",
+    )
+    .unwrap();
+    let linked = run(&["package", ".", "a", "demo"]);
+    assert!(
+        linked.status.success(),
+        "{}",
+        String::from_utf8_lossy(&linked.stderr)
+    );
+    let code = String::from_utf8(linked.stdout).unwrap();
+    assert!(code.contains("pub fn enabled(") && code.contains("pub fn always("));
+    for bad in [
+        "pub fn always()->bool{false}",
+        "use crate::missing; pub fn enabled()->bool{true}",
+        "pub fn enabled()->bool{std::process::exit(2)}",
+        "#[path=\"../../b/custom.rs\"] mod odd; pub fn enabled()->bool{true}",
+    ] {
+        fs::write(a.join("nested/check.rs"), bad).unwrap();
+        let blocked = run(&["package", ".", "a", "demo"]);
+        assert!(
+            !blocked.status.success() && blocked.stdout.is_empty(),
+            "{bad}"
+        );
+    }
     fs::remove_dir_all(root).unwrap();
 }

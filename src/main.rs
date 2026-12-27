@@ -5,6 +5,7 @@ mod display;
 mod futures;
 mod inventory;
 mod methods;
+mod modules;
 mod newtype;
 mod probes;
 mod projection;

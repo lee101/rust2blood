@@ -71,12 +71,15 @@ fn translate(
     {
         return crate::resources::translate(dir, &source, namespace);
     }
+    target.resolve(&mut file)?;
+    if file.items.iter().any(|i| matches!(i, syn::Item::Mod(_))) {
+        file = crate::modules::join(file, &source, dir, target)?;
+    }
     if file.items.iter().any(
         |item| matches!(item,syn::Item::Const(c) if !matches!(c.vis,syn::Visibility::Inherited)),
     ) {
         return Err("exported constant needs binding".into());
     }
-    target.resolve(&mut file)?;
     if let Some(map) = binding {
         let mut code =
             rust2blood::translate_with_char_binding(&file, namespace, Some(map.function))?;
