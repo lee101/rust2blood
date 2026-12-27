@@ -1,0 +1,93 @@
+
+@derive(std.Eq, Copy)
+pub enum Compression { None, Zstd }
+
+pub fn responses_request_compression(enabled: bool, codex_backend: bool, openai: bool) -> Compression {
+    if should_compress(enabled, codex_backend, openai) { return .Zstd }
+    .None
+}
+
+@derive(std.Eq, Copy)
+priv enum Kind { Absent, Raw, Json }
+
+// Keep wire material out of derived Show/Json implementations. A private
+// replacement may be sent but must never be substituted into diagnostic text.
+pub struct Body {
+    kind: Kind,
+    bytes: Vec<u8>,
+    original: Option<Vec<u8>>,
+    prepared: bool,
+    private_json: bool,
+    omitted: bool,
+}
+
+pub struct Header { pub name: str, pub value: Vec<u8> }
+pub struct Prepared { pub headers: Vec<Header>, pub body: Body }
+
+priv fn new_body(kind: Kind, move bytes: Vec<u8>) -> Body {
+    Body { kind: kind, bytes: move bytes, original: .None, prepared: false, private_json: false, omitted: false }
+}
+
+pub fn absent() -> Body { new_body(.Absent, []) }
+pub fn raw(move bytes: Vec<u8>) -> Body { new_body(.Raw, move bytes) }
+pub fn encoded_json(move bytes: std.bytes.Bytes) -> Body {
+    new_body(.Json, std.bytes.Bytes.into_vec(move bytes))
+}
+
+pub fn encode<T: std.Json>(value: T) -> Body {
+    let w = std.json.Writer.new()
+    w.value(value)
+    encoded_json(std.json.Writer.finish_bytes(move w))
+}
+
+pub fn with_private_json(move body: Body, move json: str) -> Body requires body.kind == .Json {
+    let Body { bytes, omitted, .. } = move body
+    let wire = encoded_json(std.text.into_bytes(move json))
+    wire.original = .Some(move bytes)
+    wire.private_json = true
+    wire.omitted = omitted
+    move wire
+}
+
+pub fn Body.omit_from_logs(mut b: Body) { b.omitted = true }
+pub fn Body.has_private_body(b: Body) -> bool { b.private_json }
+pub fn Body.present(b: Body) -> bool { b.kind != .Absent }
+pub fn Body.as_bytes(b: Body) -> [u8] { b.bytes[0..b.bytes.len()] }
+
+pub fn Body.trace_bytes(b: Body) -> Vec<u8> {
+    if b.omitted { return std.bytes.of_str("<redacted>") }
+    if b.original is .Some(source) { return source.clone() }
+    b.bytes.clone()
+}
+
+pub fn header(headers: Vec<Header>, key: str) -> Option<u64> {
+    for i in 0..headers.len() {
+        if std.text.eq_ignore_ascii_case(headers[i].name, key) { return .Some(i) }
+    }
+    .None
+}
+
+pub fn into_prepared(move body: Body, move headers: Vec<Header>, compression: Compression, trace: bool) -> Result<Prepared, str> {
+    if body.kind == .Raw && compression != .None { return .Err("request compression cannot be used with raw bodies") }
+    if body.kind == .Json && !body.prepared {
+        if compression == .Zstd {
+            if header(headers, "content-encoding") is .Some(_) {
+                return .Err("request compression was requested but content-encoding is already set")
+            }
+            let frame = std.compress.zstd.compress(body.bytes)
+            if !body.private_json && !body.omitted && trace { body.original = .Some(body.bytes.clone()) }
+            body.bytes = move frame
+            headers.push(Header { name: "content-encoding", value: std.bytes.of_str("zstd") })
+        }
+        if header(headers, "content-type") is .None {
+            headers.push(Header { name: "content-type", value: std.bytes.of_str("application/json") })
+        }
+        body.prepared = true
+    }
+    .Ok(Prepared { headers: move headers, body: move body })
+}
+
+pub fn prepare_body_for_send(body: Body, headers: Vec<Header>, compression: Compression) -> Result<Prepared, str> {
+    if body.private_json { return .Err("private JSON requires Request::into_prepared") }
+    into_prepared(body.clone(), headers.clone(), compression, false)
+}

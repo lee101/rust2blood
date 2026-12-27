@@ -736,3 +736,18 @@ DER item in OpenSSL trusted bundles and omitting CRLs and unrelated
 sections. It borrows one line at a time and checks length bounds before
 slicing. Inner X.509 and hostname verification belong to the TLS backend.
 This module does not translate the Rust HTTP client or root-store builders.
+
+### HTTP request preparation
+
+`rust2blood request-body REQUEST_FILE CLIENT_FILE NS` checks the production
+request definitions and methods against the adapted Codex source in
+`src/request_body.rs.in`. It excludes tests, documentation and the unrelated
+response struct. It emits a Blood implementation for this specific body API
+and compiles the compression condition from the client's Rust expression.
+Unknown conditions and changes to preparation or privacy policy fail generation.
+The caller supplies the feature, authentication and provider observations.
+This adapter handles owned buffers, private JSON, redaction and Zstandard
+frames. It does not translate arbitrary HTTP clients. Blood's encoder can
+produce different valid frames than Rust's level-3 encoder. Sign and retry
+the prepared bytes from the same request. The CIB repository's
+`make request-body-parity` compares against the original Rust module offline.
