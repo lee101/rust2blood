@@ -92,13 +92,13 @@ fn transitive_path_calls_follow_cargo_aliases_and_fail_closed() {
     fs::create_dir(&root).unwrap();
     fs::write(
         root.join("Cargo.toml"),
-        "[workspace]\nresolver='3'\nmembers=['client','middle','leaf-lib']\n",
+        "[workspace]\nresolver='3'\nmembers=['client','middle','leaf-lib','inactive']\n",
     )
     .unwrap();
     for (name, deps, code) in [
         (
             "client",
-            "renamed={package='middle',path='../middle'}",
+            "[target.'cfg(all())'.dependencies]\nrenamed={package='middle',path='../middle'}\n[target.'cfg(any())'.dependencies]\ninactive={path='../inactive'}",
             "use renamed::check as run_check; pub fn ready()->bool{run_check(true)}",
         ),
         (
@@ -107,6 +107,7 @@ fn transitive_path_calls_follow_cargo_aliases_and_fail_closed() {
             "pub fn check(x:bool)->bool{leaf_lib::enabled(x)}",
         ),
         ("leaf-lib", "", "pub fn enabled(x:bool)->bool{x}"),
+        ("inactive", "", "compile_error!(\"unreachable\");"),
     ] {
         let dir = root.join(name);
         fs::create_dir_all(dir.join("src")).unwrap();

@@ -93,6 +93,24 @@ impl Target {
             name => Err(format!("unresolved cfg {name}")),
         }
     }
+    pub fn dependency(&self, condition: &str, host: &str) -> Result<bool, String> {
+        if let Some(inner) = condition
+            .strip_prefix("cfg(")
+            .and_then(|s| s.strip_suffix(')'))
+        {
+            return self.matches(
+                &syn::parse_str(inner).map_err(|e| format!("invalid dependency cfg: {e}"))?,
+            );
+        }
+        if condition.is_empty()
+            || !condition
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || b"-_.".contains(&b))
+        {
+            return Err(format!("unsupported dependency target {condition}"));
+        }
+        Ok(condition == host)
+    }
     fn keep(&self, attrs: &mut Vec<Attribute>) -> Result<bool, String> {
         let mut keep = true;
         for attr in attrs.iter().filter(|a| a.path().is_ident("cfg")) {
@@ -188,4 +206,18 @@ mod tests {
         }
         assert!(Target::parse("").is_err());
     }
+}
+
+#[test]
+fn dependency_platform_conditions() {
+    let t = Target::parse(
+        "target_arch=\"x86_64\"\ntarget_os=\"linux\"\ntarget_pointer_width=\"64\"\nunix",
+    )
+    .unwrap();
+    let active = |p: &str| t.dependency(p, "x86_64-unknown-linux-gnu");
+    assert_eq!(active(r#"cfg(all(unix,not(target_os="macos")))"#), Ok(true));
+    assert_eq!(active("cfg(windows)"), Ok(false));
+    assert_eq!(active("x86_64-unknown-linux-gnu"), Ok(true));
+    assert_eq!(active("aarch64-unknown-linux-musl"), Ok(false));
+    assert!(active("cfg(unknown)").is_err());
 }

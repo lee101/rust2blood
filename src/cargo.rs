@@ -198,13 +198,45 @@ fn run_inner(
     if !metadata.status.success() {
         return Err(String::from_utf8_lossy(&metadata.stderr).into_owned());
     }
-    let value: Value = serde_json::from_slice(&metadata.stdout).map_err(|e| e.to_string())?;
+    let mut value: Value = serde_json::from_slice(&metadata.stdout).map_err(|e| e.to_string())?;
     if Path::new(string(&value, "workspace_root")?)
         .canonicalize()
         .map_err(|e| e.to_string())?
         != root
     {
         return Err("expected workspace root".into());
+    }
+    let host = Command::new("rustc")
+        .args(["--print", "host-tuple"])
+        .output()
+        .map_err(|e| e.to_string())?;
+    let triple = std::str::from_utf8(&host.stdout)
+        .map_err(|e| e.to_string())?
+        .trim();
+    if !host.status.success() || triple.is_empty() {
+        return Err("unable to identify rustc host".into());
+    }
+    // Filter before ordering. An unavailable Windows-only library must not
+    // prevent translation of a selected Unix target. Do not resolve features
+    // here: optional dependencies still require an explicit binding.
+    for pkg in value["packages"].as_array_mut().ok_or("missing packages")? {
+        let deps = pkg["dependencies"]
+            .as_array_mut()
+            .ok_or("missing dependencies")?;
+        let mut active = Vec::with_capacity(deps.len());
+        for mut dep in deps.drain(..) {
+            if dep["kind"] == "dev" {
+                continue;
+            }
+            if !dep["target"].is_null() {
+                if !target.dependency(string(&dep, "target")?, triple)? {
+                    continue;
+                }
+                dep["target"] = Value::Null;
+            }
+            active.push(dep);
+        }
+        *deps = active;
     }
     let members = array(&value, "workspace_members")?;
     let mut packages = array(&value, "packages")?

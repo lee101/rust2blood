@@ -278,3 +278,8 @@ a standalone public declaration for the matching explicit import. The
 source mapping is supplied by the caller. Rust name resolution is not run.
 `wire-probe` takes the same arguments and generates a Rust reference
 program for the root and its transitive schema dependencies.
+
+Cargo path linking applies Rust cfg expressions and literal target triples
+before traversing dependencies, using the host reported by rustc. Inactive
+target edges are excluded. An unknown predicate stops translation. This pass
+does not infer Cargo feature activation or execute arbitrary build scripts.
