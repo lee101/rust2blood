@@ -11,12 +11,19 @@ macro_rules! primitives {
     ($($ty:ty),*)=>{$(impl Expected for $ty {fn blood(&self)->String {self.to_string()}})*}
 }
 primitives!(u8,u16,u32,u64,usize,i8,i16,i32,i64,isize,bool);
+impl Expected for char {fn blood(&self)->String {(*self as u32).to_string()}}
+impl Expected for std::time::Duration {
+ fn blood(&self)->String {format!("std.time.nanos({})",u64::try_from(self.as_nanos()).expect("duration exceeds Blood range"))}
+}
 impl Expected for () {fn blood(&self)->String {"()".into()}}
 impl<T:Expected,E:Expected> Expected for Result<T,E>{
  fn blood(&self)->String {match self{Ok(v)=>format!(".Ok({})",v.blood()),Err(e)=>format!(".Err({})",e.blood())}}
 }
 impl Expected for &str {fn blood(&self)->String { format!("{:?}",self.replace('$',"$$")) }}
 impl Expected for String {fn blood(&self)->String {self.as_str().blood()}}
+impl<T:Expected> Expected for &[T] {
+    fn blood(&self)->String {format!("[{}]",self.iter().map(Expected::blood).collect::<Vec<_>>().join(", "))}
+}
 impl<T:Expected> Expected for Vec<T> {
     fn blood(&self)->String {format!("[{}]",self.iter().map(Expected::blood).collect::<Vec<_>>().join(", "))}
 }
@@ -30,7 +37,7 @@ impl<A:Expected,B:Expected,C:Expected> Expected for (A,B,C) {
     fn blood(&self)->String {format!("({}, {}, {})",self.0.blood(),self.1.blood(),self.2.blood())}
 }
 "#;
-fn sample(t: &Type, index: usize) -> Option<(String, String)> {
+pub(crate) fn sample(t: &Type, index: usize) -> Option<(String, String)> {
     let s = [
         "\"\"",
         "\"abc\"",
@@ -107,10 +114,12 @@ pub fn add(
         "mod case_{id} {{ use super::Expected; use std::ops::Range; use std::time::Duration; {} ",
         source
     );
+    let mut records = std::collections::BTreeMap::new();
     let mut sizes = std::collections::BTreeMap::new();
     for item in items {
         if let syn::Item::Struct(s) = item {
             let ty = &s.ident;
+            records.insert(ty.to_string(), s);
             if !s.generics.params.is_empty() {
                 return Err("generic record probe".into());
             }
@@ -164,6 +173,27 @@ pub fn add(
                 .map(|variants| {
                     let v = &variants[(k + i) % variants.len()];
                     (format!("{name}::{v}"), format!("{name}.V{v}"))
+                })
+                .or_else(|| {
+                    let (prefix, name) = match &*arg.ty {
+                        Type::Reference(r) if r.mutability.is_none() => {
+                            ("&", r.elem.to_token_stream().to_string())
+                        }
+                        _ => ("", name.clone()),
+                    };
+                    let record = records.get(&name)?;
+                    let mut r = vec![];
+                    let mut b = vec![];
+                    for (j, field) in record.fields.iter().enumerate() {
+                        let label = field.ident.as_ref()?;
+                        let (rv, bv) = sample(&field.ty, if k < 2 { k } else { (k + j + i) % 6 })?;
+                        r.push(format!("{label}: {rv}"));
+                        b.push(format!("{label}: {bv}"));
+                    }
+                    Some((
+                        format!("{prefix}{name} {{ {} }}", r.join(", ")),
+                        format!("{name} {{ {} }}", b.join(", ")),
+                    ))
                 })
                 .or_else(|| sample(&arg.ty, (k + i) % 6))
                 .ok_or_else(|| format!("unsupported probe type {}", arg.ty.to_token_stream()))?;

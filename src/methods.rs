@@ -1,4 +1,4 @@
-//! Isolate inherent unit-enum queries and produce a callable test adapter.
+//! Isolate inherent record and unit-enum queries and produce a callable test adapter.
 use syn::{File, ImplItem, ImplItemFn, Item, ItemFn, ItemImpl, ReturnType, Type};
 
 pub fn isolate(
@@ -20,63 +20,110 @@ pub fn isolate(
         return Err("unsupported receiver".into());
     };
     let ty = p.path.get_ident().ok_or("qualified receiver")?;
-    let mut found = file.items.iter().filter_map(|item| match item {
-        Item::Enum(e) if e.ident == *ty => Some(e),
-        _ => None,
+    let mut candidates = file.items.iter().filter(|it| match it {
+        Item::Enum(e) => e.ident == *ty,
+        Item::Struct(s) => s.ident == *ty,
+        _ => false,
     });
-    let mut owner = found.next().ok_or("no local enum")?.clone();
-    if owner
-        .variants
-        .iter()
-        .any(|v| !matches!(v.fields, syn::Fields::Unit))
-    {
-        return Err("payload requires a separate oracle".into());
+    let mut owner = candidates.next().ok_or("no local receiver")?.clone();
+    if candidates.next().is_some() {
+        return Err("ambiguous receiver".into());
     }
-    if found.next().is_some() {
-        return Err("ambiguous enum".into());
-    }
-    // The isolated oracle and Blood code only exercise variant identities.
-    // Never strip cfg, custom attributes or variant data.
-    let mut traits = Vec::new();
-    for attr in owner.attrs.iter().filter(|a| a.path().is_ident("derive")) {
-        let paths = attr
-            .parse_args_with(
-                syn::punctuated::Punctuated::<syn::Path, syn::Token![,]>::parse_terminated,
-            )
-            .map_err(|e| e.to_string())?;
-        traits.extend(paths.into_iter().filter(|p| {
-            p.get_ident().is_some_and(|n| {
-                matches!(
-                    n.to_string().as_str(),
-                    "Debug" | "Clone" | "Copy" | "PartialEq" | "Eq" | "Ord" | "PartialOrd" | "Hash"
-                )
-            })
-        }));
-    }
-    owner
-        .attrs
-        .retain(|a| !a.path().is_ident("derive") && !a.path().is_ident("serde"));
-    for v in &mut owner.variants {
-        v.attrs
-            .retain(|a| !a.path().is_ident("serde") && !a.path().is_ident("default"));
-    }
-    if !traits.is_empty() {
-        owner.attrs.push(syn::parse_quote!(#[derive(#(#traits),*)]));
+    match &mut owner {
+        Item::Struct(s) => {
+            if !s.generics.params.is_empty()
+                || !matches!(s.fields, syn::Fields::Named(_))
+                || s.fields.is_empty()
+                || s.fields.iter().any(|f| {
+                    !f.attrs
+                        .iter()
+                        .all(|a| a.path().is_ident("doc") || a.path().is_ident("serde"))
+                        || crate::probes::sample(&f.ty, 0).is_none()
+                        || matches!(f.ty, Type::Reference(_))
+                })
+            {
+                return Err("unsupported record probe".into());
+            }
+            for field in &mut s.fields {
+                field.attrs.retain(|a| !a.path().is_ident("serde"));
+            }
+            s.attrs.retain(|a| !a.path().is_ident("serde"));
+            let copy = s
+                .attrs
+                .iter()
+                .filter(|a| a.path().is_ident("derive"))
+                .any(|a| {
+                    a.parse_args_with(
+                        syn::punctuated::Punctuated::<syn::Path, syn::Token![,]>::parse_terminated,
+                    )
+                    .is_ok_and(|paths| paths.iter().any(|p| p.is_ident("Copy")))
+                });
+            s.attrs.retain(|a| !a.path().is_ident("derive"));
+            if copy {
+                s.attrs.push(syn::parse_quote!(#[derive(Clone, Copy)]));
+            }
+        }
+        Item::Enum(owner) => {
+            if owner
+                .variants
+                .iter()
+                .any(|v| !matches!(v.fields, syn::Fields::Unit))
+            {
+                return Err("payload requires a separate oracle".into());
+            }
+
+            // The isolated oracle and Blood code only exercise variant identities.
+            // Never strip cfg, custom attributes or variant data.
+            let mut traits = Vec::new();
+            for attr in owner.attrs.iter().filter(|a| a.path().is_ident("derive")) {
+                let paths = attr
+                    .parse_args_with(
+                        syn::punctuated::Punctuated::<syn::Path, syn::Token![,]>::parse_terminated,
+                    )
+                    .map_err(|e| e.to_string())?;
+                traits.extend(paths.into_iter().filter(|p| {
+                    p.get_ident().is_some_and(|n| {
+                        matches!(
+                            n.to_string().as_str(),
+                            "Debug"
+                                | "Clone"
+                                | "Copy"
+                                | "PartialEq"
+                                | "Eq"
+                                | "Ord"
+                                | "PartialOrd"
+                                | "Hash"
+                        )
+                    })
+                }));
+            }
+            owner
+                .attrs
+                .retain(|a| !a.path().is_ident("derive") && !a.path().is_ident("serde"));
+            for v in &mut owner.variants {
+                v.attrs
+                    .retain(|a| !a.path().is_ident("serde") && !a.path().is_ident("default"));
+            }
+            if !traits.is_empty() {
+                owner.attrs.push(syn::parse_quote!(#[derive(#(#traits),*)]));
+            }
+        }
+        _ => unreachable!(),
     }
     let mut selected = block.clone();
     selected.items = vec![ImplItem::Fn(method.clone())];
     let name = &method.sig.ident;
     let output = &method.sig.output;
-    let adapter: ItemFn = syn::parse_quote!(fn query(value:#ty) #output {value.#name()});
+    let adapter: ItemFn = if matches!(owner, Item::Struct(_)) {
+        syn::parse_quote!(fn query(value:&#ty) #output {value.#name()})
+    } else {
+        syn::parse_quote!(fn query(value:#ty) #output {value.#name()})
+    };
     Ok((
         File {
             attrs: file.attrs.clone(),
             shebang: None,
-            items: vec![
-                Item::Enum(owner),
-                Item::Impl(selected),
-                Item::Fn(adapter.clone()),
-            ],
+            items: vec![owner, Item::Impl(selected), Item::Fn(adapter.clone())],
         },
         adapter,
     ))
@@ -120,6 +167,27 @@ mod tests {
         };
         let (slice, _) = isolate(&file, block, method)?;
         rust2blood::translate_module(&slice, "demo")
+    }
+    #[test]
+    fn record_method() {
+        let out = translate(
+            "struct Point { x:u32, y:u32 } impl Point {fn diagonal(&self)->bool {self.x==self.y}}",
+        )
+        .unwrap();
+        assert!(out.contains("v_value.diagonal()"));
+        assert!(
+            translate("struct X { #[cfg(unix)] x:u8 } impl X {fn one(&self)->bool{true}}").is_err()
+        );
+    }
+    #[test]
+    fn borrows_receiver_and_owns_returned_fields() {
+        for (ty, ret) in [("String", "&str"), ("Vec<String>", "&[String]")] {
+            let out = translate(&format!(
+                "struct Data {{ value:{ty} }} impl Data {{fn get(&self)->{ret} {{&self.value}}}}"
+            ))
+            .unwrap();
+            assert!(out.contains("v_self.value.clone()"), "{out}");
+        }
     }
     #[test]
     fn exhaustive_method() {

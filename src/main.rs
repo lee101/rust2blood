@@ -49,8 +49,8 @@ const HELP: &str = "rust2blood 0.1.0
   rust2blood wire-probe FILE NS TYPE [--import PATH SOURCE]  Emit a codec reference
   rust2blood wire-probes ROOT                Emit a Rust Serde reference program
   rust2blood wire-types ROOT                 Scan supported Serde records
-  rust2blood method FILE NS TYPE NAME            Translate one enum query
-  rust2blood methods ROOT                       Translate isolated unit-enum queries
+  rust2blood method FILE NS TYPE NAME            Translate a receiver query
+  rust2blood methods ROOT                       Translate isolated receiver queries
   rust2blood method-probes ROOT                 Emit Rust reference queries
   rust2blood probes ROOT                     Emit a Rust reference harness for trusted sources
   rust2blood functions ROOT                  Translate independent free functions

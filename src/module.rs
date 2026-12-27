@@ -682,6 +682,17 @@ impl Scope {
                 }
                 Ok(format!("{name}.V{v}"))
             }
+            // Blood returns owned values. Materialize a borrowed field at a
+            // value boundary. arg() elides this copy for a read-only caller.
+            Expr::Reference(r)
+                if r.mutability.is_none()
+                    && matches!(&*r.expr, Expr::Field(_))
+                    && self
+                        .infer(&r.expr)
+                        .is_some_and(|t| t == "str" || t.starts_with("Vec<")) =>
+            {
+                Ok(format!("{}.clone()", self.arg(&r.expr)?))
+            }
             Expr::Reference(r) if r.mutability.is_none() => self.expr(&r.expr),
             Expr::Reference(r)
                 if matches!(&*r.expr, Expr::Path(_))
@@ -1347,7 +1358,16 @@ impl Scope {
                         args.push(format!("mut v_{key}: {t}"));
                         continue;
                     }
-                    let t = module_type(&a.ty, &self.types, self.owner.as_deref())?;
+                    let input = match &*a.ty {
+                        Type::Reference(r)
+                            if r.mutability.is_none()
+                                && matches!(&*r.elem,Type::Path(p) if p.path.get_ident().is_some_and(|i|self.types.contains(&i.to_string()))) =>
+                        {
+                            &*r.elem
+                        }
+                        other => other,
+                    };
+                    let t = module_type(input, &self.types, self.owner.as_deref())?;
                     self.local_types.insert(key.clone(), t.clone());
                     if t == "str" {
                         self.borrowed_strings.insert(key.clone());

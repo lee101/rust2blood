@@ -81,10 +81,12 @@ implementation and capability checks to the server. Duplicate entries,
 conditional compilation and unknown outer attributes fail generation.
 
 `method FILE NS TYPE NAME` selects one inherent query taking only a
-unit-enum receiver. `methods ROOT` and `method-probes ROOT` emit isolated
-queries and Rust comparisons that exercise each variant. They preserve
+unit-enum or named-field record receiver. `methods ROOT` and `method-probes ROOT` emit isolated
+queries and Rust comparisons that exercise each variant or six record samples.
+Returned string and vector field borrows become owned Blood values. For
+enums these probes preserve
 built-in comparison derives, exclude serialization metadata and omit
-unrelated impl members. These checks cover variant behavior only. The
+unrelated impl members. The
 compiler rejects conditional variants, discriminants and payloads here.
 
 Generate a production target file with `rustc --print cfg -C opt-level=3`.
@@ -95,7 +97,7 @@ produce diagnostics. Nested conditions and cfg_attr remain unsupported.
 
 Whole-module lowering also supports simple tuple and named enum payloads,
 construction, and exhaustive field bindings. The automatic per-method
-comparison pass still selects only unit enums. Payload behavior needs
+comparison pass excludes payload variants. Payload behavior needs
 a matching reference fixture, such as CIB's plugin identity test.
 
 Synchronous modules can use two-parameter Result types with Ok, Err
