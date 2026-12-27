@@ -91,6 +91,14 @@ impl Scope {
                 rec(&c.expr)
             }
             Expr::Cast(c) if ty(&c.ty)? == "u64" => rec(&c.expr),
+            Expr::Binary(b)
+                if self.full
+                    && matches!(b.op, BinOp::Eq(_))
+                    && matches!(&*b.left, Expr::Index(_))
+                    && matches!(&*b.right, Expr::Unary(_)) =>
+            {
+                self.extended(e)
+            }
             Expr::Binary(b) => {
                 let op = match b.op {
                     BinOp::Add(_) => "+",
@@ -127,6 +135,7 @@ impl Scope {
             {
                 self.extended(e)
             }
+            Expr::MethodCall(m) if self.full && m.method == "collect" => self.extended(e),
             Expr::MethodCall(m) if m.turbofish.is_none() => {
                 let a = rec(&m.receiver)?;
                 let method = m.method.to_string();

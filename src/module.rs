@@ -8,6 +8,13 @@ fn module_type(t: &Type, types: &BTreeSet<String>) -> Result<String> {
         return Ok(n);
     }
     match t {
+        Type::Reference(r)
+            if r.mutability.is_none()
+                && let Type::Slice(sl) = &*r.elem
+                && matches!(&*sl.elem,Type::Path(p) if p.path.is_ident("String")) =>
+        {
+            Ok("Vec<str>".into())
+        }
         Type::Path(p) if p.path.segments.len() == 1 => {
             let s = &p.path.segments[0];
             let n = s.ident.to_string();
@@ -82,6 +89,7 @@ impl Scope {
         let mut lines = vec![];
         for s in &b.stmts {
             match s {
+                Stmt::Item(Item::Fn(f)) if self.functions.contains(&f.sig.ident.to_string()) => {}
                 Stmt::Item(Item::Const(c))
                     if let Expr::Reference(r) = &*c.expr
                         && let Expr::Array(arr) = &*r.expr =>
@@ -104,6 +112,20 @@ impl Scope {
                     } else {
                         String::new()
                     };
+                    if let Pat::Ident(id) = &l.pat
+                        && self.locals.contains(&id.ident.to_string())
+                        && id.by_ref.is_none()
+                        && id.subpat.is_none()
+                        && init.diverge.is_none()
+                        && let Expr::MethodCall(m) = &*init.expr
+                        && m.method == "trim_matches"
+                        && let Expr::Path(p) = &*m.receiver
+                        && p.path.is_ident(&id.ident)
+                        && !self.borrowed_strings.contains(&id.ident.to_string())
+                    {
+                        lines.push(format!("v_{} = {rhs}", id.ident));
+                        continue;
+                    }
                     let pattern = self.bind(&l.pat)?;
                     lines.push(format!("let {pattern} = {rhs}{otherwise}"));
                 }
@@ -123,6 +145,45 @@ impl Scope {
     }
     pub(super) fn extended(&self, e: &Expr) -> Result<String> {
         match e {
+            Expr::Macro(m) if m.mac.path.is_ident("concat") => {
+                let parts =
+                    syn::punctuated::Punctuated::<syn::LitStr, syn::Token![,]>::parse_terminated
+                        .parse2(m.mac.tokens.clone())
+                        .map_err(|e| e.to_string())?;
+                Ok(quoted(
+                    &parts.iter().map(syn::LitStr::value).collect::<String>(),
+                ))
+            }
+            Expr::Match(m) if matches!(&*m.expr, Expr::Path(_)) => {
+                let subject = self.arg(&m.expr)?;
+                let mut arms = Vec::new();
+                let mut fallback = false;
+                for arm in &m.arms {
+                    if arm.guard.is_some() || fallback {
+                        return Err("guard or unreachable branch".into());
+                    }
+                    let result = self.expr(&arm.body)?;
+                    let pats = match &arm.pat {
+                        Pat::Or(or) => or.cases.iter().collect(),
+                        pat => vec![pat],
+                    };
+                    for pat in pats {
+                        let key = match pat {
+                            Pat::Lit(l) if let Lit::Str(s) = &l.lit => quoted(&s.value()),
+                            Pat::Wild(_) => {
+                                fallback = true;
+                                "_".into()
+                            }
+                            _ => return Err("unsupported match key".into()),
+                        };
+                        arms.push(format!("    {key} => {result},"));
+                    }
+                }
+                if !fallback {
+                    return Err("nonexhaustive string match".into());
+                }
+                Ok(format!("match {subject} {{\n{}\n}}", arms.join("\n")))
+            }
             Expr::Lit(s) if let Lit::Str(v) = &s.lit => Ok(quoted(&v.value())),
             Expr::Path(p) if p.path.is_ident("None") => Ok(".None".into()),
             Expr::Reference(r) if r.mutability.is_none() => self.expr(&r.expr),
@@ -136,6 +197,72 @@ impl Scope {
                 "return {}",
                 self.expr(r.expr.as_ref().ok_or("empty return")?)?
             )),
+            Expr::ForLoop(f)
+                if f.label.is_none()
+                    && let Expr::MethodCall(m) = &*f.expr
+                    && m.method == "chars"
+                    && m.args.is_empty() =>
+            {
+                let mut child = self.clone();
+                let c = child.bind(&f.pat)?;
+                Ok(format!(
+                    "for {c} in {}.chars() {}",
+                    self.arg(&m.receiver)?,
+                    child.statements(&f.body)?
+                ))
+            }
+            Expr::Break(b) if b.label.is_none() && b.expr.is_none() => Ok("break".into()),
+            Expr::ForLoop(f)
+                if f.label.is_none()
+                    && let Expr::Range(r) = &*f.expr
+                    && matches!(r.limits, syn::RangeLimits::Closed(_)) =>
+            {
+                let lo = self.arg(r.start.as_ref().ok_or("missing range start")?)?;
+                let hi = self.arg(r.end.as_ref().ok_or("missing range end")?)?;
+                let mut child = self.clone();
+                let index = child.bind(&f.pat)?;
+                let body = child.statements(&f.body)?;
+                Ok(format!("for {index} in {lo}..={hi} {body}"))
+            }
+            Expr::ForLoop(f)
+                if f.label.is_none()
+                    && let Expr::MethodCall(m) = &*f.expr
+                    && m.method == "enumerate"
+                    && m.args.is_empty()
+                    && let Expr::MethodCall(it) = &*m.receiver
+                    && it.method == "iter"
+                    && it.args.is_empty()
+                    && let Pat::Tuple(t) = &*f.pat
+                    && t.elems.len() == 2 =>
+            {
+                let mut child = self.clone();
+                let idx = child.bind(&t.elems[0])?;
+                let item = child.bind(&t.elems[1])?;
+                let values = self.arg(&it.receiver)?;
+                let body = child.statements(&f.body)?;
+                Ok(format!(
+                    "for {idx} in 0..{values}.len() {{\n    let {item} = {values}[{idx}].clone()\n{}",
+                    &body[2..]
+                ))
+            }
+            Expr::Binary(b)
+                if let Expr::Index(i) = &*b.left
+                    && let Expr::Range(r) = &*i.index
+                    && matches!(r.limits, syn::RangeLimits::HalfOpen(_))
+                    && let Expr::Unary(u) = &*b.right
+                    && matches!(u.op, syn::UnOp::Deref(_)) =>
+            {
+                Ok(format!(
+                    "rust_equal_window({}, {}, {}, {})",
+                    self.arg(&i.expr)?,
+                    self.arg(r.start.as_ref().ok_or("window start")?)?,
+                    self.arg(r.end.as_ref().ok_or("window end")?)?,
+                    self.arg(&u.expr)?
+                ))
+            }
+            Expr::Index(i) if !matches!(&*i.index, Expr::Range(_)) => {
+                Ok(format!("{}[{}]", self.arg(&i.expr)?, self.arg(&i.index)?))
+            }
             Expr::Continue(c) if c.label.is_none() => Ok("continue".into()),
             Expr::Assign(a) if let Expr::Path(_) = &*a.left => {
                 Ok(format!("{} = {}", self.arg(&a.left)?, self.expr(&a.right)?))
@@ -205,6 +332,84 @@ impl Scope {
                         .collect::<Result<Vec<_>>>()?
                         .join(", ")
                 ))
+            }
+            Expr::MethodCall(m)
+                if m.method == "collect"
+                    && m.args.is_empty()
+                    && let Some(genargs) = &m.turbofish
+                    && genargs.args.len() == 1
+                    && matches!(&genargs.args[0],GenericArgument::Type(Type::Path(p)) if p.path.is_ident("String")) =>
+            {
+                let Expr::MethodCall(map) = &*m.receiver else {
+                    return Err("expected map".into());
+                };
+                let Expr::MethodCall(chars) = &*map.receiver else {
+                    return Err("expected chars".into());
+                };
+                if chars.method != "chars"
+                    || !chars.args.is_empty()
+                    || map.method != "map"
+                    || map.args.len() != 1
+                {
+                    return Err("unsupported collect".into());
+                }
+                let Expr::Closure(cl) = &map.args[0] else {
+                    return Err("expected mapping closure".into());
+                };
+                let Expr::Match(mat) = &*cl.body else {
+                    return Err("expected char match".into());
+                };
+                if cl.inputs.len() != 1
+                    || !matches!((&cl.inputs[0],&*mat.expr),(Pat::Ident(i),Expr::Path(p)) if p.path.is_ident(&i.ident))
+                {
+                    return Err("mapping binding".into());
+                }
+                let input = self.arg(&chars.receiver)?;
+                let mut code =
+                    format!("{{\n    let mapped = \"\"\n    for scalar in {input}.chars() {{\n");
+                let mut fallback = false;
+                for arm in &mat.arms {
+                    if fallback || arm.guard.is_some() {
+                        return Err("match guard or unreachable arm".into());
+                    }
+                    if let Pat::Ident(i) = &arm.pat
+                        && let Expr::Path(p) = &*arm.body
+                        && p.path.is_ident(&i.ident)
+                    {
+                        fallback = true;
+                        code.push_str("        std.text.push_scalar(mut mapped, scalar)\n");
+                        continue;
+                    }
+                    let Expr::Lit(l) = &*arm.body else {
+                        return Err("mapped value".into());
+                    };
+                    let Lit::Char(output) = &l.lit else {
+                        return Err("mapped character".into());
+                    };
+                    let choices = match &arm.pat {
+                        Pat::Or(a) => a.cases.iter().collect::<Vec<_>>(),
+                        pat => vec![pat],
+                    };
+                    let tests = choices
+                        .iter()
+                        .map(|pat| match pat {
+                            Pat::Lit(l) if let Lit::Char(c) = &l.lit => {
+                                Ok(format!("scalar == {}", c.value() as u32))
+                            }
+                            _ => Err("character pattern".to_string()),
+                        })
+                        .collect::<Result<Vec<_>>>()?;
+                    code.push_str(&format!(
+                        "        if {} {{ std.text.push_scalar(mut mapped, {}); continue }}\n",
+                        tests.join(" || "),
+                        output.value() as u32
+                    ));
+                }
+                if !fallback {
+                    return Err("missing fallback".into());
+                }
+                code.push_str("    }\n    mapped\n}");
+                Ok(code)
             }
             Expr::MethodCall(m) if m.turbofish.is_none() => {
                 let n = m.method.to_string();
@@ -283,8 +488,40 @@ impl Scope {
                             Ok(format!("{a}.{n}({val})"))
                         }
                     }
+                    ("trim" | "trim_end", 0) => {
+                        Ok(format!("rust_trim_space({a}, {})", n == "trim"))
+                    }
+                    ("max", 1) => Ok(format!("rust_max({a}, {})", self.arg(&m.args[0])?)),
                     ("as_millis", 0) => Ok(format!("({a}.ns / 1000000)")),
+                    ("to_string", 0) if matches!(&*m.receiver,Expr::Lit(l) if matches!(l.lit,Lit::Str(_))) => {
+                        Ok(a)
+                    }
                     ("to_string", 0) => Ok(format!("{a}.clone()")),
+                    ("replace", 2) => Ok(format!(
+                        "{a}.replace({}, {})",
+                        self.arg(&m.args[0])?,
+                        self.arg(&m.args[1])?
+                    )),
+                    ("trim_matches", 1)
+                        if let Expr::Lit(l) = &m.args[0]
+                            && let Lit::Char(c) = &l.lit =>
+                    {
+                        Ok(format!(
+                            "{a}.trim_matches({})",
+                            quoted(&c.value().to_string())
+                        ))
+                    }
+                    ("is_ascii_alphanumeric", 0) => Ok(format!("rust_ascii_alphanumeric({a})")),
+                    ("to_ascii_lowercase", 0) => Ok(format!("rust_ascii_lower({a})")),
+                    ("push", 1) => {
+                        let v = match &m.args[0] {
+                            Expr::Lit(l) if let Lit::Char(c) = &l.lit => {
+                                (c.value() as u32).to_string()
+                            }
+                            x => self.arg(x)?,
+                        };
+                        Ok(format!("std.text.push_scalar(mut {a}, {v})"))
+                    }
                     ("is_empty", 0) => Ok(format!("{a}.is_empty()")),
                     (
                         "floor_char_boundary" | "push_str" | "ceil_char_boundary" | "checked_sub",
@@ -502,11 +739,22 @@ pub fn translate_module(file: &syn::File, ns: &str) -> Result<String> {
                     fields.join(", ")
                 ))
             }
-            Item::Fn(f) => defs.push(
-                sc.clone()
-                    .definition(&f.sig, &f.block, None)
-                    .map_err(|e| format!("{}: {e}", f.sig.ident))?,
-            ),
+            Item::Fn(f) => {
+                let mut local = sc.clone();
+                for stmt in &f.block.stmts {
+                    if let Stmt::Item(Item::Fn(nested)) = stmt {
+                        if !local.functions.insert(nested.sig.ident.to_string()) {
+                            return Err("nested name conflict".into());
+                        }
+                        defs.push(sc.clone().definition(&nested.sig, &nested.block, None)?);
+                    }
+                }
+                defs.push(
+                    local
+                        .definition(&f.sig, &f.block, None)
+                        .map_err(|e| format!("{}: {e}", f.sig.ident))?,
+                );
+            }
             Item::Impl(i) if i.trait_.is_none() && i.generics.params.is_empty() => {
                 let owner = module_type(&i.self_ty, &sc.types)?;
                 for m in &i.items {
@@ -526,6 +774,43 @@ pub fn translate_module(file: &syn::File, ns: &str) -> Result<String> {
     }
     let mut out = format!("namespace {ns}\n\n{}\n", defs.join("\n\n"));
     for (symbol, definition) in [
+        (
+            "rust_ascii_alphanumeric",
+            "priv fn rust_ascii_alphanumeric(c: u32) -> bool { (c >= 48 && c <= 57) || (c >= 65 && c <= 90) || (c >= 97 && c <= 122) }",
+        ),
+        (
+            "rust_ascii_lower",
+            "priv fn rust_ascii_lower(c: u32) -> u32 { if c >= 65 && c <= 90 { c + 32 } else { c } }",
+        ),
+        (
+            "rust_trim_space",
+            r#"priv fn rust_trim_space(s: str, both: bool) -> str {
+    let start: u64 = 0
+    let end: u64 = 0
+    let offset: u64 = 0
+    for c in s.chars() {
+        let space = (c >= 9 && c <= 13) || c == 32 || c == 133 || c == 160 || c == 5760 || (c >= 8192 && c <= 8202) || c == 8232 || c == 8233 || c == 8239 || c == 8287 || c == 12288
+        if !space && both && end == 0 { start = offset }
+        offset += rust_utf8_width(c)
+        if !space { end = offset }
+    }
+    s[start..end].clone()
+}"#,
+        ),
+        (
+            "rust_max",
+            "priv fn rust_max(a: u64, b: u64) -> u64 { if a > b { a } else { b } }",
+        ),
+        (
+            "rust_equal_window",
+            r#"priv fn rust_equal_window(lines: Vec<str>, start: u64, end: u64, pattern: Vec<str>) -> bool {
+    if end < start || end > lines.len() || end - start != pattern.len() { return false }
+    for i in 0..pattern.len() {
+        if lines[start + i] != pattern[i] { return false }
+    }
+    true
+}"#,
+        ),
         (
             "rust_trim_end",
             r#"priv fn rust_trim_end(s: str, suffix: str) -> str {
@@ -590,5 +875,24 @@ mod tests {
         let out=compile("struct Token { size: usize } impl Token { fn size(&self)->usize{ self.size } } #[cfg(test)] mod tests { use super::*; }").unwrap();
         assert!(out.contains("pub fn Token.size(v_self: Token) -> u64"));
         assert!(!out.contains("tests"));
+    }
+
+    #[test]
+    fn string_patterns_and_concat() {
+        let out = compile(
+            r#"fn label(s:&str)->&'static str{ match s { "a"|"b"=>concat!("x","y"), _=>"z" } }"#,
+        )
+        .unwrap();
+        assert!(out.contains(r#""b" => "xy""#));
+        assert!(
+            compile(r#"fn label(s:&str)->&str{match s { "a" if false=>"b", _=>s } }"#).is_err()
+        );
+    }
+    #[test]
+    fn nested_function_and_character_mapping() {
+        let out=compile("fn outer(s:&str)->String{fn lower(t:&str)->String{t.trim().chars().map(|c|match c{'A'|'B'=>'x',o=>o}).collect::<String>()} lower(s)}").unwrap();
+        assert!(out.contains("scalar == 65 || scalar == 66"));
+        assert!(out.contains("priv fn rust_trim_space"));
+        assert!(out.contains("priv fn rust_utf8_width"));
     }
 }

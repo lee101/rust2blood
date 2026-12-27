@@ -4,7 +4,7 @@ A small Rust-to-[Blood](https://github.com/anomalyco/blood) source compiler for 
 
 ## Try it
 
-Use Rust 1.88 or newer on a 64-bit host. The companion CLI targets Blood 0.0.24.
+Use Rust 1.99 or newer on a 64-bit host. The companion CLI targets Blood 0.0.24.
 
 ```sh
 cargo test --locked
