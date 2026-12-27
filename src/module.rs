@@ -582,6 +582,19 @@ impl Scope {
                     scope.statements(&f.body)?
                 ))
             }
+            Expr::Macro(m) if m.mac.path.is_ident("vec") && m.attrs.is_empty() => {
+                let elements = m
+                    .mac
+                    .parse_body_with(
+                        syn::punctuated::Punctuated::<Expr, syn::Token![,]>::parse_terminated,
+                    )
+                    .map_err(|e| e.to_string())?;
+                let values=elements.iter().map(|e| {
+                    if !matches!(e,Expr::MethodCall(c) if c.args.is_empty() && matches!(c.method.to_string().as_str(),"to_string"|"to_owned") && matches!(&*c.receiver, Expr::Lit(l) if matches!(l.lit,Lit::Str(_)))) { return Err("expected owned string literal vector".into()) }
+                    self.expr(e)
+                }).collect::<Result<Vec<_>>>()?;
+                Ok(format!("[{}]", values.join(", ")))
+            }
             Expr::Macro(m) if m.mac.path.is_ident("matches") => {
                 let args = syn::punctuated::Punctuated::<Expr, syn::Token![,]>::parse_terminated
                     .parse2(m.mac.tokens.clone())
@@ -896,6 +909,19 @@ impl Scope {
                         .collect::<Result<Vec<_>>>()?;
                     return Ok(format!("{ty}.V{v}({})", args.join(", ")));
                 }
+                if let Some(name) = id.strip_prefix("Self::")
+                    && self.methods.contains(name)
+                    && p.qself.is_none()
+                    && p.path.segments.iter().all(|s| s.arguments.is_empty())
+                {
+                    let owner = self.owner.as_deref().ok_or("Self outside impl")?;
+                    let args = c
+                        .args
+                        .iter()
+                        .map(|x| self.arg(x))
+                        .collect::<Result<Vec<_>>>()?;
+                    return Ok(format!("{owner}.{name}({})", args.join(", ")));
+                }
                 if let Some((symbol, arity)) = self.imports.get(&id) {
                     if p.qself.is_some()
                         || p.path.leading_colon.is_some()
@@ -1143,7 +1169,13 @@ impl Scope {
                     }
                     ("max", 1) => Ok(format!("rust_max({a}, {})", self.arg(&m.args[0])?)),
                     ("as_millis", 0) => Ok(format!("({a}.ns / 1000000)")),
-                    ("to_string", 0) if matches!(&*m.receiver,Expr::Lit(l) if matches!(l.lit,Lit::Str(_))) => {
+                    ("into", 0)
+                        if matches!(&*m.receiver,Expr::Path(p) if p.path.get_ident().is_some_and(|i|self.into_strings.contains(&i.to_string())))
+                            && m.turbofish.is_none() =>
+                    {
+                        Ok(format!("{a}.clone()"))
+                    }
+                    ("to_string" | "to_owned", 0) if matches!(&*m.receiver,Expr::Lit(l) if matches!(l.lit,Lit::Str(_))) => {
                         Ok(a)
                     }
                     ("to_string", 0)
@@ -1367,7 +1399,13 @@ impl Scope {
                         }
                         other => other,
                     };
-                    let t = module_type(input, &self.types, self.owner.as_deref())?;
+                    let t = if matches!(input,Type::ImplTrait(bounds) if quote::ToTokens::to_token_stream(bounds).to_string().replace(' ',"")=="implInto<String>")
+                    {
+                        self.into_strings.insert(key.clone());
+                        "str".into()
+                    } else {
+                        module_type(input, &self.types, self.owner.as_deref())?
+                    };
                     self.local_types.insert(key.clone(), t.clone());
                     if t == "str" {
                         self.borrowed_strings.insert(key.clone());
@@ -1921,6 +1959,18 @@ mod tests {
     use super::*;
     fn compile(src: &str) -> Result<String> {
         translate_module(&syn::parse_file(src).unwrap(), "fixture")
+    }
+    #[test]
+    fn owned_string_constructor() {
+        let out=compile(r#"struct Label { name:String, tags:Vec<String> } impl Label {
+            fn new(name:impl Into<String>)->Self {Self{name:name.into(),tags:vec!["A".to_string(),"B".to_owned()]}}
+            fn default_label()->Self { Self::new("label") }
+        }"#).unwrap();
+        assert!(out.contains("name: v_name.clone()"));
+        assert!(out.contains(r#"tags: ["A", "B"]"#));
+        assert!(out.contains(r#"Label.new("label")"#));
+        assert!(compile("fn bad(x:&str)->u32{x.into()}").is_err());
+        assert!(compile(r#"fn bad()->Vec<String>{vec!["x".to_string(); 3]}"#).is_err());
     }
     #[test]
     fn constructors_and_updates() {

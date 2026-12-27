@@ -48,7 +48,7 @@ pub(crate) fn sample(t: &Type, index: usize) -> Option<(String, String)> {
     ][index];
     let pair = |v: &str| Some((v.to_string(), v.to_string()));
     match t.to_token_stream().to_string().replace(' ', "").as_str() {
-        "&str" | "&'staticstr" => pair(s),
+        "&str" | "&'staticstr" | "implInto<String>" => pair(s),
         "Duration" => {
             let ms = [0, 999, 1125, 60000, 61000, 3600000][index];
             Some((

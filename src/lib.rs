@@ -63,6 +63,7 @@ struct Scope {
     local_types: BTreeMap<String, String>,
     locals: BTreeSet<String>,
     borrowed_strings: BTreeSet<String>,
+    into_strings: BTreeSet<String>,
     read_params: BTreeSet<String>,
 }
 impl Scope {
