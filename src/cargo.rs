@@ -67,14 +67,23 @@ fn translate(
         .collect::<Result<BTreeSet<_>, _>>()?;
     let schema_wrappers = deps.len() == 2 && deps.contains("schemars") && deps.contains("serde");
     let json_toml = deps.len() == 2 && deps.contains("serde_json") && deps.contains("toml");
+    let raw_json = deps.len() == 2
+        && deps.contains("serde")
+        && deps.contains("serde_json")
+        && !program
+        && crate::json_equality::accepts(array(pkg, "dependencies")?);
     let serde_only = deps.len() == 1 && deps.contains("serde");
     if let Some(map) = binding
         && (deps.len() != 1 || !deps.contains(map.dependency))
     {
         return Err("character dependency mismatch".into());
     }
-    let linked =
-        !deps.is_empty() && !serde_only && !schema_wrappers && !json_toml && binding.is_none();
+    let linked = !deps.is_empty()
+        && !serde_only
+        && !schema_wrappers
+        && !json_toml
+        && !raw_json
+        && binding.is_none();
     if program && binding.is_some() {
         return Err("character binding requires library".into());
     }
@@ -136,6 +145,9 @@ fn translate(
             rust2blood::translate_with_char_binding(&file, namespace, Some(map.function))?;
         code.push_str(&crate::chartable::emit(map.function, map.table)?);
         return Ok(code);
+    }
+    if raw_json {
+        return crate::json_equality::translate(&file, namespace);
     }
     if json_toml {
         return crate::values::translate(&file, namespace);

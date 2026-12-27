@@ -9,6 +9,7 @@ mod display;
 mod futures;
 mod headers;
 mod inventory;
+mod json_equality;
 mod keyed_max;
 mod methods;
 mod modules;

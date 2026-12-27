@@ -575,3 +575,17 @@ The generated `TimeParts` stores whole seconds and nanoseconds separately.
 `from_header_at` and `remaining_at` take explicit clock samples for
 deterministic testing. The checked-add limit uses signed 64-bit seconds,
 as observed on the macOS host.
+
+### Lossless JSON comparison
+
+`rust2blood package ROOT codex-utils-json-equality codex_utils_json_equality`
+lowers the indexed serde_json RawValue comparator to Blood. It recognizes
+the source structure in `src/json_equality.rs.in`, binds the export name,
+reads the recursion limit (0–128), and translates the supported match arms.
+Changes to key matching or decimal arithmetic outside those patterns fail
+translation. This is a specialized lowering, not general serde support.
+
+The Blood function takes two strings, validates each JSON value and compares
+decimal digits and checked exponents without converting to floating point.
+The companion CIB repository runs the original Rust test inputs against both
+implementations with `make json-equality-parity`.
