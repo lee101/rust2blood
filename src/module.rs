@@ -3,7 +3,11 @@ use super::*;
 use syn::parse::Parser;
 use syn::{Fields, GenericArgument, ImplItem, Member, PathArguments};
 
-fn module_type(t: &Type, types: &BTreeSet<String>, owner: Option<&str>) -> Result<String> {
+pub(super) fn module_type(
+    t: &Type,
+    types: &BTreeSet<String>,
+    owner: Option<&str>,
+) -> Result<String> {
     if let Ok(n) = ty(t) {
         return Ok(n);
     }
@@ -62,7 +66,7 @@ fn quoted(s: &str) -> String {
 }
 
 impl Scope {
-    fn variant(&self, path: &syn::Path) -> Result<(String, String)> {
+    pub(super) fn variant(&self, path: &syn::Path) -> Result<(String, String)> {
         if path.leading_colon.is_some()
             || path.segments.len() != 2
             || path.segments.iter().any(|s| !s.arguments.is_none())
@@ -116,7 +120,7 @@ impl Scope {
         let a = self.expr(e)?;
         Ok(a.strip_suffix(".clone()").unwrap_or(&a).to_owned())
     }
-    fn bind(&mut self, p: &Pat) -> Result<String> {
+    pub(super) fn bind(&mut self, p: &Pat) -> Result<String> {
         match p {
             Pat::Ident(i) if i.by_ref.is_none() && i.subpat.is_none() => {
                 let k = i.ident.to_string();
@@ -408,13 +412,25 @@ impl Scope {
                     if arm.guard.is_some() || fallback {
                         return Err("guard or unreachable branch".into());
                     }
-                    let result = self.expr(&arm.body)?;
+
                     let pats = match &arm.pat {
                         Pat::Or(or) => or.cases.iter().collect(),
                         pat => vec![pat],
                     };
                     for pat in pats {
+                        let mut branch = self.clone();
                         let key = match pat {
+                            Pat::Struct(_) | Pat::TupleStruct(_) => {
+                                let (name, v, key) = branch.payload_pattern(pat)?;
+                                if domain
+                                    .replace(name.clone())
+                                    .is_some_and(|prev| prev != name)
+                                    || !seen.insert(v)
+                                {
+                                    return Err("mixed or duplicate enum pattern".into());
+                                }
+                                key
+                            }
                             Pat::Path(p) if p.qself.is_none() => {
                                 let (name, v) = self.variant(&p.path)?;
                                 if domain
@@ -433,6 +449,7 @@ impl Scope {
                             }
                             _ => return Err("unsupported match key".into()),
                         };
+                        let result = branch.expr(&arm.body)?;
                         arms.push(format!("    {key} => {result},"));
                     }
                 }
@@ -445,6 +462,9 @@ impl Scope {
             Expr::Path(p) if p.path.is_ident("None") => Ok(".None".into()),
             Expr::Path(p) if p.qself.is_none() && p.path.segments.len() == 2 => {
                 let (name, v) = self.variant(&p.path)?;
+                if self.payloads.contains_key(&(name.clone(), v.clone())) {
+                    return Err("expected payload constructor".into());
+                }
                 Ok(format!("{name}.V{v}"))
             }
             Expr::Reference(r) if r.mutability.is_none() => self.expr(&r.expr),
@@ -556,6 +576,32 @@ impl Scope {
                 Ok(format!("{a}[{lo}..{hi}].clone()"))
             }
             Expr::Struct(s)
+                if s.rest.is_none() && s.qself.is_none() && s.path.segments.len() == 2 =>
+            {
+                let (ty, v) = self.variant(&s.path)?;
+                let expected = self
+                    .payloads
+                    .get(&(ty.clone(), v.clone()))
+                    .ok_or("expected record variant")?;
+                let mut seen = BTreeSet::new();
+                let mut fields = Vec::new();
+                for f in &s.fields {
+                    let Member::Named(n) = &f.member else {
+                        return Err("unnamed enum field".into());
+                    };
+                    if !seen.insert(n.to_string())
+                        || !expected.iter().any(|(key, _)| key == &n.to_string())
+                    {
+                        return Err("invalid payload field".into());
+                    }
+                    fields.push(format!("f_{n}: {}", self.expr(&f.expr)?));
+                }
+                if seen.len() != expected.len() {
+                    return Err("missing payload field".into());
+                }
+                Ok(format!("{ty}.V{v} {{ {} }}", fields.join(", ")))
+            }
+            Expr::Struct(s)
                 if s.rest.is_none()
                     && s.path.get_ident().is_some_and(|n| {
                         self.types.contains(&n.to_string()) || n == "Self" && self.owner.is_some()
@@ -586,6 +632,23 @@ impl Scope {
                     .map(|s| s.ident.to_string())
                     .collect::<Vec<_>>()
                     .join("::");
+                if p.qself.is_none()
+                    && let Ok((ty, v)) = self.variant(&p.path)
+                {
+                    let expected = self
+                        .payloads
+                        .get(&(ty.clone(), v.clone()))
+                        .ok_or("expected tuple variant")?;
+                    if expected.len() != c.args.len() || expected[0].0 != "0" {
+                        return Err("invalid tuple payload".into());
+                    }
+                    let args = c
+                        .args
+                        .iter()
+                        .map(|x| self.expr(x))
+                        .collect::<Result<Vec<_>>>()?;
+                    return Ok(format!("{ty}.V{v}({})", args.join(", ")));
+                }
                 let fun = match id.as_str() {
                     "Some" if c.args.len() == 1 => {
                         return Ok(format!(".Some({})", self.expr(&c.args[0])?));
@@ -1033,9 +1096,7 @@ pub fn translate_with_char_binding(
                 if e.generics.params.is_empty()
                     && e.generics.where_clause.is_none()
                     && !e.variants.is_empty()
-                    && e.variants
-                        .iter()
-                        .all(|v| matches!(v.fields, Fields::Unit) && v.discriminant.is_none()) =>
+                    && e.variants.iter().all(|v| v.discriminant.is_none()) =>
             {
                 let name = e.ident.to_string();
                 let variants = e
@@ -1070,6 +1131,13 @@ pub fn translate_with_char_binding(
         }
     }
     let mut defs = vec![];
+    for item in &file.items {
+        if let Item::Enum(e) = item
+            && sc.variants.contains_key(&e.ident.to_string())
+        {
+            defs.push(sc.register_payloads(e)?);
+        }
+    }
     for item in &file.items {
         match item {
             Item::Use(u) if matches!(&u.tree,syn::UseTree::Path(p) if p.ident=="std" && matches!(&*p.tree,syn::UseTree::Path(q) if q.ident=="time"&& matches!(&*q.tree,syn::UseTree::Name(n) if n.ident=="Duration"))) =>
@@ -1128,18 +1196,7 @@ pub fn translate_with_char_binding(
             }
             Item::Use(_) => return Err("unresolved import".into()),
             Item::Mod(_) => return Err("external or nested module".into()),
-            Item::Enum(e) if sc.variants.contains_key(&e.ident.to_string()) => {
-                let variants = e
-                    .variants
-                    .iter()
-                    .map(|v| format!("V{}", v.ident))
-                    .collect::<Vec<_>>()
-                    .join(", ");
-                defs.push(format!(
-                    "@derive(Copy, std.Eq, std.Ord)\npub enum {} {{ {variants}, }}",
-                    e.ident
-                ));
-            }
+            Item::Enum(e) if sc.variants.contains_key(&e.ident.to_string()) => {}
             Item::Enum(_) => return Err("enum".into()),
             Item::Trait(_) => return Err("trait".into()),
             Item::Macro(_) => return Err("item macro".into()),

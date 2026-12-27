@@ -92,3 +92,8 @@ Use `target-module FILE NS CFG` for one input or `target-modules ROOT CFG`
 to check all tracked files for that configuration. This resolves top-level
 cfg predicates for a 64-bit target. Unknown Cargo and build-script flags
 produce diagnostics. Nested conditions and cfg_attr remain unsupported.
+
+Whole-module lowering also supports simple tuple and named enum payloads,
+construction, and exhaustive field bindings. The automatic per-method
+comparison pass still selects only unit enums. Payload behavior needs
+a matching reference fixture, such as CIB's plugin identity test.

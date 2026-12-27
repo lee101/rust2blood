@@ -208,6 +208,7 @@ pub fn inventory(
                         || e.contains("unresolved variant")
                 }) && let Ok(selected) = index.select(std::slice::from_ref(&name))
                     && selected.items.len() > 1
+                    && !selected.items.iter().any(|it|matches!(it,syn::Item::Enum(e) if e.variants.iter().any(|v|!matches!(v.fields,syn::Fields::Unit))))
                 {
                     unit = selected;
                     result = rust2blood::translate_module(&unit, &namespace);

@@ -25,6 +25,13 @@ pub fn isolate(
         _ => None,
     });
     let mut owner = found.next().ok_or("no local enum")?.clone();
+    if owner
+        .variants
+        .iter()
+        .any(|v| !matches!(v.fields, syn::Fields::Unit))
+    {
+        return Err("payload requires a separate oracle".into());
+    }
     if found.next().is_some() {
         return Err("ambiguous enum".into());
     }

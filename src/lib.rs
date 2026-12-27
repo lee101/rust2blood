@@ -1,6 +1,7 @@
 //! Small, strict source-to-source frontend for 64-bit Blood targets.
 mod iterators;
 mod module;
+mod variants;
 pub use module::{translate_module, translate_with_char_binding};
 use std::collections::{BTreeMap, BTreeSet};
 use syn::{BinOp, Block, Expr, FnArg, Item, ItemFn, Lit, Pat, ReturnType, Stmt, Type};
@@ -42,6 +43,7 @@ struct Scope {
     methods: BTreeSet<String>,
     unsigned: BTreeSet<String>,
     types: BTreeSet<String>,
+    payloads: BTreeMap<(String, String), Vec<(String, String)>>,
     variants: BTreeMap<String, BTreeSet<String>>,
     owner: Option<String>,
     arrays: BTreeMap<String, Vec<String>>,
