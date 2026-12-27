@@ -18,6 +18,7 @@ mod keyed_max;
 mod methods;
 mod modules;
 mod newtype;
+mod openapi;
 mod openssl;
 mod ordered;
 mod path_utils;

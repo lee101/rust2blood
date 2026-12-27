@@ -152,7 +152,11 @@ fn translate(
     {
         return Err("character dependency mismatch".into());
     }
+    let models = !program
+        && deps == BTreeSet::from(["serde", "serde_json", "serde_with"])
+        && crate::openapi::accepts(array(pkg, "dependencies")?);
     let linked = !deps.is_empty()
+        && !models
         && !serde_only
         && !schema_wrappers
         && !json_toml
@@ -227,6 +231,9 @@ fn translate(
     }
     if text_utils {
         return crate::text_utils::translate(file, &source, dir, target, namespace, exports);
+    }
+    if models {
+        return crate::openapi::translate(file, &source, dir, target, namespace, types);
     }
     let public = links::public_names(&file);
     if file.items.iter().any(|i| matches!(i, syn::Item::Mod(_))) {

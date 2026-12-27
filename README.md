@@ -806,3 +806,17 @@ and declares the `open` symbol when using that operation. Bounded reads and
 atomic writes need only `std.sys.Fs`. The CIB repository exercises the library
 against the source crate with `make path-utils-parity`. Windows-specific
 private-file APIs and non-UTF-8 paths are outside this binding.
+
+### Generated OpenAPI model libraries
+
+The Cargo package translator recognizes the two-level Serde model layout
+used by `codex-backend-openapi-models`. It reads module declarations,
+reexports, record fields, unit enums and straight-line constructors from
+the Rust source. Boxed records become values. By-value cycles are rejected.
+A Serde double option becomes a Blood `FieldPatch` so absent, null and set
+values survive a JSON round trip. Sorted string maps retain key order when
+serialized. Unknown adapters and computed constructors stop translation.
+
+Run `make openapi-parity` in codex-infinity-blood to check generated codecs,
+defaults and constructors against the Rust crate. This backend targets
+generated models and does not implement arbitrary Serde procedural macros.
