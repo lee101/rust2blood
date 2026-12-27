@@ -857,3 +857,120 @@ fn imported_fallback_enum_requires_exact_use() {
             .contains("_ => .VOther")
     );
 }
+
+pub fn unit_names(e: &syn::ItemEnum) -> Option<Vec<String>> {
+    let a = attrs(&e.attrs)?;
+    e.variants
+        .iter()
+        .map(|v| rename(&v.ident.to_string(), a.case.as_deref(), true))
+        .collect()
+}
+
+pub fn module_record(
+    s: &syn::ItemStruct,
+    local: &BTreeSet<String>,
+    default: bool,
+) -> Option<String> {
+    let mut s = s.clone();
+    let a = attrs(&s.attrs)?;
+    if a.default != default {
+        return None;
+    }
+    if default {
+        if !a.deny || a.case.is_some() || a.rename.is_some() || a.transparent || a.tag.is_some() {
+            return None;
+        }
+        s.attrs.retain(|a| !a.path().is_ident("serde"));
+        s.attrs
+            .push(syn::parse_quote!(#[serde(deny_unknown_fields)]));
+    }
+    for f in &mut s.fields {
+        let field = attrs(&f.attrs)?;
+        if !f
+            .attrs
+            .iter()
+            .all(|a| a.path().is_ident("doc") || a.path().is_ident("serde"))
+        {
+            return None;
+        }
+        if default {
+            if field.rename.is_some() || field.alias.is_some() {
+                return None;
+            }
+            if matches!(&f.ty,Type::Path(p) if p.path.segments[0].ident=="Vec") {
+                f.attrs.push(syn::parse_quote!(#[serde(default)]))
+            }
+        }
+    }
+    let mut output = s.clone();
+    let mut encode = vec![];
+    let mut decode = vec![];
+    let mut fields = vec![];
+    let mut separate = false;
+    let name = s.ident.to_string();
+    for (read, write) in s.fields.iter_mut().zip(&mut output.fields) {
+        let field = attrs(&read.attrs)?;
+        let key = format!("f_{}", read.ident.as_ref()?);
+        let kind = ty(&read.ty, local, Mode::default())?;
+        fields.push(format!("pub {key}: {kind}"));
+        decode.push(format!("{key}: move input.{key}"));
+        if field.skip_if.as_deref() == Some("std::ops::Not::not") {
+            if !field.default
+                || kind != "bool"
+                || read
+                    .attrs
+                    .iter()
+                    .filter(|a| !a.path().is_ident("doc"))
+                    .count()
+                    != 1
+            {
+                return None;
+            }
+            separate = true;
+            read.attrs = vec![syn::parse_quote!(#[serde(default)])];
+            write.ty = syn::parse_quote!(Option<bool>);
+            write.attrs = vec![syn::parse_quote!(#[serde(skip_serializing_if="Option::is_none")])];
+            encode.push(format!(
+                "{key}: if x.{key} {{ .Some(true) }} else {{ .None }}"
+            ));
+        } else {
+            encode.push(format!("{key}: x.{key}.clone()"));
+        }
+    }
+    if separate {
+        s.ident = quote::format_ident!("Read_{name}");
+        output.ident = quote::format_ident!("Write_{name}");
+        let private = |s| {
+            lower(&Item::Struct(s), local, Mode::default())
+                .map(|(_, d)| d.replace("pub struct", "priv struct"))
+        };
+        let (read, write) = (private(s)?, private(output)?);
+        let fields = fields.join(", ");
+        let encode = encode.join(", ");
+        let decode = decode.join(", ");
+        return Some(format!(
+            r#"{read}{write}
+@derive(std.Eq)
+pub struct {name} {{ {fields} }}
+impl std.Json for {name} {{
+    fn to_json(x: Self, mut out: [u8], mut at: u64) {{
+        let value = Write_{name} {{ {encode} }}
+        value.to_json(mut out, mut at)
+    }}
+    fn from_json(bytes: [u8], mut at: u64) -> Self fails {{ std.json.Bad }} {{
+        {name}.from_json_at(bytes, mut at, 0)?
+    }}
+    fn from_json_at(bytes: [u8], mut at: u64, depth: u64) -> Self fails {{ std.json.Bad }} {{
+        let input = Read_{name}.from_json_at(bytes, mut at, depth)?
+        {name} {{ {decode} }}
+    }}
+    fn absent() -> Self fails {{ std.json.Bad }} {{
+        fail std.json.Bad {{ at: 0, expected: "object", found: .Missing }}
+    }}
+}}
+"#
+        ));
+    }
+    let (_, decl) = lower(&Item::Struct(s), local, Mode::default())?;
+    Some(decl.replacen("@derive(std.Json)", "@derive(std.Eq, std.Json)", 1))
+}

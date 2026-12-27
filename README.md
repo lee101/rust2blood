@@ -445,3 +445,28 @@ caller controls rollback, buffering and end-of-stream errors.
 ```sh
 rust2blood package ../codex-infinity/codex-rs codex-utils-stream-parser codex_utils_stream_parser > stream.blood
 ```
+
+### Network policy records
+
+The package compiler can translate the Codex network policy types. The
+ordered reduction uses a string-to-index map and an output vector. It
+preserves first-seen order and compares unit variants by their declaration
+order. The compiler checks the Rust reduction body and both custom Serde
+implementations before emitting the map codec. JSON decoding sorts keys
+and keeps the last duplicate. Encoding resolves conflicts before sorting.
+
+The record compiler also supports the single flattened string map used for
+socket permissions, false flags omitted on write but defaulted on read,
+and the draft-07 schemas for defaulted credential configuration and its
+authentication enum. It rejects unrecognized method bodies and field
+layouts. The generated schemas are JSON objects whose key order may
+differ from Schemars output.
+
+```sh
+rust2blood package ../codex-infinity/codex-rs codex-network-policy-types codex_network_policy_types > policy.blood
+```
+
+Use `method` to select just the ordered reduction, or `wire` to select
+the reduction with both checked Serde implementations. The CIB repository
+contains a release comparison against the original Cargo library under
+`tools/domain_parity.py`.

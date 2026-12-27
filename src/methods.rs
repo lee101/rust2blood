@@ -145,7 +145,16 @@ pub fn select(file: &File, ns: &str, owner: &str, name: &str) -> Result<String, 
                 if selected.is_some() {
                     return Err("ambiguous inherent method".into());
                 }
-                let (mut unit, _) = isolate(file, block, method)?;
+                let (mut unit, _) = match isolate(file, block, method) {
+                    Ok(unit) => unit,
+                    Err(error) => {
+                        selected = Some(
+                            crate::keyed_max::translate(file, ns, block, method)
+                                .map_err(|_| error)?,
+                        );
+                        continue;
+                    }
+                };
                 unit.items.pop(); // probe adapter
                 selected = Some(rust2blood::translate_module(&unit, ns)?);
             }

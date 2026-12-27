@@ -153,6 +153,11 @@ fn translate(
         return crate::values::translate(&file, namespace);
     }
     if schema_wrappers {
+        if file.items.iter().any(|item| {
+            matches!(item, syn::Item::Struct(s) if matches!(s.fields, syn::Fields::Named(_)))
+        }) {
+            return crate::schema_records::translate(&file, namespace);
+        }
         return crate::transparent::translate(&file, namespace);
     }
     if serde_only {

@@ -8,6 +8,7 @@ mod dispatch;
 mod display;
 mod futures;
 mod inventory;
+mod keyed_max;
 mod methods;
 mod modules;
 mod newtype;
@@ -16,6 +17,7 @@ mod probes;
 mod projection;
 mod provider;
 mod resources;
+mod schema_records;
 mod shapes;
 mod slice;
 mod target;
@@ -471,7 +473,18 @@ fn run() -> Result<(), String> {
                 .iter()
                 .filter_map(|item| wire::schema(&file, item))
                 .filter(|s| &s.name == name);
-            let schema = defs.next().ok_or("unsupported or unknown Serde type")?;
+            let Some(schema) = defs.next() else {
+                if cmd == "wire" && imports.is_empty() {
+                    print!(
+                        "{}",
+                        keyed_max::wire(&file, ns, name)
+                            .map_err(|_| "unsupported or unknown Serde type")?
+                            .code
+                    );
+                    return Ok(());
+                }
+                return Err("unsupported or unknown Serde type".into());
+            };
             if defs.next().is_some() {
                 return Err("duplicate declaration".into());
             }
