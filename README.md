@@ -217,3 +217,10 @@ is exposed as source_text returning an optional string. Rust trait
 objects are not supported by this pass. Derives for Debug and Clone are
 accepted as metadata. The compiler targets the production parsing and
 rendering API, with Rust impl details expressed as Blood methods.
+
+The schema and Serde wrapper pass supports the Codex redacted string
+package. It distinguishes a constant Debug formatter from a custom
+constant JSON serializer. A transparent wrapper still encodes the raw
+string unless the Rust type implements the constant serializer.
+DerefMut becomes a replacement method. The string schema is the
+Schemars 0.8 draft-07 root schema used by this checkout.
