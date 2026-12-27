@@ -176,6 +176,23 @@ supply every required method with matching parameter and result types.
 Async methods, default methods, external traits and blanket implementations
 remain unsupported. Use type-checked Rust as input.
 
+### Plugin identities and installed versions
+
+`rust2blood libraries ../codex-infinity/codex-rs codex-core-plugin-common`
+checks the module layout and both path dependencies. The compiler lowers
+the identity enum and validators, generates the Serde metadata codec,
+and evaluates the schema and size limits. The Blood runtime handles
+plugin keys, semantic version precedence including build metadata, and
+bounded reads from no-follow regular files. Directory discovery ignores
+symlinks and gives the default local installation priority.
+
+The comparison falls back to lexical order when either operand fails
+semantic version parsing. Mixing these two orders can create cycles,
+so for mixed sets without a consistent maximum the selected version can
+depend on directory order and the sorting implementation. Blood reports
+malformed JSON and file errors using its own diagnostics. Run the companion
+CLI's `make plugin-parity` to compare results with the Rust library.
+
 ### Terminal detection
 
 `rust2blood libraries ../codex-infinity/codex-rs codex-terminal-detection`

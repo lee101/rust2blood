@@ -171,6 +171,7 @@ fn translate(
         None
     };
     let entries = array(pkg, "dependencies")?;
+    let plugins = !program && crate::plugin_common::accepts(entries);
     let uri = !program && crate::path_links::accepts(entries);
     let extension_items = !program && crate::extensions::accepts(entries);
     let attachments = !program
@@ -189,6 +190,7 @@ fn translate(
         && deps == BTreeSet::from(["supports-color", "tracing"])
         && crate::terminal::accepts(entries);
     let linked = !uri
+        && !plugins
         && !terminal
         && !async_utils
         && !atom
@@ -268,7 +270,7 @@ fn translate(
     if attachments {
         return crate::attachments::translate(file, namespace, types);
     }
-    if uri || extension_items {
+    if uri || extension_items || plugins {
         let dependency = |name: &str, kind| {
             entries
                 .iter()
@@ -278,6 +280,19 @@ fn translate(
                 .filter(|l| l.backend == kind && l.name == name.replace('-', "_"))
                 .ok_or_else(|| format!("invalid path dependency {name}"))
         };
+        if plugins {
+            let abs = dependency("codex-utils-absolute-path", links::Backend::AbsolutePaths)?;
+            let path = dependency("codex-utils-path", links::Backend::PathUtils)?;
+            return crate::plugin_common::translate(
+                file,
+                &source,
+                target,
+                namespace,
+                &abs.namespace,
+                &path.namespace,
+                types,
+            );
+        }
         if extension_items {
             dependency("codex-utils-absolute-path", links::Backend::AbsolutePaths)?;
             let paths = dependency("codex-utils-path-uri", links::Backend::PathUris)?;
@@ -329,6 +344,7 @@ fn translate(
         return build_info::translate(file, namespace, install, target_env);
     }
     if let Some(dependency) = path_utils {
+        *backend = links::Backend::PathUtils;
         return crate::path_utils::translate(
             &source,
             dir,

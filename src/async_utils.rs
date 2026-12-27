@@ -2,7 +2,7 @@
 use quote::ToTokens;
 use serde_json::Value;
 use std::collections::{BTreeMap, BTreeSet};
-use syn::{BinOp, Expr, File, Item, Lit, visit_mut::VisitMut};
+use syn::{File, Item, visit_mut::VisitMut};
 
 const LIB: &str = include_str!("async_lib.rs.in");
 const BACKOFF: &str = include_str!("async_backoff.rs.in");
@@ -44,25 +44,6 @@ impl VisitMut for StripDocs {
     }
 }
 
-// Accept exact integer literals and checked multiplication for the thread
-// stack and delay constants. Refuse other expressions instead of evaluating
-// arbitrary Rust, and keep every other part of the state machine pinned.
-fn integer(expr: &Expr) -> Option<u64> {
-    match expr {
-        Expr::Lit(l) if l.attrs.is_empty() => {
-            let Lit::Int(value) = &l.lit else { return None };
-            if !value.suffix().is_empty() {
-                return None;
-            }
-            value.base10_parse().ok()
-        }
-        Expr::Binary(b) if b.attrs.is_empty() && matches!(b.op, BinOp::Mul(_)) => {
-            integer(&b.left)?.checked_mul(integer(&b.right)?)
-        }
-        _ => None,
-    }
-}
-
 fn normalize(mut file: File, key: &str) -> Result<(String, u64), String> {
     StripDocs.visit_file_mut(&mut file);
     let mut value = None;
@@ -70,7 +51,7 @@ fn normalize(mut file: File, key: &str) -> Result<(String, u64), String> {
         if let Item::Const(c) = item
             && c.ident == key
         {
-            value = integer(&c.expr);
+            value = crate::constants::integer(&c.expr);
             *c.expr = syn::parse_quote!(0);
         }
     }

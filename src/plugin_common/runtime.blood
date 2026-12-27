@@ -1,0 +1,138 @@
+
+@derive(std.Eq, std.Hash)
+pub struct PluginId { pub plugin_name: str, pub marketplace_name: str }
+@derive(std.Eq)
+pub enum PluginIdError { Invalid(str) }
+impl std.Show for PluginIdError {
+    fn show(e: Self, mut out: str) { match e { .Invalid(message) => out.push(message) } }
+}
+pub fn PluginId.new(plugin: str, market: str) -> Result<PluginId, PluginIdError> {
+    if validate_plugin_segment(plugin,"plugin name") is .Err(message) { return .Err(.Invalid(message.clone())) }
+    if validate_plugin_segment(market,"marketplace name") is .Err(message) { return .Err(.Invalid(message.clone())) }
+    .Ok(PluginId { plugin_name: plugin.clone(), marketplace_name: market.clone() })
+}
+pub fn PluginId.parse(key: str) -> Result<PluginId, PluginIdError> {
+    let pair = std.text.rsplit_once(key,"@") catch {
+        _ => { return .Err(.Invalid("invalid plugin key `$key`; expected <plugin>@<marketplace>")) }
+    }
+    if pair.before.is_empty() || pair.after.is_empty() {
+        return .Err(.Invalid("invalid plugin key `$key`; expected <plugin>@<marketplace>"))
+    }
+    match PluginId.new(pair.before,pair.after) {
+        .Ok(id) => .Ok(move id),
+        .Err(.Invalid(message)) => .Err(.Invalid("$message in `$key`")),
+    }
+}
+pub fn PluginId.as_key(id: PluginId) -> str { "${id.plugin_name}@${id.marketplace_name}" }
+
+// Semver Version::cmp includes build metadata. Numeric identifiers can
+// exceed u64 in the suffixes, so order them by significant length and bytes.
+priv struct Version { core: Vec<u64>, pre: Vec<str>, build: Vec<str> }
+priv fn digits(s: str) -> bool {
+    if s.is_empty() { return false }
+    for c in s.chars() { if c < 48 || c > 57 { return false } }
+    true
+}
+priv fn identifiers(s: str, pre: bool) -> Option<Vec<str>> {
+    if s.is_empty() || s.starts_with(".") || s.ends_with(".") || s.contains("..") { return .None }
+    let ids = s.split(".")
+    for id in ids {
+        if pre && id.len() > 1 && id.starts_with("0") && digits(id) { return .None }
+        for c in id.chars() { if c != 45 && !rust_ascii_alphanumeric(c) { return .None } }
+    }
+    .Some(move ids)
+}
+priv fn version(s: str) -> Option<Version> {
+    let plus = s.find("+") ?? s.len()
+    let dash = s[0..plus].find("-") ?? plus
+    let parts = s[0..dash].clone().split(".")
+    if parts.len() != 3 || s[0..dash].ends_with(".") { return .None }
+    let v = Version { core: [], pre: [], build: [] }
+    for part in parts {
+        if !digits(part) || (part.len() > 1 && part.starts_with("0")) { return .None }
+        let n = std.num.parse_u64(part) catch { _ => { return .None } }
+        v.core.push(n)
+    }
+    if dash < plus {
+        let .Some(pre) = identifiers(s[dash+1..plus].clone(),true) else { return .None }
+        v.pre = move pre
+    }
+    if plus < s.len() {
+        let .Some(build) = identifiers(s[plus+1..s.len()].clone(),false) else { return .None }
+        v.build = move build
+    }
+    .Some(move v)
+}
+priv fn leading_zeroes(s: str) -> u64 {
+    let i: u64 = 0
+    while i < s.len() && s.byte(i) == 48 { i += 1 }
+    i
+}
+priv fn suffix_cmp(a: Vec<str>, b: Vec<str>) -> std.Ordering {
+    for i in 0..a.len() {
+        if i >= b.len() { return .Greater }
+        let x = a[i]
+        let y = b[i]
+        if x == y { continue }
+        if !digits(x) { if digits(y) { return .Greater }; return x.cmp(y) }
+        if !digits(y) { return .Less }
+        let l = x[leading_zeroes(x)..x.len()]
+        let r = y[leading_zeroes(y)..y.len()]
+        if l.len() != r.len() { return l.len().cmp(r.len()) }
+        if l != r { return l.cmp(r) }
+        return x.len().cmp(y.len())
+    }
+    a.len().cmp(b.len())
+}
+pub fn compare_plugin_versions(left: str, right: str) -> std.Ordering {
+    let .Some(a) = version(left) else { return left.cmp(right) }
+    let .Some(b) = version(right) else { return left.cmp(right) }
+    for i in 0..3 { if a.core[i] != b.core[i] { return a.core[i].cmp(b.core[i]) } }
+    if a.pre.is_empty() && !b.pre.is_empty() { return .Greater }
+    if b.pre.is_empty() && !a.pre.is_empty() { return .Less }
+    let order = suffix_cmp(a.pre,b.pre)
+    if order is .Equal { return suffix_cmp(a.build,b.build) }
+    order
+}
+pub fn active_plugin_version(root: @ABS@.AbsolutePathBuf) -> Option<str> needs { std.sys.Fs } {
+    let entries = std.sys.Fs.list(root.to_path_buf()) catch { _ => { return .None } }
+    let names = Vec.new<str>()
+    for entry in entries {
+        if !(entry.kind is .Dir) || validate_plugin_version_segment(entry.name) is .Err(_) { continue }
+        if entry.name == DEFAULT_PLUGIN_VERSION { return .Some(DEFAULT_PLUGIN_VERSION) }
+        names.push(entry.name.clone())
+    }
+    if names.is_empty() { return .None }
+    names.sort_by(|a: str, b: str| -> std.Ordering { compare_plugin_versions(a,b) })
+    .Some(names[names.len()-1].clone())
+}
+
+// Serde also accepts the two fields in declaration order as a JSON sequence.
+priv fn decode_remote(contents: str) -> RemotePluginInstallMetadata fails { std.json.Bad } {
+    if contents.trim().starts_with("[") {
+        let row = std.json.Cursor.new(contents)
+        let .Some(schema) = row.next_elem()? else { fail std.json.Bad { at: 0, expected: "schema", found: .Missing } }
+        let .Some(id) = row.next_elem()? else { fail std.json.Bad { at: 0, expected: "id", found: .Missing } }
+        if row.next_elem()? is .Some(_) || !row.at_end() { fail std.json.Bad { at: 0, expected: "end", found: .Missing } }
+        return RemotePluginInstallMetadata { f_schema_version: schema.decode<u8>()?, f_remote_plugin_id: id.as_str()? }
+    }
+    std.json.decode<RemotePluginInstallMetadata>(contents)?
+}
+pub fn parse_remote_plugin_id(contents: str) -> Result<str,str> {
+    let data = decode_remote(contents) catch { _ => { return .Err("failed to parse remote plugin install metadata") } }
+    if data.f_schema_version != REMOTE_PLUGIN_INSTALL_METADATA_SCHEMA_VERSION {
+        return .Err("unsupported remote plugin install metadata schema version: ${data.f_schema_version}")
+    }
+    let id = normalized_id(data.f_remote_plugin_id)
+    if id.is_empty() { return .Err("invalid remote plugin install metadata: remote plugin id must not be blank") }
+    .Ok(move id)
+}
+pub fn read_remote_plugin_id(path: str) -> Option<str> needs { std.sys.Fs } fails { std.sys.IoError } {
+    let bytes = @PATH@.read_bounded_nofollow(path,MAX_REMOTE_INSTALL_METADATA_BYTES) catch {
+        err => { if err.kind is .NotFound { return .None }; fail err }
+    }
+    let text = bytes.to_str() catch { _ => { fail std.sys.io(.Invalid,path) } }
+    let .Ok(id) = parse_remote_plugin_id(text) else { fail std.sys.io(.Invalid,path) }
+    if id.len() > MAX_REMOTE_PLUGIN_ID_BYTES { fail std.sys.io(.Invalid,path) }
+    .Some(move id)
+}
