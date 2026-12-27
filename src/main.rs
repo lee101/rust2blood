@@ -1,5 +1,6 @@
 mod cargo;
 mod dispatch;
+mod display;
 mod inventory;
 mod methods;
 mod probes;
@@ -17,6 +18,7 @@ const HELP: &str = "rust2blood 0.1.0
   rust2blood target-modules ROOT CFG          Scan for one target
   rust2blood module FILE.rs NAMESPACE         Translate a self-contained module
   rust2blood module FILE.rs NAMESPACE --char-binding NAME  Bind one external character mapping
+  rust2blood display FILE NS ROOTS...           Include enum Display match arms
   rust2blood slice FILE NS FUNCTIONS...      Include referenced same-file helpers
   rust2blood emit FILE.rs [FUNCTION ...]     Lower functions into a Blood fragment
   rust2blood audit DIRECTORY                 Report top-level function coverage as TSV
@@ -173,10 +175,15 @@ fn run() -> Result<(), String> {
                 resources::translate(Path::new(root), Path::new(file), ns)?
             );
         }
-        [cmd, path, ns, roots @ ..] if cmd == "slice" && ns.split('.').all(ident) => {
+        [cmd, path, ns, roots @ ..]
+            if (cmd == "slice" || cmd == "display") && ns.split('.').all(ident) =>
+        {
             let text = fs::read_to_string(path).map_err(|e| e.to_string())?;
             let file = syn::parse_file(&text).map_err(|e| e.to_string())?;
-            let selected = slice::Index::new(&file).select(roots)?;
+            let mut selected = slice::Index::new(&file).select(roots)?;
+            if cmd == "display" {
+                display::attach(&file, &mut selected)?;
+            }
             println!("{}", rust2blood::translate_module(&selected, ns)?);
         }
         [cmd, path, ns, owner, name]

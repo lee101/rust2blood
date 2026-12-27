@@ -114,3 +114,8 @@ rejects unsupported targets, build scripts and dependencies as a unit.
 Tests, examples, benches and dev dependencies are outside this pass.
 Use trusted Cargo workspaces and run Blood checks and behavioral tests
 on the output. The Unix Command constructor maps OS strings to raw bytes.
+
+`display FILE NS ROOTS...` translates a selected dependency closure and
+adds display_text methods from supported fmt::Display implementations.
+This subset accepts a match on self with a single write to the formatter
+in each branch. Escaped braces are preserved in the generated string.

@@ -1020,11 +1020,18 @@ impl Scope {
                 let fmt = fmt.value();
                 let mut out = String::new();
                 let mut rest = fmt.as_str();
-                while let Some((before, tail)) = rest.split_once('{') {
-                    let (placeholder, after) = tail.split_once('}').ok_or("invalid format")?;
-                    if before.contains('}') {
-                        return Err("unmatched brace".into());
+                while let Some(index) = rest.find(['{', '}']) {
+                    let before = &rest[..index];
+                    let literal = quoted(before);
+                    out.push_str(&literal[1..literal.len() - 1]);
+                    rest = &rest[index..];
+                    if rest.starts_with("{{") || rest.starts_with("}}") {
+                        out.push(rest.as_bytes()[0] as char);
+                        rest = &rest[2..];
+                        continue;
                     }
+                    let tail = rest.strip_prefix('{').ok_or("unmatched brace")?;
+                    let (placeholder, after) = tail.split_once('}').ok_or("invalid format")?;
                     let (key, spec) = placeholder.split_once(':').unwrap_or((placeholder, ""));
                     let val = if key.is_empty() {
                         self.arg(args.next().ok_or("missing format argument")?)?
@@ -1042,8 +1049,6 @@ impl Scope {
                         ".2" => format!("std.text.fmt_f64_fixed_ties_even({val}, 2)"),
                         _ => return Err(format!("unsupported format {spec}")),
                     };
-                    let literal = quoted(before);
-                    out.push_str(&literal[1..literal.len() - 1]);
                     out.push_str(&format!("${{{formatted}}}"));
                     rest = after;
                 }
