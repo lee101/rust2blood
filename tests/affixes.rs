@@ -1,0 +1,68 @@
+use std::{fs, process::Command};
+
+#[test]
+fn strips_unicode_affixes_and_respects_lazy_fallback() {
+    let src = r#"
+        fn native_handoff_name(name: &str) -> &str {
+            name.strip_prefix("collaboration.")
+                .or_else(|| name.strip_prefix("collaboration__"))
+                .unwrap_or(name)
+        }
+        fn remove_suffix(value:&str) -> &str { value.strip_suffix('海').unwrap_or(value) }
+        fn remove_prefix(value:&str) -> &str { value.strip_prefix("山").unwrap_or(value) }
+        fn optional_name(name: Option<&str>) -> &str { name.unwrap_or("") }
+        fn empty_prefix(value:&str) -> &str { value.strip_prefix("").unwrap_or("fallback") }
+    "#;
+    let code = rust2blood::translate_module(&syn::parse_file(src).unwrap(), "fixture").unwrap();
+    assert!(code.contains("rust_strip_affix"));
+    assert!(code.contains("else { rust_strip_affix"));
+    for bad in [
+        "s.strip_prefix(test)",
+        "s.strip_prefix(|c| c=='a')",
+        "s.strip_prefix('x').or_else(|| panic!())",
+    ] {
+        let parsed = syn::parse_file(&format!("fn bad(s:&str)->Option<&str>{{{bad}}}")).unwrap();
+        assert!(rust2blood::translate_module(&parsed, "fixture").is_err());
+    }
+    if std::env::var_os("R2B_BLOOD_TEST").is_none() {
+        return;
+    }
+    let d = std::env::temp_dir().join(format!("r2b-affix-{}", std::process::id()));
+    fs::create_dir(&d).unwrap();
+    fs::write(
+        d.join("package.blood"),
+        r#"Package { name: "fixture", version: "0.1.0" }"#,
+    )
+    .unwrap();
+    fs::write(d.join("main.blood"), code).unwrap();
+    fs::write(
+        d.join("test.blood"),
+        r#"namespace fixture
+test "stripping is optional and preserves Unicode boundaries" {
+    assert native_handoff_name("collaboration.move") == "move"
+    assert native_handoff_name("collaboration__海") == "海"
+    assert native_handoff_name("collaboration.") == ""
+    assert native_handoff_name("other.move") == "other.move"
+    assert remove_suffix("山海") == "山"
+    assert remove_suffix("山") == "山"
+    assert remove_prefix("山海") == "海"
+    assert remove_prefix("") == ""
+    assert optional_name(.Some("name")) == "name"
+    assert optional_name(.None) == ""
+    assert empty_prefix("山海") == "山海"
+}
+"#,
+    )
+    .unwrap();
+    for verb in ["check", "test"] {
+        assert!(
+            Command::new("blood")
+                .arg(verb)
+                .current_dir(&d)
+                .status()
+                .unwrap()
+                .success()
+        );
+    }
+    fs::remove_dir_all(d).unwrap();
+}

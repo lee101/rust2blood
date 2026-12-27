@@ -160,6 +160,11 @@ impl Scope {
                 _ => None,
             },
             Expr::MethodCall(m) => match m.method.to_string().as_str() {
+                "strip_prefix" | "strip_suffix" if self.infer(&m.receiver) == Some("str") => {
+                    Some("Option<str>")
+                }
+                "or_else" if self.infer(&m.receiver) == Some("Option<str>") => Some("Option<str>"),
+                "unwrap_or" if self.infer(&m.receiver) == Some("Option<str>") => Some("str"),
                 "len" | "len_utf8" => "u64".into(),
                 "saturating_mul" | "saturating_sub" | "saturating_add" | "max" | "min" => {
                     self.infer(&m.receiver)
@@ -1141,6 +1146,50 @@ impl Scope {
                         };
                         Ok(format!("{a}.contains({value})"))
                     }
+                    ("strip_prefix" | "strip_suffix", 1)
+                        if self.infer(&m.receiver) == Some("str") && m.turbofish.is_none() =>
+                    {
+                        let pattern = match &m.args[0] {
+                            Expr::Lit(l) if let Lit::Char(c) = &l.lit => {
+                                quoted(&c.value().to_string())
+                            }
+                            Expr::Lit(l) if matches!(l.lit, Lit::Str(_)) => self.arg(&m.args[0])?,
+                            x if self.infer(x) == Some("str") => self.arg(x)?,
+                            _ => return Err("unsupported strip pattern".into()),
+                        };
+                        Ok(format!(
+                            "rust_strip_affix({a}, {pattern}, {})",
+                            n == "strip_prefix"
+                        ))
+                    }
+                    ("unwrap_or", 1)
+                        if self.infer(&m.receiver) == Some("Option<str>")
+                            && matches!(&m.args[0], Expr::Path(_) | Expr::Lit(_)) =>
+                    {
+                        Ok(format!("({a} ?? {}).clone()", self.arg(&m.args[0])?))
+                    }
+                    ("or_else", 1) if self.infer(&m.receiver) == Some("Option<str>") => {
+                        let Expr::Closure(c) = &m.args[0] else {
+                            return Err("expected option closure".into());
+                        };
+                        if !c.inputs.is_empty()
+                            || c.asyncness.is_some()
+                            || !c.attrs.is_empty()
+                            || self.infer(&c.body) != Some("Option<str>")
+                            || !matches!(&*c.body,Expr::MethodCall(call)
+                                if (call.method=="strip_prefix" || call.method=="strip_suffix")
+                                    && matches!(&*call.receiver,Expr::Path(_))
+                                    && call.args.len()==1
+                                    && matches!(&call.args[0],Expr::Path(_)|Expr::Lit(_)))
+                        {
+                            return Err("unsupported option fallback".into());
+                        }
+                        // Preserve lazy selection and evaluate the first receiver only once.
+                        Ok(format!(
+                            "(if {a} is .Some(affix_value) {{ rust_some_affix(affix_value) }} else {{ {} }})",
+                            self.arg(&c.body)?
+                        ))
+                    }
                     ("starts_with" | "ends_with" | "trim_end_matches", 1) => {
                         let val = match &m.args[0] {
                             Expr::Lit(l) if let Lit::Char(c) = &l.lit => {
@@ -1990,6 +2039,20 @@ pub(super) fn assemble(ns: &str, defs: &[String]) -> String {
         if lines[start + i] != pattern[i] { return false }
     }
     true
+}"#,
+        ),
+        (
+            "rust_strip_affix",
+            r#"priv fn rust_strip_affix(s: str, part: str, prefix: bool) -> Option<str> {
+    if prefix && s.starts_with(part) { return .Some(s[part.len()..s.len()].clone()) }
+    if !prefix && s.ends_with(part) { return .Some(s[0..s.len()-part.len()].clone()) }
+    .None
+}"#,
+        ),
+        (
+            "rust_some_affix",
+            r#"priv fn rust_some_affix(value: str) -> Option<str> {
+    .Some(value.clone())
 }"#,
         ),
         (
