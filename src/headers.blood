@@ -1,0 +1,47 @@
+// http::HeaderName accepts nonempty ASCII tokens up to 65535 bytes.
+priv fn canonical_name(input: str) -> Option<str> {
+    if input.is_empty() || input.len() > 65535 { return .None }
+    let key = ""
+    for c in input.chars() {
+        if c >= 65 && c <= 90 { std.text.push_scalar(mut key, c + 32); continue }
+        if (c >= 97 && c <= 122) || (c >= 48 && c <= 57)
+            || c == 33 || (c >= 35 && c <= 39) || c == 42 || c == 43 || c == 45 || c == 46
+            || c == 94 || c == 95 || c == 96 || c == 124 || c == 126 {
+            std.text.push_scalar(mut key, c)
+        } else { return .None }
+    }
+    .Some(move key)
+}
+
+pub fn valid_header_value(value: str) -> bool {
+    for c in value.chars() {
+        if (c < 32 && c != 9) || c == 127 { return false }
+    }
+    true
+}
+
+priv fn nonblank(value: str) -> bool {
+    for c in value.chars() {
+        if (c >= 9 && c <= 13) || c == 32 || c == 133 || c == 160 || c == 5760
+            || (c >= 8192 && c <= 8202) || c == 8232 || c == 8233
+            || c == 8239 || c == 8287 || c == 12288 { continue }
+        return true
+    }
+    false
+}
+
+pub fn build_header_map(extra: Map<str, str>, variables: Map<str, str>) -> Map<str, str> needs { std.sys.Env } {
+    let headers = Map.new<str, str>()
+    for k in extra.keys_view() {
+        let .Some(name) = canonical_name(k) else { continue }
+        let .Some(v) = extra.get_view(k) else { continue }
+        if valid_header_value(v) { headers.insert(move name, v.to_owned()) }
+    }
+    for header in variables.keys_view() {
+        let .Some(name) = canonical_name(header) else { continue }
+        let .Some(variable) = variables.get_view(header) else { continue }
+        let value = std.os.env(variable) ?? ""
+        if nonblank(value) && valid_header_value(value) { headers.insert(move name, move value) }
+    }
+    move headers
+}

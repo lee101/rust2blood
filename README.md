@@ -479,3 +479,26 @@ Use `method` to select just the ordered reduction, or `wire` to select
 the reduction with both checked Serde implementations. The CIB repository
 contains a release comparison against the original Cargo library under
 `tools/domain_parity.py`.
+
+### Provider request headers
+
+```sh
+root=../codex-infinity/codex-rs
+rust2blood headers "$root/model-provider-info/src/lib.rs" \
+  "$root/http-client/src/openai_headers.rs" demo.provider ModelProviderInfo create_openai_provider
+```
+
+This projection checks the provider's two map types, the body of
+`build_header_map`, and the environment table in the selected constructor.
+The compiler resolves header constants without reading the environment.
+The generated resolver accepts static string values and environment
+variable names in separate maps. It validates ASCII header names, folds
+them to lowercase, rejects invalid value bytes and lets a valid nonblank
+environment value override a static value. It preserves whitespace in
+accepted values. Treat the returned map as sensitive.
+
+The projection covers string input for ordinary-sized configurations.
+It does not implement duplicate response headers, HTTP transport, the
+rest of the provider constructor or a complete Cargo package. The CIB
+repository's `make header-parity` compares 531 inputs with the original
+method and the locked Rust HTTP crate.

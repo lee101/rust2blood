@@ -7,12 +7,14 @@ mod derives;
 mod dispatch;
 mod display;
 mod futures;
+mod headers;
 mod inventory;
 mod keyed_max;
 mod methods;
 mod modules;
 mod newtype;
 mod ordered;
+mod pattern;
 mod probes;
 mod projection;
 mod provider;
@@ -44,6 +46,7 @@ const HELP: &str = "rust2blood 0.1.0
   rust2blood emit FILE.rs [FUNCTION ...]     Lower functions into a Blood fragment
   rust2blood audit DIRECTORY                 Report top-level function coverage as TSV
   rust2blood provider FILE NS                 Bind a rustls provider initializer
+  rust2blood headers FILE CONSTANTS NS OWNER CONSTRUCTOR  Translate HTTP header selection
   rust2blood projection FILE NS STRUCT FIELDS...  Emit a scalar JSON decoder
   rust2blood resources ROOT FILE NS          Translate include_str! constants
   rust2blood commands FILE NS ENUM           Extract clap subcommand identities
@@ -183,6 +186,21 @@ fn run() -> Result<(), String> {
                 binding,
                 release,
             )?
+        }
+        [cmd, path, constants, ns, owner, constructor]
+            if cmd == "headers"
+                && ns.split('.').all(ident)
+                && ident(owner)
+                && ident(constructor) =>
+        {
+            let parse = |p: &str| {
+                syn::parse_file(&fs::read_to_string(p).map_err(|e| e.to_string())?)
+                    .map_err(|e| e.to_string())
+            };
+            print!(
+                "{}",
+                headers::translate(&parse(path)?, &parse(constants)?, ns, owner, constructor)?
+            );
         }
         [cmd, path, ns] if cmd == "provider" && ns.split('.').all(ident) => {
             let src = fs::read_to_string(path).map_err(|e| e.to_string())?;
