@@ -1,5 +1,7 @@
 //! Cargo discovers the actual package roots. Only wholly supported production
 //! packages can emit code. Never emit a successful subset of a selected package.
+#[path = "build_script.rs"]
+mod build_script;
 #[path = "cargo_links.rs"]
 mod links;
 use serde_json::Value;
@@ -316,6 +318,39 @@ fn run_inner(
     }
     for pkg in ordered {
         let name = string(pkg, "name")?;
+        let mut filtered;
+        let pkg = if let Some(script) = array(pkg, "targets")?
+            .iter()
+            .find(|t| t["kind"][0] == "custom-build")
+        {
+            let check = || -> Result<(), String> {
+                let manifest = inside(&root, string(pkg, "manifest_path")?)?;
+                let dir = manifest.parent().ok_or("missing manifest directory")?;
+                let path = inside(dir, string(script, "src_path")?)?;
+                build_script::inactive(
+                    &fs::read_to_string(path).map_err(|e| e.to_string())?,
+                    &target,
+                )
+            };
+            if let Err(reason) = check() {
+                if selected.is_some() {
+                    return Err(format!("{name}: {reason}"));
+                }
+                eprintln!(
+                    "unsupported\t{name}\t{}",
+                    reason.replace(['\r', '\n', '\t'], " ")
+                );
+                continue;
+            }
+            filtered = pkg.clone();
+            filtered["targets"]
+                .as_array_mut()
+                .ok_or("invalid targets")?
+                .retain(|t| t != script);
+            &filtered
+        } else {
+            pkg
+        };
         let mut binary;
         let pkg = if executable && selected.is_some_and(|(target, _)| target == name) {
             binary = binary_metadata(pkg)?;

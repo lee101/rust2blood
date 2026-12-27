@@ -267,7 +267,10 @@ new and its parent must support hard links. Failed builds leave an existing
 output untouched. Run `R2B_BLOOD_TEST=1 cargo test --locked --test workspace`
 to compare status and both streams with a three-crate Rust application.
 The workspace scan still requires support for every production target.
-General async runtimes and build scripts remain unsupported.
+The translator recognizes a single literal Cargo linker argument guarded by
+a target OS check, such as the Codex CLI's macOS `-ObjC` directive. It can
+omit this script on other systems. Active linker directives and general build
+scripts remain unsupported. No build script is executed by translation.
 For Unicode mappings, pass `--char-map PACKAGE DEPENDENCY FUNCTION TABLE`
 before any archive flag. The package must be in the selected graph.
 
