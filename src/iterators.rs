@@ -32,6 +32,30 @@ impl Scope {
         local.expr(body)
     }
     pub(super) fn iterator_chain(&self, m: &ExprMethodCall) -> Result<Option<String>> {
+        if m.method == "collect"
+            && m.args.is_empty()
+            && m.turbofish.is_none()
+            && let Expr::MethodCall(map) = &*m.receiver
+            && map.method == "map"
+            && map.args.len() == 1
+            && map.turbofish.is_none()
+            && let Expr::MethodCall(iter) = &*map.receiver
+            && iter.method == "into_iter"
+            && iter.args.is_empty()
+            && iter.turbofish.is_none()
+            && let Expr::Closure(cl) = &map.args[0]
+            && cl.inputs.len() == 1
+            && cl.asyncness.is_none()
+            && let Expr::Field(field) = &*cl.body
+            && let syn::Member::Named(member) = &field.member
+            && let Expr::Path(path) = &*field.base
+            && path.path.is_ident(name(&cl.inputs[0])?.as_str())
+        {
+            let source = self.expr(&iter.receiver)?;
+            return Ok(Some(format!(
+                "{{ let projected = []; for element in move {source} {{ projected.push(move element.{member}) }}; move projected }}"
+            )));
+        }
         if matches!(m.method.to_string().as_str(), "any" | "all")
             && m.args.len() == 1
             && let Expr::MethodCall(bytes) = &*m.receiver

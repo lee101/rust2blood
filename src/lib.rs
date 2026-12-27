@@ -43,6 +43,13 @@ fn name(p: &Pat) -> Result<String> {
         _ => Err("expected immutable name".into()),
     }
 }
+#[derive(Clone)]
+struct AssociatedFunction {
+    arity: usize,
+    returns_self: bool,
+    owned_vectors: BTreeSet<usize>,
+}
+
 #[derive(Clone, Default)]
 struct Scope {
     full: bool,
@@ -52,6 +59,9 @@ struct Scope {
     imports: BTreeMap<String, (String, usize)>,
     ok_types: BTreeMap<String, String>,
     methods: BTreeSet<String>,
+    associated: BTreeMap<(String, String), AssociatedFunction>,
+    moved_params: BTreeSet<String>,
+    trait_methods: BTreeSet<String>,
     unsigned: BTreeSet<String>,
     types: BTreeSet<String>,
     defaults: BTreeSet<String>,

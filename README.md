@@ -355,7 +355,8 @@ rust2blood types stream proposed_plan.rs ProposedPlanSegment \
 
 Each selection must be unique. The caller identifies the Rust declarations
 that belong together. This command does not resolve module imports or
-aliases. Method selection accepts simple non-generic owners. Generic enum
+aliases. Method selection accepts simple owners, including unspecialized
+generic impls. Generic enum
 declarations support unit and tuple variants, including nested vectors and
 options. The type pass translates Copy, Clone and Eq bounds. Derived record
 defaults support empty strings, empty vectors, absent options, booleans
@@ -373,3 +374,14 @@ caller must supply this implementation and its methods. Blood checks the
 combined signatures. A Rust struct update with a known default constructor
 evaluates the explicit fields first, constructs the base once and replaces
 those fields. This keeps custom initialization of the remaining fields.
+
+Selected constructors accept vectors of named records, including records
+with unit enum tags. An owned vector parameter moves into the constructed
+record. Statement assertions with no message or a literal message become
+Blood assertions. They reject invalid input, but do not reproduce the Rust
+panic message or unwinding behavior. Formatted messages are unsupported.
+
+The module pass also handles unsigned inclusive reverse loops, UTF-8
+boundary checks, and direct field projections from consuming vector
+iterators. The CIB release probe exercises these with real Codex citation
+delimiters and checks the result after each input chunk.

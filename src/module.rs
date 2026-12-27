@@ -170,11 +170,27 @@ impl Scope {
                 .local_types
                 .get(&p.path.get_ident()?.to_string())
                 .map(String::as_str),
-            Expr::Call(c) if matches!(&*c.func,Expr::Path(p) if p.path.segments.len()==2&&p.path.segments[0].ident=="BTreeSet"&&p.path.segments[1].ident=="new") => {
-                Some("Map<str, bool>")
-            }
-            Expr::Call(c) if matches!(&*c.func,Expr::Path(p) if p.path.segments.len()==2&&p.path.segments[0].ident=="BTreeMap"&&p.path.segments[1].ident=="new") => {
-                Some("Map<str, str>")
+            Expr::Call(c)
+                if let Expr::Path(p) = &*c.func
+                    && p.path.segments.len() == 2
+                    && p.path.segments[1].ident == "new" =>
+            {
+                let ty = p.path.segments[0].ident.to_string();
+                if ty == "BTreeSet" {
+                    return Some("Map<str, bool>");
+                }
+                if ty == "BTreeMap" {
+                    return Some("Map<str, str>");
+                }
+                if self
+                    .associated
+                    .get(&(ty.clone(), "new".to_owned()))
+                    .is_some_and(|sig| sig.returns_self)
+                {
+                    self.types.get(&ty).map(String::as_str)
+                } else {
+                    None
+                }
             }
             Expr::Cast(c) if matches!(&*c.ty,Type::Path(t) if t.path.is_ident("i32")) => {
                 Some("i32")
@@ -270,6 +286,21 @@ impl Scope {
         let mut lines = vec![];
         for (index, s) in b.stmts.iter().enumerate() {
             match s {
+                Stmt::Macro(m) if m.attrs.is_empty() && m.mac.path.is_ident("assert") => {
+                    let args = m
+                        .mac
+                        .parse_body_with(
+                            syn::punctuated::Punctuated::<Expr, syn::Token![,]>::parse_terminated,
+                        )
+                        .map_err(|e| e.to_string())?;
+                    if args.len() != 1
+                        && !(args.len() == 2
+                            && matches!(&args[1],Expr::Lit(l) if matches!(&l.lit,Lit::Str(s) if !s.value().contains(['{','}']))))
+                    {
+                        return Err("unsupported assertion message".into());
+                    }
+                    lines.push(format!("assert {}", self.expr(&args[0])?));
+                }
                 Stmt::Macro(m) if self.entry && m.attrs.is_empty() => {
                     lines.push(self.print(&m.mac)?)
                 }
@@ -650,6 +681,9 @@ impl Scope {
                     )
                     .map_err(|e| e.to_string())?;
                 let values=elements.iter().map(|e| {
+                    if matches!(e,Expr::Struct(s) if s.path.get_ident().is_some_and(|n|self.generic_records.contains_key(&n.to_string()))) {
+                        return self.expr(e);
+                    }
                     if !matches!(e,Expr::MethodCall(c) if c.args.is_empty() && matches!(c.method.to_string().as_str(),"to_string"|"to_owned") && matches!(&*c.receiver, Expr::Lit(l) if matches!(l.lit,Lit::Str(_)))) { return Err("expected owned string literal vector".into()) }
                     self.expr(e)
                 }).collect::<Result<Vec<_>>>()?;
@@ -802,6 +836,42 @@ impl Scope {
                 ))
             }
             Expr::Break(b) if b.label.is_none() && b.expr.is_none() => Ok("break".into()),
+            Expr::ForLoop(f)
+                if f.label.is_none()
+                    && let Expr::MethodCall(rev) = &*f.expr
+                    && rev.method == "rev"
+                    && rev.args.is_empty()
+                    && rev.turbofish.is_none()
+                    && let Expr::Paren(group) = &*rev.receiver
+                    && let Expr::Range(range) = &*group.expr
+                    && matches!(range.limits, syn::RangeLimits::Closed(_)) =>
+            {
+                let lo = range.start.as_ref().ok_or("missing range start")?;
+                let hi = range.end.as_ref().ok_or("missing range end")?;
+                for bound in [lo, hi] {
+                    if self.infer(bound) != Some("u64")
+                        && !matches!(&**bound,Expr::Lit(l) if matches!(&l.lit,Lit::Int(n) if matches!(n.suffix(),""|"u64"|"usize")))
+                    {
+                        return Err("expected unsigned reverse range".into());
+                    }
+                }
+                let mut child = self.clone();
+                let idx = child.bind(&f.pat)?;
+                child.local_types.insert(name(&f.pat)?, "u64".into());
+                let body = child.statements(&f.body)?;
+                // Advance before the body so continue cannot repeat an index.
+                // Keep a separate flag for the inclusive zero lower bound.
+                Ok(format!(
+                    "{{\n    let reverse_low: u64 = {}\n    let reverse_at: u64 = {}\n    let reverse_more = reverse_at >= reverse_low\n    while reverse_more {{\n        let {idx} = reverse_at\n        reverse_more = reverse_at > reverse_low\n        if reverse_more {{ reverse_at -= 1 }}\n{}\n}}",
+                    self.arg(lo)?,
+                    self.arg(hi)?,
+                    body[2..]
+                        .lines()
+                        .map(|s| format!("    {s}"))
+                        .collect::<Vec<_>>()
+                        .join("\n")
+                ))
+            }
             Expr::ForLoop(f)
                 if f.label.is_none()
                     && let Expr::Range(r) = &*f.expr
@@ -974,7 +1044,10 @@ impl Scope {
                         return Err("unnamed field".into());
                     };
                     let mut value = self.expr(&f.expr)?;
-                    if matches!(&f.expr, Expr::Path(p) if p.path.get_ident().is_some_and(|k|self.read_params.contains(&k.to_string())))
+                    if matches!(&f.expr,Expr::Path(p) if p.path.get_ident().is_some_and(|k|self.moved_params.contains(&k.to_string())))
+                    {
+                        value = format!("move {value}");
+                    } else if matches!(&f.expr, Expr::Path(p) if p.path.get_ident().is_some_and(|k|self.read_params.contains(&k.to_string())))
                         && self
                             .infer(&f.expr)
                             .is_some_and(|ty| ty.starts_with("Vec<") || ty == "Option<str>")
@@ -1023,6 +1096,35 @@ impl Scope {
                         .map(|x| self.expr(x))
                         .collect::<Result<Vec<_>>>()?;
                     return Ok(format!("{ty}.V{v}({})", args.join(", ")));
+                }
+                if p.qself.is_none()
+                    && p.path.leading_colon.is_none()
+                    && p.path.segments.len() == 2
+                    && p.path.segments.iter().all(|s| s.arguments.is_empty())
+                    && let Some((name, method)) = id.split_once("::")
+                    && let Some(sig) = self.associated.get(&(name.into(), method.into()))
+                {
+                    if c.args.len() != sig.arity {
+                        return Err(format!("wrong arity for {id}"));
+                    }
+                    let args = c
+                        .args
+                        .iter()
+                        .enumerate()
+                        .map(|(i, arg)| {
+                            if sig.owned_vectors.contains(&i) {
+                                let value = self.expr(arg)?;
+                                if matches!(arg, Expr::Path(_) | Expr::Field(_)) {
+                                    Ok(format!("move {value}"))
+                                } else {
+                                    Ok(value)
+                                }
+                            } else {
+                                self.arg(arg)
+                            }
+                        })
+                        .collect::<Result<Vec<_>>>()?;
+                    return Ok(format!("{name}.{method}({})", args.join(", ")));
                 }
                 if let Some(name) = id.strip_prefix("Self::")
                     && self.methods.contains(name)
@@ -1239,9 +1341,13 @@ impl Scope {
                 }
                 let a = self.arg(&m.receiver)?;
                 match (n.as_str(), m.args.len()) {
-                    _ if self
-                        .infer(&m.receiver)
-                        .is_some_and(|t| self.native_receivers.contains(t)) =>
+                    _ if self.infer(&m.receiver).is_some_and(|t| {
+                        self.native_receivers.contains(t)
+                            || (self.trait_methods.contains(&n)
+                                && self
+                                    .generic_records
+                                    .contains_key(t.split('<').next().unwrap()))
+                    }) =>
                     {
                         let args = m
                             .args
@@ -1249,6 +1355,12 @@ impl Scope {
                             .map(|arg| self.arg(arg))
                             .collect::<Result<Vec<_>>>()?;
                         Ok(format!("{a}.{n}({})", args.join(", ")))
+                    }
+                    ("extend", 1)
+                        if matches!(&m.args[0], Expr::Field(_))
+                            && matches!(&*m.receiver, Expr::Field(_)) =>
+                    {
+                        Ok(format!("{a}.append_move(move {})", self.arg(&m.args[0])?))
                     }
                     ("append", 1)
                         if let Expr::Reference(r) = &m.args[0]
@@ -1340,6 +1452,12 @@ impl Scope {
                             .is_some_and(|t| t.starts_with("Vec<")) =>
                     {
                         Ok(format!("{a}.push({})", self.arg(&m.args[0])?))
+                    }
+                    ("is_char_boundary", 1) if self.infer(&m.receiver) == Some("str") => {
+                        Ok(format!("{a}.is_char_boundary({})", self.arg(&m.args[0])?))
+                    }
+                    ("min", 1) if self.infer(&m.receiver) == Some("u64") => {
+                        Ok(format!("rust_min({a}, {})", self.arg(&m.args[0])?))
                     }
                     ("max", 1) if self.infer(&m.receiver) == Some("i32") => {
                         Ok(format!("rust_i32_max({a}, {})", self.arg(&m.args[0])?))
@@ -1561,7 +1679,13 @@ impl Scope {
         }
         self.owner = owner.map(str::to_owned);
         let mut args = vec![];
-        for a in &s.inputs {
+        let associated = owner
+            .and_then(|name| {
+                self.associated
+                    .get(&(name.split('<').next()?.to_string(), s.ident.to_string()))
+            })
+            .cloned();
+        for (index, a) in s.inputs.iter().enumerate() {
             match a {
                 FnArg::Receiver(r)
                     if (r.reference.is_some()
@@ -1602,14 +1726,27 @@ impl Scope {
                         self.into_strings.insert(key.clone());
                         "str".into()
                     } else {
-                        module_type(input, &self.types, self.owner.as_deref())?
+                        module_type(input, &self.types, self.owner.as_deref()).or_else(|error| {
+                            if self.generic_records.is_empty() {
+                                return Err(error);
+                            }
+                            crate::generic::resolve(input, &self.types, &[], &self.generic_records)
+                        })?
                     };
                     self.local_types.insert(key.clone(), t.clone());
                     if t == "str" {
                         self.borrowed_strings.insert(key.clone());
                     }
                     self.locals.insert(key.clone());
-                    args.push(format!("v_{key}: {t}"))
+                    if associated
+                        .as_ref()
+                        .is_some_and(|sig| sig.owned_vectors.contains(&index))
+                    {
+                        self.moved_params.insert(key.clone());
+                        args.push(format!("move v_{key}: {t}"));
+                    } else {
+                        args.push(format!("v_{key}: {t}"));
+                    }
                 }
                 _ => return Err("unsupported argument".into()),
             }
@@ -2167,6 +2304,10 @@ pub(super) fn assemble(ns: &str, defs: &[String]) -> String {
     }
     s[start..end].clone()
 }"#,
+        ),
+        (
+            "rust_min",
+            "priv fn rust_min(a: u64, b: u64) -> u64 { if a < b { a } else { b } }",
         ),
         (
             "rust_max",

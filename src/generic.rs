@@ -376,7 +376,7 @@ fn implementation(
                     return Err("trait return mismatch".into());
                 }
                 local.result_return = output.starts_with(" -> Result<");
-                let code = local.statements(&method.block)?;
+                let code = local.statements(&method.block)?.replace("\n", "\n    ");
                 body += &format!(
                     "    fn {}({}){output} {code}\n",
                     sig.ident,
@@ -447,6 +447,69 @@ pub fn translate_with_defaults(
     for name in native {
         if records.insert(name.clone(), 0).is_some() {
             return Err(format!("native type conflicts with declaration {name}"));
+        }
+    }
+    for item in &file.items {
+        match item {
+            Item::Enum(e)
+                if e.generics.params.is_empty()
+                    && e.variants
+                        .iter()
+                        .all(|v| matches!(v.fields, syn::Fields::Unit)) =>
+            {
+                sc.variants.insert(
+                    e.ident.to_string(),
+                    e.variants.iter().map(|v| v.ident.to_string()).collect(),
+                );
+            }
+            Item::Trait(t) => {
+                for member in &t.items {
+                    if let TraitItem::Fn(f) = member {
+                        sc.trait_methods.insert(f.sig.ident.to_string());
+                    }
+                }
+            }
+            Item::Impl(b)
+                if b.trait_.is_none()
+                    && let Type::Path(p) = &*b.self_ty
+                    && p.path.segments.len() == 1 =>
+            {
+                for member in &b.items {
+                    if let syn::ImplItem::Fn(f) = member
+                        && f.sig.receiver().is_none()
+                    {
+                        let key = (
+                            p.path.segments[0].ident.to_string(),
+                            f.sig.ident.to_string(),
+                        );
+                        let mut owned_vectors = BTreeSet::new();
+                        for (index, arg) in f.sig.inputs.iter().enumerate() {
+                            if let FnArg::Typed(a) = arg
+                                && let Type::Path(t) = &*a.ty
+                                && t.qself.is_none()
+                                && t.path.segments.len() == 1
+                                && t.path.segments[0].ident == "Vec"
+                            {
+                                owned_vectors.insert(index);
+                            }
+                        }
+                        let returns_self = matches!(&f.sig.output, ReturnType::Type(_, ty)
+                            if matches!(&**ty, Type::Path(t) if t.path.is_ident("Self")));
+                        let signature = AssociatedFunction {
+                            arity: f.sig.inputs.len(),
+                            returns_self,
+                            owned_vectors,
+                        };
+                        if sc.associated.insert(key, signature).is_some() {
+                            return Err("duplicate associated function".into());
+                        }
+                    }
+                }
+            }
+            Item::Fn(f) => {
+                sc.functions.insert(f.sig.ident.to_string());
+            }
+            _ => {}
         }
     }
     sc.native_receivers = native.clone();
@@ -651,10 +714,8 @@ pub fn translate_with_defaults(
                 ));
             }
             Item::Fn(f) => {
-                return Err(format!(
-                    "unsupported generic module function {}",
-                    f.sig.ident
-                ));
+                checked(&f.attrs, false)?;
+                defs.push(sc.clone().definition(&f.sig, &f.block, None)?);
             }
             Item::Const(c) => {
                 return Err(format!("unsupported generic module constant {}", c.ident));
@@ -812,4 +873,53 @@ fn explicit_native_default_preserves_method_name() {
     assert!(code.contains("v_self.sink.push_str(v_s)"));
     let duplicate = syn::parse_file(&format!("{source} struct Sink{{x:bool}}")).unwrap();
     assert!(translate_with_defaults(&duplicate, "demo", &bindings).is_err());
+}
+
+#[test]
+fn checked_generic_constructor_owns_record_vectors() {
+    let source = r#"
+        struct Entry<T> { key:T, label:String }
+        struct Registry<T> { entries: Vec<Entry<T>> }
+        impl<T> Registry<T> {
+            fn new(entries:Vec<Entry<T>>)->Self {
+                assert!(!entries.is_empty(),"entries required");
+                for entry in &entries { assert!(!entry.label.is_empty()); }
+                Self { entries }
+            }
+        }
+        enum Key { First }
+        struct List { registry: Registry<Key> }
+        impl List {
+            fn make()->Self {
+                Self { registry:Registry::new(vec![Entry {key:Key::First, label:"one".to_string()}]) }
+            }
+        }
+    "#;
+    let run = |src: &str| translate(&syn::parse_file(src).unwrap(), "demo");
+    let code = run(source).unwrap();
+    assert!(code.contains("Registry.new<T>(move v_entries: Vec<Entry<T>>)"));
+    assert!(code.contains("entries: move v_entries"));
+    assert!(!code.contains("v_entries.clone()"));
+    assert!(code.contains("assert !v_entry.label.is_empty()"));
+    assert!(code.contains("Registry.new([Entry { key: Key.VFirst"));
+    for bad in [
+        source.replace("entries required", "bad {entries}"),
+        source.replace("Registry::new(vec!", "Registry::new(true, vec!"),
+        source.replace("Key::First", "Key::Other"),
+        source.replace("Registry::new", "Unknown::new"),
+    ] {
+        assert!(run(&bad).is_err(), "{bad}");
+    }
+}
+
+#[test]
+fn unsigned_reverse_range_advances_before_continue() {
+    let run = |src: &str| translate(&syn::parse_file(src).unwrap(), "demo");
+    let source =
+        "fn last(n:usize)->usize{ for k in (0..=n).rev(){if k==2 {continue;} return k;} 0 }";
+    let code = run(source).unwrap();
+    assert!(code.contains("reverse_at >= reverse_low"));
+    assert!(code.contains("if reverse_more { reverse_at -= 1 }"));
+    assert!(code.find("reverse_at -= 1").unwrap() < code.find("continue").unwrap());
+    assert!(run(&source.replace("n:usize", "n:i64")).is_err());
 }

@@ -111,7 +111,11 @@ pub fn type_member(file: &File, selector: &str) -> Result<Item, String> {
                 let syn::Type::Path(path) = &*block.self_ty else {
                     continue;
                 };
-                if path.qself.is_some() || !path.path.is_ident(owner) {
+                if path.qself.is_some()
+                    || path.path.leading_colon.is_some()
+                    || path.path.segments.len() != 1
+                    || path.path.segments[0].ident != owner
+                {
                     continue;
                 }
                 for member in &block.items {
