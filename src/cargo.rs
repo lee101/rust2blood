@@ -222,7 +222,9 @@ pub fn run(
                     },
                 );
                 output.push_str(&code);
-                output.push('\n');
+                if selected.is_none_or(|(selector, _)| selector != name) {
+                    output.push('\n');
+                }
             }
             Err(e) if selected.is_some() => return Err(format!("{name}: {e}")),
             Err(e) => eprintln!(

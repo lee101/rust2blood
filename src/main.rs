@@ -1,6 +1,7 @@
 mod bytebuf;
 mod cargo;
 mod chartable;
+mod commands;
 mod dispatch;
 mod display;
 mod futures;
@@ -35,6 +36,7 @@ const HELP: &str = "rust2blood 0.1.0
   rust2blood audit DIRECTORY                 Report top-level function coverage as TSV
   rust2blood projection FILE NS STRUCT FIELDS...  Emit a scalar JSON decoder
   rust2blood resources ROOT FILE NS          Translate include_str! constants
+  rust2blood commands FILE NS ENUM           Extract clap subcommand identities
   rust2blood dispatch FILE NS MACRO          Extract a request method table
   rust2blood wire FILE NS TYPE                Generate a standalone Serde data type
   rust2blood wire-probes ROOT                Emit a Rust Serde reference program
@@ -264,6 +266,11 @@ fn run() -> Result<(), String> {
             let source = fs::read_to_string(path).map_err(|e| e.to_string())?;
             let file = syn::parse_file(&source).map_err(|e| e.to_string())?;
             println!("{}", methods::select(&file, ns, owner, name)?);
+        }
+        [cmd, path, ns, name] if cmd == "commands" && ns.split('.').all(ident) && ident(name) => {
+            let src = fs::read_to_string(path).map_err(|e| e.to_string())?;
+            let file = syn::parse_file(&src).map_err(|e| e.to_string())?;
+            println!("{}", commands::generate(&file, ns, name)?);
         }
         [cmd, path, ns, name] if cmd == "dispatch" && ns.split('.').all(ident) && ident(name) => {
             let src = fs::read_to_string(path).map_err(|e| e.to_string())?;

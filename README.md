@@ -234,3 +234,8 @@ The package translator recognizes recursive serde_json::Value to toml::Value
 matches. It verifies all six arms, recursive call targets and numeric fallback
 order. Callers must supply JSON values representable by serde_json. The emitted
 enum covers the TOML variants reachable from JSON, excluding date/time.
+
+`commands FILE NS ENUM` reads a Clap Subcommand derive and emits the
+command identity, name lookup and visible name list. It supports kebab-case
+names, literal overrides, aliases, hidden variants and selected platform guards.
+Payload parsing and handlers remain separate.
