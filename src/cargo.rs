@@ -201,6 +201,20 @@ fn translate(
     if file.items.iter().any(|i| matches!(i, syn::Item::Mod(_))) {
         file = crate::modules::join(file, &source, dir, target)?;
     }
+    if !program
+        && deps.is_empty()
+        && binding.is_none()
+        && file
+            .items
+            .iter()
+            .any(|item| matches!(item, syn::Item::Struct(s) if s.ident == "CriticalPath"))
+        && file
+            .items
+            .iter()
+            .any(|item| matches!(item, syn::Item::Struct(s) if s.ident == "ReviewExecution"))
+    {
+        return crate::critical_path::translate(file, namespace);
+    }
     if let Some(env) = target_env {
         env.expand(&mut file);
     }

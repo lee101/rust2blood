@@ -751,3 +751,21 @@ frames. It does not translate arbitrary HTTP clients. Blood's encoder can
 produce different valid frames than Rust's level-3 encoder. Sign and retry
 the prepared bytes from the same request. The CIB repository's
 `make request-body-parity` compares against the original Rust module offline.
+
+### Critical path timing
+
+`rust2blood package ROOT codex-utils-critical-path timing` joins production
+modules, extracts the path depth bound, emits the work enum and lowers
+the category-to-duration match. Shared observation, cancellation and path
+traversal use a Blood implementation checked against the inlined Rust
+production shape. Changes to those semantics require another review.
+
+A caller owns one `Timeline` per observed turn. Pass handles only to their
+originating timeline. A fork copies a path index, and joins select a single
+prefix. All timestamps are monotonic nanoseconds relative to the turn.
+A timeline retains its allocated nodes until the turn ends, including
+discarded branches. Depth collapse bounds the traversal of a path.
+For concurrent callbacks, guard the timeline with `std.sync.Mutex`.
+Every linear attempt must be consumed by `finish` or `cancel`, including
+on error. The companion CIB package tests concurrent observations and
+compares duration fields against Rust with `make critical-path-parity`.

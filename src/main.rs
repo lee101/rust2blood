@@ -3,6 +3,7 @@ mod bytebuf;
 mod cargo;
 mod chartable;
 mod commands;
+mod critical_path;
 mod custom_ca;
 mod derives;
 mod dispatch;

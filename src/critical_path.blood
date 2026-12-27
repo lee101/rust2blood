@@ -1,0 +1,181 @@
+// Handles are scoped to one timeline. Wrap it in std.sync.Mutex when shared.
+// All observations use monotonic nanoseconds from a common turn origin.
+@derive(Copy, std.Eq)
+pub struct CriticalPath { index: u64 }
+@derive(Copy, std.Eq)
+pub struct ReviewExecution { index: u64 }
+@derive(Copy, std.Eq)
+pub struct SamplingExecution { index: u64 }
+pub linear struct ReviewExecutionAttempt { review: ReviewExecution }
+
+@derive(Copy, std.Eq, std.Json)
+pub struct EngineTiming { pub ttft: u64, pub generation: u64 }
+@derive(std.Eq, std.Json)
+pub struct PathDurations {
+    pub sampling: u64, pub sampling_engine: Option<EngineTiming>,
+    pub compaction: u64, pub auto_review: u64, pub auto_review_overhead: Option<u64>,
+    pub user_wait: u64, pub tools: u64, pub overhead: u64, pub unknown: u64,
+}
+
+priv struct Segment {
+    previous: CriticalPath, kind: WorkKind, reviews: Vec<ReviewExecution>,
+    sampling: Option<SamplingExecution>, start: u64, end: u64, origin: u64, depth: u64,
+}
+priv struct Interval { left: u64, right: u64 }
+priv struct Review {
+    observed: bool, sealed: bool, unknown: bool, attempts: u64,
+    pending: Map<u64, bool>, intervals: Vec<Interval>,
+}
+priv struct Sample { start: u64, end: Option<u64>, timing: Option<EngineTiming> }
+pub struct Timeline { nodes: Vec<Segment>, reviews: Vec<Review>, samples: Vec<Sample> }
+
+pub fn Timeline.new() -> Timeline { Timeline { nodes: [], reviews: [], samples: [] } }
+pub fn CriticalPath.empty() -> CriticalPath { CriticalPath { index: 0 } }
+pub fn Timeline.review(mut t: Timeline) -> ReviewExecution {
+    let id = t.reviews.len()
+    t.reviews.push(Review { observed: false, sealed: false, unknown: false, attempts: 0, pending: Map.new<u64, bool>(), intervals: [] })
+    ReviewExecution { index: id }
+}
+pub fn Timeline.observe(mut t: Timeline, r: ReviewExecution) {
+    if !t.reviews[r.index].sealed { t.reviews[r.index].observed = true }
+}
+pub fn Timeline.seal(mut t: Timeline, r: ReviewExecution) { t.reviews[r.index].sealed = true }
+pub fn Timeline.mark_unknown(mut t: Timeline, r: ReviewExecution) {
+    if !t.reviews[r.index].sealed { t.reviews[r.index].unknown = true }
+}
+pub fn Timeline.start_attempt(mut t: Timeline, r: ReviewExecution) -> ReviewExecutionAttempt {
+    if !t.reviews[r.index].sealed { t.reviews[r.index].attempts += 1 }
+    ReviewExecutionAttempt { review: r }
+}
+pub fn Timeline.finish(mut t: Timeline, move attempt: ReviewExecutionAttempt, known: bool) {
+    let ReviewExecutionAttempt { review } = move attempt
+    let i = review.index
+    if t.reviews[i].sealed { return }
+    if t.reviews[i].attempts == 0 { t.reviews[i].unknown = true }
+    else { t.reviews[i].attempts -= 1 }
+    if !known { t.reviews[i].unknown = true }
+}
+pub fn Timeline.cancel(mut t: Timeline, move attempt: ReviewExecutionAttempt) {
+    t.finish(move attempt, false)
+}
+pub fn Timeline.started(mut t: Timeline, r: ReviewExecution, start: u64) {
+    if t.reviews[r.index].sealed { return }
+    if t.reviews[r.index].pending.contains(start) { t.mark_unknown(r) }
+    t.reviews[r.index].pending.insert(start, true)
+}
+pub fn Timeline.completed(mut t: Timeline, r: ReviewExecution, start: u64, end: u64) {
+    if t.reviews[r.index].sealed { return }
+    let _ = t.reviews[r.index].pending.remove(start)
+    if end < start { t.mark_unknown(r); return }
+    t.reviews[r.index].intervals.push(Interval { left: start, right: end })
+}
+pub fn Timeline.new_sampling(mut t: Timeline, start: u64) -> SamplingExecution {
+    let id = t.samples.len()
+    t.samples.push(Sample { start: start, end: .None, timing: .None })
+    SamplingExecution { index: id }
+}
+pub fn Timeline.complete(mut t: Timeline, s: SamplingExecution, end: u64, timing: Option<EngineTiming>) {
+    if t.samples[s.index].end is .Some(_) { return }
+    t.samples[s.index].end = .Some(end)
+    t.samples[s.index].timing = timing
+}
+
+priv fn low(a: u64, b: u64) -> u64 { if a < b { a } else { b } }
+priv fn high(a: u64, b: u64) -> u64 { if a > b { a } else { b } }
+pub fn Timeline.end(t: Timeline, p: CriticalPath) -> Option<u64> {
+    if p.index == 0 { return .None }
+    .Some(t.nodes[p.index-1].end)
+}
+pub fn Timeline.latest(t: Timeline, a: CriticalPath, b: CriticalPath) -> CriticalPath {
+    if b.index == 0 { return a }
+    if a.index == 0 || t.nodes[b.index-1].end > t.nodes[a.index-1].end { return b }
+    a
+}
+priv fn append_segment(mut t: Timeline, p: CriticalPath, from_ns: u64, end: u64, kind: WorkKind, move reviews: Vec<ReviewExecution>, sample: Option<SamplingExecution>) -> CriticalPath {
+    let start = from_ns
+    let origin = start
+    let depth: u64 = 1
+    if p.index != 0 {
+        start = high(start, t.nodes[p.index-1].end)
+        origin = t.nodes[p.index-1].origin
+        depth += t.nodes[p.index-1].depth
+    }
+    if start >= end { return p }
+    if depth > max_path_depth() {
+        t.nodes.push(Segment { previous: CriticalPath.empty(), kind: .Unknown, reviews: [], sampling: .None, start: origin, end: end, origin: origin, depth: 1 })
+    } else {
+        t.nodes.push(Segment { previous: p, kind: kind, reviews: move reviews, sampling: sample, start: start, end: end, origin: origin, depth: depth })
+    }
+    CriticalPath { index: t.nodes.len() }
+}
+pub fn Timeline.work(mut t: Timeline, p: CriticalPath, start: u64, end: u64, kind: WorkKind) -> CriticalPath {
+    append_segment(mut t, p, start, end, kind, [], .None)
+}
+pub fn Timeline.auto_review(mut t: Timeline, p: CriticalPath, start: u64, end: u64, move reviews: Vec<ReviewExecution>) -> CriticalPath {
+    append_segment(mut t, p, start, end, .AutoReview, move reviews, .None)
+}
+pub fn Timeline.sampling(mut t: Timeline, p: CriticalPath, start: u64, end: u64, s: SamplingExecution) -> CriticalPath {
+    append_segment(mut t, p, start, end, .Sampling, [], .Some(s))
+}
+pub fn Timeline.join(mut t: Timeline, p: CriticalPath, start: u64, end: u64, dependency: CriticalPath) -> CriticalPath {
+    let winner = t.latest(p, dependency)
+    t.work(winner, start, end, .Tools)
+}
+
+priv fn review_gap(t: Timeline, ids: Vec<ReviewExecution>, start: u64, end: u64) -> Option<u64> {
+    if ids.is_empty() { return .None }
+    let ranges = Vec.new<Interval>()
+    for r in ids {
+        let i = r.index
+        if !t.reviews[i].observed || t.reviews[i].unknown || t.reviews[i].attempts > 0 || !t.reviews[i].pending.is_empty() { return .None }
+        for span in t.reviews[i].intervals {
+            let left = high(start, span.left)
+            let right = low(end, span.right)
+            if left < right { ranges.push(Interval { left: left, right: right }) }
+        }
+    }
+    ranges.sort_by { a, b => a.left.cmp(b.left) }
+    let covered = start
+    let gap = end - start
+    for span in ranges {
+        if span.right > covered {
+            gap -= span.right - high(covered, span.left)
+            covered = span.right
+        }
+    }
+    .Some(gap)
+}
+priv fn add_engine(t: Timeline, total: Option<EngineTiming>, sample: Option<SamplingExecution>, start: u64, end: u64) -> Option<EngineTiming> {
+    let .Some(prev) = total else { return .None }
+    let .Some(s) = sample else { return .None }
+    let .Some(stop) = t.samples[s.index].end else { return .None }
+    let .Some(m) = t.samples[s.index].timing else { return .None }
+    if start != t.samples[s.index].start || end != stop || m.ttft > end-start || m.generation > end-start-m.ttft { return .None }
+    .Some(EngineTiming { ttft: prev.ttft + m.ttft, generation: prev.generation + m.generation })
+}
+pub fn Timeline.durations(t: Timeline, p: CriticalPath, start: u64, end: u64) -> PathDurations {
+    let totals = PathDurations { sampling: 0, sampling_engine: .Some(EngineTiming { ttft: 0, generation: 0 }), compaction: 0, auto_review: 0, auto_review_overhead: .Some(0), user_wait: 0, tools: 0, overhead: 0, unknown: 0 }
+    let cursor = end
+    let index = p.index
+    while index != 0 && start < cursor {
+        let i = index-1
+        let left = high(start, t.nodes[i].start)
+        let right = low(cursor, t.nodes[i].end)
+        if cursor > t.nodes[i].end { totals.overhead += cursor - high(start, t.nodes[i].end) }
+        if left < right {
+            let kind = t.nodes[i].kind
+            record(mut totals, kind, right-left)
+            if kind is .Sampling { totals.sampling_engine = add_engine(t, totals.sampling_engine, t.nodes[i].sampling, left, right) }
+            if kind is .AutoReview {
+                if totals.auto_review_overhead is .Some(old) {
+                    if review_gap(t, t.nodes[i].reviews, left, right) is .Some(gap) { totals.auto_review_overhead = .Some(old+gap) }
+                    else { totals.auto_review_overhead = .None }
+                }
+            }
+        }
+        cursor = low(cursor, t.nodes[i].start)
+        index = t.nodes[i].previous.index
+    }
+    if start < cursor { totals.overhead += cursor-start }
+    move totals
+}
