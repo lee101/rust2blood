@@ -155,7 +155,21 @@ fn translate(
     let models = !program
         && deps == BTreeSet::from(["serde", "serde_json", "serde_with"])
         && crate::openapi::accepts(array(pkg, "dependencies")?);
+    let model_ids = !program && crate::model_id::accepts(array(pkg, "dependencies")?);
+    let pair = if !program && deps == BTreeSet::from(["codex-utils-model-facing-id"]) {
+        array(pkg, "dependencies")?
+            .iter()
+            .find(|d| d["name"] == "codex-utils-model-facing-id" && d["rename"].is_null())
+            .and_then(|d| d["path"].as_str())
+            .and_then(|p| libs.get(p))
+            .filter(|l| {
+                l.backend == links::Backend::ModelIds && l.name == "codex_utils_model_facing_id"
+            })
+    } else {
+        None
+    };
     let linked = !deps.is_empty()
+        && !model_ids
         && !models
         && !serde_only
         && !schema_wrappers
@@ -231,6 +245,13 @@ fn translate(
     }
     if text_utils {
         return crate::text_utils::translate(file, &source, dir, target, namespace, exports);
+    }
+    if model_ids {
+        *backend = links::Backend::ModelIds;
+        return crate::model_id::translate(file, &source, dir, target, namespace, types);
+    }
+    if let Some(dep) = pair {
+        return crate::model_id::pair(file, namespace, &dep.namespace, types);
     }
     if models {
         return crate::openapi::translate(file, &source, dir, target, namespace, types);

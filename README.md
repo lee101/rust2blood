@@ -833,3 +833,20 @@ The generated request holds the original version, timeout and optional buffered
 body. It does not itself make a network request, resolve proxies or authorize
 the next destination. See `make redirect-parity` in codex-infinity-blood
 for the comparison against the original reqwest helpers.
+
+### Session identifiers
+
+`rust2blood libraries ROOT codex-environment-id` translates the model ID
+library and its environment binding in dependency order. The backend reads
+the record fields, sequence version, decimal pool size, round count and
+environment prefix from Rust. It checks the remaining generator, key
+serialization and restore logic against supported syntax before lowering.
+The emitted code uses Blood's standard BLAKE3 implementation. No Rust
+generator or precomputed ID table is required at runtime.
+
+The Blood trait carries the namespace prefix. Each concrete binding
+specializes the Rust associated key and alias types in its `from_parts`
+method. The linker resolves both reexports back to the original package.
+This specialization covers the environment binding, and general associated
+type translation is still outstanding. The companion CLI's
+`make model-id-parity` compares the two implementations offline.

@@ -16,6 +16,7 @@ mod inventory;
 mod json_equality;
 mod keyed_max;
 mod methods;
+mod model_id;
 mod modules;
 mod newtype;
 mod openapi;

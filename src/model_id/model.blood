@@ -1,0 +1,225 @@
+@derive(std.Json, std.JsonSchema, std.Eq, std.Ord, std.Hash)
+@RECORD_ModelFacingId@
+
+@derive(std.Json, std.JsonSchema, std.Eq, std.Show)
+@RECORD_ModelFacingIdGeneratorState@
+
+@RECORD_ModelFacingIdGenerator@
+
+@derive(std.Eq)
+pub enum RestoreError { UnsupportedVersion { version: u32 }, InvalidSalt }
+
+impl std.Show for RestoreError {
+    fn show(x: Self, mut s: str) {
+        match x {
+            .InvalidSalt => s.push("a model ID salt must be nonempty"),
+            .UnsupportedVersion(v) => s.push("unsupported model-facing ID generator version $v"),
+        }
+    }
+}
+
+priv fn padded_digits(value: u64) -> str {
+    let text = "$value"
+    if text.len() % 3 == 1 { return "00$text" }
+    if text.len() % 3 == 2 { return "0$text" }
+    move text
+}
+
+pub fn ModelFacingId.digits(x: ModelFacingId) -> str { padded_digits(x.value) }
+pub fn ModelFacingId.salt(x: ModelFacingId) -> view str { x.salt }
+pub fn ModelFacingId.ordinal(x: ModelFacingId) -> u64 { x.ordinal }
+impl std.Show for ModelFacingId {
+    fn show(x: Self, mut s: str) { s.push(x.salt); s.push(x.digits()) }
+}
+
+pub fn ModelFacingIdGeneratorState.new(version: u32, seed: u64, salt: str, next_ordinal: u64) -> ModelFacingIdGeneratorState {
+    ModelFacingIdGeneratorState { version, seed, salt: salt.clone(), next_ordinal }
+}
+pub fn ModelFacingIdGeneratorState.salt(x: ModelFacingIdGeneratorState) -> view str { x.salt }
+
+pub fn ModelFacingIdGenerator.new(seed: u64, salt: str) -> ModelFacingIdGenerator requires !salt.is_empty() {
+    ModelFacingIdGenerator.starting_at(seed, salt, 0)
+}
+
+pub fn ModelFacingIdGenerator.starting_at(seed: u64, salt: str, ordinal: u64) -> ModelFacingIdGenerator requires !salt.is_empty() {
+    let material = std.bytes.Bytes.new()
+    material.push_u64_le(seed)
+    material.push_bytes(salt)
+    let digest = std.hash.blake3(material.view_of())
+    let derived = std.bytes.load_u64_le(digest, 0)
+    ModelFacingIdGenerator { state: ModelFacingIdGeneratorState.new(@VERSION@, derived, salt, ordinal) }
+}
+
+pub fn ModelFacingIdGenerator.restore(move state: ModelFacingIdGeneratorState) -> ModelFacingIdGenerator fails { RestoreError } {
+    if state.version != @VERSION@ { fail .UnsupportedVersion(state.version) }
+    if state.salt.is_empty() { fail .InvalidSalt }
+    ModelFacingIdGenerator { state: move state }
+}
+
+pub fn ModelFacingIdGenerator.snapshot(g: ModelFacingIdGenerator) -> ModelFacingIdGeneratorState { g.state.clone() }
+pub fn ModelFacingIdGenerator.next_ordinal(g: ModelFacingIdGenerator) -> u64 { g.state.next_ordinal }
+
+// Only the final decimal group ends at MAX. Neither its length nor its
+// high endpoint requires a representable MAX+1.
+priv fn permute(seed: u64, ordinal: u64) -> u64 {
+    let start: u64 = 0
+    let last: u64 = @GROUP@ - 1
+    while ordinal > last {
+        start = last + 1
+        last = if start > std.u64.MAX / @GROUP@ { std.u64.MAX } else { start * @GROUP@ - 1 }
+    }
+    let size = last - start + 1
+    let half = (65 - (size - 1).leading_zeros()) / 2
+    let mask = (1u64 << half) - 1
+    let len = 17 + (half + 7) / 8
+    let input: [u8; 25] = [0u8; 25]
+    for i in 0..8 {
+        input[i] = ((seed >> (i * 8)) & 255).to_u8()
+        input[8+i] = (((start / @GROUP@) >> (i * 8)) & 255).to_u8()
+    }
+    let slot = ordinal - start
+    loop {
+        let left = slot >> half
+        let right = slot & mask
+        for round in 0..@ROUNDS@ {
+            input[16] = round.to_u8()
+            for j in 17..len { input[j] = ((right >> ((j - 17) * 8)) & 255).to_u8() }
+            let digest = std.hash.blake3(input[0..len])
+            let f = std.bytes.load_u64_le(digest, 0) & mask
+            let next = left ^ f
+            left = right
+            right = next
+        }
+        slot = (left << half) | right
+        if slot < size { return start + slot }
+    }
+}
+
+pub fn ModelFacingIdGenerator.fetch_next(mut g: ModelFacingIdGenerator) -> ModelFacingId needs { std.Log } {
+    let ordinal = g.state.next_ordinal
+    let value = permute(g.state.seed, ordinal)
+    if ordinal == std.u64.MAX {
+        std.Log.error("model-facing ID generator exhausted all u64 values and wrapped to zero")
+    }
+    g.state.next_ordinal = ordinal.wrapping_add(1)
+    ModelFacingId { salt: g.state.salt.clone(), ordinal, value }
+}
+
+pub fn ModelFacingIdGeneratorState.id_at(x: ModelFacingIdGeneratorState, ordinal: u64) -> ModelFacingId needs { std.Log } fails { RestoreError } {
+    let g = ModelFacingIdGenerator.restore(x.clone())?
+    g.state.next_ordinal = ordinal
+    g.fetch_next()
+}
+
+@derive(std.Eq, std.Ord, std.Hash, std.Json)
+@std.Json(transparent)
+@RECORD_RegisteredEnvironmentId@
+pub fn RegisteredEnvironmentId.new(id: str) -> RegisteredEnvironmentId { RegisteredEnvironmentId { value: id.clone() } }
+pub fn RegisteredEnvironmentId.as_str(x: RegisteredEnvironmentId) -> view str { x.value }
+impl std.Show for RegisteredEnvironmentId {
+    fn show(x: Self, mut s: str) { s.push(x.value) }
+}
+
+@derive(std.Eq, std.Hash, Copy, std.Json)
+@std.Json(transparent)
+@RECORD_ModelEnvironmentId@
+pub fn ModelEnvironmentId.prefix() -> str { "@PREFIX@" }
+impl std.Show for ModelEnvironmentId {
+    fn show(x: Self, mut s: str) { s.push(ModelEnvironmentId.prefix()); s.push(padded_digits(x.value)) }
+}
+pub fn ModelEnvironmentId.from_id(id: ModelFacingId) -> ModelEnvironmentId { ModelEnvironmentId { value: id.value } }
+pub fn ModelEnvironmentId.from_str(text: str) -> Result<ModelEnvironmentId, str> {
+    let invalid = "expected a model environment name such as env731"
+    let n = ModelEnvironmentId.prefix().len()
+    if text.len() <= n || text.floor_char_boundary(n) != n { return .Err(move invalid) }
+    let value = std.num.parse_u64(text[n..text.len()]) catch { _ => { return .Err(move invalid) } }
+    let id = ModelEnvironmentId { value }
+    if !std.text.eq_ignore_ascii_case(text, "$id") { return .Err(move invalid) }
+    .Ok(id)
+}
+
+// Keep the namespace contract generic. Each implementation specializes
+// from_parts with its own concrete key and alias types.
+pub trait ModelIdKind {
+    fn prefix() -> str;
+}
+
+@RECORD_ModelIdKey@
+
+@derive(std.Json, std.Eq, std.Show)
+@RECORD_ModelIdMap@
+
+// serde_json::Value sorts every object, including objects inside arrays.
+// Duplicate names retain the last value, and integer keys keep all 64 bits.
+priv fn write_key(value: std.json.Value, mut out: str) fails { std.json.Bad } {
+    match value {
+        .Object { keys, values } => {
+            let indices = Map.new<str, u64>()
+            for i in 0..keys.len() { indices.insert(keys.get(i).clone(), i) }
+            let names = indices.keys()
+            names.sort_by { a, b => a.cmp(b) }
+            out.push("{")
+            for i in 0..names.len() {
+                if i != 0 { out.push(",") }
+                out.push(std.json.encode(names[i]))
+                out.push(":")
+                let index = indices.get(names[i]) ?? 0
+                write_key(values.get(index), mut out)?
+            }
+            out.push("}")
+        },
+        .List { items } => {
+            out.push("[")
+            for i in 0..items.len() {
+                if i != 0 { out.push(",") }
+                write_key(items.get(i), mut out)?
+            }
+            out.push("]")
+        },
+        .Number(number) => {
+            if number.text != "-0" && (value.as_u64() is .Some(_) || value.as_i64() is .Some(_)) {
+                out.push(number.text)
+            } else {
+                out.push(std.json.encode(std.json.decode<f64>(number.text)?))
+            }
+        },
+        _ => out.push(std.json.encode(value)),
+    }
+}
+
+pub fn ModelIdKey.new<T: std.Json>(kind: str, key: T) -> ModelIdKey fails { std.json.Bad } {
+    let input = std.json.decode<std.json.Value>(std.json.encode(key))?
+    let saved = ""
+    write_key(input, mut saved)?
+    ModelIdKey { kind: kind.clone(), key: move saved }
+}
+
+pub fn ModelIdMap.new(seed: u64, kind: str) -> ModelIdMap requires !kind.is_empty() {
+    ModelIdMap { initial: ModelFacingIdGenerator.new(seed, kind).snapshot(), keys: [] }
+}
+
+pub fn ModelIdMap.lookup(m: ModelIdMap, key: str) -> Option<ModelFacingId> needs { std.Log } fails { RestoreError } {
+    for i in 0..m.keys.len() {
+        if m.keys[i] == key { return .Some(m.initial.id_at(i)?) }
+    }
+    .None
+}
+
+pub fn ModelIdKey.lookup(k: ModelIdKey, maps: Vec<ModelIdMap>) -> Option<ModelFacingId> needs { std.Log } fails { RestoreError } {
+    for m in maps { if m.initial.salt == k.kind { return m.lookup(k.key)? } }
+    .None
+}
+
+pub fn ModelIdKey.get_or_assign(move k: ModelIdKey, mut maps: Vec<ModelIdMap>, seed: () -> u64) -> ModelFacingId needs { std.Log } fails { RestoreError } {
+    let index: u64 = 0
+    while index < maps.len() && maps[index].initial.salt != k.kind { index += 1 }
+    if index == maps.len() {
+        if k.kind.is_empty() { fail .InvalidSalt }
+        maps.push(ModelIdMap.new(seed(), k.kind))
+    }
+    let found = maps[index].lookup(k.key)?
+    if found is .Some(id) { return id.clone() }
+    let id = maps[index].initial.id_at(maps[index].keys.len())?
+    maps[index].keys.push(move k.key)
+    move id
+}
