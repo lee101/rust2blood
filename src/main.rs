@@ -36,7 +36,7 @@ const HELP: &str = "rust2blood 0.1.0
   rust2blood module FILE.rs NAMESPACE --char-binding NAME  Bind one external character mapping
   rust2blood async FILE NS [--types FILE] NAMES...  Lower resumable Boolean decisions
   rust2blood display FILE NS ROOTS...           Include enum Display match arms
-  rust2blood types NS FILE TYPE ...          Join selected records, enums and Type::method entries
+  rust2blood types NS [--native-default NAME] [--module FILE] [FILE TYPE]...  Join types and methods
   rust2blood slice FILE NS FUNCTIONS...      Include referenced same-file helpers
   rust2blood emit FILE.rs [FUNCTION ...]     Lower functions into a Blood fragment
   rust2blood audit DIRECTORY                 Report top-level function coverage as TSV
@@ -319,7 +319,26 @@ fn run() -> Result<(), String> {
                 items: vec![],
             };
             let mut seen = std::collections::BTreeSet::new();
+            let mut native = std::collections::BTreeSet::new();
             for pair in pairs.chunks_exact(2) {
+                if pair[0] == "--native-default" {
+                    if !ident(&pair[1]) || !native.insert(pair[1].clone()) {
+                        return Err("invalid native default".into());
+                    }
+                    continue;
+                }
+                if pair[0] == "--module" {
+                    let text = fs::read_to_string(&pair[1]).map_err(|e| e.to_string())?;
+                    let module = syn::parse_file(&text).map_err(|e| e.to_string())?;
+                    selected.attrs.extend(module.attrs);
+                    // Only test-only modules are outside the production join.
+                    // Leave all other attributes for the strict type pass.
+                    selected.items.extend(module.items.into_iter().filter(|item| {
+                        !matches!(item,syn::Item::Mod(m) if m.attrs.iter().any(|a|
+                            a.path().is_ident("cfg") && a.parse_args::<syn::Ident>().is_ok_and(|id|id=="test")))
+                    }));
+                    continue;
+                }
                 if !seen.insert(&pair[1]) {
                     return Err(format!("duplicate selection {}", pair[1]));
                 }
@@ -327,7 +346,13 @@ fn run() -> Result<(), String> {
                 let file = syn::parse_file(&text).map_err(|e| e.to_string())?;
                 selected.items.push(slice::type_member(&file, &pair[1])?);
             }
-            println!("{}", rust2blood::translate_types(&selected, ns)?);
+            if selected.items.is_empty() {
+                return Err("expected at least one selected declaration".into());
+            }
+            println!(
+                "{}",
+                rust2blood::translate_with_defaults(&selected, ns, &native)?
+            );
         }
         [cmd, path, ns, roots @ ..]
             if (cmd == "slice" || cmd == "display") && ns.split('.').all(ident) =>

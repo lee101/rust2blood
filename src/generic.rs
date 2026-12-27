@@ -130,7 +130,7 @@ fn apply(name: &str, params: &[String]) -> String {
     }
     format!("{name}<{}>", params.join(", "))
 }
-fn resolve(
+pub(super) fn resolve(
     t: &Type,
     types: &BTreeSet<String>,
     args: &[String],
@@ -396,6 +396,16 @@ fn implementation(
     ))
 }
 pub fn translate(file: &syn::File, ns: &str) -> Result<String> {
+    translate_with_defaults(file, ns, &BTreeSet::new())
+}
+
+/// Translate selected types with explicit, same-namespace Blood providers.
+/// Each provider must expose a zero-argument default constructor.
+pub fn translate_with_defaults(
+    file: &syn::File,
+    ns: &str,
+    native: &BTreeSet<String>,
+) -> Result<String> {
     struct Attributes(bool);
     impl<'ast> syn::visit::Visit<'ast> for Attributes {
         fn visit_attribute(&mut self, attr: &'ast syn::Attribute) {
@@ -414,6 +424,15 @@ pub fn translate(file: &syn::File, ns: &str) -> Result<String> {
     let mut defs = vec![];
     let mut sc = scope(file);
     sc.full = true;
+    let strings = module::string_constants(file, &mut sc)?;
+    let traits = file
+        .items
+        .iter()
+        .filter_map(|item| match item {
+            Item::Trait(t) => Some(t.ident.to_string()),
+            _ => None,
+        })
+        .collect::<BTreeSet<_>>();
     for item in &file.items {
         let (name, generics) = match item {
             Item::Struct(s) => (&s.ident, &s.generics),
@@ -425,7 +444,55 @@ pub fn translate(file: &syn::File, ns: &str) -> Result<String> {
             return Err("duplicate generic type".into());
         }
     }
+    for name in native {
+        if records.insert(name.clone(), 0).is_some() {
+            return Err(format!("native type conflicts with declaration {name}"));
+        }
+    }
+    sc.native_receivers = native.clone();
+    sc.defaults = native.clone();
+    sc.generic_records = records.clone();
     sc.types.extend(records.keys().cloned());
+    // Collect defaults before emitting any fields. A nested record may be
+    // declared after its parent and may have a custom Default implementation.
+    for item in &file.items {
+        match item {
+            Item::Struct(s) if s.generics.params.is_empty() && checked(&s.attrs, true)?.1 => {
+                sc.defaults.insert(s.ident.to_string());
+            }
+            Item::Impl(b) if b.generics.params.is_empty() && b.unsafety.is_none() => {
+                if let Some((None, path, _)) = &b.trait_
+                    && path.is_ident("Default")
+                    && let Type::Path(t) = &*b.self_ty
+                    && let Some(name) = t.path.get_ident()
+                    && matches!(&b.items[..],[syn::ImplItem::Fn(f)] if f.sig.ident=="default" && f.sig.inputs.is_empty())
+                {
+                    sc.defaults.insert(name.to_string());
+                }
+                if b.trait_.is_none() {
+                    for item in &b.items {
+                        if let syn::ImplItem::Fn(f) = item {
+                            sc.methods.insert(f.sig.ident.to_string());
+                        }
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+    for item in &file.items {
+        if let Item::Struct(s) = item
+            && s.generics.params.is_empty()
+        {
+            for f in &s.fields {
+                if let Some(field) = &f.ident {
+                    let ty = resolve(&f.ty, &BTreeSet::new(), &[], &records)?;
+                    sc.field_types
+                        .insert((s.ident.to_string(), field.to_string()), ty);
+                }
+            }
+        }
+    }
     for item in &file.items {
         match item {
             Item::Struct(s) if matches!(s.fields, syn::Fields::Named(_)) => {
@@ -439,7 +506,12 @@ pub fn translate(file: &syn::File, ns: &str) -> Result<String> {
                     checked(&f.attrs, false)?;
                     let name = f.ident.as_ref().unwrap();
                     let ty = resolve(&f.ty, &types, &params, &records)?;
+                    fields.push(format!("pub {name}: {ty}"));
                     if default {
+                        if sc.defaults.contains(&ty) && !params.contains(&ty) {
+                            initializers.push(format!("{name}: {ty}.default()"));
+                            continue;
+                        }
                         let value = match ty.as_str() {
                             "bool" => "false",
                             "str" => r#""""#,
@@ -450,7 +522,6 @@ pub fn translate(file: &syn::File, ns: &str) -> Result<String> {
                         };
                         initializers.push(format!("{name}: {value}"));
                     }
-                    fields.push(format!("pub {name}: {ty}"));
                 }
                 defs.push(format!(
                     "{derive}pub struct {} {{ {} }}",
@@ -562,6 +633,33 @@ pub fn translate(file: &syn::File, ns: &str) -> Result<String> {
                     });
                 }
             }
+            Item::Use(u)
+                if matches!(u.vis, syn::Visibility::Inherited)
+                    && u.leading_colon.is_none()
+                    && let syn::UseTree::Path(path) = &u.tree
+                    && path.ident == "crate"
+                    && let syn::UseTree::Name(name) = &*path.tree
+                    && (records.contains_key(&name.ident.to_string())
+                        || traits.contains(&name.ident.to_string())) =>
+            {
+                checked(&u.attrs, false)?;
+            }
+            Item::Const(c) if let Some(value) = strings.get(&c.ident.to_string()) => {
+                defs.push(format!(
+                    "pub fn rust_const_{}() -> str {{ {value} }}",
+                    c.ident
+                ));
+            }
+            Item::Fn(f) => {
+                return Err(format!(
+                    "unsupported generic module function {}",
+                    f.sig.ident
+                ));
+            }
+            Item::Const(c) => {
+                return Err(format!("unsupported generic module constant {}", c.ident));
+            }
+            Item::Use(_) => return Err("unsupported generic module import".into()),
             _ => return Err("unsupported generic module item".into()),
         }
     }
@@ -668,4 +766,50 @@ fn derived_generic_defaults_are_concrete() {
     assert!(code.contains(r#"enabled: false, text: "", ids: [], current: .None"#));
     assert!(run("#[derive(Default)] struct Bad<T>{ item:T }").is_err());
     assert!(run("#[derive(Default)] enum Bad<T>{Item(T)}").is_err());
+}
+
+#[test]
+fn nested_defaults_and_struct_update() {
+    let source = r#"
+        #[derive(Default)] struct Outer { count:usize, child:Child, flags:Flags }
+        impl Outer {
+            fn new(count:usize)->Self { Self { count, ..Self::default() } }
+        }
+        #[derive(Default)] struct Flags { enabled:bool }
+        struct Child { value: usize }
+        impl Default for Child { fn default()->Self { Self { value:17 } } }
+    "#;
+    let compile = |s: &str| translate(&syn::parse_file(s).unwrap(), "demo");
+    let code = compile(source).unwrap();
+    assert!(code.contains("pub child: Child, pub flags: Flags"));
+    assert!(code.contains("child: Child.default(), flags: Flags.default()"));
+    assert!(code.contains("Child { value: 17 }"));
+    assert!(code.contains("rust_base.count = move update_count"));
+    assert!(code.find("let update_count").unwrap() < code.find("let rust_base").unwrap());
+    for bad in [
+        source.replace("..Self::default()", "..Flags::default()"),
+        source.replace("..Self::default()", "..other()"),
+        source.replace("count, ..", "missing:count, .."),
+        source.replace("count, ..", "count,count, .."),
+        source.replace("impl Default for Child", "impl Child"),
+    ] {
+        assert!(compile(&bad).is_err(), "{bad}");
+    }
+}
+
+#[test]
+fn explicit_native_default_preserves_method_name() {
+    let source = r#"
+        #[derive(Default)] struct Reader { sink:Sink }
+        impl Reader { fn put(&mut self, s:&str) { self.sink.push_str(s); } }
+    "#;
+    let file = syn::parse_file(source).unwrap();
+    assert!(translate(&file, "demo").is_err());
+    let bindings = BTreeSet::from(["Sink".to_string()]);
+    let code = translate_with_defaults(&file, "demo", &bindings).unwrap();
+    assert!(code.contains("pub sink: Sink"));
+    assert!(code.contains("sink: Sink.default()"));
+    assert!(code.contains("v_self.sink.push_str(v_s)"));
+    let duplicate = syn::parse_file(&format!("{source} struct Sink{{x:bool}}")).unwrap();
+    assert!(translate_with_defaults(&duplicate, "demo", &bindings).is_err());
 }

@@ -1,6 +1,7 @@
 //! Small, strict source-to-source frontend for 64-bit Blood targets.
 mod generic;
 pub use generic::translate as translate_types;
+pub use generic::translate_with_defaults;
 mod iterators;
 mod maps;
 pub use maps::specialize as specialize_pairs;
@@ -53,6 +54,9 @@ struct Scope {
     methods: BTreeSet<String>,
     unsigned: BTreeSet<String>,
     types: BTreeSet<String>,
+    defaults: BTreeSet<String>,
+    generic_records: BTreeMap<String, usize>,
+    native_receivers: BTreeSet<String>,
     payloads: BTreeMap<(String, String), Vec<(String, String)>>,
     variants: BTreeMap<String, BTreeSet<String>>,
     owner: Option<String>,

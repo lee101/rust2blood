@@ -94,6 +94,32 @@ pub(super) fn module_type(
     }
 }
 
+pub(super) fn string_constants(
+    file: &syn::File,
+    sc: &mut Scope,
+) -> Result<BTreeMap<String, String>> {
+    let mut strings = BTreeMap::new();
+    for item in &file.items {
+        if let Item::Const(c) = item
+            && c.attrs.iter().all(|a| a.path().is_ident("doc"))
+            && ty(&c.ty).as_deref() == Ok("str")
+            && let Expr::Lit(l) = &*c.expr
+            && l.attrs.is_empty()
+            && let Lit::Str(value) = &l.lit
+        {
+            let name = c.ident.to_string();
+            if strings
+                .insert(name.clone(), quoted(&value.value()))
+                .is_some()
+            {
+                return Err("duplicate string constant".into());
+            }
+            sc.constants.insert(name, quoted(&value.value()));
+        }
+    }
+    Ok(strings)
+}
+
 fn quoted(s: &str) -> String {
     format!("{:?}", s.replace('$', "$$"))
 }
@@ -323,7 +349,18 @@ impl Scope {
                         let Pat::Ident(id) = &*typed.pat else {
                             return Err("typed pattern".into());
                         };
-                        let ty = module_type(&typed.ty, &self.types, self.owner.as_deref())?;
+                        let ty = module_type(&typed.ty, &self.types, self.owner.as_deref())
+                            .or_else(|error| {
+                                if self.generic_records.is_empty() {
+                                    return Err(error);
+                                }
+                                crate::generic::resolve(
+                                    &typed.ty,
+                                    &self.types,
+                                    &[],
+                                    &self.generic_records,
+                                )
+                            })?;
                         let rhs = if let Expr::Call(c) = &*init.expr
                             && let Expr::Path(path) = &*c.func
                             && path.path.segments.len() == 2
@@ -819,7 +856,7 @@ impl Scope {
             Expr::Continue(c) if c.label.is_none() => Ok("continue".into()),
             Expr::Assign(a)
                 if matches!(&*a.left, Expr::Path(_))
-                    || matches!(&*a.left,Expr::Field(f) if matches!(&*f.base,Expr::Path(p) if p.path.is_ident("self"))) =>
+                    || matches!(&*a.left,Expr::Field(f) if matches!(&*f.base,Expr::Path(p) if p.path.is_ident("self") || p.path.get_ident().is_some_and(|id|self.locals.contains(&id.to_string())))) =>
             {
                 Ok(format!("{} = {}", self.arg(&a.left)?, self.expr(&a.right)?))
             }
@@ -846,6 +883,58 @@ impl Scope {
                     .transpose()?
                     .unwrap_or_else(|| format!("{a}.len()"));
                 Ok(format!("{a}[{lo}..{hi}].clone()"))
+            }
+            Expr::Struct(s) if s.qself.is_none() && s.rest.is_some() => {
+                let name = if s.path.is_ident("Self") {
+                    self.owner.as_deref().ok_or("Self outside impl")?.to_owned()
+                } else {
+                    s.path
+                        .get_ident()
+                        .ok_or("unsupported update owner")?
+                        .to_string()
+                };
+                let Some(Expr::Call(call)) = s.rest.as_deref() else {
+                    return Err("expected default update".into());
+                };
+                let Expr::Path(path) = &*call.func else {
+                    return Err("expected default constructor".into());
+                };
+                let parts = &path.path.segments;
+                if !self.defaults.contains(&name)
+                    || !call.args.is_empty()
+                    || path.qself.is_some()
+                    || path.path.leading_colon.is_some()
+                    || parts.len() != 2
+                    || parts[1].ident != "default"
+                    || parts.iter().any(|p| !p.arguments.is_empty())
+                    || !(parts[0].ident == name
+                        || (parts[0].ident == "Self" && self.owner.as_ref() == Some(&name)))
+                {
+                    return Err("unsupported default update".into());
+                }
+                // Rust evaluates all explicit fields before the base expression.
+                let mut lines = vec![];
+                let mut fields = vec![];
+                for field in &s.fields {
+                    let Member::Named(key) = &field.member else {
+                        return Err("unnamed update field".into());
+                    };
+                    if !self
+                        .field_types
+                        .contains_key(&(name.clone(), key.to_string()))
+                        || fields.contains(key)
+                    {
+                        return Err(format!("invalid update field {key}"));
+                    }
+                    lines.push(format!("let update_{key} = {}", self.expr(&field.expr)?));
+                    fields.push(key.clone());
+                }
+                lines.push(format!("let rust_base = {name}.default()"));
+                for key in fields {
+                    lines.push(format!("rust_base.{key} = move update_{key}"));
+                }
+                lines.push("move rust_base".into());
+                Ok(format!("{{\n    {}\n}}", lines.join("\n    ")))
             }
             Expr::Struct(s)
                 if s.rest.is_none() && s.qself.is_none() && s.path.segments.len() == 2 =>
@@ -1150,6 +1239,27 @@ impl Scope {
                 }
                 let a = self.arg(&m.receiver)?;
                 match (n.as_str(), m.args.len()) {
+                    _ if self
+                        .infer(&m.receiver)
+                        .is_some_and(|t| self.native_receivers.contains(t)) =>
+                    {
+                        let args = m
+                            .args
+                            .iter()
+                            .map(|arg| self.arg(arg))
+                            .collect::<Result<Vec<_>>>()?;
+                        Ok(format!("{a}.{n}({})", args.join(", ")))
+                    }
+                    ("append", 1)
+                        if let Expr::Reference(r) = &m.args[0]
+                            && r.mutability.is_some()
+                            && matches!(&*r.expr, Expr::Field(_) | Expr::Path(_)) =>
+                    {
+                        Ok(format!(
+                            "{a}.append_move(std.mem.take(mut {}))",
+                            self.arg(&r.expr)?
+                        ))
+                    }
                     ("contains", 1) if self.infer(&m.receiver) == Some("str") => {
                         let value = match &m.args[0] {
                             Expr::Lit(l) if let Lit::Char(c) = &l.lit => {
@@ -1743,25 +1853,7 @@ fn translate_unit(
         }
     }
     sc.full = true;
-    let mut strings = BTreeMap::new();
-    for item in &file.items {
-        if let Item::Const(c) = item
-            && c.attrs.iter().all(|a| a.path().is_ident("doc"))
-            && ty(&c.ty).as_deref() == Ok("str")
-            && let Expr::Lit(l) = &*c.expr
-            && l.attrs.is_empty()
-            && let Lit::Str(value) = &l.lit
-        {
-            let name = c.ident.to_string();
-            if strings
-                .insert(name.clone(), quoted(&value.value()))
-                .is_some()
-            {
-                return Err("duplicate string constant".into());
-            }
-            sc.constants.insert(name, quoted(&value.value()));
-        }
-    }
+    let strings = string_constants(file, &mut sc)?;
     for item in &file.items {
         if let Item::Const(c) = item
             && let Some(values) = static_strings(c, &strings)?

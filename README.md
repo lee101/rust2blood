@@ -360,3 +360,16 @@ declarations support unit and tuple variants, including nested vectors and
 options. The type pass translates Copy, Clone and Eq bounds. Derived record
 defaults support empty strings, empty vectors, absent options, booleans
 and selected integers. An unknown field default fails translation.
+
+The type pass accepts `--module FILE` to include a production module in
+the join. It excludes modules marked `#[cfg(test)]`. A simple private
+`use crate::Type` must resolve to a joined type or trait. Unresolved
+imports, aliases and conditional production items fail the join.
+
+Derived defaults can call other selected records' default constructors.
+For a handwritten Blood dependency, `--native-default NAME` declares a
+type in the same namespace with a zero-argument `NAME.default()`. The
+caller must supply this implementation and its methods. Blood checks the
+combined signatures. A Rust struct update with a known default constructor
+evaluates the explicit fields first, constructs the base once and replaces
+those fields. This keeps custom initialization of the remaining fields.
