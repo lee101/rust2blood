@@ -1,0 +1,142 @@
+// Adapted from OpenAI Codex utils/cache/src/lib.rs (Apache-2.0).
+use std::borrow::Borrow;
+use std::hash::Hash;
+use std::num::NonZeroUsize;
+use std::sync::Arc;
+use std::sync::OnceLock;
+
+use lru::LruCache;
+use sha1::Digest;
+use sha1::Sha1;
+use tokio::sync::Mutex;
+use tokio::sync::MutexGuard;
+
+pub struct BlockingLruCache<K, V> {
+    inner: Mutex<LruCache<K, V>>,
+}
+
+impl<K, V> BlockingLruCache<K, V>
+where
+    K: Eq + Hash,
+{
+    #[must_use]
+    pub fn new(capacity: NonZeroUsize) -> Self {
+        Self {
+            inner: Mutex::new(LruCache::new(capacity)),
+        }
+    }
+
+    pub fn get_or_insert_with(&self, key: K, value: impl FnOnce() -> V) -> V
+    where
+        V: Clone,
+    {
+        if let Some(mut guard) = lock_if_runtime(&self.inner) {
+            if let Some(v) = guard.get(&key) {
+                return v.clone();
+            }
+            let v = value();
+            guard.put(key, v.clone());
+            return v;
+        }
+        value()
+    }
+
+    pub fn get_or_try_insert_with<E>(
+        &self,
+        key: K,
+        value: impl FnOnce() -> Result<V, E>,
+    ) -> Result<V, E>
+    where
+        V: Clone,
+    {
+        if let Some(mut guard) = lock_if_runtime(&self.inner) {
+            if let Some(v) = guard.get(&key) {
+                return Ok(v.clone());
+            }
+            let v = value()?;
+            guard.put(key, v.clone());
+            return Ok(v);
+        }
+        value()
+    }
+
+    #[must_use]
+    pub fn try_with_capacity(capacity: usize) -> Option<Self> {
+        NonZeroUsize::new(capacity).map(Self::new)
+    }
+
+    pub fn get<Q>(&self, key: &Q) -> Option<V>
+    where
+        K: Borrow<Q>,
+        Q: Hash + Eq + ?Sized,
+        V: Clone,
+    {
+        let mut guard = lock_if_runtime(&self.inner)?;
+        guard.get(key).cloned()
+    }
+
+    pub fn insert(&self, key: K, value: V) -> Option<V> {
+        let mut guard = lock_if_runtime(&self.inner)?;
+        guard.put(key, value)
+    }
+
+    pub fn remove<Q>(&self, key: &Q) -> Option<V>
+    where
+        K: Borrow<Q>,
+        Q: Hash + Eq + ?Sized,
+    {
+        let mut guard = lock_if_runtime(&self.inner)?;
+        guard.pop(key)
+    }
+
+    pub fn clear(&self) {
+        if let Some(mut guard) = lock_if_runtime(&self.inner) {
+            guard.clear();
+        }
+    }
+
+    pub fn with_mut<R>(&self, callback: impl FnOnce(&mut LruCache<K, V>) -> R) -> R {
+        if let Some(mut guard) = lock_if_runtime(&self.inner) {
+            callback(&mut guard)
+        } else {
+            let mut disabled = LruCache::unbounded();
+            callback(&mut disabled)
+        }
+    }
+
+    pub fn blocking_lock(&self) -> Option<MutexGuard<'_, LruCache<K, V>>> {
+        lock_if_runtime(&self.inner)
+    }
+}
+
+impl<K, V> BlockingLruCache<K, Arc<OnceLock<V>>>
+where
+    K: Eq + Hash,
+    V: Clone,
+{
+    pub fn get_or_init(&self, key: K, value: impl FnOnce() -> V) -> V {
+        let entry = self.get_or_insert_with(key, || Arc::new(OnceLock::new()));
+        if let Some(value) = entry.get() {
+            return value.clone();
+        }
+        tokio::task::block_in_place(|| entry.get_or_init(value).clone())
+    }
+}
+
+fn lock_if_runtime<K, V>(m: &Mutex<LruCache<K, V>>) -> Option<MutexGuard<'_, LruCache<K, V>>>
+where
+    K: Eq + Hash,
+{
+    tokio::runtime::Handle::try_current().ok()?;
+    Some(tokio::task::block_in_place(|| m.blocking_lock()))
+}
+
+#[must_use]
+pub fn sha1_digest(bytes: &[u8]) -> [u8; 20] {
+    let mut hasher = Sha1::new();
+    hasher.update(bytes);
+    let result = hasher.finalize();
+    let mut out = [0; 20];
+    out.copy_from_slice(&result);
+    out
+}

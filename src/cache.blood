@@ -1,0 +1,281 @@
+
+// A native caller states whether it is inside the runtime at each call.
+// The same cache can be accessed by both runtime and ordinary threads.
+@derive(Copy, std.Eq)
+pub enum Runtime { Active, Outside }
+
+pub fn sha1_digest(bytes: [u8]) -> [u8; 20] { std.crypto.sha1(bytes) }
+
+// Map keys to dense slots. Recency links are slot numbers, never pointers
+// into a reallocating vector. The most recently used slot is first.
+priv struct Node<K,V> {
+    key: K
+    value: V
+    newer: u64
+    older: u64
+}
+pub struct LruCache<K,V> {
+    priv capacity: u64
+    priv positions: Map<K,u64>
+    priv entries: Vec<Node<K,V>>
+    priv first: u64
+    priv last: u64
+}
+
+priv fn empty<K: std.Storable,V: std.Storable + ?Discard>(capacity: u64) -> LruCache<K,V> {
+    LruCache { capacity, positions: Map.new<K,u64>(), entries: Vec.new_linear<Node<K,V>>(), first: std.u64.MAX, last: std.u64.MAX }
+}
+
+pub fn LruCache.len<K: std.Storable,V: std.Storable + ?Discard>(c: LruCache<K,V>) -> u64 { c.entries.len() }
+pub fn LruCache.cap<K: std.Storable,V: std.Storable + ?Discard>(c: LruCache<K,V>) -> u64 { c.capacity }
+
+priv fn unlink<K: std.Storable,V: std.Storable + ?Discard>(mut c: LruCache<K,V>, i: u64) {
+    let newer = c.entries[i].newer
+    let older = c.entries[i].older
+    if newer == std.u64.MAX { c.first = older } else { c.entries[newer].older = older }
+    if older == std.u64.MAX { c.last = newer } else { c.entries[older].newer = newer }
+}
+
+priv fn front<K: std.Storable,V: std.Storable + ?Discard>(mut c: LruCache<K,V>, i: u64) {
+    let first = c.first
+    if first == std.u64.MAX { c.last = i } else { c.entries[first].newer = i }
+    c.entries[i].newer = std.u64.MAX
+    c.entries[i].older = first
+    c.first = i
+}
+
+priv fn touch<K: std.Storable + std.Eq + std.Hash,V: std.Storable + ?Discard>(mut c: LruCache<K,V>, key: K) -> Option<u64> {
+    let .Some(i) = c.positions.lookup(key) else { return .None }
+    if i != c.first { unlink(mut c,i); front(mut c,i) }
+    .Some(i)
+}
+
+priv fn detach<K: std.Storable + std.Eq + std.Hash + std.Clone,V: std.Storable + ?Discard>(mut c: LruCache<K,V>, i: u64) -> Option<Node<K,V>> {
+    if i >= c.entries.len() { return .None }
+    unlink(mut c,i)
+    let old = c.entries.swap_remove(i) catch { _ => { return .None } }
+    let _ = c.positions.remove(old.key)
+    if i < c.entries.len() {
+        // The last slot moved into the hole. Reconnect both neighbours.
+        let newer = c.entries[i].newer
+        let older = c.entries[i].older
+        if newer == std.u64.MAX { c.first = i } else { c.entries[newer].older = i }
+        if older == std.u64.MAX { c.last = i } else { c.entries[older].newer = i }
+        c.positions.insert(c.entries[i].key.clone(),i)
+    }
+    .Some(move old)
+}
+
+priv fn append<K: std.Storable + std.Eq + std.Hash + std.Clone,V: std.Storable + ?Discard>(mut c: LruCache<K,V>, key: K, move value: V) {
+    let i = c.entries.len()
+    c.positions.insert(key.clone(),i)
+    c.entries.push_linear(Node { key: key.clone(), value: move value, newer: std.u64.MAX, older: std.u64.MAX })
+    front(mut c,i)
+}
+
+pub fn LruCache.get<K: std.Storable + std.Eq + std.Hash,V: std.Storable + std.Clone>(mut c: LruCache<K,V>, key: K) -> Option<V> {
+    let .Some(i) = touch(mut c,key) else { return .None }
+    let copy: V = c.entries[i].value.clone()
+    .Some(move copy)
+}
+
+pub fn LruCache.get_mut<K: std.Storable + std.Eq + std.Hash,V: std.Storable,R: std.Storable>(mut c: LruCache<K,V>, key: K, f: (mut V) -> R from {}) -> Option<R> {
+    let .Some(i) = touch(mut c,key) else { return .None }
+    .Some(f(mut c.entries[i].value))
+}
+
+pub fn LruCache.pop<K: std.Storable + std.Eq + std.Hash + std.Clone,V: std.Storable>(mut c: LruCache<K,V>, key: K) -> Option<V> from {} {
+    let .Some(i) = c.positions.lookup(key) else { return .None }
+    let .Some(node) = detach(mut c,i) else { return .None }
+    .Some(move node.value)
+}
+
+pub fn LruCache.pop_lru<K: std.Storable + std.Eq + std.Hash + std.Clone,V: std.Storable>(mut c: LruCache<K,V>) -> Option<(K,V)> from {} {
+    let index = c.last
+    let .Some(node) = detach(mut c,index) else { return .None }
+    .Some((move node.key,move node.value))
+}
+
+pub fn LruCache.put<K: std.Storable + std.Eq + std.Hash + std.Clone,V: std.Storable>(mut c: LruCache<K,V>, key: K, move value: V) -> Option<V> from {} {
+    let previous = c.pop(key)
+    if c.len() == c.capacity { let _ = c.pop_lru() }
+    append(mut c,key,move value)
+    move previous
+}
+pub fn LruCache.clear<K: std.Storable,V: std.Storable>(mut c: LruCache<K,V>) {
+    let capacity = c.capacity
+    c = empty<K,V>(capacity)
+}
+pub fn LruCache.for_each<K: std.Storable,V: std.Storable + ?Discard>(c: LruCache<K,V>, f: (K,V) -> () from {}) {
+    let i = c.first
+    while i != std.u64.MAX {
+        f(c.entries[i].key,c.entries[i].value)
+        i = c.entries[i].older
+    }
+}
+
+pub struct BlockingLruCache<K,V> { priv inner: std.sync.Mutex<LruCache<K,V>> }
+
+@inline
+pub fn BlockingLruCache.new<K: std.Portable + std.Storable,V: std.Portable + std.Storable + ?Discard>(capacity: u64) -> BlockingLruCache<K,V> requires capacity > 0 {
+    BlockingLruCache { inner: std.sync.Mutex.new(empty<K,V>(capacity)) }
+}
+@inline
+pub fn BlockingLruCache.try_with_capacity<K: std.Portable + std.Storable,V: std.Portable + std.Storable + ?Discard>(capacity: u64) -> Option<BlockingLruCache<K,V>> {
+    if capacity == 0 { return .None }
+    .Some(BlockingLruCache.new<K,V>(capacity))
+}
+@inline
+pub fn BlockingLruCache.close<K: std.Portable + std.Storable,V: std.Portable + std.Storable>(move c: BlockingLruCache<K,V>) {
+    let _ = std.sync.Mutex.into_inner(move c.inner)
+}
+
+// Blood cannot let a mutable guard escape. Run its consumer under the lock.
+@inline
+pub fn BlockingLruCache.blocking_lock<K: std.Portable + std.Storable,V: std.Portable + std.Storable + ?Discard,R: std.Storable>(c: BlockingLruCache<K,V>, runtime: Runtime, f: |mut LruCache<K,V>| -> R from {}) -> Option<R> {
+    if runtime is .Outside { return .None }
+    .Some(c.inner.with { mut lru => f(mut lru) })
+}
+pub fn BlockingLruCache.with_mut<K: std.Portable + std.Storable,V: std.Portable + std.Storable,R: std.Storable>(c: BlockingLruCache<K,V>, runtime: Runtime, f: |mut LruCache<K,V>| -> R from {}) -> R {
+    if runtime is .Outside {
+        let disabled = empty<K,V>(std.u64.MAX)
+        return f(mut disabled)
+    }
+    c.inner.with { mut lru => f(mut lru) }
+}
+@inline
+pub fn BlockingLruCache.get<K: std.Portable + std.Storable + std.Eq + std.Hash,V: std.Portable + std.Storable + std.Clone>(c: BlockingLruCache<K,V>, runtime: Runtime, key: K) -> Option<V> {
+    if runtime is .Outside { return .None }
+    c.inner.with { mut lru => lru.get(key) }
+}
+@inline
+pub fn BlockingLruCache.insert<K: std.Portable + std.Storable + std.Eq + std.Hash + std.Clone,V: std.Portable + std.Storable>(c: BlockingLruCache<K,V>, runtime: Runtime, key: K, move value: V) -> Option<V> {
+    if runtime is .Outside { return .None }
+    let pending: Option<V> = .Some(move value)
+    c.inner.with { (mut lru: LruCache<K,V>) -> Option<V> =>
+        let .Some(item) = std.mem.replace(mut pending,.None) else { return .None }
+        lru.put(key,move item)
+    }
+}
+@inline
+pub fn BlockingLruCache.remove<K: std.Portable + std.Storable + std.Eq + std.Hash + std.Clone,V: std.Portable + std.Storable>(c: BlockingLruCache<K,V>, runtime: Runtime, key: K) -> Option<V> {
+    if runtime is .Outside { return .None }
+    c.inner.with { mut lru => lru.pop(key) }
+}
+@inline
+pub fn BlockingLruCache.clear<K: std.Portable + std.Storable,V: std.Portable + std.Storable>(c: BlockingLruCache<K,V>, runtime: Runtime) {
+    if runtime is .Active { c.inner.with { mut lru => lru.clear() } }
+}
+pub fn BlockingLruCache.get_or_insert_with<K: std.Portable + std.Storable + std.Eq + std.Hash + std.Clone,V: std.Portable + std.Storable + std.Clone>(c: BlockingLruCache<K,V>, runtime: Runtime, key: K, factory: || -> V from {}) -> V {
+    if runtime is .Outside { return factory() }
+    c.inner.with { mut lru =>
+        if touch(mut lru,key) is .Some(i) { return lru.entries[i].value.clone() }
+        let value = factory()
+        let _ = lru.put(key,value.clone())
+        move value
+    }
+}
+pub fn BlockingLruCache.get_or_try_insert_with<K: std.Portable + std.Storable + std.Eq + std.Hash + std.Clone,V: std.Portable + std.Storable + std.Clone,E: std.Storable>(c: BlockingLruCache<K,V>, runtime: Runtime, key: K, factory: || -> Result<V,E> from {}) -> Result<V,E> {
+    if runtime is .Outside { return factory() }
+    c.inner.with { (mut lru: LruCache<K,V>) -> Result<V,E> =>
+        if touch(mut lru,key) is .Some(i) { return .Ok(lru.entries[i].value.clone()) }
+        let result = factory()
+        if result is .Ok(value) { let _ = lru.put(key,value.clone()) }
+        move result
+    }
+}
+
+// Each resident key owns one shared initialization cell. A waiting or
+// computing caller holds its own reference even after LRU eviction.
+pub struct OnceCell<V> {
+    priv state: std.sync.Shared<std.sync.Mutex<Option<V>>>
+    priv ready: std.sync.Shared<std.sync.Atomic<bool>>
+}
+
+priv fn new_cell<V: std.Portable + std.Storable>() -> OnceCell<V> {
+    let value: Option<V> = .None
+    OnceCell { state: std.sync.Shared.new_mutex(move value), ready: std.sync.Shared.new_atomic(false) }
+}
+pub fn OnceCell.close<V: std.Portable + std.Storable>(move cell: OnceCell<V>) {
+    std.sync.Shared.release_mutex(move cell.state)
+    std.sync.Shared.release_atomic(move cell.ready)
+}
+pub fn OnceCell.share<V: std.Portable + std.Storable>(cell: OnceCell<V>) -> OnceCell<V> {
+    OnceCell { state: cell.state.share(), ready: cell.ready.share() }
+}
+
+pub fn BlockingLruCache.close_once<K: std.Portable + std.Storable,V: std.Portable + std.Storable>(move c: BlockingLruCache<K,OnceCell<V>>) {
+    let lru = std.sync.Mutex.into_inner(move c.inner)
+    Vec.drain_with(move lru.entries) { move node => OnceCell.close(move node.value) }
+}
+pub fn BlockingLruCache.get_cell<K: std.Portable + std.Storable + std.Eq + std.Hash,V: std.Portable + std.Storable>(c: BlockingLruCache<K,OnceCell<V>>, runtime: Runtime, key: K) -> Option<OnceCell<V>> {
+    if runtime is .Outside { return .None }
+    c.inner.with { (mut lru: LruCache<K,OnceCell<V>>) -> Option<OnceCell<V>> =>
+        let .Some(i) = touch(mut lru,key) else { return .None }
+        .Some(lru.entries[i].value.share())
+    }
+}
+priv fn release_node<K,V: std.Portable + std.Storable>(move node: Node<K,OnceCell<V>>) {
+    OnceCell.close(move node.value)
+}
+priv fn evict_cell<K: std.Portable + std.Storable + std.Eq + std.Hash + std.Clone,V: std.Portable + std.Storable>(mut lru: LruCache<K,OnceCell<V>>) {
+    let last = lru.last
+    let item = detach(mut lru,last)
+    if move item is .Some(node) { release_node(move node) }
+}
+priv fn acquire<K: std.Portable + std.Storable + std.Eq + std.Hash + std.Clone,V: std.Portable + std.Storable>(c: BlockingLruCache<K,OnceCell<V>>, key: K) -> OnceCell<V> {
+    c.inner.with { (mut lru: LruCache<K,OnceCell<V>>) -> OnceCell<V> =>
+        if touch(mut lru,key) is .Some(i) { return lru.entries[i].value.share() }
+        if lru.len() == lru.capacity {
+            evict_cell(mut lru)
+        }
+        let cell = new_cell<V>()
+        append(mut lru,key,cell.share())
+        move cell
+    }
+}
+pub fn BlockingLruCache.get_or_init<K: std.Portable + std.Storable + std.Eq + std.Hash + std.Clone,V: std.Portable + std.Storable + std.Clone>(c: BlockingLruCache<K,OnceCell<V>>, runtime: Runtime, key: K, factory: || -> V from {}) -> V {
+    if runtime is .Outside { return factory() }
+    let cell = acquire(c,key)
+    defer OnceCell.close(move cell)
+    cell.state.with_mutex { (mut result: Option<V>) -> V =>
+        if result is .Some(value) { return value.clone() }
+        let value = factory()
+        result = .Some(value.clone())
+        cell.ready.with { flag => flag.store(true,.Release) }
+        move value
+    }
+}
+
+pub fn OnceCell.get<V: std.Portable + std.Storable + std.Clone>(cell: OnceCell<V>) -> Option<V> {
+    let ready = cell.ready.with { flag => flag.load(.Acquire) }
+    if !ready { return .None }
+    cell.state.with_mutex { mut state => state.clone() }
+}
+
+priv fn take_cell<K,V>(move node: Node<K,OnceCell<V>>) -> OnceCell<V> { move node.value }
+pub fn BlockingLruCache.remove_cell<K: std.Portable + std.Storable + std.Eq + std.Hash + std.Clone,V: std.Portable + std.Storable>(c: BlockingLruCache<K,OnceCell<V>>, runtime: Runtime, key: K) -> Option<OnceCell<V>> {
+    if runtime is .Outside { return .None }
+    c.inner.with { (mut lru: LruCache<K,OnceCell<V>>) -> Option<OnceCell<V>> =>
+        let .Some(i) = lru.positions.lookup(key) else { return .None }
+        let .Some(node) = detach(mut lru,i) else { return .None }
+        .Some(take_cell(move node))
+    }
+}
+
+pub fn BlockingLruCache.clear_once<K: std.Portable + std.Storable,V: std.Portable + std.Storable>(c: BlockingLruCache<K,OnceCell<V>>, runtime: Runtime) {
+    if runtime is .Outside { return }
+    let old = c.inner.with { mut lru =>
+        let cap = lru.capacity
+        std.mem.replace(mut lru,empty<K,OnceCell<V>>(cap))
+    }
+    Vec.drain_with(move old.entries) { move node => OnceCell.close(move node.value) }
+}
+
+// Fixed arrays lack std.Hash. Preserve all 20 digest bytes for equality.
+@derive(Copy, std.Eq)
+pub struct DigestKey { pub bytes: [u8; 20] }
+impl std.Hash for DigestKey {
+    fn hash(key: Self) -> u64 { std.hash.fnv1a(key.bytes) }
+}
+pub fn digest_key(bytes: [u8]) -> DigestKey { DigestKey { bytes: sha1_digest(bytes) } }

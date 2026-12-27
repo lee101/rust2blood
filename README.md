@@ -946,3 +946,28 @@ and JSON string escaping. It redacts payloads and download URLs. Wire
 serialization retains those fields. The companion CLI's
 `make attachment-parity` runs the original store tests and compares
 generated JSON, error acceptance and redacted diagnostics with Rust.
+
+### Blocking LRU cache
+
+`rust2blood package ../codex-infinity/codex-rs codex-utils-cache codex_utils_cache`
+specializes the checked Tokio, lru and sha1 source pattern. It validates the
+production methods, enabled features and runtime guard before emission.
+The generated Blood uses a hash map and doubly linked dense slots. A
+swap removal repairs both neighbour links and the moved key's map entry.
+
+Callers supply `.Active` or `.Outside` at each operation to represent the
+current Rust runtime context. Outside calls bypass persistent storage and
+`with_mut` supplies a temporary unbounded cache. A scoped callback replaces
+the borrowed mutex guard. Use `BlockingLruCache.close` on ordinary caches.
+For the Rust `Arc<OnceLock<V>>` specialization, instantiate with
+`OnceCell<V>`, use `get_or_init`, and finish with `close_once`. The cell
+outlives eviction while another caller is using it. The factory runs under
+the cell lock after releasing the cache lock. `get_cell` and `remove_cell`
+return owned handles that need `OnceCell.close`. Borrowed lookups use the
+Blood key type directly. The digest helper delegates to the standard
+library and `DigestKey` adds hash-map support for the fixed 20-byte key.
+
+The companion CLI runs the upstream tests and compares ordered cache
+contents and return values with Rust using `make cache-parity`. This
+specialization does not lower arbitrary Tokio futures or third-party
+LRU implementations.

@@ -1,6 +1,7 @@
 mod attachments;
 mod build;
 mod bytebuf;
+mod cache;
 mod cargo;
 mod chartable;
 mod commands;

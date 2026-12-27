@@ -174,7 +174,11 @@ fn translate(
     let attachments = !program
         && deps == BTreeSet::from(["serde", "tracing"])
         && crate::attachments::accepts(entries);
+    let cache = !program
+        && deps == BTreeSet::from(["lru", "sha1", "tokio"])
+        && crate::cache::accepts(entries);
     let linked = !uri
+        && !cache
         && !attachments
         && !extension_items
         && !deps.is_empty()
@@ -218,6 +222,9 @@ fn translate(
         return crate::resources::translate(dir, &source, namespace);
     }
     target.resolve(&mut file)?;
+    if cache {
+        return crate::cache::translate(file, namespace, types, exports);
+    }
     if attachments {
         return crate::attachments::translate(file, namespace, types);
     }
