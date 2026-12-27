@@ -37,6 +37,7 @@ mod projection;
 mod provider;
 mod redirect;
 mod request_body;
+mod request_draft;
 mod request_ids;
 mod resources;
 mod response_limit;
@@ -79,6 +80,7 @@ const HELP: &str = "rust2blood 0.1.0
   rust2blood custom-ca FILE NS     Translate environment bundle selection and PEM extraction
   rust2blood path-links PATH_URI_SRC NS ID_NS  Translate lexical file and environment links
   rust2blood endpoints HTTP_SRC NS   Translate destination policy, host rules and URL validators
+  rust2blood request-draft HTTP_SRC NS  Translate buffered HTTP request construction with sibling redirect and provider_headers modules
   rust2blood request-body REQUEST_FILE CLIENT_FILE NS  Translate wire body preparation and compression policy
   rust2blood request-ids FILE NS  Translate HTTP header maps, request ID lookups and diagnostic summaries
   rust2blood headers FILE CONSTANTS NS OWNER CONSTRUCTOR  Translate HTTP header selection
@@ -268,6 +270,9 @@ fn run() -> Result<(), String> {
         }
         [cmd, path, ns] if cmd == "endpoints" && ns.split('.').all(ident) => {
             print!("{}", endpoints::from_dir(Path::new(path), ns)?);
+        }
+        [cmd, path, ns] if cmd == "request-draft" && ns.split('.').all(ident) => {
+            print!("{}", request_draft::translate(Path::new(path), ns)?);
         }
         [cmd, path, client, ns] if cmd == "request-body" && ns.split('.').all(ident) => {
             let source = fs::read_to_string(path).map_err(|e| e.to_string())?;

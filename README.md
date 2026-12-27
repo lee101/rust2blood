@@ -996,3 +996,26 @@ functions before emitting a catalog projection that uses this package.
 It ignores unrelated model fields. Changes to the checked algorithms
 require a corresponding compiler update. Run `make cached-str-parity` in
 Codex Infinity Blood to compare the generated code against the Rust sources.
+
+### Buffered HTTP request drafts
+
+`rust2blood request-draft "$root/http-client/src" app.request_draft`
+emits a Blood adapter for the checked Codex request draft and buffered
+builder methods. Generate sibling `app.redirect` and `app.provider_headers`
+modules with the redirect and headers commands. Changes to the Rust
+construction, default header, timeout or redirect policies stop generation.
+
+Use a parsed HTTP URL and method with `Draft.new`, or move an existing
+redirect request into `Draft.from_request`. Queue append and replacement
+operations before calling `Draft.build`. URL authentication precedes these
+updates. Mark a private body explicitly with `mark_private`. Query input is
+a sequence of string pairs, and timeouts use nanoseconds. The builder
+returns a typed error on invalid headers or unprotected same-origin mode.
+
+`Built.apply_defaults` runs once before the first send. The caller acquires
+a permit and resolves each route, then supplies total elapsed time and
+route changes to `prepare_hop`. `Built.redirect` returns an optional next
+request or a policy error. This adapter handles buffered requests. Socket
+operations, route selection, asynchronous upload streams, tracing and TLS
+retry dispatch remain outside it. See CIB's `make request-draft-parity`
+for the offline Rust comparison.
