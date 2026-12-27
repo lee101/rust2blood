@@ -502,3 +502,14 @@ It does not implement duplicate response headers, HTTP transport, the
 rest of the provider constructor or a complete Cargo package. The CIB
 repository's `make header-parity` compares 531 inputs with the original
 method and the locked Rust HTTP crate.
+
+### Response request IDs
+
+`rust2blood request-ids "$root/http-client/src/header_map.rs" demo.ids`
+translates the request ID macro accessors, nonempty ASCII filter and
+`preferred_request_id` fallback chain. Supply a map of lowercase header
+names to their first values. The caller must preserve empty and unreadable
+first values as absent or empty, even if later duplicates are valid.
+The compiler accepts only the five known correlation header names.
+The generated accessors do not implement sensitive flags, tracing,
+summary formatting or forwarding of duplicate headers.

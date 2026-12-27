@@ -5,7 +5,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use syn::{Expr, File, Item, Stmt, Type};
 type R<T> = Result<T, String>;
 
-fn method<'a>(file: &'a File, owner: &str, name: &str) -> R<&'a syn::ImplItemFn> {
+pub(crate) fn method<'a>(file: &'a File, owner: &str, name: &str) -> R<&'a syn::ImplItemFn> {
     let mut candidates = file
         .items
         .iter()

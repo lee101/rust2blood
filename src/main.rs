@@ -18,6 +18,7 @@ mod pattern;
 mod probes;
 mod projection;
 mod provider;
+mod request_ids;
 mod resources;
 mod schema_records;
 mod shapes;
@@ -46,6 +47,7 @@ const HELP: &str = "rust2blood 0.1.0
   rust2blood emit FILE.rs [FUNCTION ...]     Lower functions into a Blood fragment
   rust2blood audit DIRECTORY                 Report top-level function coverage as TSV
   rust2blood provider FILE NS                 Bind a rustls provider initializer
+  rust2blood request-ids FILE NS  Translate request ID lookups on normalized first header values
   rust2blood headers FILE CONSTANTS NS OWNER CONSTRUCTOR  Translate HTTP header selection
   rust2blood projection FILE NS STRUCT FIELDS...  Emit a scalar JSON decoder
   rust2blood resources ROOT FILE NS          Translate include_str! constants
@@ -186,6 +188,11 @@ fn run() -> Result<(), String> {
                 binding,
                 release,
             )?
+        }
+        [cmd, path, ns] if cmd == "request-ids" && ns.split('.').all(ident) => {
+            let src = fs::read_to_string(path).map_err(|e| e.to_string())?;
+            let file = syn::parse_file(&src).map_err(|e| e.to_string())?;
+            print!("{}", request_ids::translate(&file, ns)?);
         }
         [cmd, path, constants, ns, owner, constructor]
             if cmd == "headers"
