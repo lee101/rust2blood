@@ -61,6 +61,20 @@ it recognizes as text, including borrowed `&str` parameters. It clones
 borrowed text so later changes leave the source intact. It rejects unknown
 conversions, including numeric inputs and byte literals.
 
+### Codex patch grammar
+
+```sh
+rust2blood patch-parser ../codex-infinity/codex-rs/apply-patch/src codex_infinity_blood.patch_parser
+```
+
+This pass specializes the Codex parser and streaming state machine. It checks
+the executable syntax of both Rust modules against the supported revision,
+reads their marker strings and strictness setting, and emits a Blood parser
+for complete patches and incremental UTF-8 deltas. The caller reads completed
+lines through `Parser.hunks` after each push. Errors carry a line number.
+Path resolution, writes and the Rust error message text are outside this pass.
+Unrecognized grammar changes stop generation.
+
 ### JSON field projections
 
 `rust2blood projection FILE NAMESPACE TYPE FIELD...` emits a Blood decoder for named scalar fields, including selected Option fields, Serde rename and scalar defaults. For a named enum payload, use `Enum::Variant` as TYPE. The caller must check the wire discriminator before decoding a variant. Only selected fields are decoded. This does not reproduce a complete Serde implementation.

@@ -1,0 +1,164 @@
+// Generated from Codex apply-patch. No paths are resolved while parsing.
+@derive(Copy, std.Eq)
+pub enum Kind { Add, Delete, Update }
+pub struct Chunk {
+    pub change_context: Option<str>
+    pub old_lines: Vec<str>
+    pub new_lines: Vec<str>
+    pub context: Vec<(u64, u64)>
+    pub eof: bool
+}
+pub struct Hunk {
+    pub kind: Kind
+    pub path: str
+    pub contents: str
+    pub move_path: Option<str>
+    pub chunks: Vec<Chunk>
+}
+pub struct Parser {
+    pub hunks: Vec<Hunk>
+    pub environment_id: Option<str>
+    priv buffer: str
+    priv number: u64
+    priv header: u64
+    priv ended: bool
+}
+pub struct ParseError { pub line: u64 }
+pub fn new() -> Parser {
+    Parser { hunks: [], environment_id: .None, buffer: "", number: 0, header: 0, ended: false }
+}
+priv fn chunk(move ctx: Option<str>) -> Chunk {
+    Chunk { change_context: move ctx, old_lines: [], new_lines: [], context: [], eof: false }
+}
+priv fn empty(h: Hunk) -> bool {
+    let n = h.chunks.len()
+    n > 0 && h.chunks[n-1].old_lines.is_empty() && h.chunks[n-1].new_lines.is_empty()
+}
+priv fn update(mut h: Hunk, raw: str, line: str, number: u64) fails { ParseError } {
+    let n = h.chunks.len()
+    let marker = line == @EMPTY_CHANGE_CONTEXT_MARKER@ || line.starts_with(@CHANGE_CONTEXT_MARKER@)
+    if n > 0 && h.chunks[n-1].eof {
+        if line.is_empty() { return }
+        if !marker { fail ParseError { line: number } }
+    }
+    if n == 0 && h.move_path is .None && line.starts_with(@MOVE_TO_MARKER@) {
+        h.move_path = .Some(line[@MOVE_TO_MARKER@.len()..line.len()].clone())
+        return
+    }
+    if marker || line == @EOF_MARKER@ {
+        if empty(h) { fail ParseError { line: number } }
+        if line == @EOF_MARKER@ {
+            if n > 0 { h.chunks[n-1].eof = true }
+        } else if line == @EMPTY_CHANGE_CONTEXT_MARKER@ { h.chunks.push(chunk(.None)) }
+        else { h.chunks.push(chunk(.Some(line[@CHANGE_CONTEXT_MARKER@.len()..line.len()].clone()))) }
+        return
+    }
+    if !raw.is_empty() && !raw.starts_with(" ") && !raw.starts_with("+") && !raw.starts_with("-") { fail ParseError { line: number } }
+    if n == 0 { h.chunks.push(chunk(.None)) }
+    let i = h.chunks.len()-1
+    let value = if raw.is_empty() { "" } else { raw[1..raw.len()].clone() }
+    if raw.starts_with("+") { h.chunks[i].new_lines.push(value) }
+    else if raw.starts_with("-") { h.chunks[i].old_lines.push(value) }
+    else {
+        let pair = (h.chunks[i].old_lines.len(), h.chunks[i].new_lines.len())
+        h.chunks[i].context.push(pair)
+        h.chunks[i].old_lines.push(value.clone())
+        h.chunks[i].new_lines.push(value)
+    }
+}
+priv fn process(mut p: Parser, raw: str, final_line: bool) fails { ParseError } {
+    p.number += 1
+    let number = p.number
+    let count = p.hunks.len()
+    let updating = count > 0 && p.hunks[count-1].kind == Kind.Update
+    let line = rust_trim_space(raw, !updating)
+    if number == 1 {
+        if line != @BEGIN_PATCH_MARKER@ { fail ParseError { line: number } }
+        return
+    }
+    if p.ended {
+        if !line.is_empty() { fail ParseError { line: number } }
+        return
+    }
+    if count == 0 && line.starts_with(@ENVIRONMENT_ID_MARKER@) {
+        let id = rust_trim_space(line[@ENVIRONMENT_ID_MARKER@.len()..line.len()], true)
+        if id.is_empty() || p.environment_id is .Some(_) { fail ParseError { line: number } }
+        p.environment_id = .Some(id)
+        return
+    }
+    let end = line == @END_PATCH_MARKER@ || (final_line && rust_trim_space(raw, true) == @END_PATCH_MARKER@)
+    let add = line.starts_with(@ADD_FILE_MARKER@)
+    let del = line.starts_with(@DELETE_FILE_MARKER@)
+    if end || add || del || line.starts_with(@UPDATE_FILE_MARKER@) {
+        if updating {
+            if p.hunks[count-1].chunks.is_empty() { fail ParseError { line: p.header } }
+            if empty(p.hunks[count-1]) { fail ParseError { line: number } }
+        }
+        if end { p.ended = true; return }
+        let kind = if add { Kind.Add } else if del { Kind.Delete } else { Kind.Update }
+        let offset = if add { @ADD_FILE_MARKER@.len() } else if del { @DELETE_FILE_MARKER@.len() } else { @UPDATE_FILE_MARKER@.len() }
+        p.header = number
+        p.hunks.push(Hunk { kind: kind, path: line[offset..line.len()].clone(), contents: "", move_path: .None, chunks: [] })
+        return
+    }
+    if updating { update(mut p.hunks[count-1], raw, line, number)?; return }
+    if count > 0 && p.hunks[count-1].kind == Kind.Add && raw.starts_with("+") {
+        p.hunks[count-1].contents.push(raw[1..raw.len()])
+        p.hunks[count-1].contents.push("\n")
+        return
+    }
+    fail ParseError { line: number }
+}
+pub fn push_delta(mut p: Parser, delta: str) fails { ParseError } {
+    let start: u64 = 0
+    for i in 0..delta.len() {
+        if delta.byte(i) == 10 {
+            p.buffer.push(delta[start..i])
+            let end = p.buffer.len()
+            if p.buffer.ends_with("\r") { end -= 1 }
+            let raw = p.buffer[0..end].clone()
+            p.buffer = ""
+            process(mut p, raw, false)?
+            start = i + 1
+        }
+    }
+    p.buffer.push(delta[start..delta.len()])
+}
+pub fn finish(mut p: Parser) fails { ParseError } {
+    if !p.buffer.is_empty() {
+        let raw = p.buffer.clone()
+        p.buffer = ""
+        process(mut p, raw, true)?
+    }
+    if !p.ended { fail ParseError { line: p.number } }
+}
+pub fn parse_patch(input: str) -> Parser fails { ParseError } {
+    let lines = std.text.lines(rust_trim_space(input, true))
+    if lines.len() < 2 { fail ParseError { line: 1 } }
+    let start: u64 = 0
+    let end = lines.len()-1
+    if !@PARSE_IN_STRICT_MODE@ && lines.len() >= 4 && (lines[0] == "<<EOF" || lines[0] == "<<'EOF'" || lines[0] == "<<\"EOF\"") && lines[end].ends_with("EOF") {
+        start += 1
+        end -= 1
+    }
+    if rust_trim_space(lines[start], true) != @BEGIN_PATCH_MARKER@ || rust_trim_space(lines[end], true) != @END_PATCH_MARKER@ { fail ParseError { line: 1 } }
+    let p = new()
+    for i in start..end+1 { process(mut p, lines[i], i == end)? }
+    finish(mut p)?
+    p
+}
+priv fn rust_trim_space(s: str, both: bool) -> str {
+    let start: u64 = 0
+    let end: u64 = 0
+    let offset: u64 = 0
+    for c in s.chars() {
+        let space = (c >= 9 && c <= 13) || c == 32 || c == 133 || c == 160 || c == 5760 || (c >= 8192 && c <= 8202) || c == 8232 || c == 8233 || c == 8239 || c == 8287 || c == 12288
+        if !space && both && end == 0 { start = offset }
+        offset += rust_utf8_width(c)
+        if !space { end = offset }
+    }
+    s[start..end].clone()
+}
+priv fn rust_utf8_width(c: u32) -> u64 {
+    if c < 128 { 1 } else if c < 2048 { 2 } else if c < 65536 { 3 } else { 4 }
+}
