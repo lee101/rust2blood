@@ -16,6 +16,7 @@ mod modules;
 mod newtype;
 mod openssl;
 mod ordered;
+mod paths;
 mod pattern;
 mod probes;
 mod projection;

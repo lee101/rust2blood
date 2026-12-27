@@ -623,3 +623,26 @@ then transfers the buffer into a string. It returns None on overflow or
 invalid output. The ASCII writer escapes supplementary characters as two
 lowercase UTF-16 escapes. These helpers operate on Blood JSON types and
 do not translate arbitrary custom Rust Serialize implementations.
+
+### Absolute paths on POSIX
+
+`rust2blood package ROOT codex-utils-absolute-path codex_utils_absolute_path`
+validates the production library, lexical path walker and system alias
+policy against their Rust patterns after target selection. This specialized
+lowering reads the device path prefixes and schema description from Rust.
+It refuses a Windows target. A separate helper can still strip Windows
+device prefixes from strings on POSIX.
+
+Paths use UTF-8 strings. Use `AbsolutePathBufGuard.new(base)` and
+`guard.deserialize(raw)` for relative paths. Pass the guard returned by
+`guard.with_home_directory(home)` into a nested scope to override the home
+directory without ambient thread state. Plain JSON decoding requires an
+absolute path. Default home expansion uses the POSIX HOME environment
+variable. The Rust fallback to the system account database when HOME is
+missing is not available in this adapter. Non-UTF-8 OS strings and implicit
+thread-local guard propagation need further compiler support.
+
+Canonicalization checks the target with `stat_follow_os` because Blood's
+`Fs.resolve` permits missing leaves. System alias normalization inspects
+only the first component. Neither lexical normalization nor preserving
+logical symlinks establishes a sandbox boundary.

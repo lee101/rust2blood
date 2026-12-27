@@ -1,0 +1,235 @@
+@derive(std.Eq, std.Hash)
+pub struct AbsolutePathBuf { value: str }
+
+// Guards are explicit values. A derived guard cannot change an enclosing one.
+pub struct AbsolutePathBufGuard { base: Option<str>, home: Option<str> }
+
+pub fn AbsolutePathBufGuard.without_base() -> AbsolutePathBufGuard needs { std.sys.Env } {
+    AbsolutePathBufGuard { base: .None, home: std.sys.home_dir_for(.Posix) }
+}
+
+pub fn AbsolutePathBufGuard.deserialization_base(g: AbsolutePathBufGuard, path: str) -> Option<str> fails { std.json.Bad } {
+    if g.base is .None && !std.path.is_abs(path) {
+        fail std.json.Bad { at: 0, expected: "AbsolutePathBuf deserialized without a base path", found: .Str }
+    }
+    g.base.clone()
+}
+
+pub fn AbsolutePathBufGuard.new(base: str) -> AbsolutePathBufGuard needs { std.sys.Env } {
+    AbsolutePathBufGuard { base: .Some(base.clone()), home: std.sys.home_dir_for(.Posix) }
+}
+
+pub fn AbsolutePathBufGuard.with_home_directory(g: AbsolutePathBufGuard, home: str) -> AbsolutePathBufGuard {
+    AbsolutePathBufGuard { base: g.base.clone(), home: .Some(home.clone()) }
+}
+
+pub fn AbsolutePathBufGuard.home_directory(g: AbsolutePathBufGuard) -> Option<str> { g.home.clone() }
+
+priv fn r2b_expand(path: str, home: Option<str>) -> str {
+    if path == "~" || path.starts_with("~/") {
+        if home is .Some(dir) {
+            let start: u64 = 1
+            while start < path.len() && path.byte(start) == 47 { start += 1 }
+            return std.path.join(dir, path[start..path.len()].clone())
+        }
+    }
+    path.clone()
+}
+
+priv fn r2b_path(path: str, base: str) -> AbsolutePathBuf {
+    let joined = std.path.join(base, path)
+    let normalized = std.path.normalize(joined)
+    // Rust pops an empty PathBuf for excess parent components of a relative base.
+    let start: u64 = 0
+    while start+3 <= normalized.len() && normalized.byte(start) == 46 && normalized.byte(start+1) == 46 && normalized.byte(start+2) == 47 { start += 3 }
+    let value = normalized[start..normalized.len()].clone()
+    if value == ".." { return AbsolutePathBuf { value: "." } }
+    AbsolutePathBuf { value: move value }
+}
+
+pub fn AbsolutePathBuf.resolve_path_against_base(path: str, base: str) -> AbsolutePathBuf needs { std.sys.Env } {
+    r2b_path(r2b_expand(path, std.sys.home_dir_for(.Posix)), base)
+}
+
+pub fn AbsolutePathBuf.from_absolute_path_checked(path: str) -> AbsolutePathBuf needs { std.sys.Env } fails { std.sys.IoError } {
+    let expanded = r2b_expand(path, std.sys.home_dir_for(.Posix))
+    if !std.path.is_abs(expanded) { fail std.sys.io(.Invalid, path) }
+    r2b_path(expanded, "/")
+}
+
+pub fn AbsolutePathBuf.current_dir() -> AbsolutePathBuf needs { std.sys.Fs } fails { std.sys.IoError } {
+    AbsolutePathBuf { value: std.sys.Fs.resolve(".")? }
+}
+
+pub fn AbsolutePathBuf.from_absolute_path(path: str) -> AbsolutePathBuf needs { std.sys.Fs, std.sys.Env } fails { std.sys.IoError } {
+    let expanded = r2b_expand(path, std.sys.home_dir_for(.Posix))
+    if std.path.is_abs(expanded) { return r2b_path(expanded, "/") }
+    r2b_path(expanded, std.sys.Fs.resolve(".")?)
+}
+
+pub fn AbsolutePathBuf.try_from(path: str) -> AbsolutePathBuf needs { std.sys.Fs, std.sys.Env } fails { std.sys.IoError } {
+    AbsolutePathBuf.from_absolute_path(path)?
+}
+
+pub fn AbsolutePathBuf.relative_to_current_dir(path: str) -> AbsolutePathBuf needs { std.sys.Fs, std.sys.Env } fails { std.sys.IoError } {
+    if std.path.is_abs(path) { return r2b_path(path, "/") }
+    AbsolutePathBuf.resolve_path_against_base(path, std.sys.Fs.resolve(".")?)
+}
+
+pub fn AbsolutePathBuf.join(p: AbsolutePathBuf, suffix: str) -> AbsolutePathBuf needs { std.sys.Env } {
+    AbsolutePathBuf.resolve_path_against_base(suffix, p.value)
+}
+
+pub fn AbsolutePathBuf.join_literal(p: AbsolutePathBuf, suffix: str) -> AbsolutePathBuf {
+    r2b_path(suffix, p.value)
+}
+
+pub fn AbsolutePathBuf.parent(p: AbsolutePathBuf) -> Option<AbsolutePathBuf> {
+    let path = std.path.parent(p.value) catch { std.NotFound { .. } => { return .None } }
+    .Some(AbsolutePathBuf { value: move path })
+}
+
+pub fn AbsolutePathBuf.ancestors(p: AbsolutePathBuf) -> Vec<AbsolutePathBuf> {
+    let result = Vec.new<AbsolutePathBuf>()
+    let current = p.clone()
+    loop {
+        result.push(current.clone())
+        let .Some(next) = current.parent() else { break }
+        current = move next
+    }
+    move result
+}
+
+pub fn AbsolutePathBuf.as_path(p: AbsolutePathBuf) -> view str from { p } { p.value }
+pub fn AbsolutePathBuf.as_ref(p: AbsolutePathBuf) -> view str from { p } { p.value }
+pub fn AbsolutePathBuf.deref(p: AbsolutePathBuf) -> view str from { p } { p.value }
+pub fn AbsolutePathBuf.to_path_buf(p: AbsolutePathBuf) -> str { p.value.clone() }
+pub fn AbsolutePathBuf.into_path_buf(move p: AbsolutePathBuf) -> str { move p.value }
+pub fn AbsolutePathBuf.to_string_lossy(p: AbsolutePathBuf) -> str { p.value.clone() }
+pub fn AbsolutePathBuf.display(p: AbsolutePathBuf) -> str { p.value.clone() }
+pub fn AbsolutePathBuf.json_schema() -> str { r####"R2B_SCHEMA"#### }
+pub fn AbsolutePathBuf.ts_decl() -> str { "type AbsolutePathBuf = string;" }
+
+impl std.Show for AbsolutePathBuf {
+    fn show(p: Self, mut s: str) { s.push(p.value) }
+}
+
+impl std.Ord for AbsolutePathBuf {
+    fn cmp(a: Self, b: Self) -> std.Ordering {
+        let x = a.value.split("/")
+        let y = b.value.split("/")
+        for i in 0..x.len() {
+            if i >= y.len() { return .Greater }
+            if x[i] != y[i] { return x[i].cmp(y[i]) }
+        }
+        x.len().cmp(y.len())
+    }
+    fn unordered(_v: Self) -> bool { false }
+}
+
+@derive(std.Json)
+@std.Json(transparent)
+priv struct PathWire { value: str }
+
+impl std.Json for AbsolutePathBuf {
+    fn to_json(p: Self, mut out: [u8], mut at: u64) { p.value.to_json(mut out, mut at) }
+    fn from_json(bytes: [u8], mut at: u64) -> Self fails { std.json.Bad } {
+        AbsolutePathBuf.from_json_at(bytes, mut at, 0)?
+    }
+    fn from_json_at(bytes: [u8], mut at: u64, depth: u64) -> Self fails { std.json.Bad } {
+        let wire = PathWire.from_json_at(bytes, mut at, depth)?
+        if !std.path.is_abs(wire.value) { fail std.json.Bad { at, expected: "absolute path", found: .Str } }
+        r2b_path(wire.value, "/")
+    }
+    fn absent() -> Self fails { std.json.Bad } {
+        fail std.json.Bad { at: 0, expected: "absolute path", found: .Missing }
+    }
+}
+
+pub fn AbsolutePathBufGuard.deserialize(g: AbsolutePathBufGuard, raw: str) -> AbsolutePathBuf fails { std.json.Bad } {
+    let path = std.json.decode<str>(raw)?
+    let .Some(base) = g.deserialization_base(path)? else { return r2b_path(path, "/") }
+    r2b_path(r2b_expand(path, g.home), base)
+}
+
+priv fn r2b_drive(path: str) -> bool {
+    if path.len() < 3 { return false }
+    let c = path.byte(0)
+    ((65 <= c && c <= 90) || (97 <= c && c <= 122)) && path.byte(1) == 58 && (path.byte(2) == 92 || path.byte(2) == 47)
+}
+
+pub fn normalize_windows_device_path(path: str) -> Option<str> {
+R2B_PREFIXES    .None
+}
+
+// Fs.resolve permits missing leaves. Rust canonicalize requires an existing target.
+priv fn r2b_existing(path: str) -> str needs { std.sys.Fs } fails { std.sys.IoError } {
+    let _ = std.sys.Fs.stat_follow_os(std.path.OsPath.from_str(path)) catch {
+        err => {
+            if std.os.target() is .MacOs && err.kind is .NotDir {
+                // Darwin realpath accepts trailing separators, "." and ".."
+                // after a file. Check each actual component before popping it.
+                let current = if std.path.is_abs(path) { "/" } else { std.sys.Fs.resolve(".")? }
+                for part in path.split("/") {
+                    if part.is_empty() || part == "." { continue }
+                    if part == ".." {
+                        current = std.path.parent(current) ?? "/"
+                    } else {
+                        let child = std.path.join(current, part)
+                        let _ = std.sys.Fs.stat_follow_os(std.path.OsPath.from_str(child))?
+                        current = std.sys.Fs.resolve(child)?
+                    }
+                }
+                return current
+            }
+            fail err
+        }
+    }
+    std.sys.Fs.resolve(path)?
+}
+
+pub fn AbsolutePathBuf.canonicalize(p: AbsolutePathBuf) -> AbsolutePathBuf needs { std.sys.Fs } fails { std.sys.IoError } {
+    AbsolutePathBuf { value: r2b_existing(p.value)? }
+}
+
+priv fn r2b_preserve(logical: AbsolutePathBuf) -> bool needs { std.sys.Fs } {
+    let current = logical.clone()
+    loop {
+        let .Some(parent) = current.parent() else { return false }
+        if parent.value == "/" { return false }
+        let info = std.sys.Fs.lstat(current.value) catch { std.sys.IoError { .. } => { current = move parent; continue } }
+        if info.kind is .Symlink { return true }
+        current = move parent
+    }
+}
+
+pub fn canonicalize_preserving_symlinks(path: str) -> str needs { std.sys.Env, std.sys.Fs } fails { std.sys.IoError } {
+    let logical = AbsolutePathBuf.from_absolute_path(path)?
+    if r2b_preserve(logical) { return logical.to_path_buf() }
+    r2b_existing(path) catch { std.sys.IoError { .. } => logical.to_path_buf() }
+}
+
+pub fn canonicalize_existing_preserving_symlinks(path: str) -> str needs { std.sys.Env, std.sys.Fs } fails { std.sys.IoError } {
+    let logical = AbsolutePathBuf.from_absolute_path(path)?
+    let resolved = r2b_existing(path)?
+    if r2b_preserve(logical) { return logical.to_path_buf() }
+    move resolved
+}
+
+pub fn AbsolutePathBuf.normalize_system_aliases(p: AbsolutePathBuf) -> AbsolutePathBuf needs { std.sys.Fs } fails { std.sys.IoError } {
+    if p.value == "/" || !p.value.starts_with("/") { return p.clone() }
+    let split = p.value.find_from("/", 1) ?? p.value.len()
+    let first = p.value[0..split].clone()
+    let info = std.sys.Fs.lstat(first) catch {
+        err => {
+            if err.kind is .NotFound { return p.clone() }
+            fail err
+        }
+    }
+    if !(info.kind is .Symlink) { return p.clone() }
+    let top = r2b_existing(first)?
+    if split == p.value.len() { return AbsolutePathBuf { value: move top } }
+    r2b_path(p.value[split+1..p.value.len()].clone(), top)
+}
+
+pub fn test_path_buf(path: str) -> str { path.clone() }

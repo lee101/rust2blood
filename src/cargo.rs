@@ -72,6 +72,9 @@ fn translate(
         && deps.contains("serde_json")
         && !program
         && crate::json_equality::accepts(array(pkg, "dependencies")?);
+    let paths = !program
+        && deps == BTreeSet::from(["dirs", "dunce", "schemars", "serde", "ts-rs"])
+        && crate::paths::accepts(array(pkg, "dependencies")?);
     let text_utils = !program
         && deps == BTreeSet::from(["regex-lite", "serde", "serde_json"])
         && crate::text_utils::accepts(array(pkg, "dependencies")?);
@@ -85,6 +88,7 @@ fn translate(
         && !serde_only
         && !schema_wrappers
         && !json_toml
+        && !paths
         && !text_utils
         && !raw_json
         && binding.is_none();
@@ -123,6 +127,9 @@ fn translate(
         {
             exports.insert(f.sig.ident.to_string(), f.sig.inputs.len());
         }
+    }
+    if paths {
+        return crate::paths::translate(file, &source, dir, target, namespace);
     }
     if text_utils {
         return crate::text_utils::translate(file, &source, dir, target, namespace, exports);
