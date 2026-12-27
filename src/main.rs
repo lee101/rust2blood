@@ -47,6 +47,7 @@ mod shapes;
 mod slice;
 mod target;
 mod text_utils;
+mod tls_fallback;
 mod tool_timing;
 mod transparent;
 mod values;
@@ -80,6 +81,7 @@ const HELP: &str = "rust2blood 0.1.0
   rust2blood custom-ca FILE NS     Translate environment bundle selection and PEM extraction
   rust2blood path-links PATH_URI_SRC NS ID_NS  Translate lexical file and environment links
   rust2blood endpoints HTTP_SRC NS   Translate destination policy, host rules and URL validators
+  rust2blood tls-fallback HTTP_SRC NS   Translate route-scoped TLS retry policy and client cache
   rust2blood request-draft HTTP_SRC NS  Translate buffered HTTP request construction with sibling redirect and provider_headers modules
   rust2blood request-body REQUEST_FILE CLIENT_FILE NS  Translate wire body preparation and compression policy
   rust2blood request-ids FILE NS  Translate HTTP header maps, request ID lookups and diagnostic summaries
@@ -270,6 +272,9 @@ fn run() -> Result<(), String> {
         }
         [cmd, path, ns] if cmd == "endpoints" && ns.split('.').all(ident) => {
             print!("{}", endpoints::from_dir(Path::new(path), ns)?);
+        }
+        [cmd, path, ns] if cmd == "tls-fallback" && ns.split('.').all(ident) => {
+            print!("{}", tls_fallback::translate(Path::new(path), ns)?);
         }
         [cmd, path, ns] if cmd == "request-draft" && ns.split('.').all(ident) => {
             print!("{}", request_draft::translate(Path::new(path), ns)?);

@@ -1,0 +1,133 @@
+
+// Neither routes nor error chains implement Show. They can contain credentials.
+@derive(std.Eq)
+pub enum Route { TransportDefault, Direct, Proxy { url: str, no_proxy: Option<str> } }
+@derive(Copy,std.Eq)
+pub enum Backend { TransportDefault, RustlsFallback }
+pub struct Cause { pub message: str, pub raw_os_error: Option<i32> }
+pub struct Failure { pub connect: bool, pub timeout: bool, pub sources: Vec<Cause> }
+
+pub fn capacity() -> u64 { return @CAP@ }
+priv fn lower(text: str) -> str {
+    let out = std.text.with_capacity(text.len())
+    for c in text.chars() {
+        if c >= 65 && c <= 90 { std.text.push_scalar(mut out,c+32) }
+        else { std.text.push_scalar(mut out,c) }
+    }
+    move out
+}
+pub fn has_retryable_tls_error(sources: Vec<Cause>) -> bool {
+    let recognized = false
+    for cause in sources {
+        let message = lower(cause.message)
+        for marker in [@VETO@] {
+            if message.contains(marker) { return false }
+        }
+        if cause.raw_os_error == .Some(-2146893054) { recognized = true }
+        for marker in [@ALERTS@] {
+            if message.contains(marker) { recognized = true }
+        }
+    }
+    recognized
+}
+pub fn should_retry_with_rustls(error: Failure) -> bool {
+    error.connect && !error.timeout && has_retryable_tls_error(error.sources)
+}
+
+@derive(std.Eq)
+priv struct Destination { host: str, port: u64, route: Route }
+priv fn destination(url: std.url.Url, route: Route) -> Option<Destination> {
+    if url.scheme != "https" || url.host.is_empty() { return .None }
+    let port = url.port ?? 443
+    .Some(Destination { host: lower(url.host), port: port.to_u64(), route: route.clone() })
+}
+
+priv struct Client<V> { route: Route, value: V }
+priv struct State<V> { origins: Vec<Destination>, clients: Vec<Client<V>> }
+pub struct RustlsClientCache<V> { priv state: std.sync.Shared<std.sync.Mutex<State<V>>> }
+pub fn RustlsClientCache.new<V: std.Portable + std.Storable>() -> RustlsClientCache<V> {
+    let state = State { origins: Vec.new<Destination>(), clients: Vec.new<Client<V>>() }
+    RustlsClientCache { state: std.sync.Shared.new_mutex(move state) }
+}
+pub fn RustlsClientCache.close<V: std.Portable + std.Storable>(move cache: RustlsClientCache<V>) {
+    std.sync.Shared.release_mutex(move cache.state)
+}
+pub fn RustlsClientCache.share<V: std.Portable + std.Storable>(cache: RustlsClientCache<V>) -> RustlsClientCache<V> {
+    RustlsClientCache { state: cache.state.share() }
+}
+pub fn RustlsClientCache.counts<V: std.Portable + std.Storable>(cache: RustlsClientCache<V>) -> (u64,u64) {
+    cache.state.with_mutex { mut s => (s.origins.len(),s.clients.len()) }
+}
+pub fn RustlsClientCache.requires_rustls<V: std.Portable + std.Storable>(cache: RustlsClientCache<V>, url: std.url.Url, route: Route) -> bool {
+    let .Some(dest) = destination(url,route) else { return false }
+    cache.state.with_mutex { mut s => s.origins.contains(dest) }
+}
+priv fn lookup<V: std.Storable + std.Clone>(s: State<V>, route: Route) -> Option<V> {
+    for item in s.clients { if item.route == route { return .Some(item.value.clone()) } }
+    .None
+}
+pub fn RustlsClientCache.client_for_route<V: std.Portable + std.Storable + std.Clone>(cache: RustlsClientCache<V>, route: Route) -> Option<V> {
+    cache.state.with_mutex { mut s => lookup(s,route) }
+}
+// Check the origin and fetch its route client under the same lock.
+pub fn RustlsClientCache.select<V: std.Portable + std.Storable + std.Clone>(cache: RustlsClientCache<V>, url: std.url.Url, route: Route) -> Option<V> {
+    let .Some(dest) = destination(url,route) else { return .None }
+    cache.state.with_mutex { (mut s: State<V>) -> Option<V> =>
+        if !s.origins.contains(dest) { return .None }
+        lookup(s,route)
+    }
+}
+pub fn RustlsClientCache.remember<V: std.Portable + std.Storable + std.Clone>(cache: RustlsClientCache<V>, url: std.url.Url, route: Route, client: V) {
+    let .Some(dest) = destination(url,route) else { return }
+    cache.state.with_mutex { mut s =>
+        if s.origins.contains(dest) { return }
+        if s.origins.len() >= capacity() {
+            // Rust permits any resident to be evicted. Choose the oldest.
+            let old = s.origins.remove(0) catch { _ => { return } }
+            let shared = false
+            for d in s.origins { if d.route == old.route { shared = true; break } }
+            if !shared { s.clients.retain { c => c.route != old.route } }
+        }
+        let exists = false
+        for c in s.clients { if c.route == route { exists = true; break } }
+        if !exists { s.clients.push(Client { route: route.clone(), value: client.clone() }) }
+        s.origins.push(dest.clone())
+    }
+}
+
+pub enum RetryResult<R,E> { OriginalError, TimedOut, Failed { error: E }, Response { value: R } }
+
+// A caller with no cache keeps the original error. Only a cloneable,
+// already-authorized request may be supplied as a replay. Run the factory
+// and transport outside the mutex, under the original permit and deadline.
+pub fn RustlsClientCache.retry<V: std.Portable + std.Storable + std.Clone,R: std.Storable,E: std.Storable>(
+    cache: RustlsClientCache<V>, route: Route, selected: Backend,
+    replay: Option<@PARENT@.request_draft.Built>, error: Failure, proxy_pipe: bool,
+    factory: |Route,bool| -> Result<V,E> from {}, elapsed_ns: || -> u64,
+    execute: |V,@PARENT@.request_draft.Built| -> Result<R,E> from {}
+) -> RetryResult<R,E> {
+    let .Some(original) = replay else { return .OriginalError }
+    if original.request.url.scheme != "https" || selected == .RustlsFallback || !should_retry_with_rustls(error) {
+        return .OriginalError
+    }
+    let candidate: Option<V> = .None
+    if !proxy_pipe { candidate = cache.client_for_route(route) }
+    if candidate is .None {
+        let result = factory(route,proxy_pipe)
+        match move result {
+            .Ok(client) => candidate = .Some(move client),
+            .Err(err) => return .Failed(move err),
+        }
+    }
+    let .Some(client) = candidate else { return .OriginalError }
+    let request = original.clone()
+    request.prepare_hop(elapsed_ns(),false,false) catch { _ => { return .TimedOut } }
+    let result = execute(client,request)
+    match move result {
+        .Err(err) => .Failed(move err),
+        .Ok(response) => {
+            if !proxy_pipe { cache.remember(original.request.url,route,client) }
+            .Response(move response)
+        },
+    }
+}

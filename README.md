@@ -1019,3 +1019,27 @@ request or a policy error. This adapter handles buffered requests. Socket
 operations, route selection, asynchronous upload streams, tracing and TLS
 retry dispatch remain outside it. See CIB's `make request-draft-parity`
 for the offline Rust comparison.
+
+### Route-scoped TLS fallback
+
+`rust2blood tls-fallback "$root/http-client/src" app.tls_fallback`
+generates retry policy for buffered requests from the sibling
+`app.request_draft` module. It checks the Codex fallback implementation,
+proxy route type, backend enum and retry method. It translates the cache
+bound and error markers. Removing a trust veto or broadening the permitted
+negotiation failures stops generation.
+
+Only an explicitly enabled pool should create a `RustlsClientCache<V>`.
+Use cloneable transport handles for V. Call `select` with the HTTPS URL
+and resolved route, and `close` each shared cache handle when done. Cache
+entries include host, effective port, proxy URL and exclusions. At capacity,
+Blood evicts the oldest destination where Rust permits an arbitrary victim.
+
+Supply the original connection and timeout flags plus the underlying error
+sources in order. Exclude the top-level request description, which may
+contain a URL. The retry callback receives a buffered replay with the
+remaining timeout. It must execute under the original network permit
+with normal certificate verification and redirect policy. The cache records
+successful transports only, excluding destination-specific Windows proxy
+pipes. Socket creation and transport execution belong to the caller.
+Run `make tls-parity` in Codex Infinity Blood for a loopback exercise.
