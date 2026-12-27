@@ -11,6 +11,10 @@ macro_rules! primitives {
     ($($ty:ty),*)=>{$(impl Expected for $ty {fn blood(&self)->String {self.to_string()}})*}
 }
 primitives!(u8,u16,u32,u64,usize,i8,i16,i32,i64,isize,bool);
+impl Expected for () {fn blood(&self)->String {"()".into()}}
+impl<T:Expected,E:Expected> Expected for Result<T,E>{
+ fn blood(&self)->String {match self{Ok(v)=>format!(".Ok({})",v.blood()),Err(e)=>format!(".Err({})",e.blood())}}
+}
 impl Expected for &str {fn blood(&self)->String { format!("{:?}",self.replace('$',"$$")) }}
 impl Expected for String {fn blood(&self)->String {self.as_str().blood()}}
 impl<T:Expected> Expected for Vec<T> {

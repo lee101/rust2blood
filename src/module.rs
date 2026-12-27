@@ -31,6 +31,18 @@ pub(super) fn module_type(
                 (PathArguments::None, "String") => Ok("str".into()),
                 (PathArguments::None, "i64" | "u32" | "i32" | "u8" | "u16" | "f64") => Ok(n),
                 (PathArguments::None, _) if types.contains(&n) => Ok(n),
+                (PathArguments::AngleBracketed(a), "Result") if a.args.len() == 2 => {
+                    let (GenericArgument::Type(value), GenericArgument::Type(error)) =
+                        (&a.args[0], &a.args[1])
+                    else {
+                        return Err("expected result types".into());
+                    };
+                    Ok(format!(
+                        "Result<{}, {}>",
+                        module_type(value, types, owner)?,
+                        module_type(error, types, owner)?
+                    ))
+                }
                 (PathArguments::AngleBracketed(a), "Option" | "Vec" | "Range")
                     if a.args.len() == 1 =>
                 {
@@ -49,6 +61,7 @@ pub(super) fn module_type(
                 _ => Err(format!("unsupported named type {n}")),
             }
         }
+        Type::Tuple(t) if t.elems.is_empty() => Ok("()".into()),
         Type::Tuple(t) if t.elems.len() > 1 => Ok(format!(
             "({})",
             t.elems
@@ -213,7 +226,11 @@ impl Scope {
                         } else {
                             self.bind(&l.pat)?
                         };
-                        lines.push(format!("let .Some({v}) = {rhs} else {{ return .None }}"));
+                        if self.result_return {
+                            lines.push(format!("let {v} = match {rhs} {{ .Ok(value) => value, .Err(error) => {{ return .Err(error) }} }}"));
+                        } else {
+                            lines.push(format!("let .Some({v}) = {rhs} else {{ return .None }}"));
+                        }
                         continue;
                     }
                     if let Pat::Ident(id) = &l.pat
@@ -260,6 +277,12 @@ impl Scope {
                     }
                     let pattern = self.bind(&l.pat)?;
                     lines.push(format!("let {pattern} = {rhs}{otherwise}"));
+                }
+                Stmt::Expr(Expr::Try(t), Some(_)) if self.result_return => {
+                    let rhs = self.expr(&t.expr)?;
+                    lines.push(format!(
+                        "match {rhs} {{ .Ok(_) => {{}}, .Err(error) => {{ return .Err(error) }} }}"
+                    ))
                 }
                 Stmt::Expr(e, _) => lines.push(self.expr(e)?),
                 _ => return Err("unsupported module statement".into()),
@@ -388,7 +411,10 @@ impl Scope {
                         Expr::Lit(l) if let Lit::Str(s) = &l.lit => {
                             Ok(format!("{target} == {}", quoted(&s.value())))
                         }
-                        _ => Err("expected string alternatives".into()),
+                        Expr::Lit(l) if let Lit::Char(c) = &l.lit => {
+                            Ok(format!("{target} == {}", c.value() as u32))
+                        }
+                        _ => Err("expected string or char alternatives".into()),
                     }
                 }
                 alternatives(&args[1], &target)
@@ -650,6 +676,9 @@ impl Scope {
                     return Ok(format!("{ty}.V{v}({})", args.join(", ")));
                 }
                 let fun = match id.as_str() {
+                    "Ok" | "Err" if c.args.len() == 1 => {
+                        return Ok(format!(".{id}({})", self.expr(&c.args[0])?));
+                    }
                     "Some" if c.args.len() == 1 => {
                         return Ok(format!(".Some({})", self.expr(&c.args[0])?));
                     }
@@ -809,6 +838,15 @@ impl Scope {
                 }
                 let a = self.arg(&m.receiver)?;
                 match (n.as_str(), m.args.len()) {
+                    ("contains", 1) if self.infer(&m.receiver) == Some("str") => {
+                        let value = match &m.args[0] {
+                            Expr::Lit(l) if let Lit::Char(c) = &l.lit => {
+                                quoted(&c.value().to_string())
+                            }
+                            x => self.arg(x)?,
+                        };
+                        Ok(format!("{a}.contains({value})"))
+                    }
                     ("starts_with" | "ends_with" | "trim_end_matches", 1) => {
                         let val = match &m.args[0] {
                             Expr::Lit(l) if let Lit::Char(c) = &l.lit => {
@@ -859,7 +897,11 @@ impl Scope {
                     ("to_string", 0) => Ok(format!("{a}.clone()")),
                     ("replace", 2) => Ok(format!(
                         "{a}.replace({}, {})",
-                        self.arg(&m.args[0])?,
+                        match &m.args[0] {
+                            Expr::Lit(l) if let Lit::Char(c) = &l.lit =>
+                                quoted(&c.value().to_string()),
+                            x => self.arg(x)?,
+                        },
                         self.arg(&m.args[1])?
                     )),
                     ("trim_matches", 1)
@@ -969,15 +1011,17 @@ impl Scope {
                         ".2" => format!("std.text.fmt_f64_fixed_ties_even({val}, 2)"),
                         _ => return Err(format!("unsupported format {spec}")),
                     };
-                    out.push_str(&before.replace('$', "$$"));
+                    let literal = quoted(before);
+                    out.push_str(&literal[1..literal.len() - 1]);
                     out.push_str(&format!("${{{formatted}}}"));
                     rest = after;
                 }
                 if rest.contains('}') || args.next().is_some() {
                     return Err("invalid format".into());
                 }
-                out.push_str(&rest.replace('$', "$$"));
-                Ok(format!("{out:?}"))
+                let literal = quoted(rest);
+                out.push_str(&literal[1..literal.len() - 1]);
+                Ok(format!("\"{out}\""))
             }
             _ => Err("unsupported module expression".into()),
         }
@@ -1026,6 +1070,7 @@ impl Scope {
             ),
             _ => String::new(),
         };
+        self.result_return = result.starts_with(" -> Result<");
         let prefix = owner.map(|o| format!("{o}.")).unwrap_or_default();
         Ok(format!(
             "pub fn {prefix}{}({}){result} {}",

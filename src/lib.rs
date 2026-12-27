@@ -39,6 +39,7 @@ fn name(p: &Pat) -> Result<String> {
 #[derive(Clone, Default)]
 struct Scope {
     full: bool,
+    result_return: bool,
     functions: BTreeSet<String>,
     methods: BTreeSet<String>,
     unsigned: BTreeSet<String>,
@@ -61,6 +62,13 @@ impl Scope {
             Expr::Lit(s) if self.full && matches!(s.lit, Lit::Str(_)) => self.extended(e),
             Expr::Path(p) if self.full && p.path.is_ident("None") => self.extended(e),
             Expr::If(i) if self.full && i.else_branch.is_none() => self.extended(e),
+            Expr::Lit(l)
+                if self.full
+                    && let Lit::Char(c) = &l.lit =>
+            {
+                Ok((c.value() as u32).to_string())
+            }
+            Expr::Tuple(t) if self.full && t.elems.is_empty() => Ok("()".into()),
             Expr::Lit(l) => match &l.lit {
                 Lit::Int(n) if matches!(n.suffix(), "" | "usize" | "u64") => Ok(n
                     .base10_parse::<u64>()
@@ -160,7 +168,7 @@ impl Scope {
                 if self.full
                     && matches!(
                         m.method.to_string().as_str(),
-                        "unwrap_or" | "contains" | "any" | "is_some_and" | "count"
+                        "unwrap_or" | "contains" | "any" | "all" | "is_some_and" | "count"
                     ) =>
             {
                 self.extended(e)

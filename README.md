@@ -97,3 +97,8 @@ Whole-module lowering also supports simple tuple and named enum payloads,
 construction, and exhaustive field bindings. The automatic per-method
 comparison pass still selects only unit enums. Payload behavior needs
 a matching reference fixture, such as CIB's plugin identity test.
+
+Synchronous modules can use two-parameter Result types with Ok, Err
+and early returns for compatible errors. The compiler also recognizes
+short-circuit character predicates. Nontrivial error conversions and
+external error types still need explicit lowering.

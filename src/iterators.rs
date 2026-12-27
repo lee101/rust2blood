@@ -26,6 +26,21 @@ impl Scope {
         local.expr(body)
     }
     pub(super) fn iterator_chain(&self, m: &ExprMethodCall) -> Result<Option<String>> {
+        if (m.method == "all" || m.method == "any")
+            && m.args.len() == 1
+            && let Expr::MethodCall(chars) = &*m.receiver
+            && chars.method == "chars"
+            && chars.args.is_empty()
+        {
+            let source = self.expr(&chars.receiver)?;
+            let cond = self.predicate(&m.args[0], "scalar")?;
+            let any = m.method == "any";
+            let test = if any { cond } else { format!("!({cond})") };
+            return Ok(Some(format!(
+                "(for scalar in {source}.chars() {{ if {test} {{ break {any} }} }} else {{ {} }})",
+                !any
+            )));
+        }
         if m.method == "count"
             && m.args.is_empty()
             && let Expr::MethodCall(chars) = &*m.receiver

@@ -76,3 +76,34 @@ fn char_bindings_are_explicit() {
     assert!(blood.contains("for mapped in letters(ch)"));
     assert!(!blood.contains("fn letters("));
 }
+
+#[test]
+fn result_validation_and_propagation() {
+    let file = syn::parse_file(
+        r#"
+        fn valid(x:&str)->Result<(),String> {
+            if !x.chars().all(|c| c.is_ascii_alphanumeric() || matches!(c,'-'|'_')) {
+                return Err("invalid".to_string());
+            }
+            Ok(())
+        }
+        fn name(s:&str)->Result<String,String> {
+            valid(s)?;
+            Ok(s.to_string())
+        }
+    "#,
+    )
+    .unwrap();
+    let out = rust2blood::translate_module(&file, "demo").unwrap();
+    assert!(out.contains("Result<(), str>"));
+    assert!(out.contains("return .Err(error)"));
+    assert!(out.contains("scalar == 45"));
+}
+
+#[test]
+fn interpolation_keeps_inner_string_literals() {
+    let file = syn::parse_file(r#"fn rename(s:&str)->String {format!("[{}]",s.replace('-',"_"))}"#)
+        .unwrap();
+    let out = rust2blood::translate_module(&file, "demo").unwrap();
+    assert!(out.contains(r#"${v_s.replace("-", "_")}"#));
+}
