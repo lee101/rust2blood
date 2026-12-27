@@ -1,3 +1,4 @@
+mod bytebuf;
 mod cargo;
 mod chartable;
 mod dispatch;

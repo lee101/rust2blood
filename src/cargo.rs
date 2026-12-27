@@ -89,6 +89,13 @@ fn translate(
     if serde_only {
         return crate::newtype::translate(&file, namespace);
     }
+    if file
+        .items
+        .iter()
+        .any(|i| matches!(i,syn::Item::Struct(s) if s.generics.const_params().next().is_some()))
+    {
+        return crate::bytebuf::translate(&file, namespace);
+    }
     let code = rust2blood::translate_module(&file, namespace)?;
     if !code.contains("pub fn ") {
         return Err("no library functions".into());

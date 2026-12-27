@@ -182,3 +182,21 @@ excluding impl blocks.
 The display pass supports a single-payload match arm delegating to
 `inner.fmt(f)` when the wrapped type has a selected Display implementation
 and the formatter is the original argument.
+
+### Const-generic byte buffers
+
+The Cargo driver has a specialized lowering pass for stores with a
+single const usize parameter, private byte vectors, byte deques and
+usize counters. It handles the head-tail buffer's production methods.
+It represents the budget as an immutable constructor argument and
+checks matching budgets at merge time. A mismatch returns false before
+changing the destination. A byte deque is a growable ring whose equality
+compares live bytes in order. Private helpers that split an input slice
+can return its cut position so the caller reborrows from the original
+input after mutation.
+
+This pass recognizes a limited set of AST patterns, including a checked
+split with a whole-input fallback, prefix drains and two-slice iteration.
+It does not implement general const evaluation, arbitrary VecDeque
+element types, Rust's Debug formatting, or Rust's static guarantee that
+different capacities are distinct types.
