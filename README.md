@@ -708,3 +708,19 @@ semantics. The executable supplies its Git stamp, so library generation is
 independent of that stamp. This is a source-specific adapter for the
 validated policy. General Rust macros and arbitrary build scripts remain
 unsupported. Regenerate for the intended host before compiling Blood.
+
+### HTTP endpoint policy
+
+`rust2blood endpoints "$root/http-client/src" app.hosts` translates the
+OpenAI destination classifier, ChatGPT host predicate, and the general and
+HTTPS-only endpoint validators. It extracts literal domains and API hosts
+from the Rust syntax and rejects unexpected classifier or validator changes.
+This is a module selection, so the command does not claim that unrelated
+HTTP transport modules compile.
+
+The Blood adapter uses `std.url` for canonicalization and also validates
+ASCII Punycode labels. Blood's IDNA implementation does not implement all
+bidirectional or contextual character checks. Keep credential destinations
+limited to known ASCII API origins. The general validator permits loopback
+HTTP. `trusted_api_url` combines HTTPS validation and the first-party
+classifier before returning a canonical URL.

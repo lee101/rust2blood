@@ -1,0 +1,84 @@
+
+@derive(std.Eq, std.Json, Copy)
+pub enum OpenAiDestination { Supported, Unsupported, Other }
+
+priv fn owned_host(owned: str) -> bool {
+    @domains@
+}
+
+pub fn api_host(host: str) -> bool {
+    @exact@
+}
+
+// std.url's ASCII fast path accepts malformed A-labels. Rust url validates
+// them even when no Unicode-to-ASCII conversion was needed.
+priv fn parse_endpoint(value: str) -> Option<std.url.Url> {
+    let url = std.url.parse(value) catch { std.Malformed { .. } => { return .None } }
+    if url.host.contains("xn--") && (url.scheme == "https" || url.scheme == "http"
+        || url.scheme == "ws" || url.scheme == "wss" || url.scheme == "ftp") {
+        let options = std.url.IdnaOptions { verify_dns_length: false, check_hyphens: false }
+        let canonical = std.url.domain_to_ascii_with(url.host, options) catch { std.Malformed { .. } => { return .None } }
+        if canonical != url.host { return .None }
+    }
+    .Some(move url)
+}
+
+pub fn classify_openai_api_url(destination: str) -> OpenAiDestination {
+    let .Some(url) = parse_endpoint(destination) else { return .Other }
+    classify_parsed(url)
+}
+
+priv fn classify_parsed(url: std.url.Url) -> OpenAiDestination {
+    let end = url.host.len()
+    if end == 0 { return .Other }
+    if url.host.ends_with(".") { end -= 1 }
+    let host = url.host[0..end].clone()
+    while end > 0 && url.host.byte(end-1) == 46 { end -= 1 }
+    if !owned_host(url.host[0..end]) { return .Other }
+    if (api_host(host) || is_allowed_chatgpt_host(host)) && url.scheme == "https"
+        && url.port is .None && url.userinfo.is_empty() { return .Supported }
+    .Unsupported
+}
+
+pub fn is_openai_api_url(destination: str) -> bool {
+    classify_openai_api_url(destination) == .Supported
+}
+
+// The URL parser normalizes IPv4 shorthand and IPv6 before this check.
+priv fn loopback(host: str) -> bool {
+    if host == "localhost" || host == "[::1]" { return true }
+    if !host.starts_with("127.") { return false }
+    let parts = host.split(".")
+    if parts.len() != 4 { return false }
+    for part in parts {
+        if part.is_empty() { return false }
+        for c in part.chars() {
+            if c < 48 || c > 57 { return false }
+        }
+        if (std.num.parse_u64(part) ?? 256) > 255 { return false }
+    }
+    true
+}
+
+pub fn validate_endpoint_url(value: str, field: str) -> Result<std.url.Url, str> {
+    let .Some(url) = parse_endpoint(value) else { return .Err("invalid $field URL") }
+    if url.host.is_empty() || !url.userinfo.is_empty() || url.fragment is .Some(_)
+        || !(url.scheme == "https" || (url.scheme == "http" && loopback(url.host))) {
+        return .Err("$field must use HTTPS (or loopback HTTP), without userinfo or a fragment")
+    }
+    .Ok(move url)
+}
+
+pub fn validate_https_endpoint_url(value: str, field: str) -> Result<std.url.Url, str> {
+    if validate_endpoint_url(value, field) is .Ok(url) {
+        if url.scheme == "https" { return .Ok(move url) }
+    }
+    .Err("$field URLs must use HTTPS without userinfo or fragments")
+}
+
+// Check both policies on one parsed URL before supplying its canonical form to a transport.
+pub fn trusted_api_url(value: str) -> Option<str> {
+    let .Ok(url) = validate_https_endpoint_url(value, "endpoint") else { return .None }
+    if classify_parsed(url) != .Supported { return .None }
+    .Some(url.text.clone())
+}
