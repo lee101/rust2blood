@@ -1,11 +1,13 @@
 mod inventory;
 mod probes;
+mod projection;
 mod shapes;
 use std::{collections::BTreeMap, env, fs, path::Path, process::ExitCode};
 const HELP: &str = "rust2blood 0.1.0
   rust2blood module FILE.rs NAMESPACE         Translate a self-contained module
   rust2blood emit FILE.rs [FUNCTION ...]     Lower functions into a Blood fragment
   rust2blood audit DIRECTORY                 Report top-level function coverage as TSV
+  rust2blood projection FILE NS STRUCT FIELDS...  Emit a scalar JSON decoder
   rust2blood probes ROOT                     Emit a Rust reference harness for trusted sources
   rust2blood functions ROOT                  Translate independent free functions
   rust2blood modules ROOT                    Emit whole module candidates with per-file diagnostics
@@ -108,6 +110,16 @@ fn run() -> Result<(), String> {
             ) =>
         {
             return inventory::inventory(Path::new(path), cmd);
+        }
+        [cmd, path, ns, name, fields @ ..]
+            if cmd == "projection"
+                && ns.split('.').all(ident)
+                && name.split("::").all(ident)
+                && fields.iter().all(|n| ident(n)) =>
+        {
+            let src = fs::read_to_string(path).map_err(|e| e.to_string())?;
+            let file = syn::parse_file(&src).map_err(|e| e.to_string())?;
+            println!("{}", projection::generate(&file, ns, name, fields)?);
         }
         [cmd, path] if cmd == "audit" => return scan(Path::new(path)),
         [cmd, path, ns] if cmd == "module" && ns.split('.').all(ident) => {
