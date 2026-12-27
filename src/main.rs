@@ -3,6 +3,7 @@ mod dispatch;
 mod display;
 mod inventory;
 mod methods;
+mod newtype;
 mod probes;
 mod projection;
 mod resources;

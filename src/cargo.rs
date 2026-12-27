@@ -48,7 +48,8 @@ fn translate(
         .filter(|dep| dep["kind"] != "dev")
         .map(|dep| string(dep, "name"))
         .collect::<Result<BTreeSet<_>, _>>()?;
-    if !deps.is_empty() {
+    let serde_only = deps.len() == 1 && deps.contains("serde");
+    if !deps.is_empty() && !serde_only {
         return Err(format!(
             "unresolved dependencies: {}",
             deps.into_iter().collect::<Vec<_>>().join(",")
@@ -70,6 +71,9 @@ fn translate(
         return Err("exported constant needs binding".into());
     }
     target.resolve(&mut file)?;
+    if serde_only {
+        return crate::newtype::translate(&file, namespace);
+    }
     let code = rust2blood::translate_module(&file, namespace)?;
     if !code.contains("pub fn ") {
         return Err("no library functions".into());

@@ -109,7 +109,8 @@ Use `rust2blood workspace ROOT` for library sources on stdout and a TSV
 report on stderr, or `rust2blood package ROOT NAME NS` for one package.
 Cargo metadata is queried offline with the lockfile and without building
 the project. This first pass accepts single-target library packages without
-production dependencies, using host release cfg from rustc. The report
+production dependencies and simple transparent Serde string newtypes.
+It uses host release cfg from rustc. The report
 rejects unsupported targets, build scripts and dependencies as a unit.
 Tests, examples, benches and dev dependencies are outside this pass.
 Use trusted Cargo workspaces and run Blood checks and behavioral tests
@@ -119,3 +120,8 @@ on the output. The Unix Command constructor maps OS strings to raw bytes.
 adds display_text methods from supported fmt::Display implementations.
 This subset accepts a match on self with a single write to the formatter
 in each branch. Escaped braces are preserved in the generated string.
+
+The Serde-only package pass accepts direct string wrapper conversions.
+It translates supported From, Borrow, Deref and Display implementations
+to explicit methods. String accessors currently return owned strings.
+The generated types do not implement general Rust trait dispatch.
