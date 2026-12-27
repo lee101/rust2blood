@@ -261,3 +261,68 @@ fn transitive_path_calls_follow_cargo_aliases_and_fail_closed() {
     }
     fs::remove_dir_all(root).unwrap();
 }
+
+#[test]
+fn selected_binary_links_its_own_library_and_skips_helper_binary() {
+    let dir = std::env::temp_dir().join(format!("r2b-mixed-{}", std::process::id()));
+    fs::create_dir(&dir).unwrap();
+    fs::create_dir_all(dir.join("src/bin")).unwrap();
+    let manifest =
+        "[package]\nname='mixed'\nversion='0.1.0'\nedition='2024'\n[lib]\nname='renamed_lib'\n";
+    fs::write(dir.join("Cargo.toml"), manifest).unwrap();
+    fs::write(dir.join("src/lib.rs"), "pub fn ready()->bool{true}").unwrap();
+    fs::write(
+        dir.join("src/bin/helper.rs"),
+        "compile_error!(\"unselected\");",
+    )
+    .unwrap();
+    fs::write(
+        dir.join("src/main.rs"),
+        r#"use renamed_lib::ready;
+        fn main(){let ok=ready();println!("ready={ok}");}"#,
+    )
+    .unwrap();
+    assert!(
+        Command::new("cargo")
+            .args(["generate-lockfile", "--offline"])
+            .current_dir(&dir)
+            .status()
+            .unwrap()
+            .success()
+    );
+    let compile = || {
+        Command::new(env!("CARGO_BIN_EXE_rust2blood"))
+            .args(["build", ".", "mixed", "out"])
+            .current_dir(&dir)
+            .output()
+            .unwrap()
+    };
+    let missing = compile();
+    assert!(
+        !missing.status.success()
+            && String::from_utf8_lossy(&missing.stderr).contains("default-run")
+    );
+    assert!(!dir.join("out").exists());
+    fs::write(
+        dir.join("Cargo.toml"),
+        manifest.replace("[lib]", "default-run='mixed'\n[lib]"),
+    )
+    .unwrap();
+    if std::env::var_os("R2B_BLOOD_TEST").is_some() {
+        let result = compile();
+        assert!(
+            result.status.success(),
+            "{}",
+            String::from_utf8_lossy(&result.stderr)
+        );
+        let actual = Command::new(dir.join("out")).output().unwrap();
+        assert!(actual.status.success());
+        assert_eq!(actual.stdout, b"ready=true\n");
+        fs::remove_file(dir.join("out")).unwrap();
+    }
+    fs::write(dir.join("src/lib.rs"), "compile_error!(\"required\");").unwrap();
+    let failed = compile();
+    assert!(!failed.status.success() && !dir.join("out").exists());
+    assert!(String::from_utf8_lossy(&failed.stderr).contains("mixed library"));
+    fs::remove_dir_all(dir).unwrap();
+}

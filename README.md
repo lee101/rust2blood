@@ -255,14 +255,18 @@ decoding. Do not serialize these inbound types as protocol responses.
 
 ### Standalone executable builds
 
-`rust2blood build ROOT NAME OUTPUT` handles a single binary target with
+`rust2blood build ROOT NAME OUTPUT` selects the sole binary or Cargo default-run.
+It links the package library using the declared library name. It supports
 a synchronous unit-returning main, local bindings, print!, println! and
 eprintln! using the supported formatting subset. It emits Blood into a
 temporary sibling directory and calls blood build. The destination must be
 new and its parent must support hard links. Failed builds leave an existing
 output untouched. Run `R2B_BLOOD_TEST=1 cargo test --locked --test workspace`
 to compare status and both streams with a three-crate Rust application.
-Mixed binary/library packages and general async runtimes remain unsupported.
+The workspace scan still requires support for every production target.
+General async runtimes and build scripts remain unsupported.
+For Unicode mappings, pass `--char-map PACKAGE DEPENDENCY FUNCTION TABLE`
+before any archive flag. The package must be in the selected graph.
 
 Production proc-macro packages that consist entirely of empty derives
 are translated to Blood marker traits with empty @deriver implementations.

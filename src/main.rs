@@ -25,7 +25,7 @@ mod wire;
 use std::{collections::BTreeMap, env, fs, path::Path, process::ExitCode};
 const HELP: &str = "rust2blood 0.1.0
   rust2blood workspace ROOT                   Audit complete production packages
-  rust2blood build ROOT NAME OUTPUT [--rustls-library ARCHIVE]  Build a translated executable with Blood
+  rust2blood build ROOT NAME OUTPUT [--char-map PACKAGE DEPENDENCY FUNCTION TABLE] [--rustls-library ARCHIVE]  Build a translated executable with Blood
   rust2blood package ROOT NAME NS             Translate one complete Cargo package
   rust2blood package ROOT NAME NS --char-map DEP FN TABLE
   rust2blood workspace ROOT --char-map NAME DEP FN TABLE
@@ -145,18 +145,29 @@ fn port(root: &Path, manifest: &str, namespace: &str) -> Result<String, String> 
 fn run() -> Result<(), String> {
     let a = env::args().skip(1).collect::<Vec<_>>();
     match a.as_slice() {
-        [cmd, root, name, output] if cmd == "build" => {
-            build::run(Path::new(root), name, Path::new(output), None)?
-        }
-        [cmd, root, name, output, flag, archive]
-            if cmd == "build" && flag == "--rustls-library" =>
-        {
-            build::run(
-                Path::new(root),
-                name,
-                Path::new(output),
-                Some(Path::new(archive)),
-            )?
+        [cmd, root, name, output, rest @ ..] if cmd == "build" => {
+            let table_source;
+            let (binding, rest) = match rest {
+                [flag, package, dependency, function, table, tail @ ..] if flag == "--char-map" => {
+                    table_source = fs::read_to_string(table).map_err(|e| e.to_string())?;
+                    (
+                        Some(chartable::Binding {
+                            package,
+                            dependency,
+                            function,
+                            table: &table_source,
+                        }),
+                        tail,
+                    )
+                }
+                _ => (None, rest),
+            };
+            let archive = match rest {
+                [] => None,
+                [flag, archive] if flag == "--rustls-library" => Some(Path::new(archive)),
+                _ => return Err("unexpected build option".into()),
+            };
+            build::run(Path::new(root), name, Path::new(output), archive, binding)?
         }
         [cmd, path, ns] if cmd == "provider" && ns.split('.').all(ident) => {
             let src = fs::read_to_string(path).map_err(|e| e.to_string())?;

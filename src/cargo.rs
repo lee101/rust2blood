@@ -172,6 +172,34 @@ fn translate(
     }
     Ok(code)
 }
+// The selected binary sees the package's library under its Cargo target
+// name. Keep the metadata for other packages and whole-package scans intact.
+fn binary_metadata(pkg: &Value) -> Result<Value, String> {
+    let mut bin = pkg.clone();
+    let mut bins = vec![];
+    for target in array(pkg, "targets")? {
+        match target["kind"][0].as_str() {
+            Some("bin") => bins.push(target),
+            Some("lib" | "test" | "example" | "bench") => (),
+            _ => return Err("unsupported companion target in binary package".into()),
+        }
+    }
+    if let Some(default) = pkg["default_run"].as_str() {
+        bins.retain(|t| t["name"] == default);
+    }
+    let [entry] = bins.as_slice() else {
+        return Err("expected one binary or a Cargo default-run".into());
+    };
+    if entry["required-features"]
+        .as_array()
+        .is_some_and(|v| !v.is_empty())
+    {
+        return Err("unresolved binary features".into());
+    }
+    bin["targets"] = Value::Array(vec![(**entry).clone()]);
+    Ok(bin)
+}
+
 pub fn run(
     root: &Path,
     selected: Option<(&str, &str)>,
@@ -179,8 +207,13 @@ pub fn run(
 ) -> Result<String, String> {
     run_inner(root, selected, binding, false, false)
 }
-pub fn program(root: &Path, name: &str, provider: bool) -> Result<String, String> {
-    run_inner(root, Some((name, "program")), None, true, provider)
+pub fn program(
+    root: &Path,
+    name: &str,
+    provider: bool,
+    binding: Option<crate::chartable::Binding>,
+) -> Result<String, String> {
+    run_inner(root, Some((name, "program")), binding, true, provider)
 }
 fn run_inner(
     root: &Path,
@@ -273,14 +306,64 @@ fn run_inner(
     let mut output = String::new();
     let mut namespaces = BTreeSet::new();
     let mut libs = BTreeMap::new();
-    for pkg in links::order(&packages, selected.map(|s| s.0))? {
+    let ordered = links::order(&packages, selected.map(|s| s.0))?;
+    if executable
+        && binding
+            .as_ref()
+            .is_some_and(|map| !ordered.iter().any(|p| p["name"] == map.package))
+    {
+        return Err("character binding is outside executable dependencies".into());
+    }
+    for pkg in ordered {
         let name = string(pkg, "name")?;
-        if executable
-            && selected.is_some_and(|(target, _)| target == name)
-            && !array(pkg, "targets")?.iter().any(|t| t["kind"][0] == "bin")
-        {
-            return Err("build requires a binary package".into());
-        }
+        let mut binary;
+        let pkg = if executable && selected.is_some_and(|(target, _)| target == name) {
+            binary = binary_metadata(pkg)?;
+            if let Some(lib) = array(pkg, "targets")?
+                .iter()
+                .find(|t| t["kind"][0] == "lib")
+            {
+                let own_ns = "app_library";
+                let mut exports = BTreeMap::new();
+                let code = translate(
+                    &root,
+                    pkg,
+                    own_ns,
+                    &target,
+                    None,
+                    Context {
+                        libs: &libs,
+                        provider,
+                        dependency: true,
+                    },
+                    &mut exports,
+                )
+                .map_err(|e| format!("{name} library: {e}"))?;
+                let dir = Path::new(string(pkg, "manifest_path")?)
+                    .parent()
+                    .and_then(Path::to_str)
+                    .ok_or("missing library directory")?;
+                libs.insert(
+                    dir.to_owned(),
+                    links::Library {
+                        namespace: own_ns.into(),
+                        exports,
+                    },
+                );
+                binary["dependencies"]
+                    .as_array_mut()
+                    .ok_or("missing binary dependencies")?
+                    .push(serde_json::json!({
+                        "name":name,"rename":string(lib,"name")?,"kind":null,"path":dir,
+                        "target":null,"optional":false,"features":[]
+                    }));
+                output.push_str(&code);
+                output.push('\n');
+            }
+            &binary
+        } else {
+            pkg
+        };
         let active = binding.as_ref().filter(|b| b.package == name);
         let ns = match selected {
             Some((selector, ns)) if name == selector => ns.to_owned(),

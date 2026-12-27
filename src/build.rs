@@ -65,8 +65,9 @@ pub fn run(
     name: &str,
     destination: &Path,
     archive: Option<&Path>,
+    binding: Option<crate::chartable::Binding>,
 ) -> Result<(), String> {
-    let code = super::cargo::program(root, name, archive.is_some())?;
+    let code = super::cargo::program(root, name, archive.is_some(), binding)?;
     compile(&code, destination, archive)
         .map_err(|e| format!("cannot build {}: {e}", destination.display()))
 }
