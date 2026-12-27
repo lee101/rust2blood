@@ -549,10 +549,16 @@ method and the locked Rust HTTP crate.
 ### Response request IDs
 
 `rust2blood request-ids "$root/http-client/src/header_map.rs" demo.ids`
-translates the request ID macro accessors, nonempty ASCII filter and
-`preferred_request_id` fallback chain. Supply a map of lowercase header
-names to their first values. The caller must preserve empty and unreadable
-first values as absent or empty, even if later duplicates are valid.
+translates the typed response header map, request ID macro accessors,
+nonempty ASCII filter and `preferred_request_id` fallback chain.
+`CodexHeaderMap.from_http` consumes a vector of already parsed HTTP fields.
+It retains duplicate values, opaque bytes and sensitivity flags. Names are
+compared case-insensitively. The first value controls lookup even when
+empty or unreadable. `copy_request_id_headers` preserves all matching
+values for forwarding. Diagnostic summaries omit sensitive IDs and
+support display, debug and a field/value callback for recording on a span.
+Blood snapshots the filtered entries and delegates tracing to that callback.
+The original first-value map functions remain available for normalized data.
 The compiler accepts only the five known correlation header names.
 The generated accessors do not implement sensitive flags, tracing,
 summary formatting or forwarding of duplicate headers.

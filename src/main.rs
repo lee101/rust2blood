@@ -80,7 +80,7 @@ const HELP: &str = "rust2blood 0.1.0
   rust2blood path-links PATH_URI_SRC NS ID_NS  Translate lexical file and environment links
   rust2blood endpoints HTTP_SRC NS   Translate destination policy, host rules and URL validators
   rust2blood request-body REQUEST_FILE CLIENT_FILE NS  Translate wire body preparation and compression policy
-  rust2blood request-ids FILE NS  Translate request ID lookups on normalized first header values
+  rust2blood request-ids FILE NS  Translate HTTP header maps, request ID lookups and diagnostic summaries
   rust2blood headers FILE CONSTANTS NS OWNER CONSTRUCTOR  Translate HTTP header selection
   rust2blood projection FILE NS STRUCT FIELDS...  Emit a scalar JSON decoder
   rust2blood resources ROOT FILE NS          Translate include_str! constants

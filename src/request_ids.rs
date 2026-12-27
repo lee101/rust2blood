@@ -1,4 +1,4 @@
-//! Lower request_ids! accessors and lazy fallback on a first-value map.
+//! Lower typed response headers, filtered summaries and request_ids! accessors.
 use quote::{ToTokens, quote};
 use std::collections::{BTreeMap, BTreeSet};
 use syn::{Expr, File, Item, Stmt, Token, parse::ParseStream, parse::Parser};
@@ -45,6 +45,67 @@ fn order(expr: &Expr, out: &mut Vec<String>) -> Result<(), String> {
         Ok(())
     } else {
         Err("unsupported ID receiver".into())
+    }
+}
+
+mod typed {
+    use super::*;
+    use syn::visit_mut::VisitMut;
+
+    // The table and preference expression are lowered independently.
+    struct Normalize;
+    impl VisitMut for Normalize {
+        fn visit_attributes_mut(&mut self, attrs: &mut Vec<syn::Attribute>) {
+            attrs.retain(|a| !a.path().is_ident("doc"));
+        }
+        fn visit_item_macro_mut(&mut self, m: &mut syn::ItemMacro) {
+            if m.mac.path.is_ident("request_ids") {
+                m.mac.tokens = quote!();
+            }
+        }
+        fn visit_impl_item_fn_mut(&mut self, f: &mut syn::ImplItemFn) {
+            if f.sig.ident == "preferred_request_id" {
+                f.block = syn::parse_quote!({});
+            }
+            syn::visit_mut::visit_impl_item_fn_mut(self, f);
+        }
+    }
+    fn shape(mut f: File) -> String {
+        f.items.retain(|item| {
+            !matches!(item, Item::Mod(m) if m.ident == "tests" && m.content.is_none()
+                && m.attrs.iter().any(|a| a.path().is_ident("cfg")
+                    && a.parse_args::<syn::Ident>().is_ok_and(|id| id == "test")))
+        });
+        Normalize.visit_file_mut(&mut f);
+        f.into_token_stream().to_string()
+    }
+    pub(super) fn emit(
+        file: &File,
+        table: &[(String, String)],
+        priority: &[String],
+    ) -> Result<String, String> {
+        let pattern =
+            syn::parse_file(include_str!("header_map.rs.in")).map_err(|e| e.to_string())?;
+        if shape(file.clone()) != shape(pattern) {
+            return Err("unsupported typed header map or sensitive ID summary semantics".into());
+        }
+        let mut methods = String::new();
+        let mut specs = Vec::new();
+        for (field, name) in table {
+            methods += &format!(
+                "pub fn CodexHeaderMap.{field}(h: CodexHeaderMap) -> Option<str> {{ h.id({name:?}) }}\n"
+            );
+            specs.push(format!("Spec {{ field: {field:?}, name: {name:?} }}"));
+        }
+        let mut preferred = String::new();
+        for field in priority {
+            preferred +=
+                &format!("    if h.{field}() is .Some(value) {{ return .Some(value.clone()) }}\n");
+        }
+        Ok(include_str!("header_map.blood")
+            .replace("@METHODS@", &methods)
+            .replace("@SPECS@", &specs.join(",\n        "))
+            .replace("@PREFERRED@", &preferred))
     }
 }
 
@@ -135,7 +196,8 @@ pub fn translate(file: &File, ns: &str) -> Result<String, String> {
     let mut names = BTreeSet::new();
     let mut methods = BTreeMap::new();
     let mut output = format!("namespace {ns}\n\n{}", include_str!("request_ids.blood"));
-    for (field, name) in table.ok_or("missing ID declarations")? {
+    let table = table.ok_or("missing ID declarations")?;
+    for (field, name) in &table {
         if !matches!(
             field.as_str(),
             "request_id" | "oai_request_id" | "openai_request_id" | "ms_request_id" | "cf_ray"
@@ -157,8 +219,8 @@ pub fn translate(file: &File, ns: &str) -> Result<String, String> {
     }
     output += "\npub fn preferred_request_id(headers: Map<str, str>) -> Option<str> {\n";
     let mut preferred_names = Vec::new();
-    for method in priority {
-        let name = methods.get(&method).ok_or("unknown preferred ID")?;
+    for method in &priority {
+        let name = methods.get(method).ok_or("unknown preferred ID")?;
         preferred_names.push(format!("{name:?}"));
         output += &format!(
             "    if {method}(headers) is .Some(value) {{ return .Some(value.clone()) }}\n"
@@ -169,12 +231,34 @@ pub fn translate(file: &File, ns: &str) -> Result<String, String> {
         "\npub fn preferred_header_names() -> Vec<str> {{\n    [{}]\n}}\n",
         preferred_names.join(", ")
     );
+    if file
+        .items
+        .iter()
+        .any(|item| matches!(item, Item::Struct(s) if s.ident == "CodexHeaderMap"))
+    {
+        output += &typed::emit(file, &table, &priority)?;
+    }
     Ok(output)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn typed_headers_guard_sensitivity_and_duplicate_behavior() {
+        let src = include_str!("header_map.rs.in");
+        let lower = |text: &str| translate(&syn::parse_file(text).unwrap(), "demo");
+        let generated = lower(src).unwrap();
+        assert!(generated.contains("CodexHeaderMap.copy_request_id_headers"));
+        for (a, b) in [
+            ("!v.is_sensitive()", "true"),
+            ("get_all(name)", "get(name)"),
+            ("x-codex-active-limit", "x-other"),
+        ] {
+            assert!(lower(&src.replace(a, b)).is_err());
+        }
+    }
 
     const SAMPLE: &str = r#"
 macro_rules! request_ids {

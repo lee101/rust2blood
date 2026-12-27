@@ -1,0 +1,94 @@
+
+// Header values are bytes. A non-ASCII first value hides later duplicates.
+// Do not derive Show or Json on headers, which may contain credentials.
+pub struct Header { pub name: str, pub bytes: Vec<u8>, pub sensitive: bool }
+pub struct CodexHeaderMap { priv values: Vec<Header> }
+priv struct Spec { field: str, name: str }
+priv fn specs() -> Vec<Spec> {
+    [
+        @SPECS@
+    ]
+}
+
+pub fn CodexHeaderMap.from_http(move values: Vec<Header>) -> CodexHeaderMap {
+    CodexHeaderMap { values: move values }
+}
+pub fn CodexHeaderMap.into_http(move h: CodexHeaderMap) -> Vec<Header> { move h.values }
+pub fn CodexHeaderMap.default() -> CodexHeaderMap { CodexHeaderMap { values: [] } }
+pub fn CodexHeaderMap.append(mut h: CodexHeaderMap, move value: Header) { h.values.push(move value) }
+
+priv fn readable(v: Header) -> Option<str> {
+    for b in v.bytes {
+        if b != 9 && (b < 32 || b > 126) { return .None }
+    }
+    let text = std.text.from_utf8_slice(v.bytes) catch { _ => { return .None } }
+    .Some(text.clone())
+}
+priv fn CodexHeaderMap.lookup(h: CodexHeaderMap, name: str, diagnostic: bool) -> Option<str> {
+    for value in h.values {
+        if std.text.eq_ignore_ascii_case(value.name,name) {
+            if diagnostic && value.sensitive { return .None }
+            return readable(value)
+        }
+    }
+    .None
+}
+priv fn CodexHeaderMap.id(h: CodexHeaderMap, name: str) -> Option<str> {
+    let .Some(value) = h.lookup(name,false) else { return .None }
+    if value.is_empty() { return .None }
+    .Some(value.clone())
+}
+@METHODS@
+pub fn CodexHeaderMap.preferred_request_id(h: CodexHeaderMap) -> Option<str> {
+@PREFERRED@    .None
+}
+pub fn CodexHeaderMap.authorization_error(h: CodexHeaderMap) -> Option<str> { h.lookup("x-openai-authorization-error",false) }
+pub fn CodexHeaderMap.encoded_error_json(h: CodexHeaderMap) -> Option<str> { h.lookup("x-error-json",false) }
+pub fn CodexHeaderMap.active_limit(h: CodexHeaderMap) -> Option<str> { h.lookup("x-codex-active-limit",false) }
+pub fn CodexHeaderMap.imagegen_request_id(h: CodexHeaderMap) -> Option<str> { h.id("x-codex-imagegen-request-id") }
+
+pub fn CodexHeaderMap.copy_request_id_headers(h: CodexHeaderMap) -> CodexHeaderMap {
+    let out = CodexHeaderMap.default()
+    for spec in specs() {
+        for v in h.values {
+            if std.text.eq_ignore_ascii_case(v.name,spec.name) { out.append(v.clone()) }
+        }
+    }
+    move out
+}
+
+priv struct Entry { field: str, name: str, value: str }
+pub struct RequestIdSummary { priv entries: Vec<Entry> }
+pub fn CodexHeaderMap.request_id_summary(h: CodexHeaderMap) -> RequestIdSummary {
+    let entries = Vec.new<Entry>()
+    for spec in specs() {
+        let .Some(value) = h.lookup(spec.name,true) else { continue }
+        if !value.is_empty() {
+            entries.push(Entry { field: spec.field.clone(), name: spec.name.clone(), value: value.clone() })
+        }
+    }
+    RequestIdSummary { entries: move entries }
+}
+pub fn RequestIdSummary.record_on(s: RequestIdSummary, record: |str,str|) {
+    for entry in s.entries { record(entry.field,entry.value) }
+}
+impl std.Show for RequestIdSummary {
+    fn show(s: Self, mut out: str) {
+        if s.entries.is_empty() { out.push("none"); return }
+        for i in 0..s.entries.len() {
+            if i != 0 { out.push(", ") }
+            let e = s.entries[i]
+            out.push("${e.name}: ${e.value}")
+        }
+    }
+}
+pub fn RequestIdSummary.debug(s: RequestIdSummary) -> str {
+    let out = "{"
+    for i in 0..s.entries.len() {
+        if i != 0 { out.push(", ") }
+        let e = s.entries[i]
+        out.push("${std.json.encode(e.name)}: ${std.json.encode(e.value)}")
+    }
+    out.push("}")
+    move out
+}
