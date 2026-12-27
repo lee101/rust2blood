@@ -1,6 +1,9 @@
 //! Cargo discovers the actual package roots. Only wholly supported production
 //! packages can emit code. Never emit a successful subset of a selected package.
+#[path = "cargo_links.rs"]
+mod links;
 use serde_json::Value;
+use std::collections::BTreeMap;
 use std::{collections::BTreeSet, fs, path::Path, process::Command};
 
 fn string<'a>(v: &'a Value, field: &str) -> Result<&'a str, String> {
@@ -27,21 +30,23 @@ fn translate(
     namespace: &str,
     target: &crate::target::Target,
     binding: Option<&crate::chartable::Binding>,
+    libs: &BTreeMap<String, links::Library>,
+    exports: &mut BTreeMap<String, usize>,
 ) -> Result<String, String> {
     let manifest = inside(root, string(pkg, "manifest_path")?)?;
     let dir = manifest.parent().ok_or("missing package directory")?;
     let targets = array(pkg, "targets")?;
-    let mut libs = vec![];
+    let mut lib_targets = vec![];
     for target in targets {
         for kind in array(target, "kind")? {
             match kind.as_str().ok_or("target kind")? {
                 "test" | "example" | "bench" => {}
-                "lib" => libs.push(target),
+                "lib" => lib_targets.push(target),
                 other => return Err(format!("unsupported target {other}")),
             }
         }
     }
-    let [lib] = libs.as_slice() else {
+    let [lib] = lib_targets.as_slice() else {
         return Err("expected one library target".into());
     };
     let deps = array(pkg, "dependencies")?
@@ -57,12 +62,13 @@ fn translate(
     {
         return Err("character dependency mismatch".into());
     }
-    if !deps.is_empty() && !serde_only && !schema_wrappers && !json_toml && binding.is_none() {
-        return Err(format!(
-            "unresolved dependencies: {}",
-            deps.into_iter().collect::<Vec<_>>().join(",")
-        ));
-    }
+    let linked =
+        !deps.is_empty() && !serde_only && !schema_wrappers && !json_toml && binding.is_none();
+    let mut imports = if linked {
+        links::resolve(pkg, libs)?
+    } else {
+        BTreeMap::new()
+    };
     let source = inside(dir, string(lib, "src_path")?)?;
     let mut file = syn::parse_file(&fs::read_to_string(&source).map_err(|e| e.to_string())?)
         .map_err(|e| e.to_string())?;
@@ -74,6 +80,16 @@ fn translate(
         return crate::resources::translate(dir, &source, namespace);
     }
     target.resolve(&mut file)?;
+    for item in &file.items {
+        if let syn::Item::Fn(f) = item
+            && matches!(f.vis, syn::Visibility::Public(_))
+            && f.sig.generics.params.is_empty()
+            && f.sig.unsafety.is_none()
+            && f.sig.asyncness.is_none()
+        {
+            exports.insert(f.sig.ident.to_string(), f.sig.inputs.len());
+        }
+    }
     if file.items.iter().any(|i| matches!(i, syn::Item::Mod(_))) {
         file = crate::modules::join(file, &source, dir, target)?;
     }
@@ -81,6 +97,13 @@ fn translate(
         |item| matches!(item,syn::Item::Const(c) if !matches!(c.vis,syn::Visibility::Inherited)),
     ) {
         return Err("exported constant needs binding".into());
+    }
+    if linked {
+        links::bind(&mut file, &mut imports)?;
+        if exports.is_empty() {
+            return Err("no public library functions".into());
+        }
+        return rust2blood::translate_linked(&file, namespace, None, &imports);
     }
     if let Some(map) = binding {
         let mut code =
@@ -169,33 +192,45 @@ pub fn run(
     packages.sort_by_key(|p| p["name"].as_str());
     let mut output = String::new();
     let mut namespaces = BTreeSet::new();
-    for pkg in packages {
+    let mut libs = BTreeMap::new();
+    for pkg in links::order(&packages, selected.map(|s| s.0))? {
         let name = string(pkg, "name")?;
         let active = binding.as_ref().filter(|b| b.package == name);
-        if let Some((selector, ns)) = selected {
-            if name == selector {
-                return translate(&root, pkg, ns, &target, active);
-            }
-            continue;
-        }
-        let ns = format!("codex_packages.p_{}", name.replace('-', "_"));
+        let ns = match selected {
+            Some((selector, ns)) if name == selector => ns.to_owned(),
+            _ => format!("codex_packages.p_{}", name.replace('-', "_")),
+        };
         if !ns.split('.').all(super::ident) || !namespaces.insert(ns.clone()) {
             return Err(format!("invalid or duplicate namespace {ns}"));
         }
-        match translate(&root, pkg, &ns, &target, active) {
+        let mut exports = BTreeMap::new();
+        match translate(&root, pkg, &ns, &target, active, &libs, &mut exports) {
             Ok(code) => {
-                eprintln!("candidate\t{name}\t{ns}");
+                let dir = Path::new(string(pkg, "manifest_path")?)
+                    .parent()
+                    .ok_or("missing package directory")?
+                    .to_str()
+                    .ok_or("non UTF-8 path")?;
+                if selected.is_none() {
+                    eprintln!("candidate\t{name}\t{ns}");
+                }
+                libs.insert(
+                    dir.to_owned(),
+                    links::Library {
+                        namespace: ns,
+                        exports,
+                    },
+                );
                 output.push_str(&code);
                 output.push('\n');
             }
+            Err(e) if selected.is_some() => return Err(format!("{name}: {e}")),
             Err(e) => eprintln!(
                 "unsupported\t{name}\t{}",
                 e.replace(['\r', '\n', '\t'], " ")
             ),
         }
     }
-    if selected.is_some() {
-        return Err("unknown package".into());
-    }
+
     Ok(output)
 }

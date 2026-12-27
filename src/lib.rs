@@ -5,7 +5,7 @@ mod maps;
 pub use maps::specialize as specialize_pairs;
 mod module;
 mod variants;
-pub use module::{translate_module, translate_with_char_binding};
+pub use module::{translate_linked, translate_module, translate_with_char_binding};
 use std::collections::{BTreeMap, BTreeSet};
 use syn::{BinOp, Block, Expr, FnArg, Item, ItemFn, Lit, Pat, ReturnType, Stmt, Type};
 
@@ -44,6 +44,7 @@ struct Scope {
     full: bool,
     result_return: bool,
     functions: BTreeSet<String>,
+    imports: BTreeMap<String, (String, usize)>,
     ok_types: BTreeMap<String, String>,
     methods: BTreeSet<String>,
     unsigned: BTreeSet<String>,

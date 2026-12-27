@@ -85,3 +85,90 @@ fn cargo_uses_manifest_targets_and_never_partially_emits_a_package() {
     }
     fs::remove_dir_all(root).unwrap();
 }
+
+#[test]
+fn transitive_path_calls_follow_cargo_aliases_and_fail_closed() {
+    let root = std::env::temp_dir().join(format!("r2b-links-{}", std::process::id()));
+    fs::create_dir(&root).unwrap();
+    fs::write(
+        root.join("Cargo.toml"),
+        "[workspace]\nresolver='3'\nmembers=['client','middle','leaf-lib']\n",
+    )
+    .unwrap();
+    for (name, deps, code) in [
+        (
+            "client",
+            "renamed={package='middle',path='../middle'}",
+            "use renamed::check as run_check; pub fn ready()->bool{run_check(true)}",
+        ),
+        (
+            "middle",
+            "leaf-lib={path='../leaf-lib'}",
+            "pub fn check(x:bool)->bool{leaf_lib::enabled(x)}",
+        ),
+        ("leaf-lib", "", "pub fn enabled(x:bool)->bool{x}"),
+    ] {
+        let dir = root.join(name);
+        fs::create_dir_all(dir.join("src")).unwrap();
+        fs::write(dir.join("Cargo.toml"),format!("[package]\nname='{name}'\nversion='0.1.0'\nedition='2024'\n[dependencies]\n{deps}\n")).unwrap();
+        fs::write(dir.join("src/lib.rs"), code).unwrap();
+    }
+    assert!(
+        Command::new("cargo")
+            .args(["generate-lockfile", "--offline"])
+            .current_dir(&root)
+            .status()
+            .unwrap()
+            .success()
+    );
+    let run = || {
+        Command::new(env!("CARGO_BIN_EXE_rust2blood"))
+            .args(["package", ".", "client", "demo"])
+            .current_dir(&root)
+            .output()
+            .unwrap()
+    };
+    let out = run();
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let code = String::from_utf8(out.stdout).unwrap();
+    assert!(
+        code.contains("codex_packages.p_middle.check(true)")
+            && code.contains("codex_packages.p_leaf_lib.enabled(v_x)"),
+        "{code}"
+    );
+    assert_eq!(code.matches("pub fn enabled(").count(), 1);
+    if std::env::var_os("R2B_BLOOD_TEST").is_some() {
+        fs::write(
+            root.join("package.blood"),
+            "Package { name: \"demo\", version: \"0.1.0\", caps: [] }\n",
+        )
+        .unwrap();
+        fs::write(
+            root.join("lib.blood"),
+            format!("{code}\ntest \"call\" {{ assert ready() }}\n"),
+        )
+        .unwrap();
+        assert!(
+            Command::new("blood")
+                .arg("test")
+                .current_dir(&root)
+                .status()
+                .unwrap()
+                .success()
+        );
+    }
+    for bad in [
+        "fn enabled(x:bool)->bool{x}",
+        "pub fn enabled()->bool{true}",
+        "pub fn other()->bool{false}",
+    ] {
+        fs::write(root.join("leaf-lib/src/lib.rs"), bad).unwrap();
+        let out = run();
+        assert!(!out.status.success() && out.stdout.is_empty(), "{bad}");
+    }
+    fs::remove_dir_all(root).unwrap();
+}

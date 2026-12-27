@@ -108,8 +108,13 @@ external error types still need explicit lowering.
 Use `rust2blood workspace ROOT` for library sources on stdout and a TSV
 report on stderr, or `rust2blood package ROOT NAME NS` for one package.
 Cargo metadata is queried offline with the lockfile and without building
-the project. This first pass accepts single-target library packages without
-production dependencies and simple transparent Serde string newtypes.
+the project. Direct calls between translated libraries support ordinary
+workspace path dependencies, Cargo renames and private function imports
+with aliases. A selected package includes its dependency closure in
+dependency order. The linker checks public function names and arity.
+Blood checks the resulting types. Feature-dependent edges, imported types,
+glob imports and cross-package reexports are unsupported. Set
+`R2B_BLOOD_TEST=1` for the three-package execution test.
 It uses host release cfg from rustc. The report
 rejects unsupported targets, build scripts and dependencies as a unit.
 Tests, examples, benches and dev dependencies are outside this pass.

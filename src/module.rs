@@ -851,6 +851,23 @@ impl Scope {
                         .collect::<Result<Vec<_>>>()?;
                     return Ok(format!("{ty}.V{v}({})", args.join(", ")));
                 }
+                if let Some((symbol, arity)) = self.imports.get(&id) {
+                    if p.qself.is_some()
+                        || p.path.leading_colon.is_some()
+                        || p.path.segments.iter().any(|s| !s.arguments.is_empty())
+                        || c.args.len() != *arity
+                        || self.locals.contains(&id)
+                        || self.functions.contains(&id)
+                    {
+                        return Err(format!("invalid imported call {id}"));
+                    }
+                    let args = c
+                        .args
+                        .iter()
+                        .map(|arg| self.expr(arg))
+                        .collect::<Result<Vec<_>>>()?;
+                    return Ok(format!("{symbol}({})", args.join(", ")));
+                }
                 let fun = match id.as_str() {
                     "Ok" | "Err" if c.args.len() == 1 => {
                         return Ok(format!(".{id}({})", self.expr(&c.args[0])?));
@@ -1345,6 +1362,15 @@ pub fn translate_with_char_binding(
     ns: &str,
     binding: Option<&str>,
 ) -> Result<String> {
+    translate_linked(file, ns, binding, &BTreeMap::new())
+}
+
+pub fn translate_linked(
+    file: &syn::File,
+    ns: &str,
+    binding: Option<&str>,
+    imports: &BTreeMap<String, (String, usize)>,
+) -> Result<String> {
     if let Some(name) = binding {
         let matches=file.items.iter().filter(|item| {
             let Item::Fn(f)=item else {return false};
@@ -1412,6 +1438,7 @@ pub fn translate_with_char_binding(
         return Err(err);
     }
     let mut sc = scope(file);
+    sc.imports.clone_from(imports);
     fn process_import(u: &syn::ItemUse) -> Option<&'static str> {
         if !matches!(u.vis, syn::Visibility::Inherited) {
             return None;
@@ -1469,6 +1496,9 @@ pub fn translate_with_char_binding(
                 sc.types.insert(s.ident.to_string());
             }
             Item::Fn(f) => {
+                if imports.contains_key(&f.sig.ident.to_string()) {
+                    return Err("import shadows definition".into());
+                }
                 sc.functions.insert(f.sig.ident.to_string());
                 if let ReturnType::Type(_, t) = &f.sig.output
                     && ty(t).as_deref() == Ok("u64")
