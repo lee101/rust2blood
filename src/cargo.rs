@@ -2,6 +2,7 @@
 //! packages can emit code. Never emit a successful subset of a selected package.
 #[path = "build_script.rs"]
 mod build_script;
+pub use build_script::Link;
 #[path = "cargo_links.rs"]
 mod links;
 use serde_json::Value;
@@ -30,7 +31,8 @@ struct Context<'a> {
     libs: &'a BTreeMap<String, links::Library>,
     provider: bool,
     effects: &'a mut BTreeSet<String>,
-    dependency: bool,
+    unit: &'a Value,
+    own: Option<&'a links::Library>,
 }
 fn translate(
     root: &Path,
@@ -45,7 +47,8 @@ fn translate(
         libs,
         provider,
         effects,
-        dependency,
+        unit: lib,
+        own,
     } = context;
     if provider && pkg["name"] == crate::provider::PACKAGE {
         let code = crate::provider::library(root, pkg, namespace, target, exports)?;
@@ -54,25 +57,7 @@ fn translate(
     }
     let manifest = inside(root, string(pkg, "manifest_path")?)?;
     let dir = manifest.parent().ok_or("missing package directory")?;
-    let targets = array(pkg, "targets")?;
-    let mut lib_targets = vec![];
-    let mut bins = vec![];
-    for target in targets {
-        for kind in array(target, "kind")? {
-            match kind.as_str().ok_or("target kind")? {
-                "test" | "example" | "bench" => {}
-                "lib" | "proc-macro" => lib_targets.push(target),
-                "bin" => bins.push(target),
-                other => return Err(format!("unsupported target {other}")),
-            }
-        }
-    }
-    let (lib, program) = match (lib_targets.as_slice(), bins.as_slice()) {
-        ([lib], _) if dependency => (lib, false),
-        ([lib], []) => (lib, false),
-        ([], [bin]) if !dependency => (bin, true),
-        _ => return Err("expected one library or binary target".into()),
-    };
+    let program = lib["kind"][0] == "bin";
     let deps = array(pkg, "dependencies")?
         .iter()
         .filter(|dep| dep["kind"] != "dev")
@@ -92,7 +77,7 @@ fn translate(
         return Err("character binding requires library".into());
     }
     let mut imports = if linked || program {
-        links::resolve(pkg, libs)?
+        links::resolve(pkg, libs, own)?
     } else {
         BTreeMap::new()
     };
@@ -181,32 +166,143 @@ fn translate(
     }
     Ok(code)
 }
-// The selected binary sees the package's library under its Cargo target
-// name. Keep the metadata for other packages and whole-package scans intact.
-fn binary_metadata(pkg: &Value) -> Result<Value, String> {
-    let mut bin = pkg.clone();
-    let mut bins = vec![];
-    for target in array(pkg, "targets")? {
-        match target["kind"][0].as_str() {
-            Some("bin") => bins.push(target),
-            Some("lib" | "test" | "example" | "bench") => (),
-            _ => return Err("unsupported companion target in binary package".into()),
+#[derive(Clone, Copy)]
+enum Selection<'a> {
+    Library,
+    All,
+    Executable(Option<&'a str>),
+}
+
+struct Package<'a> {
+    root: &'a Path,
+    target: &'a crate::target::Target,
+    libs: &'a BTreeMap<String, links::Library>,
+    provider: bool,
+    binding: Option<&'a crate::chartable::Binding<'a>>,
+}
+
+impl Package<'_> {
+    fn compile(
+        &self,
+        pkg: &Value,
+        ns: &str,
+        selection: Selection<'_>,
+        effects: &mut BTreeSet<String>,
+    ) -> Result<(String, Option<links::Library>), String> {
+        let mut library = None;
+        let mut bins = Vec::new();
+        for unit in array(pkg, "targets")? {
+            let [kind] = array(unit, "kind")? else {
+                return Err("multiple target kinds".into());
+            };
+            match kind.as_str().ok_or("target kind")? {
+                "test" | "example" | "bench" => (),
+                "lib" | "proc-macro" if library.is_none() => library = Some(unit),
+                "bin" => bins.push(unit),
+                other => return Err(format!("unsupported target {other}")),
+            }
         }
+        match selection {
+            Selection::Library => bins.clear(),
+            Selection::All => (),
+            Selection::Executable(requested) => {
+                if let Some(name) = requested.or_else(|| pkg["default_run"].as_str()) {
+                    bins.retain(|unit| unit["name"] == name);
+                    if bins.is_empty() {
+                        return Err(format!("unknown binary {name}"));
+                    }
+                }
+                if bins.len() != 1 {
+                    return Err("expected one binary or a Cargo default-run".into());
+                }
+            }
+        }
+        if library.is_none() && bins.is_empty() {
+            return Err("missing production target".into());
+        }
+        if !bins.is_empty()
+            && (self.binding.is_some() || library.is_some_and(|u| u["kind"][0] == "proc-macro"))
+        {
+            return Err("unsupported binary companion binding".into());
+        }
+        let mut code = String::new();
+        let mut own = None;
+        if let Some(unit) = library {
+            let library_ns = if matches!(selection, Selection::Executable(_)) {
+                "app_library"
+            } else {
+                ns
+            };
+            let mut exports = BTreeMap::new();
+            code = translate(
+                self.root,
+                pkg,
+                library_ns,
+                self.target,
+                self.binding,
+                Context {
+                    libs: self.libs,
+                    provider: self.provider,
+                    effects,
+                    unit,
+                    own: None,
+                },
+                &mut exports,
+            )
+            .map_err(|e| {
+                if bins.is_empty() {
+                    e
+                } else {
+                    format!("library: {e}")
+                }
+            })?;
+            own = Some(links::Library {
+                name: string(unit, "name")?.into(),
+                namespace: library_ns.into(),
+                exports,
+            });
+        }
+        let separate = matches!(selection, Selection::All) && (library.is_some() || bins.len() > 1);
+        let mut seen = BTreeSet::new();
+        for unit in bins {
+            let name = string(unit, "name")?;
+            if unit["required-features"]
+                .as_array()
+                .is_some_and(|v| !v.is_empty())
+            {
+                return Err(format!("binary {name}: unresolved binary features"));
+            }
+            let binary_ns = if separate {
+                format!("{ns}.bin_{}", name.replace('-', "_"))
+            } else {
+                ns.to_owned()
+            };
+            if !binary_ns.split('.').all(super::ident) || !seen.insert(binary_ns.clone()) {
+                return Err(format!("invalid or duplicate binary namespace {binary_ns}"));
+            }
+            let bin = translate(
+                self.root,
+                pkg,
+                &binary_ns,
+                self.target,
+                None,
+                Context {
+                    libs: self.libs,
+                    provider: self.provider,
+                    effects,
+                    unit,
+                    own: own.as_ref(),
+                },
+                &mut BTreeMap::new(),
+            )
+            .map_err(|e| format!("binary {name}: {e}"))?;
+            if !code.is_empty() {
+                code.push('\n')
+            }
+            code.push_str(&bin);
+        }
+        Ok((code, own))
     }
-    if let Some(default) = pkg["default_run"].as_str() {
-        bins.retain(|t| t["name"] == default);
-    }
-    let [entry] = bins.as_slice() else {
-        return Err("expected one binary or a Cargo default-run".into());
-    };
-    if entry["required-features"]
-        .as_array()
-        .is_some_and(|v| !v.is_empty())
-    {
-        return Err("unresolved binary features".into());
-    }
-    bin["targets"] = Value::Array(vec![(**entry).clone()]);
-    Ok(bin)
 }
 
 pub fn run(
@@ -215,23 +311,35 @@ pub fn run(
     binding: Option<crate::chartable::Binding>,
     provider: bool,
 ) -> Result<String, String> {
-    run_inner(root, selected, binding, false, provider)
+    run_inner(root, selected, binding, Selection::All, provider).map(|p| p.source)
 }
+pub struct Output {
+    pub source: String,
+    pub link: Link,
+}
+
 pub fn program(
     root: &Path,
     name: &str,
+    binary: Option<&str>,
     provider: bool,
     binding: Option<crate::chartable::Binding>,
-) -> Result<String, String> {
-    run_inner(root, Some((name, "program")), binding, true, provider)
+) -> Result<Output, String> {
+    run_inner(
+        root,
+        Some((name, "program")),
+        binding,
+        Selection::Executable(binary),
+        provider,
+    )
 }
 fn run_inner(
     root: &Path,
     selected: Option<(&str, &str)>,
     binding: Option<crate::chartable::Binding>,
-    executable: bool,
+    selection: Selection<'_>,
     provider: bool,
-) -> Result<String, String> {
+) -> Result<Output, String> {
     let root = root.canonicalize().map_err(|e| e.to_string())?;
     let config = Command::new("rustc")
         .args(["--print", "cfg", "-C", "opt-level=3"])
@@ -332,13 +440,14 @@ fn run_inner(
     {
         return Err("conflicting bindings for rustls provider".into());
     }
-    if executable
+    if matches!(selection, Selection::Executable(_))
         && binding
             .as_ref()
             .is_some_and(|map| !ordered.iter().any(|p| p["name"] == map.package))
     {
         return Err("character binding is outside executable dependencies".into());
     }
+    let mut link = Link::Normal;
     for pkg in ordered {
         let name = string(pkg, "name")?;
         let mut filtered;
@@ -346,14 +455,27 @@ fn run_inner(
             .iter()
             .find(|t| t["kind"][0] == "custom-build")
         {
-            let check = || -> Result<(), String> {
+            let mut check = || -> Result<(), String> {
                 let manifest = inside(&root, string(pkg, "manifest_path")?)?;
                 let dir = manifest.parent().ok_or("missing manifest directory")?;
                 let path = inside(dir, string(script, "src_path")?)?;
-                build_script::inactive(
+                let directive = build_script::directive(
                     &fs::read_to_string(path).map_err(|e| e.to_string())?,
                     &target,
-                )
+                )?;
+                if directive == Link::MacObjC {
+                    if selected.is_some_and(|(s, _)| s != name) {
+                        // Cargo does not apply rustc-link-arg to an rlib dependency.
+                        return Ok(());
+                    }
+                    if !matches!(selection, Selection::Executable(_)) {
+                        return Err(
+                            "active -ObjC linker directive requires rust2blood build".into()
+                        );
+                    }
+                    link = directive;
+                }
+                Ok(())
             };
             if let Err(reason) = check() {
                 if selected.is_some() {
@@ -374,55 +496,6 @@ fn run_inner(
         } else {
             pkg
         };
-        let mut binary;
-        let pkg = if executable && selected.is_some_and(|(target, _)| target == name) {
-            binary = binary_metadata(pkg)?;
-            if let Some(lib) = array(pkg, "targets")?
-                .iter()
-                .find(|t| t["kind"][0] == "lib")
-            {
-                let own_ns = "app_library";
-                let mut exports = BTreeMap::new();
-                let code = translate(
-                    &root,
-                    pkg,
-                    own_ns,
-                    &target,
-                    None,
-                    Context {
-                        libs: &libs,
-                        effects: &mut effects,
-                        provider,
-                        dependency: true,
-                    },
-                    &mut exports,
-                )
-                .map_err(|e| format!("{name} library: {e}"))?;
-                let dir = Path::new(string(pkg, "manifest_path")?)
-                    .parent()
-                    .and_then(Path::to_str)
-                    .ok_or("missing library directory")?;
-                libs.insert(
-                    dir.to_owned(),
-                    links::Library {
-                        namespace: own_ns.into(),
-                        exports,
-                    },
-                );
-                binary["dependencies"]
-                    .as_array_mut()
-                    .ok_or("missing binary dependencies")?
-                    .push(serde_json::json!({
-                        "name":name,"rename":string(lib,"name")?,"kind":null,"path":dir,
-                        "target":null,"optional":false,"features":[]
-                    }));
-                output.push_str(&code);
-                output.push('\n');
-            }
-            &binary
-        } else {
-            pkg
-        };
         let active = binding.as_ref().filter(|b| b.package == name);
         let ns = match selected {
             Some((selector, ns)) if name == selector => ns.to_owned(),
@@ -431,22 +504,22 @@ fn run_inner(
         if !ns.split('.').all(super::ident) || !namespaces.insert(ns.clone()) {
             return Err(format!("invalid or duplicate namespace {ns}"));
         }
-        let mut exports = BTreeMap::new();
-        match translate(
-            &root,
-            pkg,
-            &ns,
-            &target,
-            active,
-            Context {
-                libs: &libs,
-                effects: &mut effects,
-                provider,
-                dependency: selected.is_some_and(|(s, _)| s != name),
-            },
-            &mut exports,
-        ) {
-            Ok(code) => {
+        let mode = if selected.is_some_and(|(s, _)| s != name) {
+            Selection::Library
+        } else {
+            selection
+        };
+        let package = Package {
+            root: &root,
+            target: &target,
+            libs: &libs,
+            provider,
+            binding: active,
+        };
+        let mut staged_effects = effects.clone();
+        match package.compile(pkg, &ns, mode, &mut staged_effects) {
+            Ok((code, library)) => {
+                effects = staged_effects;
                 let dir = Path::new(string(pkg, "manifest_path")?)
                     .parent()
                     .ok_or("missing package directory")?
@@ -455,19 +528,20 @@ fn run_inner(
                 if selected.is_none() {
                     eprintln!("candidate\t{name}\t{ns}");
                 }
-                libs.insert(
-                    dir.to_owned(),
-                    links::Library {
-                        namespace: ns,
-                        exports,
-                    },
-                );
+                if let Some(lib) = library {
+                    libs.insert(dir.to_owned(), lib);
+                }
                 output.push_str(&code);
                 if selected.is_none_or(|(selector, _)| selector != name) {
                     output.push('\n');
                 }
             }
-            Err(e) if selected.is_some() => return Err(format!("{name}: {e}")),
+            Err(e) if selected.is_some() => {
+                if let Some(rest) = e.strip_prefix("library: ") {
+                    return Err(format!("{name} library: {rest}"));
+                }
+                return Err(format!("{name}: {e}"));
+            }
             Err(e) => eprintln!(
                 "unsupported\t{name}\t{}",
                 e.replace(['\r', '\n', '\t'], " ")
@@ -475,5 +549,8 @@ fn run_inner(
         }
     }
 
-    Ok(output)
+    Ok(Output {
+        source: output,
+        link,
+    })
 }

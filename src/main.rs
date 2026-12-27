@@ -30,7 +30,7 @@ mod wire;
 use std::{collections::BTreeMap, env, fs, path::Path, process::ExitCode};
 const HELP: &str = "rust2blood 0.1.0
   rust2blood workspace ROOT                   Audit complete production packages
-  rust2blood build ROOT NAME OUTPUT [--release] [--char-map PACKAGE DEPENDENCY FUNCTION TABLE] [--rustls-library ARCHIVE]  Build a translated executable with Blood
+  rust2blood build ROOT NAME OUTPUT [--release] [--bin TARGET] [--char-map PACKAGE DEPENDENCY FUNCTION TABLE] [--rustls-library ARCHIVE]  Build a translated executable with Blood
   rust2blood package ROOT NAME NS             Translate one complete Cargo package
   rust2blood package ROOT NAME NS --char-map DEP FN TABLE
   rust2blood workspace ROOT [--char-map NAME DEP FN TABLE] [--rustls-abi]
@@ -159,6 +159,10 @@ fn run() -> Result<(), String> {
                 [flag, tail @ ..] if flag == "--release" => (true, tail),
                 _ => (false, rest),
             };
+            let (binary, rest) = match rest {
+                [flag, name, tail @ ..] if flag == "--bin" => (Some(name.as_str()), tail),
+                _ => (None, rest),
+            };
             let table_source;
             let (binding, rest) = match rest {
                 [flag, package, dependency, function, table, tail @ ..] if flag == "--char-map" => {
@@ -184,6 +188,7 @@ fn run() -> Result<(), String> {
                 Path::new(root),
                 name,
                 Path::new(output),
+                binary,
                 archive,
                 binding,
                 release,

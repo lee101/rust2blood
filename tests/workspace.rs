@@ -326,3 +326,241 @@ fn selected_binary_links_its_own_library_and_skips_helper_binary() {
     assert!(String::from_utf8_lossy(&failed.stderr).contains("mixed library"));
     fs::remove_dir_all(dir).unwrap();
 }
+
+#[test]
+fn full_package_links_every_binary_and_commits_only_after_all_succeed() {
+    let root = std::env::temp_dir().join(format!("r2b-targets-{}", std::process::id()));
+    fs::create_dir(&root).unwrap();
+    fs::create_dir_all(root.join("src/bin")).unwrap();
+    fs::create_dir_all(root.join("shared/src")).unwrap();
+    fs::write(
+        root.join("Cargo.toml"),
+        r#"
+[workspace]
+members=["shared"]
+resolver="3"
+[package]
+name="client"
+edition="2024"
+version="0.1.0"
+default-run="client"
+[lib]
+name="client_api"
+[dependencies]
+shared={path="shared"}
+"#,
+    )
+    .unwrap();
+    fs::write(
+        root.join("shared/Cargo.toml"),
+        "[package]\nname='shared'\nversion='0.1.0'\nedition='2024'\n[lib]\nname='other_api'\n",
+    )
+    .unwrap();
+    fs::write(
+        root.join("shared/src/lib.rs"),
+        "pub fn answer()->bool{true}",
+    )
+    .unwrap();
+    fs::write(
+        root.join("src/lib.rs"),
+        "pub fn call()->bool{other_api::answer()}",
+    )
+    .unwrap();
+    fs::write(
+        root.join("src/main.rs"),
+        r#"fn main(){let v=client_api::call();println!("client={v}");}"#,
+    )
+    .unwrap();
+    let helper = root.join("src/bin/client-info.rs");
+    fs::write(
+        &helper,
+        r#"use client_api::call as get; fn main(){let v=get();eprintln!("info={v}");}"#,
+    )
+    .unwrap();
+    assert!(
+        Command::new("cargo")
+            .args(["generate-lockfile", "--offline"])
+            .current_dir(&root)
+            .status()
+            .unwrap()
+            .success()
+    );
+    let run = |args: &[&str]| {
+        Command::new(env!("CARGO_BIN_EXE_rust2blood"))
+            .args(args)
+            .current_dir(&root)
+            .output()
+            .unwrap()
+    };
+    let package = || run(&["package", ".", "client", "demo"]);
+    let result = package();
+    assert!(
+        result.status.success(),
+        "{}",
+        String::from_utf8_lossy(&result.stderr)
+    );
+    let code = String::from_utf8(result.stdout).unwrap();
+    for ns in [
+        "demo",
+        "demo.bin_client",
+        "demo.bin_client_info",
+        "codex_packages.p_shared",
+    ] {
+        assert_eq!(
+            code.matches(&format!("namespace {ns}\n")).count(),
+            1,
+            "{code}"
+        );
+    }
+    assert_eq!(code.matches("pub fn main(").count(), 2);
+    assert_eq!(code.matches("demo.call()").count(), 2);
+    assert!(
+        !run(&["build", ".", "client", "out", "--bin", "absent"])
+            .status
+            .success()
+    );
+    assert!(!root.join("out").exists());
+    if std::env::var_os("R2B_BLOOD_TEST").is_some() {
+        fs::write(root.join("sources.blood"), code).unwrap();
+        for bin in ["client", "client-info"] {
+            let entry = bin.replace('-', "_");
+            fs::write(root.join("package.blood"),format!(r#"Package {{ name: "demo", version: "0.1.0", entry: "demo.bin_{entry}.main" }}"#)).unwrap();
+            let expected = Command::new("cargo")
+                .args([
+                    "run",
+                    "--offline",
+                    "--locked",
+                    "--quiet",
+                    "-p",
+                    "client",
+                    "--bin",
+                    bin,
+                ])
+                .current_dir(&root)
+                .output()
+                .unwrap();
+            assert!(
+                expected.status.success(),
+                "{}",
+                String::from_utf8_lossy(&expected.stderr)
+            );
+            let together = Command::new("blood")
+                .args(["build", "-o", "combined"])
+                .current_dir(&root)
+                .output()
+                .unwrap();
+            assert!(
+                together.status.success(),
+                "{}",
+                String::from_utf8_lossy(&together.stderr)
+            );
+            let separate = run(&["build", ".", "client", "single", "--bin", bin]);
+            assert!(
+                separate.status.success(),
+                "{}",
+                String::from_utf8_lossy(&separate.stderr)
+            );
+            for name in ["combined", "single"] {
+                let actual = Command::new(root.join(name)).output().unwrap();
+                assert_eq!(actual, expected);
+                fs::remove_file(root.join(name)).unwrap();
+            }
+        }
+    }
+    for bad in [
+        "compile_error!(\"broken\");",
+        "fn helper(){}",
+        "fn main(){let x=client_api::missing();}",
+    ] {
+        fs::write(&helper, bad).unwrap();
+        let failed = package();
+        assert!(!failed.status.success() && failed.stdout.is_empty());
+        assert!(String::from_utf8_lossy(&failed.stderr).contains("binary client-info"));
+        let scan = run(&["workspace", "."]);
+        assert!(scan.status.success());
+        let code = String::from_utf8(scan.stdout).unwrap();
+        assert!(code.contains("p_shared") && !code.contains("p_client"));
+        assert!(String::from_utf8_lossy(&scan.stderr).contains("unsupported\tclient\t"));
+    }
+    fs::remove_dir_all(root).unwrap();
+}
+
+#[cfg(target_os = "macos")]
+#[test]
+fn darwin_linker_directive_reaches_only_final_binary_link() {
+    use std::os::unix::fs::PermissionsExt;
+    if std::env::var_os("R2B_BLOOD_TEST").is_none() {
+        return;
+    }
+    let root = std::env::temp_dir().join(format!("r2b darwin {}", std::process::id()));
+    fs::create_dir(&root).unwrap();
+    fs::create_dir(root.join("src")).unwrap();
+    fs::write(
+        root.join("Cargo.toml"),
+        "[package]\nname='objc-check'\nedition='2024'\nversion='0.1.0'\n",
+    )
+    .unwrap();
+    fs::write(
+        root.join("src/main.rs"),
+        r#"fn main(){println!("linked");}"#,
+    )
+    .unwrap();
+    let script = r#"fn main(){if std::env::var("CARGO_CFG_TARGET_OS").as_deref()==Ok("macos"){println!("cargo:rustc-link-arg=-ObjC");}}"#;
+    fs::write(root.join("build.rs"), script).unwrap();
+    let recorder = root.join("clang-recorder");
+    fs::write(
+        &recorder,
+        r#"#!/bin/sh
+for arg do
+    if [ "$arg" = "-ObjC" ]; then
+        printf '%s\n' "$*" >> "$R2B_TEST_LOG"
+    fi
+done
+exec /usr/bin/clang "$@"
+"#,
+    )
+    .unwrap();
+    fs::set_permissions(&recorder, fs::Permissions::from_mode(0o700)).unwrap();
+    assert!(
+        Command::new("cargo")
+            .args(["generate-lockfile", "--offline"])
+            .current_dir(&root)
+            .status()
+            .unwrap()
+            .success()
+    );
+    let log = root.join("links");
+    let run = |args: &[&str]| {
+        Command::new(env!("CARGO_BIN_EXE_rust2blood"))
+            .args(args)
+            .env("BLOOD_CC", &recorder)
+            .env("R2B_TEST_LOG", &log)
+            .current_dir(&root)
+            .output()
+            .unwrap()
+    };
+    let source = run(&["package", ".", "objc-check", "app"]);
+    assert!(!source.status.success() && source.stdout.is_empty());
+    for flags in [vec![], vec!["--release"]] {
+        let mut args = vec!["build", ".", "objc-check", "out"];
+        args.extend(flags);
+        let compiled = run(&args);
+        assert!(
+            compiled.status.success(),
+            "{}",
+            String::from_utf8_lossy(&compiled.stderr)
+        );
+        let linked = fs::read_to_string(&log).unwrap();
+        assert_eq!(linked.lines().count(), 1);
+        assert!(linked.contains("executable") && !linked.contains(" -c "));
+        let out = Command::new(root.join("out")).output().unwrap();
+        assert!(out.status.success());
+        assert_eq!(out.stdout, b"linked\n");
+        fs::remove_file(root.join("out")).unwrap();
+        fs::remove_file(&log).unwrap();
+    }
+    fs::write(root.join("build.rs"), script.replace("-ObjC", "-all_load")).unwrap();
+    let failed = run(&["build", ".", "objc-check", "out"]);
+    assert!(!failed.status.success() && !root.join("out").exists() && !log.exists());
+    fs::remove_dir_all(root).unwrap();
+}

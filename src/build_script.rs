@@ -4,7 +4,14 @@ use crate::target::Target;
 use quote::{ToTokens, quote};
 use syn::{Expr, Item, Lit, Stmt};
 
-pub fn inactive(source: &str, target: &Target) -> Result<(), String> {
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub enum Link {
+    #[default]
+    Normal,
+    MacObjC,
+}
+
+pub fn directive(source: &str, target: &Target) -> Result<Link, String> {
     let file = syn::parse_file(source).map_err(|e| e.to_string())?;
     let unsupported = "unsupported custom build script";
     let [Item::Fn(main)] = file.items.as_slice() else {
@@ -48,12 +55,15 @@ pub fn inactive(source: &str, target: &Target) -> Result<(), String> {
         return Err(unsupported.into());
     }
     if target.dependency(&format!("cfg(target_os = {})", name.to_token_stream()), "")? {
+        if name.value() == "macos" && flag.value() == "cargo:rustc-link-arg=-ObjC" {
+            return Ok(Link::MacObjC);
+        }
         return Err(format!(
             "unsupported active linker directive: {}",
             flag.value()
         ));
     }
-    Ok(())
+    Ok(Link::Normal)
 }
 
 #[cfg(test)]
@@ -68,19 +78,17 @@ mod tests {
             ))
             .unwrap()
         };
-        inactive(script, &target("linux")).unwrap();
-        assert!(
-            inactive(script, &target("macos"))
-                .unwrap_err()
-                .contains("-ObjC")
-        );
+        assert_eq!(directive(script, &target("linux")).unwrap(), Link::Normal);
+        assert_eq!(directive(script, &target("macos")).unwrap(), Link::MacObjC);
+        assert!(directive(&script.replace("-ObjC", "-all_load"), &target("macos")).is_err());
+        assert!(directive(&script.replace("macos", "linux"), &target("linux")).is_err());
         for changed in [
             script.replace("==", "!="),
             script.replace("fn main(){", "fn main(){extra();"),
             script.replace("CARGO_CFG_TARGET_OS", "OTHER"),
             script.replace("-ObjC", "{env}"),
         ] {
-            assert!(inactive(&changed, &target("linux")).is_err());
+            assert!(directive(&changed, &target("linux")).is_err());
         }
     }
 }

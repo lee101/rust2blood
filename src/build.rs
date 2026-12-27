@@ -34,7 +34,7 @@ fn stage(parent: &Path) -> io::Result<Stage> {
 }
 
 fn compile(
-    source: &str,
+    program: &crate::cargo::Output,
     destination: &Path,
     archive: Option<&Path>,
     release: bool,
@@ -55,9 +55,13 @@ fn compile(
         "Package { name: \"program\", version: \"0.1.0\", entry: \"program.main\" }\n".to_owned()
     };
     fs::write(stage.0.join("package.blood"), manifest)?;
-    fs::write(stage.0.join("main.blood"), source)?;
+    fs::write(stage.0.join("main.blood"), &program.source)?;
     let mut command = Command::new("blood");
     command.arg("build");
+    let proof = stage.0.join("objc-linked");
+    if program.link == crate::cargo::Link::MacObjC {
+        configure_objc(&mut command, &stage.0)?;
+    }
     if release {
         command.args(["--release", "--opt", "3", "--lto", "thin"]);
         if cfg!(all(target_arch = "aarch64", target_os = "macos")) {
@@ -71,17 +75,48 @@ fn compile(
     if !status.success() {
         return Err(io::Error::other(format!("blood build failed ({status})")));
     }
+    if program.link == crate::cargo::Link::MacObjC && !proof.is_file() {
+        return Err(io::Error::other(
+            "Blood did not link the executable with -ObjC",
+        ));
+    }
     fs::hard_link(stage.0.join("executable"), destination)
 }
 pub fn run(
     root: &Path,
     name: &str,
     destination: &Path,
+    binary: Option<&str>,
     archive: Option<&Path>,
     binding: Option<crate::chartable::Binding>,
     release: bool,
 ) -> Result<(), String> {
-    let code = super::cargo::program(root, name, archive.is_some(), binding)?;
+    let code = super::cargo::program(root, name, binary, archive.is_some(), binding)?;
     compile(&code, destination, archive, release)
         .map_err(|e| format!("cannot build {}: {e}", destination.display()))
+}
+
+// Blood's manifest supports a small set of ld_flags. For this one additional
+// Cargo directive, route the final Darwin link through its Clang driver hook.
+#[cfg(target_os = "macos")]
+fn configure_objc(command: &mut Command, stage: &Path) -> io::Result<()> {
+    use std::os::unix::fs::PermissionsExt;
+    let dir = stage.canonicalize()?;
+    let driver = dir.join("clang-r2b");
+    fs::write(&driver, include_str!("clang-objc.sh"))?;
+    fs::set_permissions(&driver, fs::Permissions::from_mode(0o700))?;
+    let clang = std::env::var_os("BLOOD_CC").unwrap_or_else(|| "/usr/bin/clang".into());
+    command
+        .env("R2B_CLANG", clang)
+        .env("R2B_LINK_PROOF", dir.join("objc-linked"))
+        .env("BLOOD_CC", driver)
+        .env("BLOOD_DIRECT_LD", "0");
+    Ok(())
+}
+
+#[cfg(not(target_os = "macos"))]
+fn configure_objc(_: &mut Command, _: &Path) -> io::Result<()> {
+    Err(io::Error::other(
+        "a native Darwin compiler is required for -ObjC",
+    ))
 }

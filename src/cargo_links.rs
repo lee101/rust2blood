@@ -10,6 +10,7 @@ use syn::{Item, UseTree, Visibility};
 
 #[derive(Default)]
 pub struct Library {
+    pub name: String,
     pub namespace: String,
     pub exports: BTreeMap<String, usize>,
 }
@@ -56,10 +57,30 @@ pub fn order<'a>(packages: &[&'a Value], selected: Option<&str>) -> Result<Vec<&
     Ok(ordered)
 }
 
-pub fn resolve(pkg: &Value, libs: &BTreeMap<String, Library>) -> Result<Imports, String> {
+pub fn resolve(
+    pkg: &Value,
+    libs: &BTreeMap<String, Library>,
+    own: Option<&Library>,
+) -> Result<Imports, String> {
     let mut imports = Imports::new();
     let mut missing = BTreeSet::new();
     let mut aliases = BTreeSet::new();
+    let mut bind = |name: &str, lib: &Library| -> Result<(), String> {
+        let alias = name.replace('-', "_");
+        if !crate::ident(&alias) || !aliases.insert(alias.clone()) {
+            return Err("invalid dependency alias".into());
+        }
+        for (f, arity) in &lib.exports {
+            imports.insert(
+                format!("{alias}::{f}"),
+                (format!("{}.{f}", lib.namespace), *arity),
+            );
+        }
+        Ok(())
+    };
+    if let Some(lib) = own {
+        bind(&lib.name, lib)?;
+    }
     for d in array(pkg, "dependencies")?
         .iter()
         .filter(|d| d["kind"] != "dev")
@@ -74,16 +95,7 @@ pub fn resolve(pkg: &Value, libs: &BTreeMap<String, Library>) -> Result<Imports,
             missing.insert(name);
             continue;
         };
-        let alias = d["rename"].as_str().unwrap_or(name).replace('-', "_");
-        if !crate::ident(&alias) || !aliases.insert(alias.clone()) {
-            return Err("invalid dependency alias".into());
-        }
-        for (f, arity) in &lib.exports {
-            imports.insert(
-                format!("{alias}::{f}"),
-                (format!("{}.{f}", lib.namespace), *arity),
-            );
-        }
+        bind(d["rename"].as_str().unwrap_or(&lib.name), lib)?;
     }
     if !missing.is_empty() {
         return Err(format!(

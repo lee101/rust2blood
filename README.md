@@ -109,7 +109,7 @@ external error types still need explicit lowering.
 
 ### Cargo workspace inputs
 
-Use `rust2blood workspace ROOT` for library sources on stdout and a TSV
+Use `rust2blood workspace ROOT` for translated sources on stdout and a TSV
 report on stderr, or `rust2blood package ROOT NAME NS` for one package.
 Cargo metadata is queried offline with the lockfile and without building
 the project. Direct calls between translated libraries support ordinary
@@ -259,6 +259,9 @@ decoding. Do not serialize these inbound types as protocol responses.
 
 `rust2blood build ROOT NAME OUTPUT` selects the sole binary or Cargo default-run.
 Add `--release` immediately after OUTPUT for Blood optimization level 3 and thin LTO.
+Use `--bin TARGET` after that optional flag to choose a specific executable
+by Cargo target name, overriding default-run. A missing target or unmet
+required features fail before an executable is published.
 On Apple Silicon this explicitly targets `aarch64-apple-darwin`. The compiler
 still derives Rust configuration from the host, so this is a native build.
 It links the package library using the declared library name. It supports
@@ -271,8 +274,13 @@ to compare status and both streams with a three-crate Rust application.
 The workspace scan still requires support for every production target.
 The translator recognizes a single literal Cargo linker argument guarded by
 a target OS check, such as the Codex CLI's macOS `-ObjC` directive. It can
-omit this script on other systems. Active linker directives and general build
-scripts remain unsupported. No build script is executed by translation.
+omit this script on other systems. On macOS, `build` uses Blood's
+`BLOOD_CC` hook to pass `-ObjC` only to the final Clang link. The hook
+delegates to an existing BLOOD_CC or /usr/bin/clang and must confirm a
+successful link before the executable can be published. Source-only
+translation rejects that active directive because plain Blood source
+cannot retain it. Other active directives and general build scripts remain
+unsupported. No build script is executed by translation.
 For Unicode mappings, pass `--char-map PACKAGE DEPENDENCY FUNCTION TABLE`
 before any archive flag. The package must be in the selected graph.
 
@@ -332,8 +340,13 @@ library code. The probe checks both failure paths with test-only archives
 and checks successful initialization against the real provider.
 
 When following a path dependency, Cargo selects its library even if the
-dependency also ships binaries. The workspace report and direct package
-translation continue to reject mixed targets until all targets are supported.
+dependency also ships binaries. The library's declared target name is
+used unless the dependency edge explicitly renames it. Direct `package`
+and `workspace` translations include every production binary regardless of
+default-run. For a library with binaries or a package with multiple binaries,
+each entry lives under `NS.bin_TARGET.main`, replacing hyphens with
+underscores. The library stays in NS. Colliding target names and unsupported
+companions reject the whole package without exposing partial code or exports.
 
 The `functions`, `methods`, `probes` and `method-probes` scans accept
 `ROOT --cfg CFG` with the output of `rustc --print cfg -C opt-level=3`.
