@@ -556,3 +556,22 @@ first values as absent or empty, even if later duplicates are valid.
 The compiler accepts only the five known correlation header names.
 The generated accessors do not implement sensitive flags, tracing,
 summary formatting or forwarding of duplicate headers.
+
+
+### HTTP retry deadlines
+
+`rust2blood retry-after "$root/http-client/src/retry_after.rs" demo.retry_after`
+translates the checked Codex retry-advice type. The compiler validates the
+header lookup, clock order, decimal parser and deadline arithmetic before
+emitting Blood. The runtime accepts nonnegative delay seconds and all
+three HTTP date formats accepted by httpdate 1.0.3. It preserves the
+1970–2069 window for two-digit years. Dates before receipt and explicit
+zero yield an expired deadline. Invalid and overflowing inputs yield None.
+
+Pass first values keyed by lowercase header name to `from_headers`.
+`from_header` samples wall time before monotonic time. Call
+`remaining_delay` on the returned value to avoid restarting a delay.
+The generated `TimeParts` stores whole seconds and nanoseconds separately.
+`from_header_at` and `remaining_at` take explicit clock samples for
+deterministic testing. The checked-add limit uses signed 64-bit seconds,
+as observed on the macOS host.

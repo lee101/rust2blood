@@ -21,6 +21,7 @@ mod projection;
 mod provider;
 mod request_ids;
 mod resources;
+mod retry_after;
 mod schema_records;
 mod shapes;
 mod slice;
@@ -48,6 +49,7 @@ const HELP: &str = "rust2blood 0.1.0
   rust2blood emit FILE.rs [FUNCTION ...]     Lower functions into a Blood fragment
   rust2blood audit DIRECTORY                 Report top-level function coverage as TSV
   rust2blood provider FILE NS                 Bind a rustls provider initializer
+  rust2blood retry-after FILE NS  Translate monotonic HTTP retry advice
   rust2blood request-ids FILE NS  Translate request ID lookups on normalized first header values
   rust2blood headers FILE CONSTANTS NS OWNER CONSTRUCTOR  Translate HTTP header selection
   rust2blood projection FILE NS STRUCT FIELDS...  Emit a scalar JSON decoder
@@ -197,6 +199,10 @@ fn run() -> Result<(), String> {
                 binding,
                 release,
             )?
+        }
+        [cmd, path, ns] if cmd == "retry-after" && ns.split('.').all(ident) => {
+            let src = fs::read_to_string(path).map_err(|e| e.to_string())?;
+            print!("{}", retry_after::translate(&src, ns)?);
         }
         [cmd, path, ns] if cmd == "request-ids" && ns.split('.').all(ident) => {
             let src = fs::read_to_string(path).map_err(|e| e.to_string())?;

@@ -1,0 +1,139 @@
+// Keep seconds separate so HTTP dates through year 9999 and long delays fit.
+pub struct TimeParts { pub seconds: u64, pub nanos: u64 }
+pub struct RETRY_TYPE { at: TimeParts }
+
+priv fn split_time(ns: u64) -> TimeParts {
+    TimeParts { seconds: ns / 1000000000, nanos: ns % 1000000000 }
+}
+
+priv fn since(later: TimeParts, earlier: TimeParts) -> TimeParts {
+    if later.seconds < earlier.seconds || (later.seconds == earlier.seconds && later.nanos <= earlier.nanos) {
+        return split_time(0)
+    }
+    let s = later.seconds - earlier.seconds
+    if later.nanos < earlier.nanos {
+        return TimeParts { seconds: s - 1, nanos: later.nanos + 1000000000 - earlier.nanos }
+    }
+    TimeParts { seconds: s, nanos: later.nanos - earlier.nanos }
+}
+
+pub fn from_delay_at(delay: TimeParts, received_ns: u64) -> Option<RETRY_TYPE> {
+    if delay.nanos >= 1000000000 { return .None }
+    let now = split_time(received_ns)
+    let nanos = now.nanos + delay.nanos
+    let base = now.seconds + nanos / 1000000000
+    if delay.seconds > 9223372036854775807u64 - base { return .None }
+    .Some(RETRY_TYPE { at: TimeParts { seconds: base + delay.seconds, nanos: nanos % 1000000000 } })
+}
+
+pub fn from_delay(delay: TimeParts) -> Option<RETRY_TYPE> needs { std.sys.Clock } {
+    from_delay_at(delay, std.sys.Clock.now())
+}
+
+pub fn deadline(advice: RETRY_TYPE) -> TimeParts { advice.at.clone() }
+
+pub fn remaining_at(advice: RETRY_TYPE, now_ns: u64) -> TimeParts {
+    since(advice.at, split_time(now_ns))
+}
+
+pub fn remaining_delay(advice: RETRY_TYPE) -> TimeParts needs { std.sys.Clock } {
+    remaining_at(advice, std.sys.Clock.now())
+}
+
+priv fn decimal(text: str) -> Option<u64> {
+    if text.is_empty() { return .None }
+    for c in text.chars() {
+        if c < 48 || c > 57 { return .None }
+    }
+    let n = std.num.parse_u64(text) catch { _ => { return .None } }
+    .Some(n)
+}
+
+priv fn month_of(name: str) -> Option<std.time.Month> {
+    for i in 1..13 {
+        let m = std.time.Month(i.to_u8())
+        if std.time.month_short(m) == name { return .Some(m) }
+    }
+    .None
+}
+
+priv fn timestamp(day_name: str, full: bool, day: u64, month: str, year: u64, hms: str) -> Option<u64> {
+    if year < 1970 || year > 9999 || day < 1 || day > 31 { return .None }
+    if hms[2..3] != ":" || hms[5..6] != ":" { return .None }
+    let hour = decimal(hms[0..2])?
+    let minute = decimal(hms[3..5])?
+    let second = decimal(hms[6..8])?
+    if hour >= 24 || minute >= 60 || second >= 60 { return .None }
+    let m = month_of(month)?
+    let date = std.time.date(year.to_i32(), m, std.time.Day(day.to_u8())) catch { _ => { return .None } }
+    let weekday = std.time.weekday(date)
+    let expected = if full { std.time.weekday_long(weekday) } else { std.time.weekday_short(weekday) }
+    if expected != day_name { return .None }
+    .Some(std.time.days_from_civil(date).to_u64() * 86400 + hour * 3600 + minute * 60 + second)
+}
+
+// Match httpdate 1.0.3 including its fixed 1970..2069 RFC 850 year window.
+priv fn http_date(s: str) -> Option<u64> {
+    if s.len() < 24 || s.len() > 33 { return .None }
+    for c in s.chars() { if c > 127 { return .None } }
+    if s.len() == 24 {
+        if s[3..4] != " " || s[7..8] != " " || s[10..11] != " " || s[19..20] != " " { return .None }
+        let d = if s[8..9] == " " { decimal(s[9..10])? } else { decimal(s[8..10])? }
+        return timestamp(s[0..3], false, d, s[4..7], decimal(s[20..24])?, s[11..19])
+    }
+    if !s.ends_with(" GMT") { return .None }
+    if s.len() == 29 && s[3..5] == ", " {
+        if s[7..8] != " " || s[11..12] != " " || s[16..17] != " " { return .None }
+        return timestamp(s[0..3], false, decimal(s[5..7])?, s[8..11], decimal(s[12..16])?, s[17..25])
+    }
+    let pos = s.len() - 22
+    if s[pos-2..pos] != ", " || s[pos+2..pos+3] != "-" || s[pos+6..pos+7] != "-" { return .None }
+    let yy = decimal(s[pos+7..pos+9])?
+    let year = if yy < 70 { yy + 2000 } else { yy + 1900 }
+    timestamp(s[0..pos-2], true, decimal(s[pos..pos+2])?, s[pos+3..pos+6], year, s[pos+10..pos+18])
+}
+
+priv fn space(c: u32) -> bool {
+    (c >= 9 && c <= 13) || c == 32 || c == 133 || c == 160 || c == 5760
+        || (c >= 8192 && c <= 8202) || c == 8232 || c == 8233 || c == 8239 || c == 8287 || c == 12288
+}
+
+priv fn trimmed(value: str) -> str {
+    let start: u64 = 0
+    let end: u64 = 0
+    let offset: u64 = 0
+    for c in value.chars() {
+        let size: u64 = if c < 128 { 1 } else if c < 2048 { 2 } else if c < 65536 { 3 } else { 4 }
+        if !space(c) {
+            if end == 0 { start = offset }
+            end = offset + size
+        }
+        offset += size
+    }
+    value[start..end]
+}
+
+pub fn from_header_at(value: str, wall_ns: i64, received_ns: u64) -> Option<RETRY_TYPE> {
+    let s = trimmed(value)
+    if decimal(s) is .Some(seconds) {
+        return from_delay_at(TimeParts { seconds, nanos: 0 }, received_ns)
+    }
+    let epoch = http_date(s)?
+    if wall_ns < 0 {
+        let before = split_time((-(wall_ns + 1)).to_u64() + 1)
+        return from_delay_at(TimeParts { seconds: epoch + before.seconds, nanos: before.nanos }, received_ns)
+    }
+    from_delay_at(since(TimeParts { seconds: epoch, nanos: 0 }, split_time(wall_ns.to_u64())), received_ns)
+}
+
+pub fn from_header(value: str) -> Option<RETRY_TYPE> needs { std.sys.Clock } {
+    let wall = std.sys.Clock.wall()
+    let received = std.sys.Clock.now()
+    from_header_at(value, wall.ns, received)
+}
+
+pub fn from_headers(first: Map<str, str>) -> Option<RETRY_TYPE> needs { std.sys.Clock } {
+    let .Some(value) = first.get_view("retry-after") else { return .None }
+    for c in value.chars() { if (c < 32 && c != 9) || c > 126 { return .None } }
+    from_header(value)
+}
