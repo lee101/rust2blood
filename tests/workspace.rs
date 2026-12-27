@@ -292,7 +292,7 @@ fn selected_binary_links_its_own_library_and_skips_helper_binary() {
     );
     let compile = || {
         Command::new(env!("CARGO_BIN_EXE_rust2blood"))
-            .args(["build", ".", "mixed", "out"])
+            .args(["build", ".", "mixed", "out", "--release"])
             .current_dir(&dir)
             .output()
             .unwrap()

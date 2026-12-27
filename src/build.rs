@@ -33,7 +33,12 @@ fn stage(parent: &Path) -> io::Result<Stage> {
     ))
 }
 
-fn compile(source: &str, destination: &Path, archive: Option<&Path>) -> io::Result<()> {
+fn compile(
+    source: &str,
+    destination: &Path,
+    archive: Option<&Path>,
+    release: bool,
+) -> io::Result<()> {
     let parent = destination
         .parent()
         .ok_or_else(|| io::Error::other("expected output file"))?;
@@ -51,8 +56,16 @@ fn compile(source: &str, destination: &Path, archive: Option<&Path>) -> io::Resu
     };
     fs::write(stage.0.join("package.blood"), manifest)?;
     fs::write(stage.0.join("main.blood"), source)?;
-    let status = Command::new("blood")
-        .args(["build", "-o", "executable"])
+    let mut command = Command::new("blood");
+    command.arg("build");
+    if release {
+        command.args(["--release", "--opt", "3", "--lto", "thin"]);
+        if cfg!(all(target_arch = "aarch64", target_os = "macos")) {
+            command.args(["--target", "aarch64-apple-darwin"]);
+        }
+    }
+    let status = command
+        .args(["-o", "executable"])
         .current_dir(&stage.0)
         .status()?;
     if !status.success() {
@@ -66,8 +79,9 @@ pub fn run(
     destination: &Path,
     archive: Option<&Path>,
     binding: Option<crate::chartable::Binding>,
+    release: bool,
 ) -> Result<(), String> {
     let code = super::cargo::program(root, name, archive.is_some(), binding)?;
-    compile(&code, destination, archive)
+    compile(&code, destination, archive, release)
         .map_err(|e| format!("cannot build {}: {e}", destination.display()))
 }

@@ -256,6 +256,9 @@ decoding. Do not serialize these inbound types as protocol responses.
 ### Standalone executable builds
 
 `rust2blood build ROOT NAME OUTPUT` selects the sole binary or Cargo default-run.
+Add `--release` immediately after OUTPUT for Blood optimization level 3 and thin LTO.
+On Apple Silicon this explicitly targets `aarch64-apple-darwin`. The compiler
+still derives Rust configuration from the host, so this is a native build.
 It links the package library using the declared library name. It supports
 a synchronous unit-returning main, local bindings, print!, println! and
 eprintln! using the supported formatting subset. It emits Blood into a
