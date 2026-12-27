@@ -239,3 +239,13 @@ enum covers the TOML variants reachable from JSON, excluding date/time.
 command identity, name lookup and visible name list. It supports kebab-case
 names, literal overrides, aliases, hidden variants and selected platform guards.
 Payload parsing and handlers remain separate.
+
+The Serde pass follows acyclic same-file record and unit-enum references
+through Option and Vec. A root emits its dependencies once. Supported
+omission predicates include Option::is_none and defaulted empty strings
+or vectors. The Rust probe keeps the matching declarations together.
+
+Use `wire-read FILE NS TYPE` for inbound data only. It also accepts
+serde_json::Value and imported std::collections::HashMap with String
+keys for selected schemas. Output-only skip predicates have no effect on
+decoding. Do not serialize these inbound types as protocol responses.

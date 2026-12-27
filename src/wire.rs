@@ -1,4 +1,5 @@
 //! Standalone Serde records. Unknown representation changes reject a record.
+use std::collections::{BTreeMap, BTreeSet};
 use syn::{Attribute, Fields, GenericArgument, Item, PathArguments, Type, ext::IdentExt};
 
 #[derive(Default)]
@@ -11,6 +12,7 @@ struct Attrs {
     rename: Option<String>,
     alias: Option<String>,
     case: Option<String>,
+    skip_if: Option<String>,
 }
 fn attrs(list: &[Attribute]) -> Option<Attrs> {
     let mut a = Attrs::default();
@@ -39,6 +41,8 @@ fn attrs(list: &[Attribute]) -> Option<Attrs> {
                     a.rename = Some(m.value()?.parse::<syn::LitStr>()?.value())
                 } else if m.path.is_ident("alias") && a.alias.is_none() {
                     a.alias = Some(m.value()?.parse::<syn::LitStr>()?.value())
+                } else if m.path.is_ident("skip_serializing_if") && a.skip_if.is_none() {
+                    a.skip_if = Some(m.value()?.parse::<syn::LitStr>()?.value())
                 } else if m.path.is_ident("rename_all") {
                     a.case = Some(m.value()?.parse::<syn::LitStr>()?.value())
                 } else {
@@ -51,8 +55,22 @@ fn attrs(list: &[Attribute]) -> Option<Attrs> {
     }
     Some(a)
 }
-fn ty(t: &Type) -> Option<String> {
+#[derive(Clone, Copy, Default)]
+struct Mode {
+    decode_only: bool,
+    std_map: bool,
+}
+fn ty(t: &Type, local: &BTreeSet<String>, mode: Mode) -> Option<String> {
     let Type::Path(p) = t else { return None };
+    if mode.decode_only
+        && p.qself.is_none()
+        && p.path.segments.len() == 2
+        && p.path.segments[0].ident == "serde_json"
+        && p.path.segments[1].ident == "Value"
+        && p.path.segments.iter().all(|s| s.arguments.is_empty())
+    {
+        return Some("std.json.Value".into());
+    }
     if p.qself.is_some() || p.path.segments.len() != 1 {
         return None;
     }
@@ -64,15 +82,27 @@ fn ty(t: &Type) -> Option<String> {
             "usize" => Some("u64".into()),
             "isize" => Some("i64".into()),
             "u8" | "u16" | "u32" | "u64" | "i8" | "i16" | "i32" | "i64" | "bool" => Some(n),
+            _ if local.contains(&n) => Some(n),
             _ => None,
         },
+        PathArguments::AngleBracketed(a) if mode.std_map && n == "HashMap" && a.args.len() == 2 => {
+            let (GenericArgument::Type(Type::Path(k)), GenericArgument::Type(v)) =
+                (&a.args[0], &a.args[1])
+            else {
+                return None;
+            };
+            if k.qself.is_some() || !k.path.is_ident("String") {
+                return None;
+            }
+            Some(format!("Map<str, {}>", ty(v, local, mode)?))
+        }
         PathArguments::AngleBracketed(a)
             if a.args.len() == 1 && matches!(n.as_str(), "Option" | "Vec") =>
         {
             let GenericArgument::Type(t) = &a.args[0] else {
                 return None;
             };
-            Some(format!("{n}<{}>", ty(t)?))
+            Some(format!("{n}<{}>", ty(t, local, mode)?))
         }
         _ => None,
     }
@@ -140,13 +170,16 @@ fn rename(s: &str, case: Option<&str>, variant: bool) -> Option<String> {
     })
 }
 pub fn declaration(item: &Item) -> Option<(String, String)> {
+    lower(item, &BTreeSet::new(), Mode::default())
+}
+fn lower(item: &Item, local: &BTreeSet<String>, mode: Mode) -> Option<(String, String)> {
     let (id, list) = match item {
         Item::Struct(s) if s.generics.params.is_empty() => (&s.ident, &s.attrs),
         Item::Enum(e) if e.generics.params.is_empty() => (&e.ident, &e.attrs),
         _ => return None,
     };
     let a = attrs(list)?;
-    if !a.serialize || !a.deserialize || a.default || a.alias.is_some() {
+    if !a.serialize || !a.deserialize || a.default || a.alias.is_some() || a.skip_if.is_some() {
         return None;
     }
     let name = id.unraw().to_string();
@@ -157,7 +190,7 @@ pub fn declaration(item: &Item) -> Option<(String, String)> {
             if f.attrs.iter().any(|v| !v.path().is_ident("doc")) {
                 return None;
             }
-            let t = ty(&f.ty)?;
+            let t = ty(&f.ty, local, mode)?;
             if t == "str" {
                 out = "@derive(std.Json, std.Eq, std.Ord, std.Hash)\n".into()
             }
@@ -183,8 +216,19 @@ pub fn declaration(item: &Item) -> Option<(String, String)> {
                 if let Some(alias) = field.alias {
                     opts.push(format!("alias: {}", key(&alias)?))
                 }
-                let ty = ty(&f.ty)?;
-                if field.default && !ty.starts_with("Option<") {
+                let ty = ty(&f.ty, local, mode)?;
+                if let Some(predicate) = field.skip_if.filter(|_| !mode.decode_only) {
+                    match predicate.as_str() {
+                        "Option::is_none" if ty.starts_with("Option<") => {}
+                        "Vec::is_empty" if field.default && ty.starts_with("Vec<") => {}
+                        "String::is_empty" if field.default && ty == "str" => {}
+                        _ => return None,
+                    }
+                    opts.push("omit_empty: true".into());
+                } else if field.default && !ty.starts_with("Option<") {
+                    if local.contains(&ty) {
+                        return None;
+                    }
                     opts.push("default: true".into())
                 }
                 out.push_str(&format!(
@@ -201,7 +245,8 @@ pub fn declaration(item: &Item) -> Option<(String, String)> {
                     return None;
                 }
                 let field = attrs(&v.attrs)?;
-                if field.alias.is_some()
+                if field.skip_if.is_some()
+                    || field.alias.is_some()
                     || field.case.is_some()
                     || field.default
                     || field.deny
@@ -227,10 +272,11 @@ pub fn declaration(item: &Item) -> Option<(String, String)> {
 
 // Emit only the data declaration, original serde attributes and generated scalar
 // inputs. Omit application code, custom derives and unrelated attribute macros.
-fn sample(t: &Type, present: bool) -> String {
+fn sample(t: &Type, present: bool, local: &BTreeMap<String, usize>) -> String {
     let Type::Path(p) = t else { unreachable!() };
     let seg = &p.path.segments[0];
     match seg.ident.to_string().as_str() {
+        "String" if !present => "String::new()".into(),
         "String" => r#""value-猫".to_owned()"#.to_string(),
         "bool" => present.to_string(),
         "Vec" | "Option" => {
@@ -241,12 +287,13 @@ fn sample(t: &Type, present: bool) -> String {
                 unreachable!()
             };
             match (seg.ident == "Vec", present) {
-                (true, true) => format!("vec![{}]", sample(inner, true)),
+                (true, true) => format!("vec![{}]", sample(inner, true, local)),
                 (true, false) => "vec![]".into(),
-                (false, true) => format!("Some({})", sample(inner, true)),
+                (false, true) => format!("Some({})", sample(inner, true, local)),
                 (false, false) => "None".into(),
             }
         }
+        name if local.contains_key(name) => format!("make_{}({present})", local[name]),
         _ => {
             if present {
                 "17".into()
@@ -256,7 +303,7 @@ fn sample(t: &Type, present: bool) -> String {
         }
     }
 }
-pub fn probe(item: &Item, ns: &str, id: usize) -> String {
+fn fixture(item: &Item, local: &BTreeMap<String, usize>) -> (String, String, Vec<String>) {
     use quote::ToTokens;
     let mut record = item.clone();
     let keep = |a: &Attribute| a.path().is_ident("serde");
@@ -273,7 +320,7 @@ pub fn probe(item: &Item, ns: &str, id: usize) -> String {
                     .fields
                     .iter()
                     .map(|f| {
-                        let val = sample(&f.ty, present);
+                        let val = sample(&f.ty, present, local);
                         if let Some(field) = &f.ident {
                             format!("{field}: {val}")
                         } else {
@@ -304,16 +351,170 @@ pub fn probe(item: &Item, ns: &str, id: usize) -> String {
         }
         _ => unreachable!(),
     };
-    let mut src = format!(
-        "mod r{id} {{ #[derive(serde::Serialize,serde::Deserialize)] {} pub fn probe() {{\n",
-        record.to_token_stream()
-    );
-    for value in expressions {
-        src.push_str(&format!("super::check({ns:?},{name:?}, {value});\n"));
-    }
-    src.push_str("} }\n");
-    src
+    (
+        name,
+        format!(
+            "#[derive(serde::Serialize,serde::Deserialize)] {}",
+            record.to_token_stream()
+        ),
+        expressions,
+    )
 }
+
+pub struct Schema<'a> {
+    pub name: String,
+    pub code: String,
+    items: Vec<&'a Item>,
+}
+impl Schema<'_> {
+    pub fn probe(&self, ns: &str, id: usize) -> String {
+        let mut src = format!("mod r{id} {{\n");
+        let mut local = BTreeMap::new();
+        for (i, item) in self.items.iter().enumerate() {
+            let (name, decl, values) = fixture(item, &local);
+            src += &decl;
+            if name == self.name {
+                src += " pub fn probe() {\n";
+                for value in values {
+                    src += &format!("super::check({ns:?},{name:?}, {value});\n");
+                }
+                src += "}\n";
+            } else {
+                src += &format!(
+                    " fn make_{i}(present:bool)->{name}{{ if present {{ {} }} else {{ {} }} }}\n",
+                    values[0],
+                    values.last().unwrap()
+                );
+                local.insert(name, i);
+            }
+        }
+        src += "}\n";
+        src
+    }
+}
+
+fn type_id(item: &Item) -> Option<String> {
+    match item {
+        Item::Struct(s) => Some(s.ident.unraw().to_string()),
+        Item::Enum(e) => Some(e.ident.unraw().to_string()),
+        _ => None,
+    }
+}
+
+// Follow only bare local types and the two supported containers. Unsupported
+// types, ambiguous cfg declarations and cycles reject the complete root.
+pub fn schema<'a>(file: &'a syn::File, root: &'a Item) -> Option<Schema<'a>> {
+    build_schema(file, root, Mode::default())
+}
+
+pub fn decoder(file: &syn::File, name: &str) -> Result<String, String> {
+    use quote::ToTokens;
+    let mut matches = file
+        .items
+        .iter()
+        .filter(|i| type_id(i).as_deref() == Some(name));
+    let root = matches.next().ok_or("missing decoder root")?;
+    if matches.next().is_some() {
+        return Err("ambiguous decoder root".into());
+    }
+    let std_map=file.items.iter().any(|i|matches!(i,Item::Use(u) if u.to_token_stream().to_string()==quote::quote!(use std::collections::HashMap;).to_string()));
+    let mode = Mode {
+        decode_only: true,
+        std_map,
+    };
+    let schema = build_schema(file, root, mode).ok_or("unsupported decoder schema")?;
+    Ok(format!(
+        "// Inbound only. Serialization predicates are excluded.\n{}",
+        schema.code
+    ))
+}
+fn build_schema<'a>(file: &'a syn::File, root: &'a Item, mode: Mode) -> Option<Schema<'a>> {
+    let name = type_id(root)?;
+    if let Some((_, code)) = declaration(root) {
+        return Some(Schema {
+            name,
+            code,
+            items: vec![root],
+        });
+    }
+    fn visit<'a>(
+        file: &'a syn::File,
+        item: &'a Item,
+        visiting: &mut BTreeSet<String>,
+        local: &mut BTreeSet<String>,
+        schema: &mut Schema<'a>,
+        mode: Mode,
+    ) -> Option<()> {
+        let name = type_id(item)?;
+        if local.contains(&name) {
+            return Some(());
+        }
+        if !visiting.insert(name.clone()) || visiting.len() > 64 {
+            return None;
+        }
+        if let Item::Struct(s) = item {
+            for f in &s.fields {
+                if ty(&f.ty, local, mode).is_some() {
+                    continue;
+                }
+                let mut t = &f.ty;
+                loop {
+                    let Type::Path(p) = t else { return None };
+                    if p.qself.is_some()
+                        || p.path.leading_colon.is_some()
+                        || p.path.segments.len() != 1
+                    {
+                        return None;
+                    }
+                    let seg = &p.path.segments[0];
+                    if let PathArguments::AngleBracketed(a) = &seg.arguments
+                        && (seg.ident == "Option" || seg.ident == "Vec")
+                        && a.args.len() == 1
+                        && let GenericArgument::Type(inner) = &a.args[0]
+                    {
+                        t = inner;
+                        continue;
+                    }
+                    if !seg.arguments.is_empty() {
+                        return None;
+                    }
+                    let id = seg.ident.to_string();
+                    let mut matches = file
+                        .items
+                        .iter()
+                        .filter(|v| type_id(v).as_deref() == Some(id.as_str()));
+                    let dep = matches.next()?;
+                    if matches.next().is_some() {
+                        return None;
+                    }
+                    visit(file, dep, visiting, local, schema, mode)?;
+                    break;
+                }
+            }
+        }
+        let (_, decl) = lower(item, local, mode)?;
+        schema.code += &decl;
+        schema.items.push(item);
+        visiting.remove(&name);
+        local.insert(name);
+        Some(())
+    }
+    let mut result = Schema {
+        name,
+        code: String::new(),
+        items: vec![],
+    };
+    visit(
+        file,
+        root,
+        &mut BTreeSet::new(),
+        &mut BTreeSet::new(),
+        &mut result,
+        mode,
+    )?;
+    Some(result)
+}
+
 pub const PRELUDE: &str = r#"
 fn check<T: serde::Serialize+serde::de::DeserializeOwned>(ns:&str,name:&str,value:T){
     let json=serde_json::to_string(&value).unwrap();
@@ -345,4 +546,72 @@ mod tests {
             assert!(declaration(&syn::parse_str(src).unwrap()).is_none());
         }
     }
+}
+
+#[test]
+fn nested_schema_checks_the_whole_closure() {
+    let derive = "#[derive(Serialize,Deserialize)]";
+    for (dep, ok) in [
+        ("enum Leaf{One,Two}", true),
+        ("struct Leaf{unknown:Remote}", false),
+        ("struct Leaf{back:Vec<Root>}", false),
+        ("enum Leaf{A} struct Leaf{}", false),
+    ] {
+        let file = syn::parse_file(&format!(
+            "{derive} struct Root{{a:Vec<Option<Leaf>>, b:Leaf}} {derive} {dep}"
+        ))
+        .unwrap();
+        let result = schema(&file, &file.items[0]);
+        assert_eq!(result.is_some(), ok);
+        if let Some(s) = result {
+            assert_eq!(s.code.matches("pub enum Leaf").count(), 1);
+            assert!(s.probe("demo", 0).contains("make_0(true)"));
+        }
+    }
+}
+
+#[test]
+fn omission_requires_equivalent_missing_field_behavior() {
+    for (attrs, ty, ok) in [
+        (
+            r#"skip_serializing_if="Vec::is_empty""#,
+            "Vec<String>",
+            false,
+        ),
+        (
+            r#"default,skip_serializing_if="Vec::is_empty""#,
+            "Vec<String>",
+            true,
+        ),
+        (
+            r#"skip_serializing_if="Option::is_none""#,
+            "Option<bool>",
+            true,
+        ),
+        (r#"skip_serializing_if="custom""#, "String", false),
+    ] {
+        let item = syn::parse_str(&format!(
+            "#[derive(Serialize,Deserialize)] struct Record{{#[serde({attrs})] f:{ty}}}"
+        ))
+        .unwrap();
+        assert_eq!(declaration(&item).is_some(), ok);
+    }
+}
+
+#[test]
+fn decoder_only_ignores_encoding_predicates() {
+    let file = syn::parse_file(
+        r#"
+        use std::collections::HashMap;
+        #[derive(Serialize,Deserialize)] struct Params{caps:Option<Caps>}
+        #[derive(Serialize,Deserialize)] struct Caps{
+           #[serde(default,skip_serializing_if="std::ops::Not::not")] enabled:bool,
+           extra:Option<HashMap<String,serde_json::Value>>
+        }
+    "#,
+    )
+    .unwrap();
+    let code = decoder(&file, "Params").unwrap();
+    assert!(code.contains("Option<Map<str, std.json.Value>>") && code.contains("default: true"));
+    assert!(schema(&file, &file.items[1]).is_none());
 }

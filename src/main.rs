@@ -38,6 +38,7 @@ const HELP: &str = "rust2blood 0.1.0
   rust2blood resources ROOT FILE NS          Translate include_str! constants
   rust2blood commands FILE NS ENUM           Extract clap subcommand identities
   rust2blood dispatch FILE NS MACRO          Extract a request method table
+  rust2blood wire-read FILE NS TYPE           Generate an inbound Serde schema
   rust2blood wire FILE NS TYPE                Generate a standalone Serde data type
   rust2blood wire-probes ROOT                Emit a Rust Serde reference program
   rust2blood wire-types ROOT                 Scan supported Serde records
@@ -277,13 +278,18 @@ fn run() -> Result<(), String> {
             let file = syn::parse_file(&src).map_err(|e| e.to_string())?;
             println!("{}", dispatch::generate(&file, ns, name)?);
         }
+        [cmd, path, ns, name] if cmd == "wire-read" && ns.split('.').all(ident) && ident(name) => {
+            let src = fs::read_to_string(path).map_err(|e| e.to_string())?;
+            let file = syn::parse_file(&src).map_err(|e| e.to_string())?;
+            print!("namespace {ns}\n\n{}", wire::decoder(&file, name)?);
+        }
         [cmd, path, ns, name] if cmd == "wire" && ns.split('.').all(ident) && ident(name) => {
             let src = fs::read_to_string(path).map_err(|e| e.to_string())?;
             let file = syn::parse_file(&src).map_err(|e| e.to_string())?;
             let mut defs = file
                 .items
                 .iter()
-                .filter_map(wire::declaration)
+                .filter_map(|item| wire::schema(&file, item).map(|s| (s.name, s.code)))
                 .filter(|(id, _)| id == name);
             let (_, code) = defs.next().ok_or("unsupported or unknown Serde type")?;
             if defs.next().is_some() {

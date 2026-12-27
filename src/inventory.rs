@@ -124,8 +124,8 @@ pub fn inventory(
         }
         if mode == "wire-probes" {
             for (i, item) in parsed.items.iter().enumerate() {
-                if crate::wire::declaration(item).is_some() {
-                    generated.push_str(&crate::wire::probe(item, &format!("{ns}.wire_{i}"), id));
+                if let Some(schema) = crate::wire::schema(&parsed, item) {
+                    generated.push_str(&schema.probe(&format!("{ns}.wire_{i}"), id));
                     calls.push_str(&format!("r{id}::probe();\n"));
                     id += 1;
                 }
@@ -134,7 +134,8 @@ pub fn inventory(
         }
         if mode == "wire-types" {
             for (i, item) in parsed.items.iter().enumerate() {
-                if let Some((id, code)) = crate::wire::declaration(item) {
+                if let Some(schema) = crate::wire::schema(&parsed, item) {
+                    let (id, code) = (schema.name, schema.code);
                     generated.push_str(&format!("namespace {ns}.wire_{i}\n\n{code}\n"));
                     eprintln!("candidate\t{file}\t{id}");
                 }
