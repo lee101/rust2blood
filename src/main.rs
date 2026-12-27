@@ -1,3 +1,4 @@
+mod async_utils;
 mod attachments;
 mod build;
 mod bytebuf;

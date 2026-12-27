@@ -176,6 +176,29 @@ supply every required method with matching parameter and result types.
 Async methods, default methods, external traits and blanket implementations
 remain unsupported. Use type-checked Rust as input.
 
+### Async utilities
+
+```sh
+rust2blood libraries ../codex-infinity/codex-rs codex-async-utils
+```
+
+The Cargo pass checks both Rust modules and the active rand and Tokio
+dependencies. It evaluates the stack size and initial delay constants and
+derives bounds for the retry exponent. Changes to the select arms, watch
+predicate, jitter range or conversion rules stop generation.
+
+Blood callers use `or_cancel<T>(token) { ... }` for a cooperative operation
+on PoolTasks. A monitor checks cancellation at 1 ms intervals and signals
+the enclosing operation scope. The caller joins the monitor before
+returning. Cancellation cannot interrupt arbitrary blocking foreign code.
+A token already cancelled takes precedence. Tokio may choose either
+ready arm in a tie. For sender-drop completion, `pending_completion`
+returns a separately owned receiver handle that the caller releases.
+`backoff` returns milliseconds, requires `std.sys.Random` and propagates
+entropy errors. Its random sequence can differ from Rust. The translation
+is specialized to the checked async-utils grammar. Arbitrary Tokio futures
+and downstream trait call sites still need lowering.
+
 ### Polling asynchronous decisions
 
 `rust2blood async FILE NS NAME...` emits a Blood state machine for each

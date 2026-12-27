@@ -180,7 +180,11 @@ fn translate(
     let atom = !program
         && deps == BTreeSet::from(["schemars", "serde", "string_cache", "ts-rs"])
         && crate::cached_str::accepts(entries);
+    let async_utils = !program
+        && deps == BTreeSet::from(["rand", "tokio", "tokio-util"])
+        && crate::async_utils::accepts(entries);
     let linked = !uri
+        && !async_utils
         && !atom
         && !cache
         && !attachments
@@ -226,6 +230,12 @@ fn translate(
         return crate::resources::translate(dir, &source, namespace);
     }
     target.resolve(&mut file)?;
+    if async_utils {
+        let child = source.with_file_name("backoff.rs");
+        let path = inside(dir, child.to_str().ok_or("invalid module path")?)?;
+        let backoff = fs::read_to_string(path).map_err(|e| e.to_string())?;
+        return crate::async_utils::translate(file, &backoff, namespace, types, exports);
+    }
     if atom {
         return crate::cached_str::translate(file, namespace, types);
     }

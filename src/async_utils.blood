@@ -1,0 +1,60 @@
+pub const THREAD_STACK_SIZE_BYTES: u64 = @STACK@
+
+@derive(Copy, std.Eq)
+pub enum CancelErr { Cancelled }
+
+// Borrow the caller's receiver and return a separate handle for the same
+// completion. The last sink closes the channel without sending a value.
+pub fn pending_completion(wait: Option<std.sync.Receiver<u8>>) -> Option<std.sync.Receiver<u8>> {
+    if wait is .Some(receiver) && !receiver.is_closed() { return .Some(receiver.share()) }
+    .None
+}
+
+// The monitor cancels only this operation's scope. The flag wakes it
+// immediately on success. Poll external cancellation at most 1 ms apart.
+pub fn or_cancel<T: std.Portable>(token: std.tasks.CancelToken, work: () -> T from {}) -> Result<T, CancelErr> from {} needs { std.tasks.Tasks } {
+    if token.is_cancelled() { return .Err(.Cancelled) }
+    scope {
+        let done = std.sync.WaitFlag.new()
+        defer std.sync.WaitFlag.close(move done)
+        let parent = std.tasks.scope_token()
+        scope {
+            let watcher = fork {
+                while !done.is_set() {
+                    if token.is_cancelled() {
+                        parent.cancel()
+                        break
+                    }
+                    if done.wait_cancel(.Some(1000000)) { break }
+                }
+            }
+            let result = work()
+            done.notify_all()
+            std.tasks.Task.join_ok(move watcher)
+            if parent.is_cancelled() { .Err(.Cancelled) } else { .Ok(move result) }
+        }
+    }
+}
+
+// Rust casts attempt.saturating_sub(1) to i32, then saturates both
+// floating-point conversions. Keep milliseconds to cover all u64 durations.
+pub fn backoff_ms_with_jitter(attempt: u64, jitter: f64) -> u64 {
+    let exponent: u64 = if attempt == 0 { 0 } else { (attempt-1)%4294967296 }
+    let base: u64 = @DELAY@
+    if exponent >= 2147483648 {
+        let negative = 4294967296-exponent
+        if negative >= @NEGATIVE_LIMIT@ { return 0 }
+        for i in 0..negative { base /= 2 }
+    } else if exponent >= @POSITIVE_LIMIT@ { base = std.u64.MAX }
+    else { for i in 0..exponent { base *= 2 } }
+    let scaled = base.to_f64() * jitter
+    if scaled >= 18446744073709551616.0 { return std.u64.MAX }
+    if !(scaled > 0.0) { return 0 }
+    scaled.to_u64()
+}
+
+pub fn backoff(attempt: u64) -> u64 needs { std.sys.Random } fails { std.os.Errno } {
+    let draw = std.rand.below(4503599627370496)?
+    let fraction = draw.to_f64() / 4503599627370496.0
+    backoff_ms_with_jitter(attempt, 0.9 + fraction * (1.1 - 0.9))
+}
