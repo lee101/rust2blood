@@ -1,4 +1,5 @@
 mod cargo;
+mod chartable;
 mod dispatch;
 mod display;
 mod inventory;
@@ -15,6 +16,8 @@ use std::{collections::BTreeMap, env, fs, path::Path, process::ExitCode};
 const HELP: &str = "rust2blood 0.1.0
   rust2blood workspace ROOT                   Audit complete production packages
   rust2blood package ROOT NAME NS             Translate one complete Cargo library
+  rust2blood package ROOT NAME NS --char-map DEP FN TABLE
+  rust2blood workspace ROOT --char-map NAME DEP FN TABLE
   rust2blood target-module FILE NS CFG        Resolve production cfg before translation
   rust2blood target-modules ROOT CFG          Scan for one target
   rust2blood module FILE.rs NAMESPACE         Translate a self-contained module
@@ -126,9 +129,45 @@ fn run() -> Result<(), String> {
     let a = env::args().skip(1).collect::<Vec<_>>();
     match a.as_slice() {
         [cmd] if cmd == "--help" || cmd == "-h" => println!("{HELP}"),
-        [cmd, root] if cmd == "workspace" => print!("{}", cargo::run(Path::new(root), None)?),
+        [cmd, root, name, ns, flag, dependency, function, table]
+            if cmd == "package" && ns.split('.').all(ident) && flag == "--char-map" =>
+        {
+            let source = fs::read_to_string(table).map_err(|e| e.to_string())?;
+            print!(
+                "{}",
+                cargo::run(
+                    Path::new(root),
+                    Some((name, ns)),
+                    Some(chartable::Binding {
+                        package: name,
+                        dependency,
+                        function,
+                        table: &source
+                    })
+                )?
+            );
+        }
+        [cmd, root, flag, name, dependency, function, table]
+            if cmd == "workspace" && flag == "--char-map" =>
+        {
+            let source = fs::read_to_string(table).map_err(|e| e.to_string())?;
+            print!(
+                "{}",
+                cargo::run(
+                    Path::new(root),
+                    None,
+                    Some(chartable::Binding {
+                        package: name,
+                        dependency,
+                        function,
+                        table: &source
+                    })
+                )?
+            );
+        }
+        [cmd, root] if cmd == "workspace" => print!("{}", cargo::run(Path::new(root), None, None)?),
         [cmd, root, name, ns] if cmd == "package" && ns.split('.').all(ident) => {
-            print!("{}", cargo::run(Path::new(root), Some((name, ns)))?)
+            print!("{}", cargo::run(Path::new(root), Some((name, ns)), None)?)
         }
         [cmd] if cmd == "--version" => println!("rust2blood {}", env!("CARGO_PKG_VERSION")),
         [cmd, path, cfg] if cmd == "target-modules" => {

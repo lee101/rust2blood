@@ -125,3 +125,16 @@ The Serde-only package pass accepts direct string wrapper conversions.
 It translates supported From, Borrow, Deref and Display implementations
 to explicit methods. String accessors currently return owned strings.
 The generated types do not implement general Rust trait dispatch.
+
+### Explicit character tables
+
+`package ROOT NAME NS --char-map DEP FN TABLE` supports one external
+dependency implemented through a pure character transformation. The
+workspace equivalent is `workspace ROOT --char-map NAME DEP FN TABLE`.
+The caller supplies a trusted text table, ordered by input code point.
+Each row contains the decimal input followed by one or two output scalars.
+Omitted inputs map to themselves. The compiler checks the function
+signature, dependency name, scalar ranges and ordering, and compresses
+contiguous runs. Validate the table against the trusted original for
+each source revision. The compiler cannot infer purity or verify that
+the supplied table represents that revision.

@@ -26,6 +26,7 @@ fn translate(
     pkg: &Value,
     namespace: &str,
     target: &crate::target::Target,
+    binding: Option<&crate::chartable::Binding>,
 ) -> Result<String, String> {
     let manifest = inside(root, string(pkg, "manifest_path")?)?;
     let dir = manifest.parent().ok_or("missing package directory")?;
@@ -49,7 +50,12 @@ fn translate(
         .map(|dep| string(dep, "name"))
         .collect::<Result<BTreeSet<_>, _>>()?;
     let serde_only = deps.len() == 1 && deps.contains("serde");
-    if !deps.is_empty() && !serde_only {
+    if let Some(map) = binding
+        && (deps.len() != 1 || !deps.contains(map.dependency))
+    {
+        return Err("character dependency mismatch".into());
+    }
+    if !deps.is_empty() && !serde_only && binding.is_none() {
         return Err(format!(
             "unresolved dependencies: {}",
             deps.into_iter().collect::<Vec<_>>().join(",")
@@ -71,6 +77,12 @@ fn translate(
         return Err("exported constant needs binding".into());
     }
     target.resolve(&mut file)?;
+    if let Some(map) = binding {
+        let mut code =
+            rust2blood::translate_with_char_binding(&file, namespace, Some(map.function))?;
+        code.push_str(&crate::chartable::emit(map.function, map.table)?);
+        return Ok(code);
+    }
     if serde_only {
         return crate::newtype::translate(&file, namespace);
     }
@@ -80,7 +92,11 @@ fn translate(
     }
     Ok(code)
 }
-pub fn run(root: &Path, selected: Option<(&str, &str)>) -> Result<String, String> {
+pub fn run(
+    root: &Path,
+    selected: Option<(&str, &str)>,
+    binding: Option<crate::chartable::Binding>,
+) -> Result<String, String> {
     let root = root.canonicalize().map_err(|e| e.to_string())?;
     let config = Command::new("rustc")
         .args(["--print", "cfg", "-C", "opt-level=3"])
@@ -124,14 +140,20 @@ pub fn run(root: &Path, selected: Option<(&str, &str)>) -> Result<String, String
     if packages.is_empty() || packages.len() != members.len() {
         return Err("incomplete workspace metadata".into());
     }
+    if let Some(map) = &binding
+        && !packages.iter().any(|p| p["name"] == map.package)
+    {
+        return Err("unknown character binding package".into());
+    }
     packages.sort_by_key(|p| p["name"].as_str());
     let mut output = String::new();
     let mut namespaces = BTreeSet::new();
     for pkg in packages {
         let name = string(pkg, "name")?;
+        let active = binding.as_ref().filter(|b| b.package == name);
         if let Some((selector, ns)) = selected {
             if name == selector {
-                return translate(&root, pkg, ns, &target);
+                return translate(&root, pkg, ns, &target, active);
             }
             continue;
         }
@@ -139,7 +161,7 @@ pub fn run(root: &Path, selected: Option<(&str, &str)>) -> Result<String, String
         if !ns.split('.').all(super::ident) || !namespaces.insert(ns.clone()) {
             return Err(format!("invalid or duplicate namespace {ns}"));
         }
-        match translate(&root, pkg, &ns, &target) {
+        match translate(&root, pkg, &ns, &target, active) {
             Ok(code) => {
                 eprintln!("candidate\t{name}\t{ns}");
                 output.push_str(&code);
