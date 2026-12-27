@@ -3,7 +3,7 @@ use super::*;
 use syn::parse::Parser;
 use syn::{Fields, GenericArgument, ImplItem, Member, PathArguments};
 
-fn module_type(t: &Type, types: &BTreeSet<String>) -> Result<String> {
+fn module_type(t: &Type, types: &BTreeSet<String>, owner: Option<&str>) -> Result<String> {
     if let Ok(n) = ty(t) {
         return Ok(n);
     }
@@ -19,6 +19,9 @@ fn module_type(t: &Type, types: &BTreeSet<String>) -> Result<String> {
             let s = &p.path.segments[0];
             let n = s.ident.to_string();
             match (&s.arguments, n.as_str()) {
+                (PathArguments::None, "Self") => {
+                    owner.map(str::to_owned).ok_or("Self outside impl".into())
+                }
                 (PathArguments::None, "Duration") => Ok("std.time.Duration".into()),
                 (PathArguments::None, "char") => Ok("u32".into()),
                 (PathArguments::None, "String") => Ok("str".into()),
@@ -30,7 +33,7 @@ fn module_type(t: &Type, types: &BTreeSet<String>) -> Result<String> {
                     let GenericArgument::Type(inner) = &a.args[0] else {
                         return Err("type argument".into());
                     };
-                    let it = module_type(inner, types)?;
+                    let it = module_type(inner, types, owner)?;
                     if n == "Range" && it == "u64" {
                         Ok("RustU64Range".into())
                     } else if n != "Range" {
@@ -46,7 +49,7 @@ fn module_type(t: &Type, types: &BTreeSet<String>) -> Result<String> {
             "({})",
             t.elems
                 .iter()
-                .map(|x| module_type(x, types))
+                .map(|x| module_type(x, types, owner))
                 .collect::<Result<Vec<_>>>()?
                 .join(", ")
         )),
@@ -161,7 +164,7 @@ impl Scope {
                         let Pat::Ident(id) = &*typed.pat else {
                             return Err("typed pattern".into());
                         };
-                        let ty = module_type(&typed.ty, &self.types)?;
+                        let ty = module_type(&typed.ty, &self.types, self.owner.as_deref())?;
                         let rhs = if let Expr::Call(c) = &*init.expr
                             && let Expr::Path(path) = &*c.func
                             && path.path.segments.len() == 2
@@ -522,7 +525,10 @@ impl Scope {
                 Ok(format!("{}[{}]", self.arg(&i.expr)?, self.arg(&i.index)?))
             }
             Expr::Continue(c) if c.label.is_none() => Ok("continue".into()),
-            Expr::Assign(a) if let Expr::Path(_) = &*a.left => {
+            Expr::Assign(a)
+                if matches!(&*a.left, Expr::Path(_))
+                    || matches!(&*a.left,Expr::Field(f) if matches!(&*f.base,Expr::Path(p) if p.path.is_ident("self"))) =>
+            {
                 Ok(format!("{} = {}", self.arg(&a.left)?, self.expr(&a.right)?))
             }
             Expr::Range(r) if matches!(r.limits, syn::RangeLimits::HalfOpen(_)) => Ok(format!(
@@ -551,9 +557,9 @@ impl Scope {
             }
             Expr::Struct(s)
                 if s.rest.is_none()
-                    && s.path
-                        .get_ident()
-                        .is_some_and(|n| self.types.contains(&n.to_string())) =>
+                    && s.path.get_ident().is_some_and(|n| {
+                        self.types.contains(&n.to_string()) || n == "Self" && self.owner.is_some()
+                    }) =>
             {
                 let mut fields = vec![];
                 for f in &s.fields {
@@ -564,7 +570,11 @@ impl Scope {
                 }
                 Ok(format!(
                     "{} {{ {} }}",
-                    s.path.get_ident().unwrap(),
+                    if s.path.is_ident("Self") {
+                        self.owner.clone().ok_or("Self outside impl")?
+                    } else {
+                        s.path.get_ident().unwrap().to_string()
+                    },
                     fields.join(", ")
                 ))
             }
@@ -926,15 +936,16 @@ impl Scope {
                 FnArg::Receiver(r)
                     if (r.reference.is_some()
                         || owner.is_some_and(|n| self.variants.contains_key(n)))
-                        && r.mutability.is_none()
+                        && (r.mutability.is_none() || r.reference.is_some())
                         && r.colon_token.is_none() =>
                 {
-                    args.push(format!("v_self: {}", owner.ok_or("receiver")?));
+                    let modifier = if r.mutability.is_some() { "mut " } else { "" };
+                    args.push(format!("{modifier}v_self: {}", owner.ok_or("receiver")?));
                     self.locals.insert("self".into());
                 }
                 FnArg::Typed(a) => {
                     let key = name(&a.pat)?;
-                    let t = module_type(&a.ty, &self.types)?;
+                    let t = module_type(&a.ty, &self.types, self.owner.as_deref())?;
                     self.local_types.insert(key.clone(), t.clone());
                     if t == "str" {
                         self.borrowed_strings.insert(key.clone());
@@ -946,7 +957,10 @@ impl Scope {
             }
         }
         let result = match &s.output {
-            ReturnType::Type(_, t) => format!(" -> {}", module_type(t, &self.types)?),
+            ReturnType::Type(_, t) => format!(
+                " -> {}",
+                module_type(t, &self.types, self.owner.as_deref())?
+            ),
             _ => String::new(),
         };
         let prefix = owner.map(|o| format!("{o}.")).unwrap_or_default();
@@ -1077,7 +1091,7 @@ pub fn translate_with_char_binding(
                     fields.push(format!(
                         "pub {}: {}",
                         f.ident.as_ref().unwrap(),
-                        module_type(&f.ty, &sc.types)?
+                        module_type(&f.ty, &sc.types, None)?
                     ))
                 }
                 defs.push(format!(
@@ -1104,7 +1118,7 @@ pub fn translate_with_char_binding(
                 );
             }
             Item::Impl(i) if i.trait_.is_none() && i.generics.params.is_empty() => {
-                let owner = module_type(&i.self_ty, &sc.types)?;
+                let owner = module_type(&i.self_ty, &sc.types, None)?;
                 for m in &i.items {
                     let ImplItem::Fn(f) = m else {
                         return Err("unsupported impl item".into());
@@ -1257,6 +1271,17 @@ mod tests {
     use super::*;
     fn compile(src: &str) -> Result<String> {
         translate_module(&syn::parse_file(src).unwrap(), "fixture")
+    }
+    #[test]
+    fn constructors_and_updates() {
+        let out=compile("struct Header { model:String } impl Header {fn new(model:String)->Self { Self {model} } fn set(&mut self, name:&str){self.model=name.to_string();}}").unwrap();
+        assert!(out.contains("Header.new(v_model: str) -> Header"));
+        assert!(out.contains("Header.set(mut v_self: Header"));
+        assert!(out.contains("v_self.model = v_name.clone()"));
+        let out =
+            compile("enum Mode {A} impl Mode { fn get()->Option<Self>{Some(Self::A)} }").unwrap();
+        assert!(out.contains("Option<Mode>"));
+        assert!(compile("fn free()->Self {Self::A}").is_err());
     }
     #[test]
     fn never_drop_production_conditions() {

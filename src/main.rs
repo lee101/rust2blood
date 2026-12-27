@@ -6,9 +6,12 @@ mod projection;
 mod resources;
 mod shapes;
 mod slice;
+mod target;
 mod wire;
 use std::{collections::BTreeMap, env, fs, path::Path, process::ExitCode};
 const HELP: &str = "rust2blood 0.1.0
+  rust2blood target-module FILE NS CFG        Resolve production cfg before translation
+  rust2blood target-modules ROOT CFG          Scan for one target
   rust2blood module FILE.rs NAMESPACE         Translate a self-contained module
   rust2blood module FILE.rs NAMESPACE --char-binding NAME  Bind one external character mapping
   rust2blood slice FILE NS FUNCTIONS...      Include referenced same-file helpers
@@ -118,6 +121,19 @@ fn run() -> Result<(), String> {
     match a.as_slice() {
         [cmd] if cmd == "--help" || cmd == "-h" => println!("{HELP}"),
         [cmd] if cmd == "--version" => println!("rust2blood {}", env!("CARGO_PKG_VERSION")),
+        [cmd, path, cfg] if cmd == "target-modules" => {
+            let target =
+                target::Target::parse(&fs::read_to_string(cfg).map_err(|e| e.to_string())?)?;
+            return inventory::inventory(Path::new(path), "modules", Some(&target));
+        }
+        [cmd, path, ns, cfg] if cmd == "target-module" && ns.split('.').all(ident) => {
+            let target =
+                target::Target::parse(&fs::read_to_string(cfg).map_err(|e| e.to_string())?)?;
+            let mut file = syn::parse_file(&fs::read_to_string(path).map_err(|e| e.to_string())?)
+                .map_err(|e| e.to_string())?;
+            target.resolve(&mut file)?;
+            println!("{}", rust2blood::translate_module(&file, ns)?);
+        }
         [cmd, path]
             if matches!(
                 cmd.as_str(),
@@ -132,7 +148,7 @@ fn run() -> Result<(), String> {
                     | "wire-probes"
             ) =>
         {
-            return inventory::inventory(Path::new(path), cmd);
+            return inventory::inventory(Path::new(path), cmd, None);
         }
         [cmd, path, ns, name, fields @ ..]
             if cmd == "projection"

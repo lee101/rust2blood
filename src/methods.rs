@@ -11,7 +11,7 @@ pub fn isolate(
         || block.generics.where_clause.is_some()
         || !block.generics.params.is_empty()
         || method.sig.inputs.len() != 1
-        || method.sig.receiver().is_none()
+        || method.sig.receiver().is_none_or(|r| r.mutability.is_some())
         || matches!(method.sig.output, ReturnType::Default)
     {
         return Err("expected a unary inherent method".into());

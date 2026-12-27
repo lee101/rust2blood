@@ -54,7 +54,11 @@ impl<'ast> Visit<'ast> for Counts {
         visit::visit_macro(self, m)
     }
 }
-pub fn inventory(path: &Path, mode: &str) -> Result<(), String> {
+pub fn inventory(
+    path: &Path,
+    mode: &str,
+    target: Option<&crate::target::Target>,
+) -> Result<(), String> {
     let listing = Command::new("git")
         .current_dir(path)
         .args(["ls-files", "-z", "--", "*.rs"])
@@ -89,7 +93,7 @@ pub fn inventory(path: &Path, mode: &str) -> Result<(), String> {
         let src = fs::read_to_string(p).map_err(|e| format!("{file}: {e}"))?;
         stats.add("files", 1);
         stats.add("lines", src.lines().count());
-        let parsed = match syn::parse_file(&src) {
+        let mut parsed = match syn::parse_file(&src) {
             Ok(f) => f,
             Err(e) => {
                 eprintln!("{file}: {e}");
@@ -97,6 +101,12 @@ pub fn inventory(path: &Path, mode: &str) -> Result<(), String> {
                 continue;
             }
         };
+        if let Some(target) = target
+            && let Err(e) = target.resolve(&mut parsed)
+        {
+            eprintln!("unsupported\t{file}\t{e}");
+            continue;
+        }
         let module = file
             .trim_end_matches(".rs")
             .bytes()
