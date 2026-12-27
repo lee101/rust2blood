@@ -1,0 +1,44 @@
+
+// The caller owns the cancellation scope for the duration of the exchange.
+// A revoked read discards its bytes and terminates the stream.
+pub struct PolicyBody {
+    child: std.sys.IoChild
+    permit: @POLICY@.NetworkPermit
+    ended: bool
+}
+
+pub fn attach(move child: std.sys.IoChild, permit: @POLICY@.NetworkPermit) -> PolicyBody {
+    PolicyBody { child: move child, permit: permit.share(), ended: false }
+}
+
+pub fn PolicyBody.check(body: PolicyBody) fails { std.sys.IoError } {
+    body.permit.check() catch { _ => { fail std.sys.io(.Invalid,"application network policy revoked") } }
+}
+
+pub fn PolicyBody.read_stdout_some(mut body: PolicyBody, mut bytes: std.bytes.Bytes) -> u64 needs { std.sys.Process } fails { std.sys.IoError } {
+    if body.ended { return 0 }
+    body.check() catch { err => { body.ended = true; fail err } }
+    let result = try body.child.read_stdout_some(mut bytes)
+    body.check() catch { err => { bytes.clear(); body.ended = true; fail err } }
+    let n = (move result)?
+    body.ended = n == 0
+    n
+}
+
+pub fn PolicyBody.abort(move body: PolicyBody) needs { std.sys.Process } {
+    @POLICY@.NetworkPermit.close(move body.permit)
+    std.sys.IoChild.abort(move body.child)
+}
+
+// EOF can precede process exit. Keep observing cancellation while reaping.
+pub fn PolicyBody.close(move body: PolicyBody) -> std.sys.Output needs { std.sys.Process } fails { std.sys.IoError } {
+    loop {
+        body.check() catch { err => { PolicyBody.abort(move body); fail err } }
+        let status = body.child.wait_within(50000000) catch {
+            err => { PolicyBody.abort(move body); fail err }
+        }
+        if status is .Some(_) { break }
+    }
+    @POLICY@.NetworkPermit.close(move body.permit)
+    std.sys.IoChild.close(move body.child)?
+}

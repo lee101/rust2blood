@@ -1,0 +1,18 @@
+// Adapted from OpenAI Codex http-client/src/response.rs (Apache-2.0).
+impl HttpResponse {
+    pub async fn chunk(&mut self) -> Result<Option<Bytes>, HttpError> {
+        Ok(Box::pin(self.permit.run(self.inner.chunk())).await??)
+    }
+
+    pub fn bytes_stream(self) -> impl Stream<Item = Result<Bytes, HttpError>> + Send + Unpin {
+        Box::pin(stream::try_unfold(
+            (Box::pin(self.inner.bytes_stream()), self.permit),
+            |(mut body, permit)| async move {
+                let next = permit.run(body.next()).await?;
+                next.transpose()
+                    .map(|next| next.map(|bytes| (bytes, (body, permit))))
+                    .map_err(HttpError::from)
+            },
+        ))
+    }
+}

@@ -78,6 +78,51 @@ fn normalize(mut f: ItemFn) -> proc_macro2::TokenStream {
 }
 
 pub fn translate(source: &str, ns: &str) -> Result<String, String> {
+    lower(source, ns, "std.sys.IoChild")
+}
+
+const RESPONSE: &str = include_str!("response_policy.rs.in");
+
+fn methods(source: &str) -> Result<BTreeMap<String, String>, String> {
+    let mut found = BTreeMap::new();
+    for item in syn::parse_file(source).map_err(|e| e.to_string())?.items {
+        let Item::Impl(i) = item else { continue };
+        if i.trait_.is_some() || i.self_ty.to_token_stream().to_string() != "HttpResponse" {
+            continue;
+        }
+        for method in i.items {
+            let syn::ImplItem::Fn(mut f) = method else {
+                continue;
+            };
+            let name = f.sig.ident.to_string();
+            if !matches!(name.as_str(), "chunk" | "bytes_stream") {
+                continue;
+            }
+            f.attrs.retain(|a| !a.path().is_ident("doc"));
+            if !i.attrs.is_empty()
+                || !i.generics.params.is_empty()
+                || i.generics.where_clause.is_some()
+                || found
+                    .insert(name.clone(), f.to_token_stream().to_string())
+                    .is_some()
+            {
+                return Err(format!("ambiguous HttpResponse::{name}"));
+            }
+        }
+    }
+    Ok(found)
+}
+
+pub fn guarded(source: &str, ns: &str, response: &str, policy: &str) -> Result<String, String> {
+    if methods(response)? != methods(RESPONSE)? {
+        return Err("unsupported HttpResponse chunk or stream permit checks".into());
+    }
+    let mut out = lower(source, ns, "PolicyBody")?;
+    out.push_str(&include_str!("response_policy.blood").replace("@POLICY@", policy));
+    Ok(out)
+}
+
+fn lower(source: &str, ns: &str, reader: &str) -> Result<String, String> {
     let file = syn::parse_file(source).map_err(|e| e.to_string())?;
     let stream = normalize(functions(&file, "bounded_response_stream")?);
     let collect = normalize(functions(&file, "bounded_response_bytes")?);
@@ -109,13 +154,13 @@ pub fn accept_chunk(mut budget: Budget, size: u64) -> bool {{
     false
 }}
 
-pub fn bounded_response_bytes(mut child: std.sys.IoChild, length: Option<u64>, maximum: u64) -> Option<std.bytes.Bytes> needs {{ std.sys.Process }} fails {{ std.sys.IoError }} {{
+pub fn bounded_response_bytes(mut child: {reader}, length: Option<u64>, maximum: u64) -> Option<std.bytes.Bytes> needs {{ std.sys.Process }} fails {{ std.sys.IoError }} {{
     bounded_response_tail(mut child, length, maximum, std.bytes.Bytes.new())?
 }}
 
 // The HTTP decoder may already have consumed the start of the body while
 // reading the last header line. Charge it against the same response limit.
-pub fn bounded_response_tail(mut child: std.sys.IoChild, length: Option<u64>, maximum: u64, move body: std.bytes.Bytes) -> Option<std.bytes.Bytes> needs {{ std.sys.Process }} fails {{ std.sys.IoError }} {{
+pub fn bounded_response_tail(mut child: {reader}, length: Option<u64>, maximum: u64, move body: std.bytes.Bytes) -> Option<std.bytes.Bytes> needs {{ std.sys.Process }} fails {{ std.sys.IoError }} {{
     let .Some(budget) = bounded_response_stream(length, maximum) else {{ return .None }}
     if !accept_chunk(mut budget, body.len()) {{ return .None }}
     let chunk = std.bytes.Bytes.new()
@@ -139,6 +184,20 @@ pub fn bounded_response_tail(mut child: std.sys.IoChild, length: Option<u64>, ma
 mod tests {
     use super::*;
 
+    #[test]
+    fn require_both_response_guards() {
+        let result = guarded(&source(), "demo", RESPONSE, "example.policy").unwrap();
+        assert!(result.contains("mut child: PolicyBody"));
+        assert!(result.contains("permit: example.policy.NetworkPermit"));
+        for changed in [
+            RESPONSE.replace("self.permit.run", "other.run"),
+            RESPONSE.replace("permit.run(body.next())", "body.next()"),
+            RESPONSE.repeat(2),
+            RESPONSE.replace("impl HttpResponse", "impl Other"),
+        ] {
+            assert!(guarded(&source(), "demo", &changed, "policy").is_err());
+        }
+    }
     fn source() -> String {
         let mut s = stream_pattern(">", "<=").to_string();
         s.push_str(&collector_pattern().to_string());

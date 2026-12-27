@@ -574,6 +574,17 @@ None on overflow. The caller aborts the child on rejection or I/O failure and
 closes it on success. The adapter uses Blood's process errors. The rest
 of reqwest and the route-aware pool are outside this translation.
 
+To require revocable reads, append `"$root/http-client/src/response.rs" demo.network_policy`
+to the command above. Generate the policy namespace with `network-policy`.
+This variant checks both `HttpResponse::chunk` and `bytes_stream` against
+the supported Rust forms. It emits a `PolicyBody` that owns the child and
+shares the request permit. Call `attach` after upload and consume the body
+with `PolicyBody.close` or `PolicyBody.abort`. Reads check permission both
+before and after I/O. The enclosing task must cancel blocked I/O on revocation.
+Closing polls for process exit so a child that closes stdout early is still
+subject to revocation. This lowering targets a byte stream and does not
+implement the generic Rust HTTP frame or trailer APIs.
+
 ### HTTP retry deadlines
 
 `rust2blood retry-after "$root/http-client/src/retry_after.rs" demo.retry_after`

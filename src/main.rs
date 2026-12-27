@@ -232,6 +232,15 @@ fn run() -> Result<(), String> {
             let src = fs::read_to_string(path).map_err(|e| e.to_string())?;
             print!("{}", redirect::translate(&src, ns)?);
         }
+        [cmd, path, ns, response, policy]
+            if cmd == "response-limit"
+                && ns.split('.').all(ident)
+                && policy.split('.').all(ident) =>
+        {
+            let src = fs::read_to_string(path).map_err(|e| e.to_string())?;
+            let guard = fs::read_to_string(response).map_err(|e| e.to_string())?;
+            print!("{}", response_limit::guarded(&src, ns, &guard, policy)?);
+        }
         [cmd, path, ns] if cmd == "response-limit" && ns.split('.').all(ident) => {
             let src = fs::read_to_string(path).map_err(|e| e.to_string())?;
             print!("{}", response_limit::translate(&src, ns)?);
