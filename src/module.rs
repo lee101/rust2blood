@@ -274,6 +274,11 @@ impl Scope {
         Ok(None)
     }
     pub(super) fn extended(&self, e: &Expr) -> Result<String> {
+        if let Expr::MethodCall(call) = e
+            && let Some(code) = self.iterator_chain(call)?
+        {
+            return Ok(code);
+        }
         if let Some(code) = self.flat_chars(e, true)? {
             return Ok(code);
         }
@@ -335,6 +340,29 @@ impl Scope {
                     self.arg(&f.expr)?,
                     scope.statements(&f.body)?
                 ))
+            }
+            Expr::Macro(m) if m.mac.path.is_ident("matches") => {
+                let args = syn::punctuated::Punctuated::<Expr, syn::Token![,]>::parse_terminated
+                    .parse2(m.mac.tokens.clone())
+                    .map_err(|e| e.to_string())?;
+                if args.len() != 2 || !matches!(&args[0], Expr::Path(_)) {
+                    return Err("unsupported matches! inputs".into());
+                }
+                let target = self.expr(&args[0])?;
+                fn alternatives(e: &Expr, target: &str) -> Result<String> {
+                    match e {
+                        Expr::Binary(b) if matches!(b.op, BinOp::BitOr(_)) => Ok(format!(
+                            "({} || {})",
+                            alternatives(&b.left, target)?,
+                            alternatives(&b.right, target)?
+                        )),
+                        Expr::Lit(l) if let Lit::Str(s) = &l.lit => {
+                            Ok(format!("{target} == {}", quoted(&s.value())))
+                        }
+                        _ => Err("expected string alternatives".into()),
+                    }
+                }
+                alternatives(&args[1], &target)
             }
             Expr::Macro(m) if m.mac.path.is_ident("concat") => {
                 let parts =
@@ -1021,6 +1049,18 @@ pub fn translate_with_char_binding(
     }
     let mut out = format!("namespace {ns}\n\n{}\n", defs.join("\n\n"));
     for (symbol, definition) in [
+        (
+            "rust_inclusive_lines",
+            r#"priv fn rust_inclusive_lines(s: str) -> Vec<str> {
+    let result = Vec.new<str>()
+    let start: u64 = 0
+    for i in 0..s.len() {
+        if s.byte(i) == 10 { result.push(s[start..i + 1].clone()); start = i + 1 }
+    }
+    if start < s.len() { result.push(s[start..s.len()].clone()) }
+    result
+}"#,
+        ),
         (
             "rust_i32_max",
             "priv fn rust_i32_max(a: i32, b: i32) -> i32 { if a > b { a } else { b } }",

@@ -31,3 +31,40 @@ fn port_emits_only_selected_functions_or_nothing() {
     }
     std::fs::remove_dir_all(d).unwrap();
 }
+
+#[test]
+fn embedded_resources_are_confined_to_the_package() {
+    let d = std::env::temp_dir().join(format!("rust2blood-includes-{}", std::process::id()));
+    let root = d.join("crate");
+    std::fs::create_dir_all(root.join("src")).unwrap();
+    std::fs::write(root.join("template.md"), "test $value\n猫").unwrap();
+    std::fs::write(d.join("outside.md"), "private").unwrap();
+    let run = |path: &str| {
+        std::fs::write(
+            root.join("src/lib.rs"),
+            format!("pub const TEXT: &str = include_str!({path:?});"),
+        )
+        .unwrap();
+        Command::new(env!("CARGO_BIN_EXE_rust2blood"))
+            .current_dir(&root)
+            .args(["resources", ".", "src/lib.rs", "example"])
+            .output()
+            .unwrap()
+    };
+    let output = run("../template.md");
+    assert!(output.status.success());
+    assert!(
+        String::from_utf8(output.stdout)
+            .unwrap()
+            .contains("test $$value\\n猫")
+    );
+    let denied = run("../../outside.md");
+    assert!(!denied.status.success() && denied.stdout.is_empty());
+    #[cfg(unix)]
+    {
+        std::os::unix::fs::symlink(d.join("outside.md"), root.join("link")).unwrap();
+        let denied = run("../link");
+        assert!(!denied.status.success() && denied.stdout.is_empty());
+    }
+    std::fs::remove_dir_all(d).unwrap();
+}

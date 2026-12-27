@@ -1,0 +1,96 @@
+//! Bound collection traversal. Closure bodies have their own local scope.
+use super::*;
+use syn::{ExprMethodCall, RangeLimits};
+
+impl Scope {
+    fn predicate(&self, expr: &Expr, variable: &str) -> Result<String> {
+        let Expr::Closure(c) = expr else {
+            return Err("expected predicate closure".into());
+        };
+        if c.inputs.len() != 1 || c.asyncness.is_some() {
+            return Err("closure arity or async".into());
+        }
+        let arg = match &c.inputs[0] {
+            Pat::Reference(r) if r.mutability.is_none() => &*r.pat,
+            p => p,
+        };
+        let mut local = self.clone();
+        local.renamed.insert(name(arg)?, variable.to_owned());
+        let body = if let Expr::Block(b) = &*c.body
+            && let [Stmt::Expr(e, None)] = b.block.stmts.as_slice()
+        {
+            e
+        } else {
+            &*c.body
+        };
+        local.expr(body)
+    }
+    pub(super) fn iterator_chain(&self, m: &ExprMethodCall) -> Result<Option<String>> {
+        if m.method == "collect"
+            && m.args.is_empty()
+            && let Expr::MethodCall(split) = &*m.receiver
+            && split.method == "split_inclusive"
+            && split.args.len() == 1
+            && let Expr::Lit(l) = &split.args[0]
+            && let Lit::Char(c) = &l.lit
+            && c.value() == '\n'
+            && let Some(args) = &m.turbofish
+            && args.args.len() == 1
+            && matches!(&args.args[0],syn::GenericArgument::Type(Type::Path(p)) if p.path.segments.len()==1 && p.path.segments[0].ident=="Vec")
+        {
+            return Ok(Some(format!(
+                "rust_inclusive_lines({})",
+                self.expr(&split.receiver)?
+            )));
+        }
+        if m.args.len() != 1 {
+            return Ok(None);
+        }
+        if m.method == "is_some_and"
+            && let Expr::MethodCall(get) = &*m.receiver
+            && get.method == "get"
+            && get.args.len() == 1
+            && matches!(&*get.receiver, Expr::Path(_))
+        {
+            let values = self.expr(&get.receiver)?;
+            let i = self.expr(&get.args[0])?;
+            let cond = self.predicate(&m.args[0], &format!("{values}[check_idx]"))?;
+            return Ok(Some(format!(
+                "{{ let check_idx = {i}; check_idx < {values}.len() && ({cond}) }}"
+            )));
+        }
+        if m.method == "unwrap_or"
+            && let Expr::MethodCall(find) = &*m.receiver
+            && find.method == "find"
+            && find.args.len() == 1
+            && let Expr::Paren(range) = &*find.receiver
+            && let Expr::Range(r) = &*range.expr
+            && matches!(r.limits, RangeLimits::HalfOpen(_))
+        {
+            let start = self.expr(r.start.as_ref().ok_or("range start")?)?;
+            let end = self.expr(r.end.as_ref().ok_or("range end")?)?;
+            let fallback = self.expr(&m.args[0])?;
+            let cond = self.predicate(&find.args[0], "search_index")?;
+            return Ok(Some(format!(
+                "{{\n    let located = {fallback}\n    for search_index in {start}..{end} {{\n        if {cond} {{ located = search_index; break }}\n    }}\n    located\n}}"
+            )));
+        }
+        if m.method == "any"
+            && let Expr::MethodCall(it) = &*m.receiver
+            && it.method == "iter"
+            && it.args.is_empty()
+            && let Expr::Index(idx) = &*it.receiver
+            && let Expr::Range(r) = &*idx.index
+            && matches!(r.limits, RangeLimits::HalfOpen(_))
+        {
+            let start = self.expr(r.start.as_ref().ok_or("slice start")?)?;
+            let end = self.expr(r.end.as_ref().ok_or("slice end")?)?;
+            let values = self.expr(&idx.expr)?;
+            let cond = self.predicate(&m.args[0], &format!("{values}[search_index]"))?;
+            return Ok(Some(format!(
+                "{{\n    let matched = false\n    for search_index in {start}..{end} {{\n        if {cond} {{ matched = true; break }}\n    }}\n    matched\n}}"
+            )));
+        }
+        Ok(None)
+    }
+}

@@ -1,4 +1,5 @@
 //! Small, strict source-to-source frontend for 64-bit Blood targets.
+mod iterators;
 mod module;
 pub use module::{translate_module, translate_with_char_binding};
 use std::collections::{BTreeMap, BTreeSet};
@@ -155,7 +156,7 @@ impl Scope {
                 if self.full
                     && matches!(
                         m.method.to_string().as_str(),
-                        "unwrap_or" | "contains" | "any"
+                        "unwrap_or" | "contains" | "any" | "is_some_and"
                     ) =>
             {
                 self.extended(e)
