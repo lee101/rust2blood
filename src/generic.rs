@@ -263,7 +263,27 @@ fn implementation(
     if declarations.next().is_some() || block.defaultness.is_some() {
         return Err("ambiguous trait".into());
     }
-    let (params, bounds) = record_parameters(&block.generics)?;
+    let (params, mut bounds) = record_parameters(&block.generics)?;
+    // Blood's mem.take requires storable payloads, including nested record parameters.
+    let mut storage = crate::options::StorageRequirements::default();
+    syn::visit::Visit::visit_item_impl(&mut storage, block);
+    for (param, bound) in params.iter().zip(&mut bounds) {
+        if storage.fields.iter().any(|field| {
+            scope
+                .field_types
+                .get(&(full.split('<').next().unwrap().into(), field.clone()))
+                .is_some_and(|ty| {
+                    ty.starts_with("Option<")
+                        && ty.split(['<', '>', ',', ' ']).any(|name| name == param)
+                })
+        }) {
+            bound.push_str(if bound == param {
+                ": std.Storable"
+            } else {
+                " + std.Storable"
+            });
+        }
+    }
     let mut types = scope.types.clone();
     types.extend(params);
     let mut methods = BTreeMap::new();
@@ -376,6 +396,12 @@ fn implementation(
                     return Err("trait return mismatch".into());
                 }
                 local.result_return = output.starts_with(" -> Result<");
+                if let Some(Stmt::Expr(Expr::Path(p), None)) = method.block.stmts.last()
+                    && let Some(id) = p.path.get_ident()
+                    && let Some(ty) = output.strip_prefix(" -> ")
+                {
+                    local.returned_local = Some((id.to_string(), ty.to_owned()));
+                }
                 let code = local.statements(&method.block)?.replace("\n", "\n    ");
                 body += &format!(
                     "    fn {}({}){output} {code}\n",
@@ -530,14 +556,14 @@ pub fn translate_with_defaults(
             Item::Struct(s) if s.generics.params.is_empty() && checked(&s.attrs, true)?.1 => {
                 sc.defaults.insert(s.ident.to_string());
             }
-            Item::Impl(b) if b.generics.params.is_empty() && b.unsafety.is_none() => {
+            Item::Impl(b) if b.unsafety.is_none() => {
                 if let Some((None, path, _)) = &b.trait_
                     && path.is_ident("Default")
                     && let Type::Path(t) = &*b.self_ty
-                    && let Some(name) = t.path.get_ident()
+                    && t.path.segments.len() == 1
                     && matches!(&b.items[..],[syn::ImplItem::Fn(f)] if f.sig.ident=="default" && f.sig.inputs.is_empty())
                 {
-                    sc.defaults.insert(name.to_string());
+                    sc.defaults.insert(t.path.segments[0].ident.to_string());
                 }
                 if b.trait_.is_none() {
                     for item in &b.items {

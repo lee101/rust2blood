@@ -160,7 +160,7 @@ impl Scope {
                 let record = if matches!(&*f.base,Expr::Path(p) if p.path.is_ident("self")) {
                     self.owner.as_deref()?.split('<').next()?
                 } else {
-                    self.infer(&f.base)?
+                    self.infer(&f.base)?.split('<').next()?
                 };
                 self.field_types
                     .get(&(record.to_owned(), n.to_string()))
@@ -324,6 +324,10 @@ impl Scope {
                 }
                 Stmt::Local(l) if l.attrs.is_empty() => {
                     let init = l.init.as_ref().ok_or("uninitialized binding")?;
+                    if let Some(line) = self.return_default(l, &init.expr)? {
+                        lines.push(line);
+                        continue;
+                    }
                     if init.diverge.is_none()
                         && let Pat::Tuple(p) = &l.pat
                         && let Expr::Try(t) = &*init.expr
@@ -467,6 +471,34 @@ impl Scope {
                         ));
                         continue;
                     }
+                    if let Pat::Ident(id) = &l.pat
+                        && let Expr::Reference(r) = &*init.expr
+                        && let Expr::Index(i) = &*r.expr
+                        && !matches!(&*i.index, Expr::Range(_))
+                        && let Some(inner) = self
+                            .infer(&i.expr)
+                            .and_then(|t| t.strip_prefix("Vec<")?.strip_suffix('>'))
+                            .map(str::to_owned)
+                    {
+                        let record = self
+                            .generic_records
+                            .contains_key(inner.split('<').next().unwrap());
+                        self.local_types.insert(id.ident.to_string(), inner);
+                        if record
+                            && self.in_loop
+                            && r.mutability.is_none()
+                            && init.diverge.is_none()
+                        {
+                            // A borrowed vector element may escape through a copied Rust field.
+                            // Obtain an owned record. Invalid indices still trap in release builds.
+                            let vec = self.arg(&i.expr)?;
+                            let key = self.expr(&i.index)?;
+                            let var = self.bind(&l.pat)?;
+                            self.indexed_records.insert(id.ident.to_string());
+                            lines.push(format!("let .Some({var}) = {vec}.get_cloned({key}) else {{ assert false; break }}"));
+                            continue;
+                        }
+                    }
                     let rhs = if let Expr::Reference(r) = &*init.expr
                         && r.mutability.is_none()
                         && let Expr::Index(i) = &*r.expr
@@ -488,6 +520,22 @@ impl Scope {
                         String::new()
                     };
                     if let Pat::Ident(id) = &l.pat
+                        && self.borrowed_strings.contains(&id.ident.to_string())
+                        && !self.renamed.contains_key(&id.ident.to_string())
+                        && id.by_ref.is_none()
+                        && id.subpat.is_none()
+                        && id.mutability.is_none()
+                        && init.diverge.is_none()
+                        && let Expr::MethodCall(m) = &*init.expr
+                        && matches!(m.method.to_string().as_str(), "trim" | "trim_end")
+                        && matches!(&*m.receiver,Expr::Path(p) if p.path.is_ident(&id.ident))
+                    {
+                        let target = format!("trimmed_{}", id.ident);
+                        self.renamed.insert(id.ident.to_string(), target.clone());
+                        lines.push(format!("let {target} = {rhs}"));
+                        continue;
+                    }
+                    if let Pat::Ident(id) = &l.pat
                         && self.locals.contains(&id.ident.to_string())
                         && id.by_ref.is_none()
                         && id.subpat.is_none()
@@ -506,6 +554,7 @@ impl Scope {
                     {
                         self.local_types.insert(id.ident.to_string(), ty);
                     }
+                    self.mark_taken(&l.pat, &init.expr);
                     let pattern = self.bind(&l.pat)?;
                     lines.push(format!("let {pattern} = {rhs}{otherwise}"));
                 }
@@ -524,6 +573,21 @@ impl Scope {
                     let mut optimized = branch.clone();
                     *optimized.cond = cond;
                     lines.push(self.expr(&Expr::If(optimized))?);
+                }
+                Stmt::Expr(Expr::MethodCall(m), Some(_))
+                    if m.method == "drain"
+                        && m.turbofish.is_none()
+                        && m.args.len() == 1
+                        && let Expr::Range(r) = &m.args[0]
+                        && r.start.is_none()
+                        && matches!(r.limits, syn::RangeLimits::HalfOpen(_))
+                        && let Some(end) = &r.end
+                        && self.infer(&m.receiver) == Some("str")
+                        && matches!(&*m.receiver, Expr::Field(_) | Expr::Path(_)) =>
+                {
+                    let source = self.arg(&m.receiver)?;
+                    let end = self.expr(end)?;
+                    lines.push(format!("{{ let offset: u64 = {end}; if offset > 0 {{ {source} = {source}[offset..{source}.len()].clone() }} }}"));
                 }
                 Stmt::Expr(e, _) => lines.push(self.expr(e)?),
                 _ => return Err("unsupported module statement".into()),
@@ -582,6 +646,17 @@ impl Scope {
                     && p.path.segments[1].ident == "MAX" =>
             {
                 Ok("2147483647".into())
+            }
+            Expr::Loop(l) if l.label.is_none() => {
+                let mut child = self.clone();
+                child.in_loop = true;
+                Ok(format!("loop {}", child.statements(&l.body)?))
+            }
+            Expr::If(i)
+                if i.else_branch.is_none()
+                    && let Expr::Let(cond) = &*i.cond =>
+            {
+                self.option_branch(cond, &i.then_branch)
             }
             Expr::While(w) if w.label.is_none() => Ok(format!(
                 "while {} {}",
@@ -1044,6 +1119,18 @@ impl Scope {
                         return Err("unnamed field".into());
                     };
                     let mut value = self.expr(&f.expr)?;
+                    if let Expr::Field(field) = &f.expr
+                        && let Expr::Path(path) = &*field.base
+                        && let Some(base) = path.path.get_ident()
+                    {
+                        if self.taken_records.contains(&base.to_string()) {
+                            value = format!("move {value}");
+                        } else if self.indexed_records.contains(&base.to_string())
+                            && self.infer(&f.expr) == Some("str")
+                        {
+                            value.push_str(".clone()");
+                        }
+                    }
                     if matches!(&f.expr,Expr::Path(p) if p.path.get_ident().is_some_and(|k|self.moved_params.contains(&k.to_string())))
                     {
                         value = format!("move {value}");
@@ -1550,6 +1637,22 @@ impl Scope {
                         };
                         Ok(format!("std.text.push_scalar(mut {a}, {v})"))
                     }
+                    ("take", 0)
+                        if self
+                            .infer(&m.receiver)
+                            .is_some_and(|t| t.starts_with("Option<")) =>
+                    {
+                        Ok(format!("std.mem.take(mut {a})"))
+                    }
+                    ("clear", 0) if self.infer(&m.receiver) == Some("str") => {
+                        Ok(format!("{a}.clear()"))
+                    }
+                    ("clone", 0)
+                        if matches!(&*m.receiver, Expr::Field(_))
+                            && self.infer(&m.receiver).is_some() =>
+                    {
+                        Ok(format!("{a}.clone()"))
+                    }
                     ("clone", 0) if self.infer(&m.receiver) == Some("str") => {
                         Ok(format!("{a}.clone()"))
                     }
@@ -1778,7 +1881,12 @@ impl Scope {
         let result = match &s.output {
             ReturnType::Type(_, t) => format!(
                 " -> {}",
-                module_type(t, &self.types, self.owner.as_deref())?
+                module_type(t, &self.types, self.owner.as_deref()).or_else(|error| {
+                    if self.generic_records.is_empty() {
+                        return Err(error);
+                    }
+                    crate::generic::resolve(t, &self.types, &[], &self.generic_records)
+                })?
             ),
             _ => String::new(),
         };

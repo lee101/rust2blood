@@ -397,3 +397,21 @@ and tuple projection into one scan. Each comparison must pair the same
 key from both candidates. Reversing the operands reverses that key's
 order. Equal keys retain the first match. Custom comparison functions
 and closures containing extra statements are rejected.
+
+### Stateful stream parsers
+
+The types pass uses the return type of a trait method to instantiate a
+generic default constructor when the result variable is the method's
+tail expression. It also supports unlabelled loops, option extraction
+with `take`, single-field projections from borrowed options, a single
+string append through `as_mut`, and dropping a consumed string prefix
+with `drain(..end)`. The append restriction lets the compiler restore
+the option before any early exit. Generic parameters in option payloads
+taken from the receiver acquire a Blood `std.Storable` bound.
+
+Borrowed vector predicates support `any`, `all` and projecting a named
+field from the first matching element. A borrowed record indexed inside
+a loop currently uses an owned lookup to keep views out of stored state.
+This can copy more fields than Rust does. Release comparisons in
+codex-infinity-blood cover the complete inline hidden tag module and
+selected methods of the separate tagged line parser.

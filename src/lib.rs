@@ -4,6 +4,7 @@ pub use generic::translate as translate_types;
 pub use generic::translate_with_defaults;
 mod iterators;
 mod maps;
+mod options;
 mod reductions;
 pub use maps::specialize as specialize_pairs;
 mod module;
@@ -62,6 +63,10 @@ struct Scope {
     ok_types: BTreeMap<String, String>,
     methods: BTreeSet<String>,
     associated: BTreeMap<(String, String), AssociatedFunction>,
+    in_loop: bool,
+    taken_records: BTreeSet<String>,
+    indexed_records: BTreeSet<String>,
+    returned_local: Option<(String, String)>,
     moved_params: BTreeSet<String>,
     trait_methods: BTreeSet<String>,
     unsigned: BTreeSet<String>,

@@ -92,6 +92,62 @@ impl Scope {
         if m.args.len() != 1 || m.turbofish.is_some() {
             return Ok(None);
         }
+        if matches!(m.method.to_string().as_str(), "any" | "all")
+            && let Some(iter) = method(&m.receiver, "iter", 0)
+            && self
+                .infer(&iter.receiver)
+                .is_some_and(|s| s.starts_with("Vec<"))
+        {
+            let source = self.vector_source(&iter.receiver)?;
+            let (filter, expr) = closure(&m.args[0], 1)?;
+            let mut local = self.clone();
+            local
+                .renamed
+                .insert(name(&filter.inputs[0])?, "element".into());
+            let predicate = local.expr(expr)?;
+            let any = m.method == "any";
+            let test = if any {
+                predicate
+            } else {
+                format!("!({predicate})")
+            };
+            return Ok(Some(format!(
+                "(for element in {source} {{ if {test} {{ break {any} }} }} else {{ {} }})",
+                !any
+            )));
+        }
+        if m.method == "map"
+            && let Some(find) = method(&m.receiver, "find", 1)
+            && let Some(iter) = method(&find.receiver, "iter", 0)
+        {
+            let source = self.vector_source(&iter.receiver)?;
+            let (filter, expr) = closure(&find.args[0], 1)?;
+            let (project, field) = closure(&m.args[0], 1)?;
+            let mut local = self.clone();
+            local
+                .renamed
+                .insert(name(&filter.inputs[0])?, "element".into());
+            // Equality borrows the lookup key. Do not allocate a string per candidate.
+            let predicate = if let Expr::Binary(b) = expr
+                && matches!(b.op, BinOp::Eq(_))
+            {
+                format!("({} == {})", local.arg(&b.left)?, local.arg(&b.right)?)
+            } else {
+                local.expr(expr)?
+            };
+            let Expr::Field(f) = field else {
+                return Err("expected field projection".into());
+            };
+            if variable(&f.base)? != name(&project.inputs[0])? {
+                return Err("expected projection of found element".into());
+            }
+            let syn::Member::Named(member) = &f.member else {
+                return Err("expected named field".into());
+            };
+            return Ok(Some(format!(
+                "(for element in {source} {{ if {predicate} {{ break .Some(element.{member}.clone()) }} }} else {{ .None }})"
+            )));
+        }
         if m.method == "unwrap_or"
             && let Some(max) = method(&m.receiver, "max", 0)
             && let Some(map) = method(&max.receiver, "map", 1)
