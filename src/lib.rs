@@ -6,6 +6,7 @@ mod iterators;
 mod maps;
 mod options;
 mod reductions;
+mod utf8;
 pub use maps::specialize as specialize_pairs;
 mod module;
 mod variants;
@@ -68,6 +69,9 @@ struct Scope {
     indexed_records: BTreeSet<String>,
     returned_local: Option<(String, String)>,
     consumed_items: BTreeSet<String>,
+    associated_output: Option<String>,
+    consumes_self: bool,
+    mutable_inputs: BTreeSet<String>,
     moved_params: BTreeSet<String>,
     trait_methods: BTreeSet<(String, String)>,
     unsigned: BTreeSet<String>,
@@ -94,6 +98,12 @@ struct Scope {
 impl Scope {
     fn expr(&self, e: &Expr) -> Result<String> {
         let rec = |e: &Expr| self.expr(e);
+        if self.full
+            && let Expr::If(i) = e
+            && let Some(code) = self.conditional_binding(i)?
+        {
+            return Ok(code);
+        }
         match e {
             Expr::Lit(s) if self.full && matches!(s.lit, Lit::Str(_)) => self.extended(e),
             Expr::Path(p) if self.full && p.path.is_ident("None") => self.extended(e),

@@ -344,6 +344,16 @@ fn run() -> Result<(), String> {
                     let text = fs::read_to_string(&pair[1]).map_err(|e| e.to_string())?;
                     let module = syn::parse_file(&text).map_err(|e| e.to_string())?;
                     selected.attrs.extend(module.attrs);
+                    if let Some(stem) = Path::new(&pair[1]).file_stem().and_then(|s| s.to_str()) {
+                        for item in &module.items {
+                            let name = match item {
+                                syn::Item::Struct(s) => &s.ident,
+                                syn::Item::Enum(e) => &e.ident,
+                                _ => continue,
+                            };
+                            origins.insert((stem.to_owned(), name.to_string()));
+                        }
+                    }
                     // Only test-only modules are outside the production join.
                     // Leave all other attributes for the strict type pass.
                     selected.items.extend(module.items.into_iter().filter(|item| {
@@ -377,6 +387,7 @@ fn run() -> Result<(), String> {
                     root.tree = module.tree.clone();
                 }
             }
+            display::normalize(&mut selected)?;
             if selected.items.is_empty() {
                 return Err("expected at least one selected declaration".into());
             }

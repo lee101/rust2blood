@@ -432,5 +432,16 @@ evaluates both calls once, in order, before consuming the elements.
 `rust2blood types stream --native-method Lines::parse lines.rs Lines`.
 It declares a method on a selected receiver. Blood checks the signature
 against the implementation provided in the same namespace. A missing
-owner or a duplicate implementation fails translation. The Codex plan
-parser uses this for the two remaining native line parser methods.
+owner or a duplicate implementation fails translation.
+
+The Codex stream parser now translates as a complete package without
+native method declarations. The compiler handles guarded appends to the
+last enum element, moves from consuming receivers and wrapper methods
+whose result depends on a parser trait's associated type. For checked
+UTF-8 matches on borrowed byte buffers, the Blood runtime helper reports
+the valid prefix and optional invalid sequence width. The generated
+caller controls rollback, buffering and end-of-stream errors.
+
+```sh
+rust2blood package ../codex-infinity/codex-rs codex-utils-stream-parser codex_utils_stream_parser > stream.blood
+```

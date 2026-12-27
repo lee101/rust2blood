@@ -191,3 +191,64 @@ fn delegated_formatter_requires_payload_impl_and_same_writer() {
     }
     assert!(run(source.split("impl fmt::Display for Cause").next().unwrap()).is_err());
 }
+
+/// Normalize a local enum's Display and empty Error marker for a module join.
+/// Keep every other import and impl for the ordinary strict pass.
+pub fn normalize(file: &mut File) -> Result<(), String> {
+    let mut names = std::collections::BTreeSet::new();
+    for item in &file.items {
+        if let Item::Impl(b) = item
+            && let Some((None, path, _)) = &b.trait_
+            && path.to_token_stream().to_string() == "fmt :: Display"
+            && let syn::Type::Path(t) = &*b.self_ty
+            && let Some(name) = t.path.get_ident()
+            && file
+                .items
+                .iter()
+                .any(|it| matches!(it,Item::Enum(e) if e.ident==*name))
+        {
+            names.insert(name.to_string());
+        }
+    }
+    if names.is_empty() {
+        return Ok(());
+    }
+    let original = file.clone();
+    let fmt = original
+        .items
+        .iter()
+        .any(|it| it.to_token_stream().to_string() == "use std :: fmt ;");
+    let error = original
+        .items
+        .iter()
+        .any(|it| it.to_token_stream().to_string() == "use std :: error :: Error ;");
+    if !fmt {
+        return Err("unresolved fmt import".into());
+    }
+    file.items.retain(|item| {
+        if let Item::Use(_) = item {
+            return !matches!(
+                item.to_token_stream().to_string().as_str(),
+                "use std :: fmt ;" | "use std :: error :: Error ;"
+            );
+        }
+        if let Item::Impl(b) = item
+            && let Some((None, path, _)) = &b.trait_
+            && let syn::Type::Path(t) = &*b.self_ty
+            && let Some(name) = t.path.get_ident()
+            && names.contains(&name.to_string())
+        {
+            if path.to_token_stream().to_string() == "fmt :: Display" {
+                return false;
+            }
+            if error
+                && item.to_token_stream().to_string()
+                    == quote::quote!(impl Error for #name {}).to_string()
+            {
+                return false;
+            }
+        }
+        true
+    });
+    attach(&original, file)
+}

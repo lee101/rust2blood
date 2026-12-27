@@ -14,6 +14,12 @@ pub(super) fn module_type(
     match t {
         Type::Reference(r)
             if r.mutability.is_none()
+                && matches!(&*r.elem,Type::Slice(s) if matches!(&*s.elem,Type::Path(p) if p.path.is_ident("u8"))) =>
+        {
+            Ok("[u8]".into())
+        }
+        Type::Reference(r)
+            if r.mutability.is_none()
                 && let Type::Slice(sl) = &*r.elem
                 && matches!(&*sl.elem,Type::Path(p) if p.path.is_ident("String")) =>
         {
@@ -170,6 +176,7 @@ impl Scope {
                 .local_types
                 .get(&p.path.get_ident()?.to_string())
                 .map(String::as_str),
+            Expr::Call(c) if let Some(place) = Self::take_place(c) => self.infer(place),
             Expr::Call(c) if matches!(&*c.func,Expr::Path(p) if p.path.segments.len()==2 && p.path.segments[0].ident=="String" && p.path.segments[1].ident=="new") => {
                 Some("str")
             }
@@ -350,11 +357,16 @@ impl Scope {
                         && let Expr::Call(c) = &*init.expr
                         && c.args.is_empty()
                         && matches!(&*c.func,Expr::Path(p) if p.path.segments.len()==2&&p.path.segments[0].ident=="Vec"&&p.path.segments[1].ident=="new")
-                        && let Some(owner) = &self.owner
                         && let Some(t) = self
-                            .field_types
-                            .get(&(owner.clone(), id.ident.to_string()))
-                            .cloned()
+                            .returned_local
+                            .as_ref()
+                            .filter(|(key, _)| id.ident == key)
+                            .map(|(_, t)| t.clone())
+                            .or_else(|| {
+                                self.field_types
+                                    .get(&(self.owner.clone()?, id.ident.to_string()))
+                                    .cloned()
+                            })
                         && t.starts_with("Vec<")
                     {
                         let pin = self.bind(&l.pat)?;
@@ -591,6 +603,21 @@ impl Scope {
                     let source = self.arg(&m.receiver)?;
                     let end = self.expr(end)?;
                     lines.push(format!("{{ let offset: u64 = {end}; if offset > 0 {{ {source} = {source}[offset..{source}.len()].clone() }} }}"));
+                }
+                Stmt::Expr(Expr::MethodCall(m), Some(_))
+                    if m.method == "drain"
+                        && m.turbofish.is_none()
+                        && m.args.len() == 1
+                        && let Expr::Range(r) = &m.args[0]
+                        && r.start.is_none()
+                        && matches!(r.limits, syn::RangeLimits::HalfOpen(_))
+                        && let Some(end) = &r.end
+                        && self.infer(&m.receiver) == Some("std.bytes.Bytes")
+                        && matches!(&*m.receiver, Expr::Field(_) | Expr::Path(_)) =>
+                {
+                    let source = self.arg(&m.receiver)?;
+                    let end = self.expr(end)?;
+                    lines.push(format!("{{ let rest = std.bytes.Bytes.new(); rest.push_bytes({source}.view_range({end}, {source}.len())); {source} = move rest }}"));
                 }
                 Stmt::Expr(e, _) => lines.push(self.expr(e)?),
                 _ => return Err("unsupported module statement".into()),
@@ -848,6 +875,7 @@ impl Scope {
                     &parts.iter().map(syn::LitStr::value).collect::<String>(),
                 ))
             }
+            Expr::Match(m) if let Some(value) = self.utf8_match(m)? => Ok(value),
             Expr::Match(m) if matches!(&*m.expr, Expr::Path(_)) => {
                 let mut subject = self.arg(&m.expr)?;
                 let consuming = matches!(&*m.expr,Expr::Path(p) if p.path.get_ident().is_some_and(|id|self.consumed_items.contains(&id.to_string())));
@@ -956,7 +984,15 @@ impl Scope {
                 Ok(format!("!{}", self.expr(&u.expr)?))
             }
             Expr::Field(f) if let Member::Named(n) = &f.member => {
-                Ok(format!("{}.{}", self.arg(&f.base)?, n))
+                let prefix = if self.consumes_self
+                    && matches!(&*f.base,Expr::Path(p) if p.path.is_ident("self"))
+                    && self.infer(e).is_some_and(|t| self.types.contains(t))
+                {
+                    "move "
+                } else {
+                    ""
+                };
+                Ok(format!("{prefix}{}.{}", self.arg(&f.base)?, n))
             }
             Expr::Return(r) => Ok(format!(
                 "return {}",
@@ -1185,6 +1221,16 @@ impl Scope {
                         return Err("unnamed field".into());
                     };
                     let mut value = self.expr(&f.expr)?;
+                    if value == "[]"
+                        && s.path.is_ident("Self")
+                        && let Some(owner) = &self.owner
+                        && self
+                            .field_types
+                            .get(&(owner.split('<').next().unwrap().to_string(), n.to_string()))
+                            .is_some_and(|t| t == "std.bytes.Bytes")
+                    {
+                        value = "std.bytes.Bytes.new()".into();
+                    }
                     if let Expr::Field(field) = &f.expr
                         && let Expr::Path(path) = &*field.base
                         && let Some(base) = path.path.get_ident()
@@ -1225,6 +1271,12 @@ impl Scope {
                     fields.join(", ")
                 ))
             }
+            Expr::Call(c)
+                if let Some(place) = Self::take_place(c)
+                    && self.infer(place) == Some("str") =>
+            {
+                Ok(format!("std.mem.take(mut {})", self.arg(place)?))
+            }
             Expr::Call(c) if let Expr::Path(p) = &*c.func => {
                 let id = p
                     .path
@@ -1233,6 +1285,19 @@ impl Scope {
                     .map(|s| s.ident.to_string())
                     .collect::<Vec<_>>()
                     .join("::");
+                if let Some(output) = &self.associated_output
+                    && c.args.is_empty()
+                    && p.qself.is_none()
+                    && p.path.segments.len() == 2
+                    && p.path.segments[1].ident == "default"
+                    && p.path.segments.iter().all(|s| s.arguments.is_none())
+                {
+                    let base = p.path.segments[0].ident.to_string();
+                    if self.defaults.contains(&base) && self.generic_records.get(&base) == Some(&1)
+                    {
+                        return Ok(format!("{base}.default<{output}>()"));
+                    }
+                }
                 if p.qself.is_none()
                     && let Ok((ty, v)) = self.variant(&p.path)
                 {
@@ -1363,7 +1428,7 @@ impl Scope {
                             {
                                 Ok(format!("{}.clone()", self.arg(x)?))
                             } else {
-                                self.arg(x)
+                                self.call_arg(x)
                             }
                         })
                         .collect::<Result<Vec<_>>>()?
@@ -1526,6 +1591,29 @@ impl Scope {
                             .collect::<Result<Vec<_>>>()?;
                         Ok(format!("{a}.{n}({})", args.join(", ")))
                     }
+                    ("extend_from_slice", 1)
+                        if self.infer(&m.receiver) == Some("std.bytes.Bytes") =>
+                    {
+                        Ok(format!("{a}.push_bytes({})", self.arg(&m.args[0])?))
+                    }
+                    ("truncate", 1) if self.infer(&m.receiver) == Some("std.bytes.Bytes") => {
+                        Ok(format!("{a}.truncate({})", self.arg(&m.args[0])?))
+                    }
+                    ("clear", 0) if self.infer(&m.receiver) == Some("std.bytes.Bytes") => {
+                        Ok(format!("{a}.clear()"))
+                    }
+                    ("valid_up_to", 0) if self.infer(&m.receiver) == Some("RustUtf8Error") => {
+                        Ok(format!("{a}.offset"))
+                    }
+                    ("error_len", 0) if self.infer(&m.receiver) == Some("RustUtf8Error") => {
+                        Ok(format!("{a}.width"))
+                    }
+                    ("unwrap_or", 1)
+                        if matches!(&*m.receiver,Expr::MethodCall(inner) if inner.method=="error_len" && self.infer(&inner.receiver)==Some("RustUtf8Error"))
+                            && matches!(&m.args[0], Expr::Lit(_)) =>
+                    {
+                        Ok(format!("({a} ?? {})", self.expr(&m.args[0])?))
+                    }
                     ("extend", 1)
                         if matches!(&m.args[0], Expr::Field(_))
                             && matches!(&*m.receiver, Expr::Field(_)) =>
@@ -1569,7 +1657,8 @@ impl Scope {
                     }
                     ("unwrap_or", 1)
                         if self.infer(&m.receiver) == Some("Option<str>")
-                            && matches!(&m.args[0], Expr::Path(_) | Expr::Lit(_)) =>
+                            && (matches!(&m.args[0], Expr::Path(_) | Expr::Lit(_))
+                                || matches!(&m.args[0],Expr::Reference(r) if r.mutability.is_none() && self.infer(&r.expr)==Some("str"))) =>
                     {
                         Ok(format!("({a} ?? {}).clone()", self.arg(&m.args[0])?))
                     }
@@ -1607,6 +1696,16 @@ impl Scope {
                         } else {
                             Ok(format!("{a}.{n}({val})"))
                         }
+                    }
+                    ("trim_start", 0) if self.infer(&m.receiver) == Some("str") => {
+                        Ok(format!("rust_trim_start({a})"))
+                    }
+                    ("is_none", 0)
+                        if self
+                            .infer(&m.receiver)
+                            .is_some_and(|t| t.starts_with("Option<")) =>
+                    {
+                        Ok(format!("({a} is .None)"))
                     }
                     ("trim" | "trim_end", 0) => {
                         Ok(format!("rust_trim_space({a}, {})", n == "trim"))
@@ -1764,7 +1863,7 @@ impl Scope {
                         "{a}.{n}({})",
                         m.args
                             .iter()
-                            .map(|x| self.arg(x))
+                            .map(|x| self.call_arg(x))
                             .collect::<Result<Vec<_>>>()?
                             .join(", ")
                     )),
@@ -1880,11 +1979,19 @@ impl Scope {
             match a {
                 FnArg::Receiver(r)
                     if (r.reference.is_some()
+                        || self.associated_output.is_some()
                         || owner.is_some_and(|n| self.variants.contains_key(n)))
                         && (r.mutability.is_none() || r.reference.is_some())
                         && r.colon_token.is_none() =>
                 {
-                    let modifier = if r.mutability.is_some() { "mut " } else { "" };
+                    self.consumes_self = r.reference.is_none() && self.associated_output.is_some();
+                    let modifier = if self.consumes_self {
+                        "move "
+                    } else if r.mutability.is_some() {
+                        "mut "
+                    } else {
+                        ""
+                    };
                     args.push(format!("{modifier}v_self: {}", owner.ok_or("receiver")?));
                     self.locals.insert("self".into());
                 }
@@ -1909,6 +2016,7 @@ impl Scope {
                         }
                         self.local_types.insert(key.clone(), t.clone());
                         self.locals.insert(key.clone());
+                        self.mutable_inputs.insert(key.clone());
                         args.push(format!("mut v_{key}: {t}"));
                         continue;
                     }
@@ -1947,6 +2055,7 @@ impl Scope {
                                 && matches!(&*f.expr,Expr::Path(p) if p.path.is_ident(key.as_str()))
                         });
                     if consumed
+                        || (self.associated_output.is_some() && self.types.contains(&t))
                         || associated
                             .as_ref()
                             .is_some_and(|sig| sig.owned_vectors.contains(&index))
@@ -2415,6 +2524,7 @@ fn translate_unit(
 pub(super) fn assemble(ns: &str, defs: &[String]) -> String {
     let mut out = format!("namespace {ns}\n\n{}\n", defs.join("\n\n"));
     for (symbol, definition) in [
+        ("rust_from_utf8(", crate::utf8::RUNTIME),
         (
             "rust_sorted_keys",
             "priv fn rust_sorted_keys(move keys: Vec<str>) -> Vec<str> { keys.sort(); move keys }",
@@ -2509,6 +2619,18 @@ pub(super) fn assemble(ns: &str, defs: &[String]) -> String {
         (
             "rust_ascii_lower",
             "priv fn rust_ascii_lower(c: u32) -> u32 { if c >= 65 && c <= 90 { c + 32 } else { c } }",
+        ),
+        (
+            "rust_trim_start",
+            r#"priv fn rust_trim_start(s: str) -> str {
+    let start: u64 = 0
+    for c in s.chars() {
+        let space = (c >= 9 && c <= 13) || c == 32 || c == 133 || c == 160 || c == 5760 || (c >= 8192 && c <= 8202) || c == 8232 || c == 8233 || c == 8239 || c == 8287 || c == 12288
+        if !space { break }
+        start += rust_utf8_width(c)
+    }
+    s[start..s.len()].clone()
+}"#,
         ),
         (
             "rust_trim_space",

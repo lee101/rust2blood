@@ -1,0 +1,33 @@
+struct RustUtf8Error { offset: u64, width: Option<u64> }
+
+priv fn rust_from_utf8(bytes: [u8]) -> Result<str, RustUtf8Error> {
+    let text = std.text.from_utf8_slice(bytes) catch {
+        _ => {
+            let i: u64 = 0
+            while i < bytes.len() {
+                let b = bytes[i]
+                if b < 128 { i += 1; continue }
+                if b < 194 || b > 244 { return .Err(RustUtf8Error { offset: i, width: .Some(1) }) }
+                let width: u64 = if b < 224 { 2 } else if b < 240 { 3 } else { 4 }
+                for j in 1..width {
+                    if i + j == bytes.len() { return .Err(RustUtf8Error { offset: i, width: .None }) }
+                    let c = bytes[i+j]
+                    if c < 128 || c > 191 || (j == 1 && ((b == 224 && c < 160) || (b == 237 && c >= 160) || (b == 240 && c < 144) || (b == 244 && c >= 144))) {
+                        return .Err(RustUtf8Error { offset: i, width: .Some(j) })
+                    }
+                }
+                i += width
+            }
+            assert false
+            return .Err(RustUtf8Error { offset: i, width: .None })
+        }
+    }
+    .Ok(move text)
+}
+
+pub fn rust_utf8_valid_up_to(bytes: [u8]) -> u64 {
+    match rust_from_utf8(bytes) {
+        .Ok(_) => bytes.len(),
+        .Err(err) => err.offset,
+    }
+}

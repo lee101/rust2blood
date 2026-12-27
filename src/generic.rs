@@ -153,6 +153,7 @@ pub(super) fn resolve(
             }
             if let PathArguments::AngleBracketed(a) = &seg.arguments
                 && (records.get(&key) == Some(&a.args.len())
+                    || (a.args.len() == 2 && key == "Result")
                     || (a.args.len() == 1 && matches!(key.as_str(), "Vec" | "Option")))
             {
                 let inner = a
@@ -163,6 +164,9 @@ pub(super) fn resolve(
                         _ => Err("generic type argument".into()),
                     })
                     .collect::<Result<Vec<_>>>()?;
+                if key == "Vec" && inner == ["u8"] {
+                    return Ok("std.bytes.Bytes".into());
+                }
                 return Ok(apply(&key, &inner));
             }
         }
@@ -267,23 +271,7 @@ fn implementation(
     // Blood's mem.take requires storable payloads, including nested record parameters.
     let mut storage = crate::options::StorageRequirements::default();
     syn::visit::Visit::visit_item_impl(&mut storage, block);
-    for (param, bound) in params.iter().zip(&mut bounds) {
-        if storage.fields.iter().any(|field| {
-            scope
-                .field_types
-                .get(&(full.split('<').next().unwrap().into(), field.clone()))
-                .is_some_and(|ty| {
-                    ty.starts_with("Option<")
-                        && ty.split(['<', '>', ',', ' ']).any(|name| name == param)
-                })
-        }) {
-            bound.push_str(if bound == param {
-                ": std.Storable"
-            } else {
-                " + std.Storable"
-            });
-        }
-    }
+    require_storage(&storage, scope, full, &params, &mut bounds);
     let mut types = scope.types.clone();
     types.extend(params);
     let mut methods = BTreeMap::new();
@@ -489,6 +477,13 @@ pub fn translate_with_methods(
             Item::Enum(e) => {
                 let (params, _) = record_parameters(&e.generics)?;
                 let types = params.iter().cloned().collect();
+                if params.is_empty()
+                    && e.variants
+                        .iter()
+                        .any(|v| matches!(v.fields, syn::Fields::Named(_)))
+                {
+                    sc.register_payloads(e)?;
+                }
                 sc.enum_params.insert(e.ident.to_string(), params.clone());
                 for v in &e.variants {
                     if let syn::Fields::Unnamed(fields) = &v.fields {
@@ -690,6 +685,23 @@ pub fn translate_with_methods(
                 if default {
                     return Err("generic enum default".into());
                 }
+                if e.generics.params.is_empty()
+                    && e.variants
+                        .iter()
+                        .any(|v| matches!(v.fields, syn::Fields::Named(_)))
+                {
+                    for v in &e.variants {
+                        checked(&v.attrs, false)?;
+                        if v.discriminant.is_some() {
+                            return Err("unsupported discriminant".into());
+                        }
+                        for f in &v.fields {
+                            checked(&f.attrs, false)?;
+                        }
+                    }
+                    defs.push(sc.register_payloads(e)?);
+                    continue;
+                }
                 let copy=e.variants.iter().all(|v| matches!(v.fields,syn::Fields::Unit)) &&
                     e.attrs.iter().filter(|attr|attr.path().is_ident("derive")).any(|attr|{
                         let derives=attr.parse_args_with(syn::punctuated::Punctuated::<syn::Ident,syn::Token![,]>::parse_terminated);
@@ -736,7 +748,12 @@ pub fn translate_with_methods(
             Item::Trait(t) => defs.push(contract(t, &records)?),
             Item::Impl(block) if block.unsafety.is_none() => {
                 checked(&block.attrs, false)?;
-                let (params, bounds) = record_parameters(&block.generics)?;
+                let projection = trait_projection(file, block)?;
+                let (params, bounds) = if let Some((param, _, _)) = &projection {
+                    (vec![param.clone()], vec![param.clone()])
+                } else {
+                    record_parameters(&block.generics)?
+                };
                 let Type::Path(p) = &*block.self_ty else {
                     return Err("expected generic owner".into());
                 };
@@ -778,7 +795,36 @@ pub fn translate_with_methods(
                     }
                     let mut local = sc.clone();
                     local.types.extend(params.iter().cloned());
-                    let code = local.definition(&f.sig, &f.block, Some(&full))?;
+                    let mut bounds = bounds.clone();
+                    let mut storage = crate::options::StorageRequirements::default();
+                    syn::visit::Visit::visit_block(&mut storage, &f.block);
+                    require_storage(&storage, &sc, &full, &params, &mut bounds);
+                    let mut sig = f.sig.clone();
+                    if let Some((param, contract, output)) = &projection {
+                        use syn::fold::Fold;
+                        let mut rewrite = Project {
+                            param,
+                            output,
+                            used: false,
+                        };
+                        sig = rewrite.fold_signature(sig);
+                        local.types.insert(output.clone());
+                        local.associated_output = Some(output.clone());
+                        for member in &contract.items {
+                            if let TraitItem::Fn(m) = member {
+                                local
+                                    .trait_methods
+                                    .insert((param.clone(), m.sig.ident.to_string()));
+                            }
+                        }
+                        if rewrite.used {
+                            bounds = vec![
+                                format!("{output}: std.Storable"),
+                                format!("{param}: {}<{output}>", contract.ident),
+                            ];
+                        }
+                    }
+                    let code = local.definition(&sig, &f.block, Some(&full))?;
                     defs.push(if params == bounds {
                         code
                     } else {
@@ -809,7 +855,22 @@ pub fn translate_with_methods(
             }
             Item::Fn(f) => {
                 checked(&f.attrs, false)?;
-                defs.push(sc.clone().definition(&f.sig, &f.block, None)?);
+                if f.sig.generics.params.is_empty() {
+                    defs.push(sc.clone().definition(&f.sig, &f.block, None)?);
+                } else {
+                    let (params, bounds) = record_parameters(&f.sig.generics)?;
+                    let mut local = sc.clone();
+                    local.types.extend(params);
+                    let mut sig = f.sig.clone();
+                    sig.generics = syn::Generics::default();
+                    let name = sig.ident.to_string();
+                    let code = local.definition(&sig, &f.block, None)?;
+                    defs.push(code.replacen(
+                        &format!("pub fn {name}("),
+                        &format!("pub fn {}(", apply(&name, &bounds)),
+                        1,
+                    ));
+                }
             }
             Item::Const(c) => {
                 return Err(format!("unsupported generic module constant {}", c.ident));
@@ -1056,4 +1117,99 @@ fn consume_generic_enum_with_singleton_payloads() {
     ] {
         assert!(compile(&invalid).is_err());
     }
+}
+
+fn require_storage(
+    storage: &crate::options::StorageRequirements,
+    scope: &Scope,
+    full: &str,
+    params: &[String],
+    bounds: &mut [String],
+) {
+    for (param, bound) in params.iter().zip(bounds) {
+        if storage.fields.iter().any(|field| {
+            scope
+                .field_types
+                .get(&(full.split('<').next().unwrap().into(), field.clone()))
+                .is_some_and(|ty| {
+                    ty.starts_with("Option<")
+                        && ty.split(['<', '>', ',', ' ']).any(|name| name == param)
+                })
+        }) {
+            bound.push_str(if bound == param {
+                ": std.Storable"
+            } else {
+                " + std.Storable"
+            });
+        }
+    }
+}
+
+struct Project<'a> {
+    param: &'a str,
+    output: &'a str,
+    used: bool,
+}
+impl syn::fold::Fold for Project<'_> {
+    fn fold_type(&mut self, t: Type) -> Type {
+        if let Type::Path(p) = &t
+            && p.qself.is_none()
+            && p.path.segments.len() == 2
+            && p.path.segments[0].ident == self.param
+            && p.path.segments[1].ident == self.output
+            && p.path.segments.iter().all(|s| s.arguments.is_none())
+        {
+            self.used = true;
+            let id = &p.path.segments[1].ident;
+            return syn::parse_quote!(#id);
+        }
+        syn::fold::fold_type(self, t)
+    }
+}
+fn trait_projection<'a>(
+    file: &'a syn::File,
+    b: &syn::ItemImpl,
+) -> Result<Option<(String, &'a syn::ItemTrait, String)>> {
+    let Some(clause) = &b.generics.where_clause else {
+        return Ok(None);
+    };
+    if b.trait_.is_some() || b.generics.params.len() != 1 || clause.predicates.len() != 1 {
+        return Ok(None);
+    }
+    let Some(GenericParam::Type(p)) = b.generics.params.first() else {
+        return Ok(None);
+    };
+    let Some(syn::WherePredicate::Type(t)) = clause.predicates.first() else {
+        return Ok(None);
+    };
+    if !p.bounds.is_empty()
+        || p.default.is_some()
+        || !p.attrs.is_empty()
+        || t.lifetimes.is_some()
+        || t.bounds.len() != 1
+        || !matches!(&t.bounded_ty,Type::Path(path) if path.path.is_ident(&p.ident))
+    {
+        return Ok(None);
+    }
+    let Some(syn::TypeParamBound::Trait(bound)) = t.bounds.first() else {
+        return Ok(None);
+    };
+    if bound.lifetimes.is_some() || !matches!(bound.modifier, syn::TraitBoundModifier::None) {
+        return Ok(None);
+    }
+    let Some(contract) = file.items.iter().find_map(|i| match i {
+        Item::Trait(tr) if bound.path.is_ident(&tr.ident) => Some(tr),
+        _ => None,
+    }) else {
+        return Ok(None);
+    };
+    let mut outputs = contract.items.iter().filter_map(|i| match i {
+        TraitItem::Type(t) => Some(t.ident.to_string()),
+        _ => None,
+    });
+    let output = outputs.next().ok_or("expected associated output")?;
+    if outputs.next().is_some() {
+        return Err("multiple associated outputs".into());
+    }
+    Ok(Some((p.ident.to_string(), contract, output)))
 }
