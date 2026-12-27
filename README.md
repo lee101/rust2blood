@@ -311,3 +311,9 @@ still require effect propagation. The executable contains Rust library code.
 When following a path dependency, Cargo selects its library even if the
 dependency also ships binaries. The workspace report and direct package
 translation continue to reject mixed targets until all targets are supported.
+
+The `functions`, `methods`, `probes` and `method-probes` scans accept
+`ROOT --cfg CFG` with the output of `rustc --print cfg -C opt-level=3`.
+The two passes must use identical configuration. The scan reports files
+with unknown conditions separately. It inspects each tracked file in
+isolation and does not establish reachability from a Cargo entry point.

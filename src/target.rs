@@ -119,6 +119,27 @@ impl Target {
         attrs.retain(|a| !a.path().is_ident("cfg"));
         Ok(keep)
     }
+    fn resolve_statements(&self, block: &mut syn::Block) -> Result<(), String> {
+        let mut stmts = Vec::new();
+        for mut stmt in std::mem::take(&mut block.stmts) {
+            let attrs = match &mut stmt {
+                syn::Stmt::Local(x) => Some(&mut x.attrs),
+                syn::Stmt::Expr(syn::Expr::Block(x), _) => Some(&mut x.attrs),
+                syn::Stmt::Expr(syn::Expr::Call(x), _) => Some(&mut x.attrs),
+                syn::Stmt::Expr(syn::Expr::Return(x), _) => Some(&mut x.attrs),
+                syn::Stmt::Macro(x) => Some(&mut x.attrs),
+                _ => None,
+            };
+            if let Some(attrs) = attrs
+                && !self.keep(attrs)?
+            {
+                continue;
+            }
+            stmts.push(stmt)
+        }
+        block.stmts = stmts;
+        Ok(())
+    }
     pub fn resolve(&self, file: &mut syn::File) -> Result<(), String> {
         if !self.keep(&mut file.attrs)? {
             file.items.clear();
@@ -146,24 +167,27 @@ impl Target {
             };
             if self.keep(attrs)? {
                 if let Item::Fn(function) = &mut item {
-                    let mut stmts = Vec::new();
-                    for mut stmt in std::mem::take(&mut function.block.stmts) {
-                        let attrs = match &mut stmt {
-                            syn::Stmt::Local(x) => Some(&mut x.attrs),
-                            syn::Stmt::Expr(syn::Expr::Block(x), _) => Some(&mut x.attrs),
-                            syn::Stmt::Expr(syn::Expr::Call(x), _) => Some(&mut x.attrs),
-                            syn::Stmt::Expr(syn::Expr::Return(x), _) => Some(&mut x.attrs),
-                            syn::Stmt::Macro(x) => Some(&mut x.attrs),
-                            _ => None,
+                    self.resolve_statements(&mut function.block)?;
+                }
+                if let Item::Impl(implementation) = &mut item {
+                    let mut members = vec![];
+                    for mut member in std::mem::take(&mut implementation.items) {
+                        let attrs = match &mut member {
+                            syn::ImplItem::Fn(x) => &mut x.attrs,
+                            syn::ImplItem::Const(x) => &mut x.attrs,
+                            syn::ImplItem::Type(x) => &mut x.attrs,
+                            syn::ImplItem::Macro(x) => &mut x.attrs,
+                            _ => return Err("unrecognized implementation item".into()),
                         };
-                        if let Some(attrs) = attrs
-                            && !self.keep(attrs)?
-                        {
+                        if !self.keep(attrs)? {
                             continue;
                         }
-                        stmts.push(stmt)
+                        if let syn::ImplItem::Fn(method) = &mut member {
+                            self.resolve_statements(&mut method.block)?;
+                        }
+                        members.push(member);
                     }
-                    function.block.stmts = stmts;
+                    implementation.items = members;
                 }
                 active.push(item)
             }
@@ -178,6 +202,23 @@ mod tests {
     use super::*;
     const LINUX: &str =
         "unix\ntarget_os=\"linux\"\ntarget_arch=\"x86_64\"\ntarget_pointer_width=\"64\"";
+    #[test]
+    fn filters_inherent_methods_and_method_statements() {
+        let mut file=syn::parse_file("impl X { #[cfg(windows)] fn f(){} #[cfg(unix)] fn f(){ #[cfg(test)] panic!(); #[cfg(unix)] return; } }").unwrap();
+        Target::parse(LINUX).unwrap().resolve(&mut file).unwrap();
+        assert_eq!(
+            quote::quote!(#file).to_string(),
+            quote::quote!(impl X {fn f(){return;}}).to_string()
+        );
+        let mut unsupported =
+            syn::parse_file("impl X { #[cfg(feature=\"missing\")] fn f(){} }").unwrap();
+        assert!(
+            Target::parse(LINUX)
+                .unwrap()
+                .resolve(&mut unsupported)
+                .is_err()
+        );
+    }
     #[test]
     fn selects_one_definition() {
         let target = Target::parse(LINUX).unwrap();

@@ -30,6 +30,7 @@ const HELP: &str = "rust2blood 0.1.0
   rust2blood package ROOT NAME NS --char-map DEP FN TABLE
   rust2blood workspace ROOT --char-map NAME DEP FN TABLE
   rust2blood target-module FILE NS CFG        Resolve production cfg before translation
+  rust2blood functions|methods|probes|method-probes ROOT --cfg CFG
   rust2blood target-modules ROOT CFG          Scan for one target
   rust2blood module FILE.rs NAMESPACE         Translate a self-contained module
   rust2blood module FILE.rs NAMESPACE --char-binding NAME  Bind one external character mapping
@@ -229,6 +230,17 @@ fn run() -> Result<(), String> {
             print!("{}", cargo::run(Path::new(root), Some((name, ns)), None)?)
         }
         [cmd] if cmd == "--version" => println!("rust2blood {}", env!("CARGO_PKG_VERSION")),
+        [cmd, path, flag, cfg]
+            if flag == "--cfg"
+                && matches!(
+                    cmd.as_str(),
+                    "functions" | "methods" | "probes" | "method-probes"
+                ) =>
+        {
+            let target =
+                target::Target::parse(&fs::read_to_string(cfg).map_err(|e| e.to_string())?)?;
+            return inventory::inventory(Path::new(path), cmd, Some(&target));
+        }
         [cmd, path, cfg] if cmd == "target-modules" => {
             let target =
                 target::Target::parse(&fs::read_to_string(cfg).map_err(|e| e.to_string())?)?;
