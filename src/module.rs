@@ -26,6 +26,9 @@ pub(super) fn module_type(
                 (PathArguments::None, "Self") => {
                     owner.map(str::to_owned).ok_or("Self outside impl".into())
                 }
+                (PathArguments::None, "Command") if types.contains("std::process::Command") => {
+                    Ok("std.sys.RawCommand".into())
+                }
                 (PathArguments::None, "Duration") => Ok("std.time.Duration".into()),
                 (PathArguments::None, "char") => Ok("u32".into()),
                 (PathArguments::None, "String") => Ok("str".into()),
@@ -60,6 +63,13 @@ pub(super) fn module_type(
                 }
                 _ => Err(format!("unsupported named type {n}")),
             }
+        }
+        Type::ImplTrait(bounds)
+            if types.contains("std::ffi::OsStr")
+                && bounds.bounds.len() == 1
+                && matches!(bounds.bounds.first(),Some(syn::TypeParamBound::Trait(b)) if b.path.segments.len()==1 && b.path.segments[0].ident=="AsRef" && matches!(&b.path.segments[0].arguments,PathArguments::AngleBracketed(a) if a.args.len()==1 && matches!(&a.args[0],GenericArgument::Type(Type::Path(p)) if p.path.is_ident("OsStr")))) =>
+        {
+            Ok("[u8]".into())
         }
         Type::Tuple(t) if t.elems.is_empty() => Ok("()".into()),
         Type::Tuple(t) if t.elems.len() > 1 => Ok(format!(
@@ -682,6 +692,13 @@ impl Scope {
                     "Some" if c.args.len() == 1 => {
                         return Ok(format!(".Some({})", self.expr(&c.args[0])?));
                     }
+                    "Command::new"
+                        if self.types.contains("std::process::Command")
+                            && c.args.len() == 1
+                            && self.infer(&c.args[0]) == Some("[u8]") =>
+                    {
+                        "rust_command"
+                    }
                     "Vec::new" if c.args.is_empty() => return Ok("[]".into()),
                     "String::with_capacity" if c.args.len() == 1 => "std.text.with_capacity",
                     n if self.functions.contains(n) => n,
@@ -1133,6 +1150,38 @@ pub fn translate_with_char_binding(
         return Err(err);
     }
     let mut sc = scope(file);
+    fn process_import(u: &syn::ItemUse) -> Option<&'static str> {
+        if !matches!(u.vis, syn::Visibility::Inherited) {
+            return None;
+        }
+        let syn::UseTree::Path(std) = &u.tree else {
+            return None;
+        };
+        let syn::UseTree::Path(module) = &*std.tree else {
+            return None;
+        };
+        let syn::UseTree::Name(name) = &*module.tree else {
+            return None;
+        };
+        if std.ident != "std" {
+            return None;
+        }
+        match (
+            module.ident.to_string().as_str(),
+            name.ident.to_string().as_str(),
+        ) {
+            ("process", "Command") => Some("std::process::Command"),
+            ("ffi", "OsStr") => Some("std::ffi::OsStr"),
+            _ => None,
+        }
+    }
+    for item in &file.items {
+        if let Item::Use(u) = item
+            && let Some(name) = process_import(u)
+        {
+            sc.types.insert(name.into());
+        }
+    }
     sc.full = true;
     sc.char_binding = binding.map(str::to_owned);
     for item in &file.items {
@@ -1239,6 +1288,7 @@ pub fn translate_with_char_binding(
                     defs.push(sc.clone().definition(&f.sig, &f.block, Some(&owner))?)
                 }
             }
+            Item::Use(u) if process_import(u).is_some() => {}
             Item::Use(_) => return Err("unresolved import".into()),
             Item::Mod(_) => return Err("external or nested module".into()),
             Item::Enum(e) if sc.variants.contains_key(&e.ident.to_string()) => {}
@@ -1250,6 +1300,16 @@ pub fn translate_with_char_binding(
     }
     let mut out = format!("namespace {ns}\n\n{}\n", defs.join("\n\n"));
     for (symbol, definition) in [
+        (
+            "rust_command",
+            r#"priv fn rust_command(program: [u8]) -> std.sys.RawCommand {
+    let name = std.bytes.Bytes.new()
+    name.push_bytes(program)
+    let argv = Vec.new<std.bytes.Bytes>()
+    argv.push(move name)
+    std.sys.RawCommand.new(move argv)
+}"#,
+        ),
         (
             "rust_take_chars",
             r#"priv fn rust_take_chars(s: str, count: u64) -> str {

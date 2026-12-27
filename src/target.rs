@@ -127,6 +127,26 @@ impl Target {
                 _ => return Err("unrecognized item".into()),
             };
             if self.keep(attrs)? {
+                if let Item::Fn(function) = &mut item {
+                    let mut stmts = Vec::new();
+                    for mut stmt in std::mem::take(&mut function.block.stmts) {
+                        let attrs = match &mut stmt {
+                            syn::Stmt::Local(x) => Some(&mut x.attrs),
+                            syn::Stmt::Expr(syn::Expr::Block(x), _) => Some(&mut x.attrs),
+                            syn::Stmt::Expr(syn::Expr::Call(x), _) => Some(&mut x.attrs),
+                            syn::Stmt::Expr(syn::Expr::Return(x), _) => Some(&mut x.attrs),
+                            syn::Stmt::Macro(x) => Some(&mut x.attrs),
+                            _ => None,
+                        };
+                        if let Some(attrs) = attrs
+                            && !self.keep(attrs)?
+                        {
+                            continue;
+                        }
+                        stmts.push(stmt)
+                    }
+                    function.block.stmts = stmts;
+                }
                 active.push(item)
             }
         }
