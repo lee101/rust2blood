@@ -153,3 +153,12 @@ selected async Boolean expression. Arguments can be booleans or owned
 the child future implementations. Short-circuit branches skip unused children,
 Pending preserves the current child, and polling after Ready returns Complete.
 This pass has no executor, wake registration, or general I/O support.
+
+Use `async FILE NS --types SCHEMA.rs NAMES...` to include declarations
+for immutable record arguments. The generated task owns a snapshot.
+This supports Boolean and string fields, optional strings and optional unit
+enums, including `matches!` with alternative cases. A selected function can
+await a second selected helper with pure arguments. The compiler inlines
+that single level and rejects recursive calls, unsupported fields, and
+conditional declarations. Input types and helpers must resolve unambiguously
+by name. Use a type-checked Rust input.

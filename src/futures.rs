@@ -1,5 +1,6 @@
 //! Resumable, side-effect-free Boolean control flow. A poll that yields
 //! Pending preserves both the program counter and the child future's state.
+mod inputs;
 use std::collections::{BTreeMap, BTreeSet};
 use syn::{
     Expr, FnArg, GenericArgument, Item, ItemFn, Pat, PathArguments, ReturnType, Stmt, Type,
@@ -36,14 +37,110 @@ fn future(ty: &Type) -> bool {
     matches!(args.args.first(),Some(GenericArgument::AssocType(a)) if args.args.len()==1&&a.ident=="Output"&&matches!(&a.ty,Type::Path(p) if p.path.is_ident("bool")))
 }
 #[derive(Default)]
-struct Flow {
+struct Flow<'a> {
+    snapshots: BTreeMap<String, BTreeMap<String, String>>,
+    enums: BTreeMap<String, BTreeSet<String>>,
+    helpers: BTreeMap<String, &'a ItemFn>,
     fields: BTreeMap<String, bool>,
     polled: BTreeSet<String>,
     blocks: Vec<String>,
 }
-impl Flow {
+impl Flow<'_> {
+    fn field(&self, f: &syn::ExprField) -> Result<(String, String), String> {
+        let key = inputs::plain(&f.base).ok_or("expected snapshot argument")?;
+        let syn::Member::Named(member) = &f.member else {
+            return Err("named field required".into());
+        };
+        if !f.attrs.is_empty() {
+            return Err("field attributes".into());
+        }
+        let t = self
+            .snapshots
+            .get(&key)
+            .and_then(|s| s.get(&member.to_string()))
+            .ok_or("unknown snapshot field")?;
+        Ok((format!("s.arg_{key}.f_{member}"), t.clone()))
+    }
+    fn inline(&self, c: &syn::ExprCall) -> Result<Expr, String> {
+        use syn::fold::Fold;
+        let n = inputs::plain(&c.func).ok_or("expected helper")?;
+        let f = self
+            .helpers
+            .get(&n)
+            .ok_or("select the awaited helper too")?;
+        if !c.attrs.is_empty() || f.sig.inputs.len() != c.args.len() {
+            return Err("invalid call".into());
+        }
+        let mut sub = inputs::Substitute(BTreeMap::new(), false);
+        for (param, arg) in f.sig.inputs.iter().zip(&c.args) {
+            let FnArg::Typed(a) = param else {
+                return Err("unexpected receiver".into());
+            };
+            let Pat::Ident(id) = &*a.pat else {
+                return Err("expected named argument".into());
+            };
+            let task = future(&a.ty);
+            if inputs::reference(&a.ty).is_some()
+                || !match arg {
+                    Expr::Field(field) => !task && self.field(field)?.1 == "bool",
+                    Expr::Lit(l) => {
+                        !task && l.attrs.is_empty() && matches!(l.lit, syn::Lit::Bool(_))
+                    }
+                    _ => inputs::plain(arg).is_some_and(|n| {
+                        self.fields.get(&n) == Some(&task) && !self.snapshots.contains_key(&n)
+                    }),
+                }
+            {
+                return Err("expected pure argument with matching type".into());
+            }
+            sub.0.insert(id.ident.to_string(), arg.clone());
+        }
+        let [Stmt::Expr(e, None)] = f.block.stmts.as_slice() else {
+            return Err("expected single expression".into());
+        };
+        let body = sub.fold_expr(e.clone());
+        if sub.1 {
+            return Err("unsupported nested helper".into());
+        }
+        Ok(body)
+    }
+
     fn emit(&mut self, e: &Expr, yes: usize, no: usize) -> Result<usize, String> {
         let line = match e {
+            Expr::Field(f) => {
+                let (field, ty) = self.field(f)?;
+                if ty != "bool" {
+                    return Err("expected boolean field".into());
+                }
+                format!("s.pc = if {field} {{ {yes} }} else {{ {no} }}")
+            }
+            Expr::Macro(m) if m.attrs.is_empty() && m.mac.path.is_ident("matches") => {
+                let pat = m
+                    .mac
+                    .parse_body::<inputs::Pattern>()
+                    .map_err(|e| e.to_string())?;
+                let (field, ty) = self.field(&pat.field)?;
+                let mut tests = vec![];
+                for case in pat.cases {
+                    let tag = case.path.segments[0].ident.to_string();
+                    let variant = case.path.segments[1].ident.to_string();
+                    if ty != format!("Option<{tag}>")
+                        || !self.enums.get(&tag).is_some_and(|v| v.contains(&variant))
+                    {
+                        return Err("invalid enum pattern".into());
+                    }
+                    tests.push(format!("{field} == .Some({tag}.V{variant})"));
+                }
+                let test = tests.join(" || ");
+                format!("s.pc = if {test} {{ {yes} }} else {{ {no} }}")
+            }
+            Expr::Await(a)
+                if a.attrs.is_empty()
+                    && let Expr::Call(c) = &*a.base =>
+            {
+                let expr = self.inline(c)?;
+                return self.emit(&expr, yes, no);
+            }
             Expr::Paren(p) if p.attrs.is_empty() => return self.emit(&p.expr, yes, no),
             Expr::Unary(u) if u.attrs.is_empty() && matches!(u.op, syn::UnOp::Not(_)) => {
                 return self.emit(&u.expr, no, yes);
@@ -84,6 +181,7 @@ impl Flow {
                 if p.attrs.is_empty()
                     && p.qself.is_none()
                     && let Some(n) = p.path.get_ident()
+                    && !self.snapshots.contains_key(&n.to_string())
                     && self.fields.get(&n.to_string()) == Some(&false) =>
             {
                 format!("s.pc = if s.arg_{n} {{ {yes} }} else {{ {no} }}")
@@ -111,7 +209,12 @@ impl Flow {
         Ok(id)
     }
 }
-fn lower(f: &ItemFn) -> Result<String, String> {
+fn lower(
+    f: &ItemFn,
+    file: &syn::File,
+    schema: &mut inputs::Schema,
+    helpers: &BTreeMap<String, &ItemFn>,
+) -> Result<String, String> {
     let sig = &f.sig;
     if !f
         .attrs
@@ -130,7 +233,10 @@ fn lower(f: &ItemFn) -> Result<String, String> {
     let [Stmt::Expr(e, None)] = f.block.stmts.as_slice() else {
         return Err("expected single async expression".into());
     };
-    let mut flow = Flow::default();
+    let mut flow = Flow {
+        helpers: helpers.clone(),
+        ..Flow::default()
+    };
     let (mut params, mut bounds, mut args, mut fields, mut init) =
         (vec![], vec![], vec![], vec![], vec![]);
     for arg in &sig.inputs {
@@ -151,7 +257,13 @@ fn lower(f: &ItemFn) -> Result<String, String> {
             return Err("invalid argument".into());
         }
         let task = future(&a.ty);
-        let ty = if task {
+        let ty = if let Some(record) = inputs::reference(&a.ty) {
+            schema.record(file, &record)?;
+            flow.snapshots
+                .insert(n.to_string(), schema.records[&record].clone());
+            flow.enums.clone_from(&schema.enums);
+            record
+        } else if task {
             let t = format!("F{}", params.len());
             bounds.push(format!("{t}: Future<bool>"));
             params.push(t.clone());
@@ -161,7 +273,11 @@ fn lower(f: &ItemFn) -> Result<String, String> {
         } else {
             return Err("expected bool or Future<Output=bool>".into());
         };
-        let mode = if task { "move " } else { "" };
+        let mode = if task || flow.snapshots.contains_key(&n.to_string()) {
+            "move "
+        } else {
+            ""
+        };
         flow.fields.insert(n.to_string(), task);
         fields.push(format!("arg_{n}: {ty}"));
         args.push(format!("{mode}a_{n}: {ty}"));
@@ -211,6 +327,7 @@ pub fn generate(file: &syn::File, ns: &str, names: &[String]) -> Result<String, 
         "namespace {ns}\n\npub enum Poll<T> {{ Pending, Ready(T), Complete }}\npub trait Future<T> {{ fn poll(mut s: Self) -> Poll<T> from {{}} }}\n"
     );
     let mut seen = BTreeSet::new();
+    let mut helpers = BTreeMap::new();
     for name in names {
         if !seen.insert(name) || !super::ident(name) {
             return Err("invalid async selection".into());
@@ -223,8 +340,15 @@ pub fn generate(file: &syn::File, ns: &str, names: &[String]) -> Result<String, 
         if funcs.next().is_some() {
             return Err("ambiguous async selection".into());
         }
-        out += &lower(f)?;
+        helpers.insert(name.clone(), f);
     }
+    let mut schema = inputs::Schema::default();
+    let mut body = String::new();
+    for name in names {
+        body += &lower(helpers[name], file, &mut schema, &helpers)?;
+    }
+    out += &schema.emit();
+    out += &body;
     Ok(out)
 }
 #[test]
@@ -241,5 +365,35 @@ fn safe_subset() {
         "async fn query(x:bool,x:bool)->bool{x}",
     ] {
         assert!(translate(bad).is_err());
+    }
+}
+
+#[test]
+fn typed_call() {
+    let src = "enum Status{Idle,Busy} struct State{status:Option<Status>,active:bool}
+    async fn inner(flag:bool,p:impl Future<Output=bool>)->bool{flag && p.await}
+    async fn outer(s:&State,q:impl Future<Output=bool>)->bool{
+        matches!(s.status,Some(Status::Idle)) && inner(s.active,q).await
+    }";
+    let run = |s: &str| {
+        generate(
+            &syn::parse_file(s).unwrap(),
+            "test",
+            &["outer".into(), "inner".into()],
+        )
+    };
+    let out = run(src).unwrap();
+    assert!(out.contains("s.arg_q.poll()"));
+    for (from, to) in [
+        ("Status::Idle", "Status::Missing"),
+        ("s.active", "s.status"),
+        ("s.active", "s.missing"),
+        ("s.active,q", "q,s.active"),
+        ("inner(s.active,q)", "outer(s,q)"),
+        ("flag && p.await", "inner(flag,p).await"),
+        ("s.active", "side_effect()"),
+        ("active:bool", "#[cfg(test)]active:bool"),
+    ] {
+        assert!(run(&src.replace(from, to)).is_err(), "{to}")
     }
 }

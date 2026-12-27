@@ -23,7 +23,7 @@ const HELP: &str = "rust2blood 0.1.0
   rust2blood target-modules ROOT CFG          Scan for one target
   rust2blood module FILE.rs NAMESPACE         Translate a self-contained module
   rust2blood module FILE.rs NAMESPACE --char-binding NAME  Bind one external character mapping
-  rust2blood async FILE NS NAMES...            Lower resumable Boolean decisions
+  rust2blood async FILE NS [--types FILE] NAMES...  Lower resumable Boolean decisions
   rust2blood display FILE NS ROOTS...           Include enum Display match arms
   rust2blood slice FILE NS FUNCTIONS...      Include referenced same-file helpers
   rust2blood emit FILE.rs [FUNCTION ...]     Lower functions into a Blood fragment
@@ -134,6 +134,26 @@ fn run() -> Result<(), String> {
         [cmd, path, ns, names @ ..] if cmd == "async" && ns.split('.').all(ident) => {
             let file = syn::parse_file(&fs::read_to_string(path).map_err(|e| e.to_string())?)
                 .map_err(|e| e.to_string())?;
+            let mut file = file;
+            let names = if let [flag, types, rest @ ..] = names
+                && flag == "--types"
+            {
+                let schema =
+                    syn::parse_file(&fs::read_to_string(types).map_err(|e| e.to_string())?)
+                        .map_err(|e| e.to_string())?;
+                if schema.attrs.iter().any(|a| !a.path().is_ident("doc")) {
+                    return Err("expected unconditional schema".into());
+                }
+                file.items.extend(
+                    schema
+                        .items
+                        .into_iter()
+                        .filter(|i| matches!(i, syn::Item::Struct(_) | syn::Item::Enum(_))),
+                );
+                rest
+            } else {
+                names
+            };
             print!("{}", futures::generate(&file, ns, names)?);
         }
         [cmd, root, name, ns, flag, dependency, function, table]
