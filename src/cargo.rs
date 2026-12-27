@@ -29,6 +29,7 @@ pub(super) fn inside(root: &Path, src: &str) -> Result<std::path::PathBuf, Strin
 struct Context<'a> {
     libs: &'a BTreeMap<String, links::Library>,
     provider: bool,
+    effects: &'a mut BTreeSet<String>,
     dependency: bool,
 }
 fn translate(
@@ -43,10 +44,13 @@ fn translate(
     let Context {
         libs,
         provider,
+        effects,
         dependency,
     } = context;
     if provider && pkg["name"] == crate::provider::PACKAGE {
-        return crate::provider::library(root, pkg, namespace, target, exports);
+        let code = crate::provider::library(root, pkg, namespace, target, exports)?;
+        effects.extend(exports.keys().map(|name| format!("{namespace}.{name}")));
+        return Ok(code);
     }
     let manifest = inside(root, string(pkg, "manifest_path")?)?;
     let dir = manifest.parent().ok_or("missing package directory")?;
@@ -131,17 +135,14 @@ fn translate(
     if program {
         exports.clear();
         links::bind(&mut file, &mut imports)?;
-        if provider && !dependency {
-            return crate::provider::program(&mut file, &mut imports);
-        }
-        return rust2blood::translate_program(&file, namespace, &imports);
+        return rust2blood::translate_provider_calls(&file, namespace, &imports, true, effects);
     }
     if linked {
         links::bind(&mut file, &mut imports)?;
         if exports.is_empty() {
             return Err("no public library functions".into());
         }
-        return rust2blood::translate_linked(&file, namespace, None, &imports);
+        return rust2blood::translate_provider_calls(&file, namespace, &imports, false, effects);
     }
     if let Some(map) = binding {
         let mut code =
@@ -212,8 +213,9 @@ pub fn run(
     root: &Path,
     selected: Option<(&str, &str)>,
     binding: Option<crate::chartable::Binding>,
+    provider: bool,
 ) -> Result<String, String> {
-    run_inner(root, selected, binding, false, false)
+    run_inner(root, selected, binding, false, provider)
 }
 pub fn program(
     root: &Path,
@@ -314,7 +316,22 @@ fn run_inner(
     let mut output = String::new();
     let mut namespaces = BTreeSet::new();
     let mut libs = BTreeMap::new();
+    let mut effects = BTreeSet::new();
     let ordered = links::order(&packages, selected.map(|s| s.0))?;
+    if provider
+        && !ordered
+            .iter()
+            .any(|p| p["name"] == crate::provider::PACKAGE)
+    {
+        return Err("rustls binding is outside selected dependencies".into());
+    }
+    if provider
+        && binding
+            .as_ref()
+            .is_some_and(|map| map.package == crate::provider::PACKAGE)
+    {
+        return Err("conflicting bindings for rustls provider".into());
+    }
     if executable
         && binding
             .as_ref()
@@ -374,6 +391,7 @@ fn run_inner(
                     None,
                     Context {
                         libs: &libs,
+                        effects: &mut effects,
                         provider,
                         dependency: true,
                     },
@@ -422,6 +440,7 @@ fn run_inner(
             active,
             Context {
                 libs: &libs,
+                effects: &mut effects,
                 provider,
                 dependency: selected.is_some_and(|(s, _)| s != name),
             },

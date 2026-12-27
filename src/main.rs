@@ -30,7 +30,8 @@ const HELP: &str = "rust2blood 0.1.0
   rust2blood build ROOT NAME OUTPUT [--release] [--char-map PACKAGE DEPENDENCY FUNCTION TABLE] [--rustls-library ARCHIVE]  Build a translated executable with Blood
   rust2blood package ROOT NAME NS             Translate one complete Cargo package
   rust2blood package ROOT NAME NS --char-map DEP FN TABLE
-  rust2blood workspace ROOT --char-map NAME DEP FN TABLE
+  rust2blood workspace ROOT [--char-map NAME DEP FN TABLE] [--rustls-abi]
+  rust2blood package ROOT codex-utils-rustls-provider NS --rustls-abi
   rust2blood target-module FILE NS CFG        Resolve production cfg before translation
   rust2blood functions|methods|probes|method-probes ROOT --cfg CFG
   rust2blood target-modules ROOT CFG          Scan for one target
@@ -214,45 +215,53 @@ fn run() -> Result<(), String> {
             };
             print!("{}", futures::generate(&file, ns, names)?);
         }
-        [cmd, root, name, ns, flag, dependency, function, table]
-            if cmd == "package" && ns.split('.').all(ident) && flag == "--char-map" =>
-        {
-            let source = fs::read_to_string(table).map_err(|e| e.to_string())?;
+        [cmd, root, name, ns, rest @ ..] if cmd == "package" && ns.split('.').all(ident) => {
+            let source;
+            let (binding, provider) = match rest {
+                [] => (None, false),
+                [flag] if flag == "--rustls-abi" && name == provider::PACKAGE => (None, true),
+                [flag, dependency, function, table] if flag == "--char-map" => {
+                    source = fs::read_to_string(table).map_err(|e| e.to_string())?;
+                    (
+                        Some(chartable::Binding {
+                            package: name,
+                            dependency,
+                            function,
+                            table: &source,
+                        }),
+                        false,
+                    )
+                }
+                _ => return Err("unexpected package binding".into()),
+            };
             print!(
                 "{}",
-                cargo::run(
-                    Path::new(root),
-                    Some((name, ns)),
-                    Some(chartable::Binding {
-                        package: name,
-                        dependency,
-                        function,
-                        table: &source
-                    })
-                )?
-            );
+                cargo::run(Path::new(root), Some((name, ns)), binding, provider)?
+            )
         }
-        [cmd, root, flag, name, dependency, function, table]
-            if cmd == "workspace" && flag == "--char-map" =>
-        {
-            let source = fs::read_to_string(table).map_err(|e| e.to_string())?;
-            print!(
-                "{}",
-                cargo::run(
-                    Path::new(root),
-                    None,
-                    Some(chartable::Binding {
-                        package: name,
-                        dependency,
-                        function,
-                        table: &source
-                    })
-                )?
-            );
-        }
-        [cmd, root] if cmd == "workspace" => print!("{}", cargo::run(Path::new(root), None, None)?),
-        [cmd, root, name, ns] if cmd == "package" && ns.split('.').all(ident) => {
-            print!("{}", cargo::run(Path::new(root), Some((name, ns)), None)?)
+        [cmd, root, rest @ ..] if cmd == "workspace" => {
+            let source;
+            let (binding, rest) = match rest {
+                [flag, name, dependency, function, table, tail @ ..] if flag == "--char-map" => {
+                    source = fs::read_to_string(table).map_err(|e| e.to_string())?;
+                    (
+                        Some(chartable::Binding {
+                            package: name,
+                            dependency,
+                            function,
+                            table: &source,
+                        }),
+                        tail,
+                    )
+                }
+                _ => (None, rest),
+            };
+            let provider = match rest {
+                [] => false,
+                [flag] if flag == "--rustls-abi" => true,
+                _ => return Err("unexpected workspace binding".into()),
+            };
+            print!("{}", cargo::run(Path::new(root), None, binding, provider)?)
         }
         [cmd] if cmd == "--version" => println!("rust2blood {}", env!("CARGO_PKG_VERSION")),
         [cmd, path, flag, cfg]

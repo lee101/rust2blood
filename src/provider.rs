@@ -194,8 +194,6 @@ pub fn {name}() needs {{ Rustls }} fails {{ ProviderError }} {{
 }
 
 pub const PACKAGE: &str = "codex-utils-rustls-provider";
-const NS: &str = "codex_packages.p_codex_utils_rustls_provider";
-
 pub fn library(
     root: &std::path::Path,
     pkg: &serde_json::Value,
@@ -215,8 +213,7 @@ pub fn library(
     let [lib] = targets.as_slice() else {
         return Err("expected one provider library".into());
     };
-    if ns != NS
-        || lib["kind"] != serde_json::json!(["lib"])
+    if lib["kind"] != serde_json::json!(["lib"])
         || dep["name"] != "rustls"
         || dep["source"] != "registry+https://github.com/rust-lang/crates.io-index"
         || !dep["kind"].is_null()
@@ -250,61 +247,4 @@ pub fn library(
         }
     }
     Ok(code)
-}
-
-// Consume only a direct, unconditional leading call. The original body stays
-// in a separate namespace, so normal lowering cannot reorder it with setup.
-pub fn program(
-    file: &mut syn::File,
-    imports: &mut std::collections::BTreeMap<String, (String, usize)>,
-) -> R<String> {
-    let main = file
-        .items
-        .iter_mut()
-        .find_map(|i| match i {
-            Item::Fn(f) if f.sig.ident == "main" => Some(f),
-            _ => None,
-        })
-        .ok_or("missing provider caller")?;
-    let Some(Stmt::Expr(Expr::Call(call), _)) = main.block.stmts.first() else {
-        return Err("expected provider initialization first".into());
-    };
-    let Expr::Path(path) = &*call.func else {
-        return Err("expected direct initializer".into());
-    };
-    let key = path.to_token_stream().to_string().replace(' ', "");
-    let prefix = format!("{NS}.");
-    let (symbol, 0) = imports
-        .get(&key)
-        .cloned()
-        .ok_or("unbound provider initializer")?
-    else {
-        return Err("provider arguments".into());
-    };
-    if !call.attrs.is_empty()
-        || !call.args.is_empty()
-        || !path.attrs.is_empty()
-        || !symbol.starts_with(&prefix)
-    {
-        return Err("unsupported provider call".into());
-    }
-    main.block.stmts.remove(0);
-    imports.retain(|_, (s, _)| !s.starts_with(&prefix));
-    let body = rust2blood::translate_program(file, "app_body", imports)?;
-    Ok(format!(
-        r#"{body}
-
-namespace program
-
-pub fn main() -> u8 needs {{ std.sys.Stdio }} fails {{ std.sys.IoError }} {{
-    provide {{ {NS}.Rustls }} {{
-        {symbol}() catch {{
-            {NS}.ProviderError.Missing => {{ return 2 }},
-            {NS}.ProviderError.UnsupportedScheme => {{ return 3 }},
-        }}
-    }}
-    app_body.main()?
-}}
-"#
-    ))
 }

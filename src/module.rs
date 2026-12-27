@@ -1373,7 +1373,12 @@ impl Scope {
                         .iter()
                         .map(|x| self.arg(x))
                         .collect::<Result<Vec<_>>>()?;
-                    return Ok(format!("{owner}.{name}({})", args.join(", ")));
+                    let suffix = if self.provider_calls.contains(&format!(".{name}")) {
+                        "?"
+                    } else {
+                        ""
+                    };
+                    return Ok(format!("{owner}.{name}({}){suffix}", args.join(", ")));
                 }
                 if let Some((symbol, arity)) = self.imports.get(&id) {
                     if p.qself.is_some()
@@ -1390,7 +1395,12 @@ impl Scope {
                         .iter()
                         .map(|arg| self.expr(arg))
                         .collect::<Result<Vec<_>>>()?;
-                    return Ok(format!("{symbol}({})", args.join(", ")));
+                    let suffix = if self.provider_calls.contains(&id) {
+                        "?"
+                    } else {
+                        ""
+                    };
+                    return Ok(format!("{symbol}({}){suffix}", args.join(", ")));
                 }
                 let fun = match id.as_str() {
                     "Ok" | "Err" if c.args.len() == 1 => {
@@ -1416,8 +1426,13 @@ impl Scope {
                     n if self.functions.contains(n) => n,
                     _ => return Err(format!("unresolved call {id}")),
                 };
+                let suffix = if self.provider_calls.contains(&id) {
+                    "?"
+                } else {
+                    ""
+                };
                 Ok(format!(
-                    "{fun}({})",
+                    "{fun}({}){suffix}",
                     c.args
                         .iter()
                         .map(|x| {
@@ -1860,12 +1875,17 @@ impl Scope {
                     }
                     ("len_utf8", 0) => Ok(format!("rust_utf8_width({a})")),
                     _ if self.methods.contains(&n) => Ok(format!(
-                        "{a}.{n}({})",
+                        "{a}.{n}({}){}",
                         m.args
                             .iter()
                             .map(|x| self.call_arg(x))
                             .collect::<Result<Vec<_>>>()?
-                            .join(", ")
+                            .join(", "),
+                        if self.provider_calls.contains(&format!(".{n}")) {
+                            "?"
+                        } else {
+                            ""
+                        }
                     )),
                     _ => Err(format!("unsupported method {n}")),
                 }
@@ -2095,8 +2115,19 @@ impl Scope {
             Some(name) => (format!("{name}."), String::new()),
             None => (String::new(), String::new()),
         };
+        let effect_key = if owner.is_some() {
+            format!(".{}", s.ident)
+        } else {
+            s.ident.to_string()
+        };
+        let effects = if self.provider_calls.contains(&effect_key) {
+            let ns = crate::effects::PROVIDER_NS;
+            format!(" needs {{ {ns}.Rustls }} fails {{ {ns}.ProviderError }}")
+        } else {
+            String::new()
+        };
         Ok(format!(
-            "pub fn {prefix}{}{params}({}){result} {}",
+            "pub fn {prefix}{}{params}({}){result}{effects} {}",
             s.ident,
             args.join(", "),
             self.statements(b)?
@@ -2128,7 +2159,7 @@ pub fn translate_linked(
     binding: Option<&str>,
     imports: &BTreeMap<String, (String, usize)>,
 ) -> Result<String> {
-    translate_unit(file, ns, binding, imports, false)
+    translate_unit(file, ns, binding, imports, false, &BTreeSet::new())
 }
 
 pub fn translate_program(
@@ -2136,16 +2167,7 @@ pub fn translate_program(
     ns: &str,
     imports: &BTreeMap<String, (String, usize)>,
 ) -> Result<String> {
-    if file
-        .items
-        .iter()
-        .filter(|i| matches!(i,Item::Fn(f) if f.sig.ident=="main"))
-        .count()
-        != 1
-    {
-        return Err("expected a main function".into());
-    }
-    translate_unit(file, ns, None, imports, true)
+    translate_unit(file, ns, None, imports, true, &BTreeSet::new())
 }
 
 // Only statically known immutable string lists can be expanded in searches.
@@ -2201,13 +2223,24 @@ fn static_strings(
         .map(Some)
 }
 
-fn translate_unit(
+pub(super) fn translate_unit(
     file: &syn::File,
     ns: &str,
     binding: Option<&str>,
     imports: &BTreeMap<String, (String, usize)>,
     program: bool,
+    provider_calls: &BTreeSet<String>,
 ) -> Result<String> {
+    if program
+        && file
+            .items
+            .iter()
+            .filter(|i| matches!(i,Item::Fn(f) if f.sig.ident=="main"))
+            .count()
+            != 1
+    {
+        return Err("expected a main function".into());
+    }
     if let Some(name) = binding {
         let matches=file.items.iter().filter(|item| {
             let Item::Fn(f)=item else {return false};
@@ -2286,6 +2319,7 @@ fn translate_unit(
     }
     let mut sc = scope(file);
     sc.imports.clone_from(imports);
+    sc.provider_calls.clone_from(provider_calls);
     fn process_import(u: &syn::ItemUse) -> Option<&'static str> {
         if !matches!(u.vis, syn::Visibility::Inherited) {
             return None;
@@ -2465,6 +2499,12 @@ fn translate_unit(
                 }
                 let mut body = (*f.block).clone();
                 if body.stmts.iter().any(|s| {
+                    if let Stmt::Expr(Expr::Call(call), _) = s
+                        && crate::effects::call_id(call)
+                            .is_some_and(|name| sc.provider_calls.contains(&name))
+                    {
+                        return false;
+                    }
                     !matches!(
                         s,
                         Stmt::Local(_) | Stmt::Macro(_) | Stmt::Expr(Expr::Macro(_), _)
@@ -2477,7 +2517,11 @@ fn translate_unit(
                 entry.entry = true;
                 entry.functions.remove("main");
                 let body = entry.statements(&body)?;
-                defs.push(format!("pub fn main() -> u8 needs {{ std.sys.Stdio }} fails {{ std.sys.IoError }} {body}"));
+                if provider_calls.contains("main") {
+                    defs.push(crate::effects::entry(&body));
+                } else {
+                    defs.push(format!("pub fn main() -> u8 needs {{ std.sys.Stdio }} fails {{ std.sys.IoError }} {body}"));
+                }
             }
             Item::Fn(f) if binding.is_some_and(|n| f.sig.ident == n) => {}
             Item::Fn(f) => {

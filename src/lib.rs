@@ -1,4 +1,6 @@
 //! Small, strict source-to-source frontend for 64-bit Blood targets.
+mod effects;
+pub use effects::translate_provider_calls;
 mod generic;
 pub use generic::translate as translate_types;
 pub use generic::{translate_with_defaults, translate_with_methods};
@@ -61,6 +63,7 @@ struct Scope {
     result_return: bool,
     functions: BTreeSet<String>,
     imports: BTreeMap<String, (String, usize)>,
+    provider_calls: BTreeSet<String>,
     ok_types: BTreeMap<String, String>,
     methods: BTreeSet<String>,
     associated: BTreeMap<(String, String), AssociatedFunction>,

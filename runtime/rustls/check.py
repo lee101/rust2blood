@@ -19,7 +19,7 @@ def main(source, compiler):
         env["MACOSX_DEPLOYMENT_TARGET"] = "15.0"
 
     def cargo(*args):
-        subprocess.run(["cargo", *args], cwd=project, env=env, check=True)
+        subprocess.run(["cargo", "--offline", *args], cwd=project, env=env, check=True)
 
     cargo("test", "--locked")
     cargo("clippy", "--locked", "--all-targets", "--", "-D", "warnings")
@@ -104,17 +104,108 @@ rustls = { version = "=0.23.46", default-features = false, features = ["aws_lc_r
             if result.returncode == 0 or dest.exists():
                 raise ValueError("unexpected build success")
 
+        def expect_run(command, expected, status=0):
+            subprocess.run(command, env=env, check=True)
+            run = subprocess.run([dest], capture_output=True, check=False, timeout=10)
+            if run.returncode != status or run.stdout != expected:
+                raise ValueError(f"unexpected provider result {run!r}")
+            dest.unlink()
+
+        package = [
+            compiler,
+            "package",
+            workspace,
+            "codex-utils-rustls-provider",
+            "binding",
+        ]
+        if (
+            subprocess.run(
+                package, check=False, capture_output=True, env=env
+            ).returncode
+            == 0
+        ):
+            raise ValueError("provider ABI was not explicitly enabled")
+        if subprocess.check_output(package + ["--rustls-abi"], env=env) != code.stdout:
+            raise ValueError("package translation differs from checked initializer")
         reject(build)
-        subprocess.run(build + flags, env=env, check=True)
-        if subprocess.check_output([dest]) != b"initialized\n":
-            raise ValueError("missing provider consumer output")
-        dest.unlink()
+        expect_run(build + flags, b"initialized\n")
         caller.write_text(
-            'fn main(){ println!("early"); tls::ensure_rustls_crypto_provider(); }'
+            'fn main(){ println!("early"); tls::ensure_rustls_crypto_provider(); println!("late"); }'
         )
+        expect_run(build + flags, b"early\nlate\n")
+        caller.write_text("fn main(){tls::ensure_rustls_crypto_provider(123);}")
         reject(build + flags)
+
+        # Cross a renamed dependency edge and a private helper. An error must
+        # interrupt the caller at the call site, after its first output.
+        (workspace / "transport/src").mkdir(parents=True)
+        transport = workspace / "transport/Cargo.toml"
+        transport.write_text("""
+[package]
+name = "transport"
+version = "0.1.0"
+edition = "2024"
+[dependencies]
+provider = { package = "codex-utils-rustls-provider", path = "../provider" }
+""")
+        (workspace / "transport/src/lib.rs").write_text("""
+use provider::ensure_rustls_crypto_provider as init;
+struct Settings { enabled: bool }
+impl Settings {
+    fn setup(&self) -> bool {
+        if self.enabled { init(); }
+        self.enabled
+    }
+}
+fn configure(enabled: bool)->bool {
+    let config = Settings { enabled };
+    config.setup()
+}
+pub fn ready(enabled: bool) -> bool { configure(enabled) }
+""")
+        (workspace / "Cargo.toml").write_text("""
+[workspace]
+members = ["provider", "transport"]
+[package]
+name = "caller"
+version = "0.1.0"
+edition = "2024"
+[dependencies]
+net = { package = "transport", path = "transport" }
+""")
+        subprocess.run(
+            ["cargo", "generate-lockfile", "--offline"],
+            cwd=workspace,
+            env=env,
+            check=True,
+        )
+        caller.write_text("""
+use net::ready as prepare;
+fn main() {
+    let before = prepare(false);
+    println!("before={before}");
+    let after = prepare(true);
+    println!("after={after}");
+}
+""")
+        expect_run(build + ["--release"] + flags, b"before=false\nafter=true\n")
+        # Test both error paths without changing any real provider settings.
+        for present, status in [(0, 2), (1, 3)]:
+            mock = Path(tmp) / f"mock{status}.a"
+            subprocess.run(
+                ["rustc", "-", "--crate-type=staticlib", "-o", mock],
+                env=env,
+                check=True,
+                input=f"""
+#[no_mangle] pub extern "C" fn r2b_rustls_install_aws_lc_once()->u8{{1}}
+#[no_mangle] pub extern "C" fn r2b_rustls_has_default()->u8{{{present}}}
+#[no_mangle] pub extern "C" fn r2b_rustls_supports(_:u16)->u8{{0}}
+""",
+                text=True,
+            )
+            expect_run(build + ["--rustls-library", mock], b"before=false\n", status)
     print(
-        "rustls ABI: original initializer linked, repeated installation and scheme check passed"
+        "rustls ABI: original initializer linked, direct and transitive calls, conditional initialization and error exits passed"
     )
 
 

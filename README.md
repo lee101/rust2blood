@@ -312,15 +312,24 @@ Run `python3 runtime/rustls/check.py SOURCE target/release/rust2blood` with
 the path to utils/rustls-provider/src/lib.rs. The probe links the pinned
 external rustls library with an isolated Blood executable and checks
 repeated initialization, provider preservation and rejected source changes.
-This opt-in adapter is separate from the ordinary package pass.
 
-The build command accepts an explicit external archive for the inspected
-provider package. For example, after running the probe, use
+Enable the adapter explicitly for Cargo translation with
+`rust2blood package ROOT codex-utils-rustls-provider NS --rustls-abi`
+or `rust2blood workspace ROOT --rustls-abi`. The workspace command
+accepts the flag after the optional character map. Both inspect the
+Cargo target, dependency features, and initializer before emitting
+extern declarations. A successful translation still requires linking
+and running against the actual archive.
+
+After running the probe, use
 `rust2blood build ROOT NAME OUTPUT --rustls-library runtime/rustls/target/release/libr2b_rustls.a`.
-Only use trusted archives. The caller must begin with a direct unconditional
-call to the imported initializer. The generated entry point exits with status
-2 for an absent provider or 3 for an unsupported scheme. Other call sites
-still require effect propagation. The executable contains Rust library code.
+Use a trusted archive. The compiler follows calls across renamed Cargo
+dependencies, private helpers and unambiguous local receiver methods.
+The entry point provides the service. Calls retain their original position
+and conditions. Provider failures propagate to exit status 2 for a missing
+provider or 3 for an unsupported scheme. The executable contains Rust
+library code. The probe checks both failure paths with test-only archives
+and checks successful initialization against the real provider.
 
 When following a path dependency, Cargo selects its library even if the
 dependency also ships binaries. The workspace report and direct package
