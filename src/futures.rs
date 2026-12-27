@@ -203,10 +203,102 @@ impl Flow<'_> {
             }
             _ => return Err("unsupported async expression".into()),
         };
+        Ok(self.block(&line))
+    }
+
+    fn block(&mut self, line: &str) -> usize {
         let id = self.blocks.len() + 3;
         self.blocks
             .push(format!("            {id} => {{ {line} }},"));
-        Ok(id)
+        id
+    }
+
+    // Build continuations backwards. Pop each local before translating its
+    // initializer so that forward references and self references fail.
+    fn body(
+        &mut self,
+        stmts: &[Stmt],
+        fields: &mut Vec<String>,
+        init: &mut Vec<String>,
+    ) -> Result<usize, String> {
+        enum Step<'a> {
+            Bind(String, &'a Expr),
+            Guard(&'a Expr, &'a Expr),
+        }
+        let Some((last, prefix)) = stmts.split_last() else {
+            return Err("empty async body".into());
+        };
+        let mut steps = vec![];
+        for stmt in prefix {
+            match stmt {
+                Stmt::Local(l)
+                    if l.attrs.is_empty()
+                        && let Some(value) = &l.init
+                        && value.diverge.is_none() =>
+                {
+                    let pat = match &l.pat {
+                        Pat::Type(t)
+                            if t.attrs.is_empty()
+                                && matches!(&*t.ty,Type::Path(p) if p.path.is_ident("bool")) =>
+                        {
+                            &*t.pat
+                        }
+                        p => p,
+                    };
+                    let Pat::Ident(p) = pat else {
+                        return Err("expected local Boolean".into());
+                    };
+                    let name = p.ident.to_string();
+                    if p.mutability.is_some()
+                        || p.by_ref.is_some()
+                        || p.subpat.is_some()
+                        || !p.attrs.is_empty()
+                        || !crate::ident(&name)
+                        || self.fields.insert(name.clone(), false).is_some()
+                        || self.helpers.contains_key(&name)
+                    {
+                        return Err("invalid or shadowed binding".into());
+                    }
+                    fields.push(format!("arg_{name}: bool"));
+                    init.push(format!("arg_{name}: false"));
+                    steps.push(Step::Bind(name, &value.expr));
+                }
+                Stmt::Expr(Expr::If(i), _)
+                    if i.attrs.is_empty()
+                        && i.else_branch.is_none()
+                        && let [Stmt::Expr(Expr::Return(r), _)] =
+                            i.then_branch.stmts.as_slice()
+                        && r.attrs.is_empty()
+                        && let Some(e) = &r.expr =>
+                {
+                    steps.push(Step::Guard(&i.cond, e));
+                }
+                _ => return Err("expected a Boolean binding or early return".into()),
+            }
+        }
+        let tail = match last {
+            Stmt::Expr(Expr::Return(r), _) if r.attrs.is_empty() => {
+                r.expr.as_deref().ok_or("empty return")?
+            }
+            Stmt::Expr(e, None) => e,
+            _ => return Err("expected Boolean result".into()),
+        };
+        let mut next = self.emit(tail, 1, 0)?;
+        for step in steps.into_iter().rev() {
+            next = match step {
+                Step::Bind(name, expr) => {
+                    self.fields.remove(&name);
+                    let yes = self.block(&format!("s.arg_{name} = true; s.pc = {next}"));
+                    let no = self.block(&format!("s.arg_{name} = false; s.pc = {next}"));
+                    self.emit(expr, yes, no)?
+                }
+                Step::Guard(cond, result) => {
+                    let early = self.emit(result, 1, 0)?;
+                    self.emit(cond, early, next)?
+                }
+            }
+        }
+        Ok(next)
     }
 }
 fn lower(
@@ -230,9 +322,6 @@ fn lower(
     {
         return Err("expected async fn returning bool".into());
     }
-    let [Stmt::Expr(e, None)] = f.block.stmts.as_slice() else {
-        return Err("expected single async expression".into());
-    };
     let mut flow = Flow {
         helpers: helpers.clone(),
         ..Flow::default()
@@ -283,7 +372,7 @@ fn lower(
         args.push(format!("{mode}a_{n}: {ty}"));
         init.push(format!("arg_{n}: {mode}a_{n}"));
     }
-    let entry = flow.emit(e, 1, 0)?;
+    let entry = flow.body(&f.block.stmts, &mut fields, &mut init)?;
     let name = &sig.ident;
     let generic = |names: Vec<String>| {
         if names.is_empty() {
@@ -362,6 +451,11 @@ fn safe_subset() {
         "async fn query()->bool{external().await}",
         "#[cfg(windows)] async fn query()->bool{true}",
         "async fn query(s:&str)->bool{true}",
+        "async fn query()->bool{let x=x; x}",
+        "async fn query(a:bool)->bool{let a=true; a}",
+        "async fn query()->bool{let x=y;let y=false;x}",
+        "async fn query()->bool{let mut x=true;x}",
+        "async fn query(a:impl Future<Output=bool>)->bool{let x=a.await; a.await || x}",
         "async fn query(x:bool,x:bool)->bool{x}",
     ] {
         assert!(translate(bad).is_err());

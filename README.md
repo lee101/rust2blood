@@ -156,7 +156,8 @@ remain unsupported. Use type-checked Rust as input.
 ### Polling asynchronous decisions
 
 `rust2blood async FILE NS NAME...` emits a Blood state machine for each
-selected async Boolean expression. Arguments can be booleans or owned
+selected async Boolean function. Immutable Boolean locals are saved in the
+task across suspension. A top-level guard can return a Boolean early. Arguments can be booleans or owned
 `impl Future<Output=bool>` values. The caller drives `poll()` and provides
 the child future implementations. Short-circuit branches skip unused children,
 Pending preserves the current child, and polling after Ready returns Complete.
