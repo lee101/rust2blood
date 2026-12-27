@@ -72,6 +72,24 @@ fn cargo_uses_manifest_targets_and_never_partially_emits_a_package() {
     );
     let code = String::from_utf8(linked.stdout).unwrap();
     assert!(code.contains("pub fn enabled(") && code.contains("pub fn always("));
+    fs::write(
+        a.join("nested/mod.rs"),
+        "pub use check::enabled; mod check;",
+    )
+    .unwrap();
+    let relative = run(&["package", ".", "a", "demo"]);
+    assert!(
+        relative.status.success(),
+        "{}",
+        String::from_utf8_lossy(&relative.stderr)
+    );
+    assert_eq!(relative.stdout, code.as_bytes());
+    let manifest = a.join("Cargo.toml");
+    let original = fs::read_to_string(&manifest).unwrap();
+    fs::write(&manifest, original.replace("2024", "2015")).unwrap();
+    let legacy = run(&["package", ".", "a", "demo"]);
+    assert!(!legacy.status.success() && legacy.stdout.is_empty());
+    fs::write(&manifest, original).unwrap();
     for bad in [
         "pub fn always()->bool{false}",
         "use crate::missing; pub fn enabled()->bool{true}",

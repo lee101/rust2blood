@@ -199,7 +199,7 @@ fn translate(
         return crate::text_utils::translate(file, &source, dir, target, namespace, exports);
     }
     if file.items.iter().any(|i| matches!(i, syn::Item::Mod(_))) {
-        file = crate::modules::join(file, &source, dir, target)?;
+        file = crate::modules::join(file, &source, dir, target, string(lib, "edition")?)?;
     }
     if !program
         && deps.is_empty()

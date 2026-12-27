@@ -11,6 +11,7 @@ use syn::{Item, UseTree};
 type Key = Vec<String>;
 struct Graph<'a> {
     root: &'a Path,
+    local_children: bool,
     target: &'a Target,
     files: BTreeSet<PathBuf>,
     modules: BTreeSet<Key>,
@@ -43,6 +44,16 @@ impl Graph<'_> {
         }) {
             return Err("unsupported module attribute".into());
         }
+        // A bare first component can refer to a sibling declaration in
+        // this module, including a child declared after the use item.
+        let children: BTreeSet<_> = file
+            .items
+            .iter()
+            .filter_map(|item| match item {
+                Item::Mod(m) => Some(m.ident.to_string()),
+                _ => None,
+            })
+            .collect();
         for item in file.items {
             let name = match &item {
                 Item::Mod(m) => {
@@ -116,6 +127,7 @@ impl Graph<'_> {
                             }
                             base
                         }
+                        first if self.local_children && children.contains(first) => scope.clone(),
                         _ => vec![],
                     };
                     dest.extend(path);
@@ -170,8 +182,10 @@ pub fn join(
     src: &Path,
     root: &Path,
     target: &Target,
+    edition: &str,
 ) -> Result<syn::File, String> {
     let mut graph = Graph {
+        local_children: matches!(edition, "2018" | "2021" | "2024"),
         root,
         target,
         files: BTreeSet::from([src.to_owned()]),

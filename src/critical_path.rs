@@ -20,6 +20,7 @@ fn model(source: &str) -> Result<syn::File> {
         Path::new("src/lib.rs"),
         Path::new("."),
         &Default::default(),
+        "2024",
     )
 }
 
