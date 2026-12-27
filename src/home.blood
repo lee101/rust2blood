@@ -1,0 +1,69 @@
+priv fn home_stat(path: str) -> Option<std.sys.FileKind> needs { std.sys.Fs } {
+    let info = std.sys.Fs.stat_follow_os(std.path.OsPath.from_str(path)) catch {
+        std.sys.IoError { .. } => { return .None }
+    }
+    .Some(info.kind)
+}
+
+priv fn migrate(legacy: str, current: str) needs { std.sys.Fs, std.sys.Stdio } fails { std.sys.IoError } {
+    std.sys.Fs.make_dir_all(current)?
+    // Blood mkdir_all can accept an existing dangling link. Never migrate into it.
+    let destination = std.sys.Fs.lstat(current)?
+    if !(destination.kind is .Dir) { fail std.sys.io(.Exists, current) }
+    let config = std.path.join(legacy, "config.toml")
+    if home_stat(config) == .Some(.File) {
+        let _ = std.sys.Fs.copy_file(config, std.path.join(current, "config.toml")) catch {
+            err => { std.sys.Stdio.eprintln("WARNING: failed to migrate config.toml: $err"); 0u64 }
+        }
+    }
+    let names: Vec<str> = @files@
+    for name in names {
+        let src = std.path.join(legacy, name)
+        let dst = std.path.join(current, name)
+        if home_stat(src) is .Some(_) && home_stat(dst) is .None {
+            std.sys.Fs.symlink(src, dst) catch {
+                err => { std.sys.Stdio.eprintln("WARNING: failed to symlink $name: $err") }
+            }
+        }
+    }
+    std.sys.Stdio.eprintln("Migrated config from @legacy@/ to @current@/")
+}
+
+priv fn user_home() -> str needs { std.sys.Env } fails { std.sys.IoError } {
+    let .Some(home) = std.sys.home_dir_for(.Posix) else {
+        fail std.sys.io(.NotFound, "Could not find home directory")
+    }
+    move home
+}
+
+pub fn find_legacy_codex_home() -> str needs { std.sys.Env } fails { std.sys.IoError } {
+    std.path.join(user_home()?, "@legacy@")
+}
+
+priv fn override_path() -> Option<str> needs { std.sys.Env } {
+    if std.sys.Env.var_non_empty("@primary@") is .Some(path) { return .Some(move path) }
+    std.sys.Env.var_non_empty("@secondary@")
+}
+
+priv fn resolve_home(first_use: bool) -> @paths@.AbsolutePathBuf needs { std.sys.Env, std.sys.Fs, std.sys.Stdio } fails { std.sys.IoError } {
+    if override_path() is .Some(path) {
+        let info = std.sys.Fs.stat_follow_os(std.path.OsPath.from_str(path))?
+        if !(info.kind is .Dir) { fail std.sys.io(.Invalid, "home path is not a directory") }
+        return @paths@.AbsolutePathBuf.from_absolute_path(std.sys.Fs.resolve(path)?)?
+    }
+    let home = user_home()?
+    let current = std.path.join(home, "@current@")
+    if first_use && home_stat(current) is .None {
+        let legacy = std.path.join(home, "@legacy@")
+        if home_stat(legacy) == .Some(.Dir) { migrate(legacy, current)? }
+    }
+    @paths@.AbsolutePathBuf.from_absolute_path(current)?
+}
+
+pub fn find_codex_home() -> @paths@.AbsolutePathBuf needs { std.sys.Env, std.sys.Fs, std.sys.Stdio } fails { std.sys.IoError } {
+    resolve_home(true)?
+}
+
+pub fn preview_codex_home() -> @paths@.AbsolutePathBuf needs { std.sys.Env, std.sys.Fs, std.sys.Stdio } fails { std.sys.IoError } {
+    resolve_home(false)?
+}

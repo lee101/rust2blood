@@ -8,6 +8,7 @@ mod dispatch;
 mod display;
 mod futures;
 mod headers;
+mod home;
 mod inventory;
 mod json_equality;
 mod keyed_max;
@@ -37,6 +38,7 @@ use std::{collections::BTreeMap, env, fs, path::Path, process::ExitCode};
 const HELP: &str = "rust2blood 0.1.0
   rust2blood workspace ROOT                   Audit complete production packages
   rust2blood build ROOT NAME OUTPUT [--release] [--bin TARGET] [--char-map PACKAGE DEPENDENCY FUNCTION TABLE] [--rustls-library ARCHIVE | --openssl PREFIX]  Build a translated executable with Blood
+  rust2blood libraries ROOT NAME...          Emit a JSON graph of separate Blood libraries
   rust2blood package ROOT NAME NS             Translate one complete Cargo package
   rust2blood package ROOT NAME NS --char-map DEP FN TABLE
   rust2blood workspace ROOT [--char-map NAME DEP FN TABLE] [--rustls-abi | --openssl-abi]
@@ -263,6 +265,9 @@ fn run() -> Result<(), String> {
                 names
             };
             print!("{}", futures::generate(&file, ns, names)?);
+        }
+        [cmd, root, names @ ..] if cmd == "libraries" && !names.is_empty() => {
+            println!("{}", cargo::libraries(Path::new(root), names)?);
         }
         [cmd, root, name, ns, rest @ ..] if cmd == "package" && ns.split('.').all(ident) => {
             let source;

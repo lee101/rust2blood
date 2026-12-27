@@ -164,6 +164,11 @@ impl Target {
                 syn::Stmt::Local(x) => Some(&mut x.attrs),
                 syn::Stmt::Expr(syn::Expr::Block(x), _) => Some(&mut x.attrs),
                 syn::Stmt::Expr(syn::Expr::Call(x), _) => Some(&mut x.attrs),
+                syn::Stmt::Expr(syn::Expr::ForLoop(x), _) => Some(&mut x.attrs),
+                syn::Stmt::Expr(syn::Expr::Loop(x), _) => Some(&mut x.attrs),
+                syn::Stmt::Expr(syn::Expr::While(x), _) => Some(&mut x.attrs),
+                syn::Stmt::Expr(syn::Expr::If(x), _) => Some(&mut x.attrs),
+                syn::Stmt::Expr(syn::Expr::Match(x), _) => Some(&mut x.attrs),
                 syn::Stmt::Expr(syn::Expr::Return(x), _) => Some(&mut x.attrs),
                 syn::Stmt::Macro(x) => Some(&mut x.attrs),
                 _ => None,
@@ -258,6 +263,29 @@ mod tests {
                 .unwrap()
                 .resolve(&mut unsupported)
                 .is_err()
+        );
+    }
+    #[test]
+    fn filters_target_specific_control_flow() {
+        let mut file: syn::File = syn::parse_quote! {
+            fn migrate() {
+                #[cfg(unix)] for file in sources { link(file); }
+                #[cfg(windows)] for file in sources { copy(file); }
+                #[cfg(windows)] while retry() { wait(); }
+                #[cfg(windows)] if alternate() { stop(); }
+            }
+        };
+        Target::parse(LINUX).unwrap().resolve(&mut file).unwrap();
+        assert_eq!(
+            quote::quote!(#file).to_string(),
+            quote::quote!(
+                fn migrate() {
+                    for file in sources {
+                        link(file);
+                    }
+                }
+            )
+            .to_string()
         );
     }
     #[test]

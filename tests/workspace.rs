@@ -42,6 +42,8 @@ fn cargo_uses_manifest_targets_and_never_partially_emits_a_package() {
     let one = run(&["package", ".", "a", "demo"]);
     assert!(one.status.success() && one.stdout.starts_with(b"namespace demo\n"));
     for name in ["b", "missing"] {
+        let graph = run(&["libraries", ".", "a", name]);
+        assert!(!graph.status.success() && graph.stdout.is_empty());
         let blocked = run(&["package", ".", name, "demo"]);
         assert!(!blocked.status.success() && blocked.stdout.is_empty());
     }
@@ -141,6 +143,27 @@ fn transitive_path_calls_follow_cargo_aliases_and_fail_closed() {
         .output()
         .unwrap();
     assert!(!whole.status.success() && whole.stdout.is_empty());
+    let graph = Command::new(env!("CARGO_BIN_EXE_rust2blood"))
+        .args(["libraries", ".", "client", "middle", "client"])
+        .current_dir(&root)
+        .output()
+        .unwrap();
+    assert!(
+        graph.status.success(),
+        "{}",
+        String::from_utf8_lossy(&graph.stderr)
+    );
+    let units: Vec<serde_json::Value> = serde_json::from_slice(&graph.stdout).unwrap();
+    assert_eq!(units.len(), 3);
+    assert_eq!(units[0]["namespace"], "leaf_lib");
+    assert_eq!(units[1]["dependencies"], serde_json::json!(["leaf_lib"]));
+    assert_eq!(units[2]["dependencies"], serde_json::json!(["middle"]));
+    assert!(
+        units[2]["source"]
+            .as_str()
+            .unwrap()
+            .contains("middle.check(true)")
+    );
     let out = run();
     assert!(
         out.status.success(),

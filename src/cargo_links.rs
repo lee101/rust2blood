@@ -13,6 +13,7 @@ pub struct Library {
     pub name: String,
     pub namespace: String,
     pub exports: BTreeMap<String, usize>,
+    pub absolute_paths: bool,
 }
 pub type Imports = BTreeMap<String, (String, usize)>;
 

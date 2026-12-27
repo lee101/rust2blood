@@ -646,3 +646,27 @@ Canonicalization checks the target with `stat_follow_os` because Blood's
 `Fs.resolve` permits missing leaves. System alias normalization inspects
 only the first component. Neither lexical normalization nor preserving
 logical symlinks establishes a sandbox boundary.
+
+### Separate Blood libraries
+
+```sh
+rust2blood libraries "$root" codex-utils-home-dir codex-utils-string > graph.json
+```
+
+The JSON array contains one object per library in dependency order.
+Each object has the original Cargo `package`, the Blood `namespace`, a
+sorted list of direct local `dependencies` by namespace, and Blood
+`source`. Write each source to its own package and declare a Blood dependency
+for every name in that list. Cargo aliases are resolved during translation.
+The command selects library targets only. It checks the active transitive
+path dependencies, removes duplicate roots and shares one Cargo metadata
+lookup across roots. An unsupported selected library, missing dependency
+or duplicate namespace rejects the entire graph before output.
+
+For the POSIX Codex home resolver, the compiler binds the two environment
+variables, directory constants and list of credential filenames from the
+source. It requires a translated absolute-path library. The first-use
+function may create the new directory, copy the configuration and link
+existing legacy credentials. `preview_codex_home` only resolves the path.
+Explicit overrides must already name an existing directory. The same
+UTF-8 and HOME limitations as the absolute-path adapter apply.

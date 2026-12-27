@@ -32,6 +32,7 @@ struct Context<'a> {
     provider: Option<crate::provider::Backend>,
     effects: &'a mut BTreeSet<String>,
     unit: &'a Value,
+    absolute_paths: &'a mut bool,
     own: Option<&'a links::Library>,
 }
 fn translate(
@@ -48,6 +49,7 @@ fn translate(
         provider,
         effects,
         unit: lib,
+        absolute_paths,
         own,
     } = context;
     if let Some(backend) = provider
@@ -75,6 +77,27 @@ fn translate(
     let paths = !program
         && deps == BTreeSet::from(["dirs", "dunce", "schemars", "serde", "ts-rs"])
         && crate::paths::accepts(array(pkg, "dependencies")?);
+    let home = if !program && deps == BTreeSet::from(["dirs", "codex-utils-absolute-path"]) {
+        let deps = array(pkg, "dependencies")?;
+        let path = deps
+            .iter()
+            .find(|d| d["name"] == "codex-utils-absolute-path");
+        path.filter(|d| {
+            d["rename"].is_null()
+                && d["kind"].is_null()
+                && d["optional"] == false
+                && d["features"].as_array().is_some_and(Vec::is_empty)
+        })
+        .and_then(|d| d["path"].as_str())
+        .and_then(|p| libs.get(p))
+        .filter(|lib| {
+            lib.absolute_paths
+                && lib.name == "codex_utils_absolute_path"
+                && crate::home::accepts(deps)
+        })
+    } else {
+        None
+    };
     let text_utils = !program
         && deps == BTreeSet::from(["regex-lite", "serde", "serde_json"])
         && crate::text_utils::accepts(array(pkg, "dependencies")?);
@@ -88,6 +111,7 @@ fn translate(
         && !serde_only
         && !schema_wrappers
         && !json_toml
+        && home.is_none()
         && !paths
         && !text_utils
         && !raw_json
@@ -128,7 +152,11 @@ fn translate(
             exports.insert(f.sig.ident.to_string(), f.sig.inputs.len());
         }
     }
+    if let Some(dependency) = home {
+        return crate::home::translate(file, target, namespace, &dependency.namespace);
+    }
     if paths {
+        *absolute_paths = true;
         return crate::paths::translate(file, &source, dir, target, namespace);
     }
     if text_utils {
@@ -262,6 +290,7 @@ impl Package<'_> {
                 ns
             };
             let mut exports = BTreeMap::new();
+            let mut absolute_paths = false;
             code = translate(
                 self.root,
                 pkg,
@@ -274,6 +303,7 @@ impl Package<'_> {
                     effects,
                     unit,
                     own: None,
+                    absolute_paths: &mut absolute_paths,
                 },
                 &mut exports,
             )
@@ -288,6 +318,7 @@ impl Package<'_> {
                 name: string(unit, "name")?.into(),
                 namespace: library_ns.into(),
                 exports,
+                absolute_paths,
             });
         }
         let separate = matches!(selection, Selection::All) && (library.is_some() || bins.len() > 1);
@@ -320,6 +351,7 @@ impl Package<'_> {
                     effects,
                     unit,
                     own: own.as_ref(),
+                    absolute_paths: &mut false,
                 },
                 &mut BTreeMap::new(),
             )
@@ -339,8 +371,14 @@ pub fn run(
     binding: Option<crate::chartable::Binding>,
     provider: Option<crate::provider::Backend>,
 ) -> Result<String, String> {
-    run_inner(root, selected, binding, Selection::All, provider).map(|p| p.source)
+    run_inner(root, selected, binding, Selection::All, provider, None).map(|p| p.source)
 }
+/// Compile every selected library and its active path dependencies exactly once.
+/// No partial graph is returned on failure, even if earlier roots compiled.
+pub fn libraries(root: &Path, names: &[String]) -> Result<String, String> {
+    run_inner(root, None, None, Selection::Library, None, Some(names)).map(|p| p.source)
+}
+
 pub struct Output {
     pub source: String,
     pub link: Link,
@@ -359,6 +397,7 @@ pub fn program(
         binding,
         Selection::Executable(binary),
         provider,
+        None,
     )
 }
 fn run_inner(
@@ -367,6 +406,7 @@ fn run_inner(
     binding: Option<crate::chartable::Binding>,
     selection: Selection<'_>,
     provider: Option<crate::provider::Backend>,
+    roots: Option<&[String]>,
 ) -> Result<Output, String> {
     let root = root.canonicalize().map_err(|e| e.to_string())?;
     let config = Command::new("rustc")
@@ -453,7 +493,22 @@ fn run_inner(
     let mut namespaces = BTreeSet::new();
     let mut libs = BTreeMap::new();
     let mut effects = BTreeSet::new();
-    let ordered = links::order(&packages, selected.map(|s| s.0))?;
+    let strict = selected.is_some() || roots.is_some();
+    let mut graph = Vec::new();
+    let ordered = if let Some(names) = roots {
+        let mut seen = BTreeSet::new();
+        let mut ordered = Vec::new();
+        for name in names {
+            for pkg in links::order(&packages, Some(name))? {
+                if seen.insert(string(pkg, "id")?) {
+                    ordered.push(pkg);
+                }
+            }
+        }
+        ordered
+    } else {
+        links::order(&packages, selected.map(|s| s.0))?
+    };
     if provider.is_some()
         && !ordered
             .iter()
@@ -506,7 +561,7 @@ fn run_inner(
                 Ok(())
             };
             if let Err(reason) = check() {
-                if selected.is_some() {
+                if strict {
                     return Err(format!("{name}: {reason}"));
                 }
                 eprintln!(
@@ -526,6 +581,7 @@ fn run_inner(
         };
         let active = binding.as_ref().filter(|b| b.package == name);
         let ns = match selected {
+            _ if roots.is_some() => name.replace('-', "_"),
             Some((selector, ns)) if name == selector => ns.to_owned(),
             _ => format!("codex_packages.p_{}", name.replace('-', "_")),
         };
@@ -553,18 +609,31 @@ fn run_inner(
                     .ok_or("missing package directory")?
                     .to_str()
                     .ok_or("non UTF-8 path")?;
-                if selected.is_none() {
+                if roots.is_some() {
+                    let mut deps = BTreeSet::new();
+                    for dep in array(pkg, "dependencies")? {
+                        if let Some(path) = dep["path"].as_str() {
+                            let lib: &links::Library =
+                                libs.get(path).ok_or("missing translated path dependency")?;
+                            deps.insert(lib.namespace.clone());
+                        }
+                    }
+                    graph.push(serde_json::json!({"package":name, "namespace":ns, "dependencies":deps, "source":code}));
+                } else if selected.is_none() {
                     eprintln!("candidate\t{name}\t{ns}");
                 }
                 if let Some(lib) = library {
                     libs.insert(dir.to_owned(), lib);
+                }
+                if roots.is_some() {
+                    continue;
                 }
                 output.push_str(&code);
                 if selected.is_none_or(|(selector, _)| selector != name) {
                     output.push('\n');
                 }
             }
-            Err(e) if selected.is_some() => {
+            Err(e) if strict => {
                 if let Some(rest) = e.strip_prefix("library: ") {
                     return Err(format!("{name} library: {rest}"));
                 }
@@ -577,6 +646,9 @@ fn run_inner(
         }
     }
 
+    if roots.is_some() {
+        output = serde_json::to_string(&graph).map_err(|e| e.to_string())?;
+    }
     Ok(Output {
         source: output,
         link,
