@@ -1,0 +1,73 @@
+pub fn max_redirects() -> u64 { @LIMIT@ }
+pub fn is_redirect(status: u64) -> bool { @STATUS@ }
+
+pub fn same_origin(a: std.url.Url, b: std.url.Url) -> bool {
+    // std.url removes default ports while parsing.
+    a.scheme == b.scheme && a.host == b.host && a.port == b.port
+}
+
+pub fn redirect_url(previous: std.url.Url, location: str) -> Option<std.url.Url> {
+    for c in location.chars() {
+        if (c < 32 && c != 9) || c > 126 { return .None }
+    }
+    let url = std.url.resolve(previous.text, location) catch { _ => { return .None } }
+    .Some(move url)
+}
+
+pub struct Header { pub name: str, pub value: Vec<u8>, pub sensitive: bool }
+pub struct Request {
+    pub url: std.url.Url,
+    pub method: str,
+    pub headers: Vec<Header>,
+    pub version: str,
+    pub timeout_ns: Option<u64>,
+    pub body: Option<Vec<u8>>,
+}
+
+priv fn entity_header(name: str) -> bool { @ENTITY@ }
+priv fn credential_header(name: str) -> bool {
+    @CREDENTIALS@ || std.text.eq_ignore_ascii_case(name, "cookie2")
+}
+
+pub fn remove_sensitive_headers(mut headers: Vec<Header>, previous: std.url.Url, next: std.url.Url, protect: bool) {
+    if same_origin(previous, next) { return }
+    // Any sensitive value removes every value under the same name.
+    let secret = Vec.new<str>()
+    if protect {
+        for h in headers { if h.sensitive { secret.push(h.name.clone()) } }
+    }
+    headers.retain { h =>
+        let keep = !credential_header(h.name)
+        for key in secret {
+            if std.text.eq_ignore_ascii_case(h.name, key) { keep = false; break }
+        }
+        keep
+    }
+}
+
+pub fn insert_referer(mut headers: Vec<Header>, previous: std.url.Url, next: std.url.Url) {
+    headers.retain { h => !std.text.eq_ignore_ascii_case(h.name, "referer") }
+    if next.scheme == "http" && previous.scheme == "https" { return }
+    let text = "${previous.scheme}://${previous.host}"
+    if previous.port is .Some(port) { text.push(":$port") }
+    if same_origin(previous, next) {
+        text.push(previous.path)
+        if previous.query is .Some(query) { text.push("?$query") }
+    } else { text.push("/") }
+    headers.push(Header { name: "referer", value: std.bytes.of_str(text), sensitive: false })
+}
+
+// The caller retains the original deadline across hops and resolves the
+// route again before sending. A private body never qualifies for replay.
+pub fn redirect_request(status: u64, move request: Request, replayable: bool, move next: std.url.Url) -> Option<Request> {
+    let drop_body = ((status == 301 || status == 302) && request.method == "POST") || status == 303
+    if drop_body {
+        if request.method != "HEAD" { request.method = "GET" }
+        request.body = .None
+        request.headers.retain { h => !entity_header(h.name) }
+    } else if !replayable || !(status == 301 || status == 302 || status == 307 || status == 308) {
+        return .None
+    }
+    request.url = move next
+    .Some(move request)
+}

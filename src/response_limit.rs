@@ -110,8 +110,14 @@ pub fn accept_chunk(mut budget: Budget, size: u64) -> bool {{
 }}
 
 pub fn bounded_response_bytes(mut child: std.sys.IoChild, length: Option<u64>, maximum: u64) -> Option<std.bytes.Bytes> needs {{ std.sys.Process }} fails {{ std.sys.IoError }} {{
+    bounded_response_tail(mut child, length, maximum, std.bytes.Bytes.new())?
+}}
+
+// The HTTP decoder may already have consumed the start of the body while
+// reading the last header line. Charge it against the same response limit.
+pub fn bounded_response_tail(mut child: std.sys.IoChild, length: Option<u64>, maximum: u64, move body: std.bytes.Bytes) -> Option<std.bytes.Bytes> needs {{ std.sys.Process }} fails {{ std.sys.IoError }} {{
     let .Some(budget) = bounded_response_stream(length, maximum) else {{ return .None }}
-    let body = std.bytes.Bytes.new()
+    if !accept_chunk(mut budget, body.len()) {{ return .None }}
     let chunk = std.bytes.Bytes.new()
     loop {{
         chunk.clear()

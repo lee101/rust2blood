@@ -820,3 +820,16 @@ serialized. Unknown adapters and computed constructors stop translation.
 Run `make openapi-parity` in codex-infinity-blood to check generated codecs,
 defaults and constructors against the Rust crate. This backend targets
 generated models and does not implement arbitrary Serde procedural macros.
+
+### Route-aware HTTP redirects
+
+`rust2blood redirect FILE NS` lowers the helpers in Codex
+`http-client/src/route_aware_redirect.rs`. The compiler reads the hop limit,
+status alternatives and header removal lists from the syntax tree. It refuses
+changes outside the supported control flow, including changes to replay,
+credential filtering or referrer policy. The caller supplies the first
+Location header, a parsed HTTP(S) origin and whether a request may be replayed.
+The generated request holds the original version, timeout and optional buffered
+body. It does not itself make a network request, resolve proxies or authorize
+the next destination. See `make redirect-parity` in codex-infinity-blood
+for the comparison against the original reqwest helpers.

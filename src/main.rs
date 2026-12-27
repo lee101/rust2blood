@@ -27,6 +27,7 @@ mod pattern;
 mod probes;
 mod projection;
 mod provider;
+mod redirect;
 mod request_body;
 mod request_ids;
 mod resources;
@@ -62,6 +63,7 @@ const HELP: &str = "rust2blood 0.1.0
   rust2blood emit FILE.rs [FUNCTION ...]     Lower functions into a Blood fragment
   rust2blood audit DIRECTORY                 Report top-level function coverage as TSV
   rust2blood provider FILE NS                 Bind a rustls provider initializer
+  rust2blood redirect FILE NS      Translate route-aware HTTP redirect policy
   rust2blood response-limit FILE NS  Translate bounded HTTP stream and body readers
   rust2blood retry-after FILE NS  Translate monotonic HTTP retry advice
   rust2blood custom-ca FILE NS     Translate environment bundle selection and PEM extraction
@@ -216,6 +218,10 @@ fn run() -> Result<(), String> {
                 binding,
                 release,
             )?
+        }
+        [cmd, path, ns] if cmd == "redirect" && ns.split('.').all(ident) => {
+            let src = fs::read_to_string(path).map_err(|e| e.to_string())?;
+            print!("{}", redirect::translate(&src, ns)?);
         }
         [cmd, path, ns] if cmd == "response-limit" && ns.split('.').all(ident) => {
             let src = fs::read_to_string(path).map_err(|e| e.to_string())?;
