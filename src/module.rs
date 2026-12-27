@@ -1491,6 +1491,59 @@ pub fn translate_program(
     translate_unit(file, ns, None, imports, true)
 }
 
+// Only statically known immutable string lists can be expanded in searches.
+// Collect literals first so referring to a later constant works as in Rust.
+fn static_strings(
+    c: &syn::ItemConst,
+    literals: &BTreeMap<String, String>,
+) -> Result<Option<Vec<String>>> {
+    let Type::Reference(slice) = &*c.ty else {
+        return Ok(None);
+    };
+    let Type::Slice(items) = &*slice.elem else {
+        return Ok(None);
+    };
+    if slice.mutability.is_some() || ty(&items.elem).as_deref() != Ok("str") {
+        return Ok(None);
+    }
+    if !c.attrs.iter().all(|a| a.path().is_ident("doc")) {
+        return Err("unsupported string table attribute".into());
+    }
+    let Expr::Reference(r) = &*c.expr else {
+        return Err("expected borrowed string list".into());
+    };
+    let Expr::Array(values) = &*r.expr else {
+        return Err("expected literal string list".into());
+    };
+    if r.mutability.is_some() || !r.attrs.is_empty() || !values.attrs.is_empty() {
+        return Err("unsupported array reference".into());
+    }
+    values
+        .elems
+        .iter()
+        .map(|v| match v {
+            Expr::Lit(l)
+                if l.attrs.is_empty()
+                    && let Lit::Str(s) = &l.lit =>
+            {
+                Ok(quoted(&s.value()))
+            }
+            Expr::Path(p)
+                if p.attrs.is_empty()
+                    && p.qself.is_none()
+                    && let Some(id) = p.path.get_ident() =>
+            {
+                literals
+                    .get(&id.to_string())
+                    .cloned()
+                    .ok_or_else(|| format!("unresolved string constant {id}"))
+            }
+            _ => Err("unsupported string table entry".into()),
+        })
+        .collect::<Result<Vec<_>>>()
+        .map(Some)
+}
+
 fn translate_unit(
     file: &syn::File,
     ns: &str,
@@ -1628,6 +1681,16 @@ fn translate_unit(
             sc.constants.insert(name, quoted(&value.value()));
         }
     }
+    for item in &file.items {
+        if let Item::Const(c) = item
+            && let Some(values) = static_strings(c, &strings)?
+        {
+            let id = c.ident.to_string();
+            if sc.constants.contains_key(&id) || sc.arrays.insert(id.clone(), values).is_some() {
+                return Err(format!("duplicate string table {id}"));
+            }
+        }
+    }
     sc.char_binding = binding.map(str::to_owned);
     for item in &file.items {
         match item {
@@ -1720,6 +1783,13 @@ fn translate_unit(
             Item::Const(c) if let Some(value) = strings.get(&c.ident.to_string()) => defs.push(
                 format!("pub fn rust_const_{}() -> str {{ {value} }}", c.ident),
             ),
+            Item::Const(c) if let Some(values) = sc.arrays.get(&c.ident.to_string()) => {
+                defs.push(format!(
+                    "pub fn rust_const_{}() -> Vec<str> {{ [{}] }}",
+                    c.ident,
+                    values.join(", ")
+                ))
+            }
             Item::Const(c) if sc.constants.contains_key(&c.ident.to_string()) => {}
             Item::Struct(s)
                 if s.generics.params.is_empty() && matches!(&s.fields, Fields::Named(_)) =>
@@ -2062,4 +2132,19 @@ fn string_constants_can_be_extracted_and_referenced() {
         .unwrap();
     let code = translate_module(&f, "demo").unwrap();
     assert!(code.contains("rust_const_LABEL()") && code.matches("a$$b").count() == 2);
+}
+
+#[test]
+fn static_slice_can_reference_later_string_constants() {
+    let f=syn::parse_file(r#"pub const NAMES:&[&str]=&["first",LAST,LAST];const LAST:&str="x$y";pub fn includes(s:&str)->bool{NAMES.contains(&s)}"#).unwrap();
+    let code = translate_module(&f, "demo").unwrap();
+    assert!(code.contains(r#"rust_const_NAMES() -> Vec<str> { ["first", "x$$y", "x$$y"] }"#));
+    assert!(code.contains(r#"v_s == "x$$y""#));
+    for bad in [
+        r#"const LIST:&[&str]=&[MISSING];"#,
+        r#"const LIST:&[&str]=&[other::NAME];"#,
+        r#"const LIST:&[&str]=&[get()];"#,
+    ] {
+        assert!(translate_module(&syn::parse_file(bad).unwrap(), "demo").is_err());
+    }
 }
