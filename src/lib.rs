@@ -1,6 +1,7 @@
 //! Small, strict source-to-source frontend for 64-bit Blood targets.
 mod generic;
 mod iterators;
+mod maps;
 mod module;
 mod variants;
 pub use module::{translate_module, translate_with_char_binding};
@@ -176,6 +177,15 @@ impl Scope {
                 self.extended(e)
             }
             Expr::MethodCall(m) if self.full && m.method == "collect" => self.extended(e),
+            Expr::MethodCall(m)
+                if self.full
+                    && m.turbofish.is_none()
+                    && m.method == "is_some"
+                    && m.args.is_empty()
+                    && matches!(&*m.receiver,Expr::MethodCall(c) if c.method=="insert") =>
+            {
+                self.replace_test(m)
+            }
             Expr::MethodCall(m) if m.turbofish.is_none() => {
                 let a = rec(&m.receiver)?;
                 let method = m.method.to_string();

@@ -34,6 +34,7 @@ pub(super) fn module_type(
                 (PathArguments::None, "String") => Ok("str".into()),
                 (PathArguments::None, "i64" | "u32" | "i32" | "u8" | "u16" | "f64") => Ok(n),
                 (PathArguments::None, _) if types.contains(&n) => Ok(n),
+                (PathArguments::AngleBracketed(a), "BTreeMap") if a.args.len()==2 && a.args.iter().all(|a|matches!(a,GenericArgument::Type(Type::Path(t)) if t.path.is_ident("String")))=>Ok("Map<str, str>".into()),
                 (PathArguments::AngleBracketed(a), "Result") if a.args.len() == 2 => {
                     let (GenericArgument::Type(value), GenericArgument::Type(error)) =
                         (&a.args[0], &a.args[1])
@@ -134,6 +135,9 @@ impl Scope {
                 .local_types
                 .get(&p.path.get_ident()?.to_string())
                 .map(String::as_str),
+            Expr::Call(c) if matches!(&*c.func,Expr::Path(p) if p.path.segments.len()==2&&p.path.segments[0].ident=="BTreeMap"&&p.path.segments[1].ident=="new") => {
+                Some("Map<str, str>")
+            }
             Expr::Cast(c) if matches!(&*c.ty,Type::Path(t) if t.path.is_ident("i32")) => {
                 Some("i32")
             }
@@ -204,6 +208,27 @@ impl Scope {
                 }
                 Stmt::Local(l) if l.attrs.is_empty() => {
                     let init = l.init.as_ref().ok_or("uninitialized binding")?;
+                    if let Pat::Ident(id) = &l.pat
+                        && init.diverge.is_none()
+                        && id.mutability.is_none()
+                        && id.by_ref.is_none()
+                        && id.subpat.is_none()
+                        && self
+                            .local_types
+                            .get(&id.ident.to_string())
+                            .is_some_and(|t| t == "str")
+                        && let Expr::MethodCall(c) = &*init.expr
+                        && c.method == "to_string"
+                        && c.args.is_empty()
+                        && c.turbofish.is_none()
+                        && let Expr::MethodCall(r) = &*c.receiver
+                        && r.method == "as_ref"
+                        && r.args.is_empty()
+                        && r.turbofish.is_none()
+                        && matches!(&*r.receiver,Expr::Path(p) if p.path.is_ident(&id.ident))
+                    {
+                        continue;
+                    }
                     if let Pat::Type(typed) = &l.pat {
                         let Pat::Ident(id) = &*typed.pat else {
                             return Err("typed pattern".into());
@@ -388,6 +413,12 @@ impl Scope {
                 self.expr(&w.cond)?,
                 self.clone().statements(&w.body)?
             )),
+            Expr::ForLoop(f)
+                if matches!(&*f.pat, Pat::Tuple(_))
+                    && self.infer(&f.expr) == Some("Vec<(str, str)>") =>
+            {
+                self.pair_loop(f)
+            }
             Expr::ForLoop(f)
                 if f.label.is_none()
                     && let Expr::MethodCall(m) = &*f.expr
@@ -742,6 +773,7 @@ impl Scope {
                     {
                         "rust_command"
                     }
+                    "BTreeMap::new" if c.args.is_empty() => return Ok("Map.new<str, str>()".into()),
                     "String::new" if c.args.is_empty() => return Ok("\"\"".into()),
                     "Vec::new" if c.args.is_empty() => return Ok("[]".into()),
                     "String::with_capacity" if c.args.len() == 1 => "std.text.with_capacity",
@@ -988,6 +1020,10 @@ impl Scope {
                         };
                         Ok(format!("std.text.push_scalar(mut {a}, {v})"))
                     }
+                    ("clone", 0) if self.infer(&m.receiver) == Some("str") => {
+                        Ok(format!("{a}.clone()"))
+                    }
+                    ("as_ref", 0) if self.infer(&m.receiver) == Some("str") => Ok(a),
                     ("is_empty", 0) => Ok(format!("{a}.is_empty()")),
                     (
                         "floor_char_boundary" | "push_str" | "ceil_char_boundary" | "checked_sub",
@@ -1098,6 +1134,9 @@ impl Scope {
         b: &Block,
         owner: Option<&str>,
     ) -> Result<String> {
+        if let Some(sig) = crate::maps::specialize(s) {
+            return self.definition(&sig, b, owner);
+        }
         if s.asyncness.is_some()
             || s.unsafety.is_some()
             || s.variadic.is_some()
@@ -1369,6 +1408,14 @@ pub fn translate_with_char_binding(
 pub(super) fn assemble(ns: &str, defs: &[String]) -> String {
     let mut out = format!("namespace {ns}\n\n{}\n", defs.join("\n\n"));
     for (symbol, definition) in [
+        (
+            "rust_map_replace",
+            r#"priv fn rust_map_replace(mut m: Map<str, str>, k: str, v: str) -> bool {
+    let existed = m.contains(k)
+    m.insert(k.clone(), v.clone())
+    existed
+}"#,
+        ),
         (
             "rust_first_scalar",
             r#"priv fn rust_first_scalar(s: str) -> Option<u32> {

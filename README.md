@@ -200,3 +200,7 @@ split with a whole-input fallback, prefix drains and two-slice iteration.
 It does not implement general const evaluation, arbitrary VecDeque
 element types, Rust's Debug formatting, or Rust's static guarantee that
 different capacities are distinct types.
+
+A string-pair iterator bounded by IntoIterator and two AsRef<str>
+arguments can be specialized to Vec<(str, str)>. The string map lowering
+preserves duplicate detection when testing insert(...).is_some().
