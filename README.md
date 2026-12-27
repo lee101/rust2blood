@@ -354,9 +354,10 @@ rust2blood types stream proposed_plan.rs ProposedPlanSegment \
 ```
 
 Each selection must be unique. The caller identifies the Rust declarations
-that belong together. This command does not resolve module imports or
-aliases. Method selection accepts simple owners, including unspecialized
-generic impls. Generic enum
+that belong together. A private import such as `use crate::lines::Tag`
+resolves if the caller selects `Tag` from `lines.rs`. General module
+resolution and aliases remain unsupported. Method selection accepts
+simple owners, including unspecialized generic impls. Generic enum
 declarations support unit and tuple variants, including nested vectors and
 options. The type pass translates Copy, Clone and Eq bounds. Derived record
 defaults support empty strings, empty vectors, absent options, booleans
@@ -415,3 +416,21 @@ a loop currently uses an owned lookup to keep views out of stored state.
 This can copy more fields than Rust does. Release comparisons in
 codex-infinity-blood cover the complete inline hidden tag module and
 selected methods of the separate tagged line parser.
+
+
+### Consuming enum transformations
+
+A function that consumes a vector in a direct loop can move its elements
+through an exhaustive tuple enum match. The compiler checks a nested unit
+pattern against the payload type before replacing it with a wildcard.
+Only a tag with exactly one unit variant can use this optimization.
+A subsequent borrowed match can inspect the mapped payload. The compiler
+also accepts a chain of two owned vector fields from method calls. It
+evaluates both calls once, in order, before consuming the elements.
+
+`types --native-method` is specified after the namespace, for example
+`rust2blood types stream --native-method Lines::parse lines.rs Lines`.
+It declares a method on a selected receiver. Blood checks the signature
+against the implementation provided in the same namespace. A missing
+owner or a duplicate implementation fails translation. The Codex plan
+parser uses this for the two remaining native line parser methods.

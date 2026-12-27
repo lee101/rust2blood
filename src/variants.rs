@@ -3,7 +3,11 @@ use super::*;
 use syn::{Fields, Member};
 
 impl Scope {
-    pub(super) fn payload_pattern(&mut self, pat: &Pat) -> Result<(String, String, String)> {
+    pub(super) fn payload_pattern(
+        &mut self,
+        pat: &Pat,
+        subject: Option<&str>,
+    ) -> Result<(String, String, String)> {
         let path = match pat {
             Pat::Struct(p) if p.qself.is_none() => &p.path,
             Pat::TupleStruct(p) if p.qself.is_none() => &p.path,
@@ -28,6 +32,40 @@ impl Scope {
                 return Err("duplicate enum field".into());
             }
             if matches!(p, Pat::Wild(_)) {
+                return Ok("_".into());
+            }
+            if let Pat::Path(path) = p
+                && path.qself.is_none()
+            {
+                let (enum_name, unit) = self.variant(&path.path)?;
+                if self.variants[&enum_name].len() != 1
+                    || self
+                        .payloads
+                        .contains_key(&(enum_name.clone(), unit.clone()))
+                {
+                    return Err("nested enum pattern must be irrefutable".into());
+                }
+                // A one-variant tag has no other possible value. Verify its
+                // concrete type before erasing the nested pattern.
+                let resolved = if let Some(params) = self.enum_params.get(&owner)
+                    && let Some(index) = params.iter().position(|p| p == &ty)
+                {
+                    let Some(args) = subject
+                        .and_then(|s| s.strip_prefix(&owner))
+                        .and_then(|s| s.strip_prefix('<')?.strip_suffix('>'))
+                    else {
+                        return Err("unknown generic match subject".into());
+                    };
+                    if args.contains(['<', '>']) || args.split(',').count() != params.len() {
+                        return Err("unsupported nested type argument".into());
+                    }
+                    args.split(',').nth(index).unwrap().trim()
+                } else {
+                    &ty
+                };
+                if resolved != enum_name {
+                    return Err("nested variant does not match payload type".into());
+                }
                 return Ok("_".into());
             }
             let id = name(p)?;

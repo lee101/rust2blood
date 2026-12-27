@@ -30,6 +30,19 @@ impl Scope {
         let Pat::TupleStruct(p) = &*cond.pat else {
             return Err("expected Some".into());
         };
+        if !p.path.is_ident("Some")
+            && let Expr::Reference(r) = &*cond.expr
+            && r.mutability.is_none()
+            && matches!(&*r.expr, Expr::Path(_))
+        {
+            let mut child = self.clone();
+            let (_, _, key) = child.payload_pattern(&cond.pat, self.infer(&r.expr))?;
+            return Ok(format!(
+                "if {} is {key} {}",
+                self.arg(&r.expr)?,
+                child.statements(body)?
+            ));
+        }
         if !p.path.is_ident("Some") || p.elems.len() != 1 {
             return Err("expected one Some binding".into());
         }

@@ -36,7 +36,7 @@ const HELP: &str = "rust2blood 0.1.0
   rust2blood module FILE.rs NAMESPACE --char-binding NAME  Bind one external character mapping
   rust2blood async FILE NS [--types FILE] NAMES...  Lower resumable Boolean decisions
   rust2blood display FILE NS ROOTS...           Include enum Display match arms
-  rust2blood types NS [--native-default NAME] [--module FILE] [FILE TYPE]...  Join types and methods
+  rust2blood types NS [--native-default NAME] [--native-method TYPE::METHOD] [--module FILE] [FILE TYPE]...  Join types and methods
   rust2blood slice FILE NS FUNCTIONS...      Include referenced same-file helpers
   rust2blood emit FILE.rs [FUNCTION ...]     Lower functions into a Blood fragment
   rust2blood audit DIRECTORY                 Report top-level function coverage as TSV
@@ -320,7 +320,20 @@ fn run() -> Result<(), String> {
             };
             let mut seen = std::collections::BTreeSet::new();
             let mut native = std::collections::BTreeSet::new();
-            for pair in pairs.chunks_exact(2) {
+            let mut native_methods = std::collections::BTreeSet::new();
+            let mut origins = std::collections::BTreeSet::new();
+            for pair in pairs.as_chunks::<2>().0 {
+                if pair[0] == "--native-method" {
+                    let (owner, method) =
+                        pair[1].split_once("::").ok_or("expected TYPE::METHOD")?;
+                    if !ident(owner)
+                        || !ident(method)
+                        || !native_methods.insert((owner.to_owned(), method.to_owned()))
+                    {
+                        return Err("invalid native method".into());
+                    }
+                    continue;
+                }
                 if pair[0] == "--native-default" {
                     if !ident(&pair[1]) || !native.insert(pair[1].clone()) {
                         return Err("invalid native default".into());
@@ -344,14 +357,32 @@ fn run() -> Result<(), String> {
                 }
                 let text = fs::read_to_string(&pair[0]).map_err(|e| e.to_string())?;
                 let file = syn::parse_file(&text).map_err(|e| e.to_string())?;
-                selected.items.push(slice::type_member(&file, &pair[1])?);
+                let member = slice::type_member(&file, &pair[1])?;
+                if matches!(member, syn::Item::Enum(_) | syn::Item::Struct(_))
+                    && let Some(stem) = Path::new(&pair[0]).file_stem().and_then(|s| s.to_str())
+                {
+                    origins.insert((stem.to_owned(), pair[1].clone()));
+                }
+                selected.items.push(member);
+            }
+            // Flatten imports only when the named type came from that module.
+            for item in &mut selected.items {
+                if let syn::Item::Use(u) = item
+                    && let syn::UseTree::Path(root) = &mut u.tree
+                    && root.ident == "crate"
+                    && let syn::UseTree::Path(module) = &*root.tree
+                    && let syn::UseTree::Name(name) = &*module.tree
+                    && origins.contains(&(module.ident.to_string(), name.ident.to_string()))
+                {
+                    root.tree = module.tree.clone();
+                }
             }
             if selected.items.is_empty() {
                 return Err("expected at least one selected declaration".into());
             }
             println!(
                 "{}",
-                rust2blood::translate_with_defaults(&selected, ns, &native)?
+                rust2blood::translate_with_methods(&selected, ns, &native, &native_methods)?
             );
         }
         [cmd, path, ns, roots @ ..]

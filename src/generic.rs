@@ -432,6 +432,15 @@ pub fn translate_with_defaults(
     ns: &str,
     native: &BTreeSet<String>,
 ) -> Result<String> {
+    translate_with_methods(file, ns, native, &BTreeSet::new())
+}
+
+pub fn translate_with_methods(
+    file: &syn::File,
+    ns: &str,
+    native: &BTreeSet<String>,
+    methods: &BTreeSet<(String, String)>,
+) -> Result<String> {
     struct Attributes(bool);
     impl<'ast> syn::visit::Visit<'ast> for Attributes {
         fn visit_attribute(&mut self, attr: &'ast syn::Attribute) {
@@ -477,21 +486,42 @@ pub fn translate_with_defaults(
     }
     for item in &file.items {
         match item {
-            Item::Enum(e)
-                if e.generics.params.is_empty()
-                    && e.variants
-                        .iter()
-                        .all(|v| matches!(v.fields, syn::Fields::Unit)) =>
-            {
+            Item::Enum(e) => {
+                let (params, _) = record_parameters(&e.generics)?;
+                let types = params.iter().cloned().collect();
+                sc.enum_params.insert(e.ident.to_string(), params.clone());
+                for v in &e.variants {
+                    if let syn::Fields::Unnamed(fields) = &v.fields {
+                        let values = fields
+                            .unnamed
+                            .iter()
+                            .enumerate()
+                            .map(|(i, f)| {
+                                Ok((i.to_string(), resolve(&f.ty, &types, &params, &records)?))
+                            })
+                            .collect::<Result<Vec<_>>>()?;
+                        sc.payloads
+                            .insert((e.ident.to_string(), v.ident.to_string()), values);
+                    }
+                }
                 sc.variants.insert(
                     e.ident.to_string(),
                     e.variants.iter().map(|v| v.ident.to_string()).collect(),
                 );
             }
-            Item::Trait(t) => {
-                for member in &t.items {
-                    if let TraitItem::Fn(f) = member {
-                        sc.trait_methods.insert(f.sig.ident.to_string());
+            Item::Impl(b)
+                if b.trait_.is_some()
+                    && let Type::Path(p) = &*b.self_ty
+                    && p.path.segments.len() == 1 =>
+            {
+                for member in &b.items {
+                    if let syn::ImplItem::Fn(f) = member
+                        && f.sig.receiver().is_some()
+                    {
+                        sc.trait_methods.insert((
+                            p.path.segments[0].ident.to_string(),
+                            f.sig.ident.to_string(),
+                        ));
                     }
                 }
             }
@@ -545,6 +575,27 @@ pub fn translate_with_defaults(
             _ => {}
         }
     }
+    for (owner, method) in methods {
+        let duplicate = file.items.iter().any(|item| {
+            let Item::Impl(block) = item else {
+                return false;
+            };
+            let Type::Path(p) = &*block.self_ty else {
+                return false;
+            };
+            p.path.segments.last().is_some_and(|s| s.ident == owner)
+                && block
+                    .items
+                    .iter()
+                    .any(|item| matches!(item,syn::ImplItem::Fn(f) if f.sig.ident==method))
+        });
+        if !records.contains_key(owner) || duplicate {
+            return Err(format!(
+                "unknown owner or duplicate method {owner}::{method}"
+            ));
+        }
+    }
+    sc.native_methods = methods.clone();
     sc.native_receivers = native.clone();
     sc.defaults = native.clone();
     sc.generic_records = records.clone();
@@ -639,7 +690,17 @@ pub fn translate_with_defaults(
                 if default {
                     return Err("generic enum default".into());
                 }
-                let derive = if eq { "@derive(std.Eq)\n" } else { "" };
+                let copy=e.variants.iter().all(|v| matches!(v.fields,syn::Fields::Unit)) &&
+                    e.attrs.iter().filter(|attr|attr.path().is_ident("derive")).any(|attr|{
+                        let derives=attr.parse_args_with(syn::punctuated::Punctuated::<syn::Ident,syn::Token![,]>::parse_terminated);
+                        derives.is_ok_and(|ds|ds.iter().any(|d|d=="Copy"))
+                    });
+                let derive = match (eq, copy) {
+                    (true, true) => "@derive(Copy, std.Eq)\n",
+                    (true, false) => "@derive(std.Eq)\n",
+                    (false, true) => "@derive(Copy)\n",
+                    _ => "",
+                };
                 let (params, declarations) = record_parameters(&e.generics)?;
                 let types = params.iter().cloned().collect();
                 let mut variants = vec![];
@@ -955,4 +1016,44 @@ fn unsigned_reverse_range_advances_before_continue() {
     assert!(code.contains("if reverse_more { reverse_at -= 1 }"));
     assert!(code.find("reverse_at -= 1").unwrap() < code.find("continue").unwrap());
     assert!(run(&source.replace("n:usize", "n:i64")).is_err());
+}
+
+#[test]
+fn consume_generic_enum_with_singleton_payloads() {
+    let src = r#"
+        #[derive(Clone, Copy, Eq, PartialEq)] enum Label { Flag }
+        enum Signal<T> { Begin(T), Part(T,String) }
+        enum Output { Open, Text(String) }
+        struct Batch<T>{items:Vec<T>}
+        impl<T> Default for Batch<T>{fn default()->Self{Self{items:Vec::new()}}}
+        fn convert(input:Vec<Signal<Label>>)->Batch<Output>{
+            let mut out=Batch::default();
+            for item in input {
+                let mapped=match item {
+                    Signal::Begin(Label::Flag)=>Output::Open,
+                    Signal::Part(Label::Flag,data)=>Output::Text(data),
+                };
+                out.items.push(mapped);
+            }
+            out
+        }"#;
+    let compile = |s: &str| translate(&syn::parse_file(s).unwrap(), "demo");
+    let out = compile(src).unwrap();
+    for expected in [
+        "@derive(Copy, std.Eq)",
+        "Batch.default<Output>()",
+        "for v_item in move v_input",
+        "match move v_item",
+        ".VPart(_, v_data)",
+        "Output.VText(move v_data)",
+    ] {
+        assert!(out.contains(expected), "{expected}: {out}");
+    }
+    for invalid in [
+        src.replace("Label { Flag }", "Label { Flag, Other }"),
+        src.replace("Signal<Label>", "Signal<usize>"),
+        src.replace("Label::Flag", "Label::Missing"),
+    ] {
+        assert!(compile(&invalid).is_err());
+    }
 }

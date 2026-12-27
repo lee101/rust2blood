@@ -55,3 +55,50 @@ fn production_modules_link_only_declared_types_and_preserve_defaults() {
     std::fs::remove_file(source).unwrap();
     std::fs::remove_dir(dir).unwrap();
 }
+
+#[test]
+fn bind_only_selected_receivers_and_imports() {
+    let dir = std::env::temp_dir().join(format!(
+        "rust2blood-explicit-methods-{}",
+        std::process::id()
+    ));
+    std::fs::create_dir(&dir).unwrap();
+    let owner = dir.join("native.rs");
+    let caller = dir.join("caller.rs");
+    std::fs::write(&owner, "struct Line { value:usize }").unwrap();
+    let run = |module: &str, method: &str| {
+        std::fs::write(&caller,format!("use crate::{module}::Line; struct Outer {{ line:Line }} impl Outer {{ fn step(&mut self){{self.line.advance();}} }}")).unwrap();
+        Command::new(env!("CARGO_BIN_EXE_rust2blood"))
+            .args(["types", "demo", "--module"])
+            .arg(&caller)
+            .arg(&owner)
+            .args(["Line", "--native-method", method])
+            .output()
+            .unwrap()
+    };
+    let good = run("native", "Line::advance");
+    assert!(
+        good.status.success(),
+        "{}",
+        String::from_utf8_lossy(&good.stderr)
+    );
+    assert!(
+        String::from_utf8(good.stdout)
+            .unwrap()
+            .contains("v_self.line.advance()")
+    );
+    for (module, method) in [
+        ("missing", "Line::advance"),
+        ("native", "Other::advance"),
+        ("native", "Outer::advance"),
+        ("native", "Outer::step"),
+        ("native", "Line::other"),
+    ] {
+        let out = run(module, method);
+        assert!(
+            !out.status.success() && out.stdout.is_empty(),
+            "{module} {method}"
+        );
+    }
+    std::fs::remove_dir_all(dir).unwrap();
+}

@@ -170,6 +170,9 @@ impl Scope {
                 .local_types
                 .get(&p.path.get_ident()?.to_string())
                 .map(String::as_str),
+            Expr::Call(c) if matches!(&*c.func,Expr::Path(p) if p.path.segments.len()==2 && p.path.segments[0].ident=="String" && p.path.segments[1].ident=="new") => {
+                Some("str")
+            }
             Expr::Call(c)
                 if let Expr::Path(p) = &*c.func
                     && p.path.segments.len() == 2
@@ -665,6 +668,49 @@ impl Scope {
             )),
             Expr::ForLoop(f)
                 if f.label.is_none()
+                    && let Expr::MethodCall(chain) = &*f.expr
+                    && chain.method == "chain"
+                    && chain.turbofish.is_none()
+                    && chain.args.len() == 1
+                    && let Expr::MethodCall(iter) = &*chain.receiver
+                    && iter.method == "into_iter"
+                    && iter.args.is_empty()
+                    && iter.turbofish.is_none()
+                    && matches!(&*iter.receiver,Expr::Field(field) if matches!(&*field.base,Expr::MethodCall(_)))
+                    && matches!(&chain.args[0],Expr::Field(field) if matches!(&*field.base,Expr::MethodCall(_))) =>
+            {
+                // Evaluate both calls once, in source order, before visiting either vector.
+                let left = self.expr(&iter.receiver)?;
+                let right = self.expr(&chain.args[0])?;
+                let mut child = self.clone();
+                let v = child.bind(&f.pat)?;
+                child.consumed_items.insert(name(&f.pat)?);
+                let body = child.statements(&f.body)?;
+                Ok(format!(
+                    "{{ let first_run = {left}; let second_run = {right}; first_run.append_move(move second_run); for {v} in move first_run {body} }}"
+                ))
+            }
+            Expr::ForLoop(f)
+                if f.label.is_none()
+                    && let Expr::Path(path) = &*f.expr
+                    && let Some(var) = path.path.get_ident()
+                    && self.moved_params.contains(&var.to_string())
+                    && let Some(inner) = self
+                        .infer(&f.expr)
+                        .and_then(|ty| ty.strip_prefix("Vec<")?.strip_suffix('>')) =>
+            {
+                let mut child = self.clone();
+                let v = child.bind(&f.pat)?;
+                child.local_types.insert(name(&f.pat)?, inner.into());
+                child.consumed_items.insert(name(&f.pat)?);
+                Ok(format!(
+                    "for {v} in move {} {}",
+                    self.arg(&f.expr)?,
+                    child.statements(&f.body)?
+                ))
+            }
+            Expr::ForLoop(f)
+                if f.label.is_none()
                     && let Expr::Reference(r) = &*f.expr
                     && r.mutability.is_none()
                     && self
@@ -803,7 +849,11 @@ impl Scope {
                 ))
             }
             Expr::Match(m) if matches!(&*m.expr, Expr::Path(_)) => {
-                let subject = self.arg(&m.expr)?;
+                let mut subject = self.arg(&m.expr)?;
+                let consuming = matches!(&*m.expr,Expr::Path(p) if p.path.get_ident().is_some_and(|id|self.consumed_items.contains(&id.to_string())));
+                if consuming {
+                    subject = format!("move {subject}");
+                }
                 let mut arms = Vec::new();
                 let mut fallback = false;
                 let mut seen = BTreeSet::new();
@@ -821,7 +871,16 @@ impl Scope {
                         let mut branch = self.clone();
                         let key = match pat {
                             Pat::Struct(_) | Pat::TupleStruct(_) => {
-                                let (name, v, key) = branch.payload_pattern(pat)?;
+                                let (name, v, key) =
+                                    branch.payload_pattern(pat, self.infer(&m.expr))?;
+                                if consuming && let Pat::TupleStruct(t) = pat {
+                                    for field in &t.elems {
+                                        if let Pat::Ident(id) = field {
+                                            branch.borrowed_strings.remove(&id.ident.to_string());
+                                            branch.consumed_items.insert(id.ident.to_string());
+                                        }
+                                    }
+                                }
                                 if domain
                                     .replace(name.clone())
                                     .is_some_and(|prev| prev != name)
@@ -849,7 +908,14 @@ impl Scope {
                             }
                             _ => return Err("unsupported match key".into()),
                         };
-                        let result = branch.expr(&arm.body)?;
+                        let mut result = branch.expr(&arm.body)?;
+                        if consuming && result.contains('\n') {
+                            result = if result.trim() == "{\n\n}" {
+                                "{}".into()
+                            } else {
+                                result.replace('\n', "\n    ")
+                            };
+                        }
                         arms.push(format!("    {key} => {result},"));
                     }
                 }
@@ -1180,7 +1246,10 @@ impl Scope {
                     let args = c
                         .args
                         .iter()
-                        .map(|x| self.expr(x))
+                        .map(|x| {
+                            let value=self.expr(x)?;
+                            if matches!(x,Expr::Path(p) if p.path.get_ident().is_some_and(|id|self.consumed_items.contains(&id.to_string()))) {Ok(format!("move {value}"))} else {Ok(value)}
+                        })
                         .collect::<Result<Vec<_>>>()?;
                     return Ok(format!("{ty}.V{v}({})", args.join(", ")));
                 }
@@ -1444,11 +1513,10 @@ impl Scope {
                 let a = self.arg(&m.receiver)?;
                 match (n.as_str(), m.args.len()) {
                     _ if self.infer(&m.receiver).is_some_and(|t| {
+                        let method = (t.split('<').next().unwrap().to_owned(), n.clone());
                         self.native_receivers.contains(t)
-                            || (self.trait_methods.contains(&n)
-                                && self
-                                    .generic_records
-                                    .contains_key(t.split('<').next().unwrap()))
+                            || self.native_methods.contains(&method)
+                            || self.trait_methods.contains(&method)
                     }) =>
                     {
                         let args = m
@@ -1636,6 +1704,11 @@ impl Scope {
                             x => self.arg(x)?,
                         };
                         Ok(format!("std.text.push_scalar(mut {a}, {v})"))
+                    }
+                    ("then_some", 1) if matches!(&m.args[0],Expr::Path(p) if p.path.get_ident().is_some_and(|v|self.locals.contains(&v.to_string()))) =>
+                    {
+                        let value = self.expr(&m.args[0])?;
+                        Ok(format!("if {a} {{ .Some({value}) }} else {{ .None }}"))
                     }
                     ("take", 0)
                         if self
@@ -1865,9 +1938,18 @@ impl Scope {
                         self.borrowed_strings.insert(key.clone());
                     }
                     self.locals.insert(key.clone());
-                    if associated
-                        .as_ref()
-                        .is_some_and(|sig| sig.owned_vectors.contains(&index))
+                    let consumed =
+                        owner.is_none() && t.starts_with("Vec<") && b.stmts.iter().any(|stmt| {
+                            let Stmt::Expr(Expr::ForLoop(f), _) = stmt else {
+                                return false;
+                            };
+                            matches!(&*f.pat, Pat::Ident(_))
+                                && matches!(&*f.expr,Expr::Path(p) if p.path.is_ident(key.as_str()))
+                        });
+                    if consumed
+                        || associated
+                            .as_ref()
+                            .is_some_and(|sig| sig.owned_vectors.contains(&index))
                     {
                         self.moved_params.insert(key.clone());
                         args.push(format!("move v_{key}: {t}"));
@@ -1890,6 +1972,12 @@ impl Scope {
             ),
             _ => String::new(),
         };
+        if let Some(Stmt::Expr(Expr::Path(p), None)) = b.stmts.last()
+            && let Some(id) = p.path.get_ident()
+            && let Some(ty) = result.strip_prefix(" -> ")
+        {
+            self.returned_local = Some((id.to_string(), ty.into()));
+        }
         self.result_return = result.starts_with(" -> Result<");
         let (prefix, params) = match owner {
             Some(full) if let Some((name, args)) = full.split_once('<') => {
