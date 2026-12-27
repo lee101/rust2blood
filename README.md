@@ -261,3 +261,12 @@ new and its parent must support hard links. Failed builds leave an existing
 output untouched. Run `R2B_BLOOD_TEST=1 cargo test --locked --test workspace`
 to compare status and both streams with a three-crate Rust application.
 Mixed binary/library packages and general async runtimes remain unsupported.
+
+Production proc-macro packages that consist entirely of empty derives
+are translated to Blood marker traits with empty @deriver implementations.
+The pass validates the function signature and empty TokenStream body.
+It never executes the source macro. For matching inbound records use
+`wire-read FILE NS TYPE --derives MACRO_FILE MACRO_NS`. The translator
+consumes the registered helper attributes and emits the marker derives
+alongside std.Json. This supports Codex's production no-op annotations.
+It does not generate TypeScript or JSON Schema exports.

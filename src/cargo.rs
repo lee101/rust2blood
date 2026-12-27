@@ -42,7 +42,7 @@ fn translate(
         for kind in array(target, "kind")? {
             match kind.as_str().ok_or("target kind")? {
                 "test" | "example" | "bench" => {}
-                "lib" => lib_targets.push(target),
+                "lib" | "proc-macro" => lib_targets.push(target),
                 "bin" => bins.push(target),
                 other => return Err(format!("unsupported target {other}")),
             }
@@ -79,6 +79,12 @@ fn translate(
     let source = inside(dir, string(lib, "src_path")?)?;
     let mut file = syn::parse_file(&fs::read_to_string(&source).map_err(|e| e.to_string())?)
         .map_err(|e| e.to_string())?;
+    if lib["kind"][0] == "proc-macro" {
+        if !deps.is_empty() || binding.is_some() {
+            return Err("unsupported macro dependencies".into());
+        }
+        return Ok(crate::derives::Derives::parse(&file, namespace)?.emit());
+    }
     if !program
         && file
             .items

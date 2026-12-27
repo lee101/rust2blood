@@ -408,6 +408,13 @@ pub fn schema<'a>(file: &'a syn::File, root: &'a Item) -> Option<Schema<'a>> {
 }
 
 pub fn decoder(file: &syn::File, name: &str) -> Result<String, String> {
+    inbound(file, name, None)
+}
+pub fn inbound(
+    file: &syn::File,
+    name: &str,
+    derives: Option<&crate::derives::Derives>,
+) -> Result<String, String> {
     use quote::ToTokens;
     let mut matches = file
         .items
@@ -422,7 +429,18 @@ pub fn decoder(file: &syn::File, name: &str) -> Result<String, String> {
         decode_only: true,
         std_map,
     };
-    let schema = build_schema(file, root, mode).ok_or("unsupported decoder schema")?;
+    let mut schema = build_schema(file, root, mode).ok_or("unsupported decoder schema")?;
+    if let Some(d) = derives {
+        let mut code = String::new();
+        let mut local = BTreeSet::new();
+        for item in schema.items {
+            let (id, decl) = lower(item, &local, mode).ok_or("invalid decoder declaration")?;
+            let traits = d.annotations(item)?;
+            code += &decl.replacen("@derive(", &format!("@derive({traits}"), 1);
+            local.insert(id);
+        }
+        schema.code = code;
+    }
     Ok(format!(
         "// Inbound only. Serialization predicates are excluded.\n{}",
         schema.code
