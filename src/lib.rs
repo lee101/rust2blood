@@ -125,7 +125,14 @@ impl Scope {
             {
                 Ok(format!("({}).to_i32()", self.expr(&c.expr)?))
             }
-            Expr::Cast(c) if ty(&c.ty)? == "u64" => rec(&c.expr),
+            Expr::Cast(c) if ty(&c.ty)? == "u64" => {
+                let value = rec(&c.expr)?;
+                if self.full && matches!(self.infer(&c.expr), Some("u8" | "u16" | "u32")) {
+                    Ok(format!("({value}).to_u64()"))
+                } else {
+                    Ok(value)
+                }
+            }
             Expr::Binary(b)
                 if self.full
                     && matches!(b.op, BinOp::Eq(_))

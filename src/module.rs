@@ -176,6 +176,14 @@ impl Scope {
         let a = self.expr(e)?;
         Ok(a.strip_suffix(".clone()").unwrap_or(&a).to_owned())
     }
+    fn bind_scalar(&mut self, p: &Pat) -> Result<String> {
+        let binding = self.bind(p)?;
+        if let Pat::Ident(i) = p {
+            self.local_types.insert(i.ident.to_string(), "u32".into());
+        }
+        Ok(binding)
+    }
+
     pub(super) fn bind(&mut self, p: &Pat) -> Result<String> {
         match p {
             Pat::Ident(i) if i.by_ref.is_none() && i.subpat.is_none() => {
@@ -549,7 +557,7 @@ impl Scope {
             {
                 let mut scope = self.clone();
                 let idx = scope.bind(&t.elems[0])?;
-                let ch = scope.bind(&t.elems[1])?;
+                let ch = scope.bind_scalar(&t.elems[1])?;
                 let body = scope.statements(&f.body)?;
                 let text = self.arg(&it.receiver)?;
                 Ok(format!(
@@ -731,7 +739,7 @@ impl Scope {
                     && m.args.is_empty() =>
             {
                 let mut child = self.clone();
-                let c = child.bind(&f.pat)?;
+                let c = child.bind_scalar(&f.pat)?;
                 Ok(format!(
                     "for {c} in {}.chars() {}",
                     self.arg(&m.receiver)?,
@@ -1279,7 +1287,7 @@ impl Scope {
             {
                 let mut child = self.clone();
                 let idx = child.bind(&t.elems[0])?;
-                let ch = child.bind(&t.elems[1])?;
+                let ch = child.bind_scalar(&t.elems[1])?;
                 let text = self.arg(&m.receiver)?;
                 let body = child.statements(&f.body)?;
                 Ok(format!(
@@ -1959,6 +1967,19 @@ mod tests {
     use super::*;
     fn compile(src: &str) -> Result<String> {
         translate_module(&syn::parse_file(src).unwrap(), "fixture")
+    }
+    #[test]
+    fn scalar_and_unsigned_widening() {
+        for iterator in [
+            "ch in text.chars()",
+            "(idx,ch) in text.chars().enumerate()",
+            "(idx,ch) in text.char_indices()",
+        ] {
+            let out=compile(&format!("fn sum(text:&str)->usize {{let mut n:usize=0; for {iterator} {{n+=ch as usize;}} n}}")).unwrap();
+            assert!(out.contains("(v_ch).to_u64()"), "{out}");
+        }
+        let out = compile("fn size(n:u16)->u64{n as u64}").unwrap();
+        assert!(out.contains("(v_n).to_u64()"));
     }
     #[test]
     fn owned_string_constructor() {
