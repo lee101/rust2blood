@@ -270,3 +270,11 @@ It never executes the source macro. For matching inbound records use
 consumes the registered helper attributes and emits the marker derives
 alongside std.Json. This supports Codex's production no-op annotations.
 It does not generate TypeScript or JSON Schema exports.
+
+The wire pass also accepts named-field enum variants, internal Serde tags
+and string enums with a final serde(other) fallback. Use
+`wire FILE NS TYPE --import crate_name::module::Type SOURCE` to supply
+a standalone public declaration for the matching explicit import. The
+source mapping is supplied by the caller. Rust name resolution is not run.
+`wire-probe` takes the same arguments and generates a Rust reference
+program for the root and its transitive schema dependencies.

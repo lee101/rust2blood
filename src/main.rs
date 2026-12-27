@@ -42,7 +42,8 @@ const HELP: &str = "rust2blood 0.1.0
   rust2blood commands FILE NS ENUM           Extract clap subcommand identities
   rust2blood dispatch FILE NS MACRO          Extract a request method table
   rust2blood wire-read FILE NS TYPE [--derives SOURCE NS]  Generate an inbound schema
-  rust2blood wire FILE NS TYPE                Generate a standalone Serde data type
+  rust2blood wire FILE NS TYPE [--import PATH SOURCE]  Generate a Serde codec
+  rust2blood wire-probe FILE NS TYPE [--import PATH SOURCE]  Emit a codec reference
   rust2blood wire-probes ROOT                Emit a Rust Serde reference program
   rust2blood wire-types ROOT                 Scan supported Serde records
   rust2blood method FILE NS TYPE NAME            Translate one enum query
@@ -305,19 +306,41 @@ fn run() -> Result<(), String> {
             let file = syn::parse_file(&src).map_err(|e| e.to_string())?;
             print!("namespace {ns}\n\n{}", wire::decoder(&file, name)?);
         }
-        [cmd, path, ns, name] if cmd == "wire" && ns.split('.').all(ident) && ident(name) => {
+        [cmd, path, ns, name, imports @ ..]
+            if (cmd == "wire" || cmd == "wire-probe")
+                && ns.split('.').all(ident)
+                && ident(name) =>
+        {
             let src = fs::read_to_string(path).map_err(|e| e.to_string())?;
-            let file = syn::parse_file(&src).map_err(|e| e.to_string())?;
+            let mut file = syn::parse_file(&src).map_err(|e| e.to_string())?;
+            for spec in imports.chunks(3) {
+                let [flag, ty, source] = spec else {
+                    return Err("expected --import PATH SOURCE".into());
+                };
+                if flag != "--import" {
+                    return Err("unknown wire flag".into());
+                }
+                let text = fs::read_to_string(source).map_err(|e| e.to_string())?;
+                wire::import(
+                    &mut file,
+                    ty,
+                    &syn::parse_file(&text).map_err(|e| e.to_string())?,
+                )?;
+            }
             let mut defs = file
                 .items
                 .iter()
-                .filter_map(|item| wire::schema(&file, item).map(|s| (s.name, s.code)))
-                .filter(|(id, _)| id == name);
-            let (_, code) = defs.next().ok_or("unsupported or unknown Serde type")?;
+                .filter_map(|item| wire::schema(&file, item))
+                .filter(|s| &s.name == name);
+            let schema = defs.next().ok_or("unsupported or unknown Serde type")?;
             if defs.next().is_some() {
                 return Err("duplicate declaration".into());
             }
-            print!("namespace {ns}\n\n{code}");
+            if cmd == "wire-probe" {
+                print!("{}", schema.probe_all(&file, ns)?);
+            } else {
+                print!("namespace {ns}\n\n{}", schema.code);
+            }
         }
         [cmd, path] if cmd == "audit" => return scan(Path::new(path)),
         [cmd, path, ns, flag, binding]

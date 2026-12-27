@@ -12,6 +12,8 @@ struct Attrs {
     rename: Option<String>,
     alias: Option<String>,
     case: Option<String>,
+    tag: Option<String>,
+    other: bool,
     skip_if: Option<String>,
 }
 fn attrs(list: &[Attribute]) -> Option<Attrs> {
@@ -43,6 +45,10 @@ fn attrs(list: &[Attribute]) -> Option<Attrs> {
                     a.alias = Some(m.value()?.parse::<syn::LitStr>()?.value())
                 } else if m.path.is_ident("skip_serializing_if") && a.skip_if.is_none() {
                     a.skip_if = Some(m.value()?.parse::<syn::LitStr>()?.value())
+                } else if m.path.is_ident("other") && !a.other {
+                    a.other = true;
+                } else if m.path.is_ident("tag") && a.tag.is_none() {
+                    a.tag = Some(m.value()?.parse::<syn::LitStr>()?.value())
                 } else if m.path.is_ident("rename_all") {
                     a.case = Some(m.value()?.parse::<syn::LitStr>()?.value())
                 } else {
@@ -172,6 +178,48 @@ fn rename(s: &str, case: Option<&str>, variant: bool) -> Option<String> {
 pub fn declaration(item: &Item) -> Option<(String, String)> {
     lower(item, &BTreeSet::new(), Mode::default())
 }
+fn field_code(
+    f: &syn::Field,
+    case: Option<&str>,
+    tag: Option<&str>,
+    local: &BTreeSet<String>,
+    mode: Mode,
+    visibility: &str,
+) -> Option<String> {
+    let label = f.ident.as_ref()?.unraw().to_string();
+    let field = attrs(&f.attrs)?;
+    if field.other || field.tag.is_some() || field.case.is_some() || field.deny || field.transparent
+    {
+        return None;
+    }
+    let wire = field.rename.unwrap_or(rename(&label, case, false)?);
+    if Some(wire.as_str()) == tag || tag.is_some() && field.alias.as_deref() == tag {
+        return None;
+    }
+    let mut opts = vec![format!("rename: {}", key(&wire)?)];
+    if let Some(alias) = field.alias {
+        opts.push(format!("alias: {}", key(&alias)?))
+    }
+    let ty = ty(&f.ty, local, mode)?;
+    if let Some(predicate) = field.skip_if.filter(|_| !mode.decode_only) {
+        match predicate.as_str() {
+            "Option::is_none" if ty.starts_with("Option<") => {}
+            "Vec::is_empty" if field.default && ty.starts_with("Vec<") => {}
+            "String::is_empty" if field.default && ty == "str" => {}
+            _ => return None,
+        }
+        opts.push("omit_empty: true".into());
+    } else if field.default && !ty.starts_with("Option<") {
+        if local.contains(&ty) {
+            return None;
+        }
+        opts.push("default: true".into())
+    }
+    Some(format!(
+        "@std.Json({}) {visibility}f_{label}: {ty}",
+        opts.join(", ")
+    ))
+}
 fn lower(item: &Item, local: &BTreeSet<String>, mode: Mode) -> Option<(String, String)> {
     let (id, list) = match item {
         Item::Struct(s) if s.generics.params.is_empty() => (&s.ident, &s.attrs),
@@ -179,11 +227,23 @@ fn lower(item: &Item, local: &BTreeSet<String>, mode: Mode) -> Option<(String, S
         _ => return None,
     };
     let a = attrs(list)?;
-    if !a.serialize || !a.deserialize || a.default || a.alias.is_some() || a.skip_if.is_some() {
+    if a.other
+        || !a.serialize
+        || !a.deserialize
+        || a.default
+        || a.alias.is_some()
+        || a.skip_if.is_some()
+    {
         return None;
     }
     let name = id.unraw().to_string();
     let mut out = String::from("@derive(std.Json)\n");
+    if let Some(tag) = &a.tag {
+        if !matches!(item, Item::Enum(_)) {
+            return None;
+        }
+        out += &format!("@std.Json(tag: {})\n", key(tag)?);
+    }
     match item {
         Item::Struct(s) if a.transparent && s.fields.len() == 1 && !a.deny && a.case.is_none() => {
             let f = s.fields.iter().next()?;
@@ -204,50 +264,23 @@ fn lower(item: &Item, local: &BTreeSet<String>, mode: Mode) -> Option<(String, S
             }
             out.push_str(&format!("pub struct {name} {{\n"));
             for f in &s.fields {
-                let label = f.ident.as_ref()?.unraw().to_string();
-                let field = attrs(&f.attrs)?;
-                if field.case.is_some() || field.deny || field.transparent {
-                    return None;
-                }
-                let wire = field
-                    .rename
-                    .unwrap_or(rename(&label, a.case.as_deref(), false)?);
-                let mut opts = vec![format!("rename: {}", key(&wire)?)];
-                if let Some(alias) = field.alias {
-                    opts.push(format!("alias: {}", key(&alias)?))
-                }
-                let ty = ty(&f.ty, local, mode)?;
-                if let Some(predicate) = field.skip_if.filter(|_| !mode.decode_only) {
-                    match predicate.as_str() {
-                        "Option::is_none" if ty.starts_with("Option<") => {}
-                        "Vec::is_empty" if field.default && ty.starts_with("Vec<") => {}
-                        "String::is_empty" if field.default && ty == "str" => {}
-                        _ => return None,
-                    }
-                    opts.push("omit_empty: true".into());
-                } else if field.default && !ty.starts_with("Option<") {
-                    if local.contains(&ty) {
-                        return None;
-                    }
-                    opts.push("default: true".into())
-                }
-                out.push_str(&format!(
-                    "    @std.Json({}) pub f_{label}: {ty}\n",
-                    opts.join(", ")
-                ));
+                let field = field_code(f, a.case.as_deref(), None, local, mode, "pub ")?;
+                out.push_str(&format!("    {field}\n"));
             }
             out.push_str("}\n");
         }
         Item::Enum(e) if !a.transparent && !a.deny && !e.variants.is_empty() => {
             out.push_str(&format!("pub enum {name} {{\n"));
-            for v in &e.variants {
-                if !matches!(v.fields, Fields::Unit) || v.discriminant.is_some() {
+            let mut variants = vec![];
+            let mut fallback = None;
+            for (i, v) in e.variants.iter().enumerate() {
+                if matches!(v.fields, Fields::Unnamed(_)) || v.discriminant.is_some() {
                     return None;
                 }
                 let field = attrs(&v.attrs)?;
-                if field.skip_if.is_some()
+                if field.tag.is_some()
+                    || field.skip_if.is_some()
                     || field.alias.is_some()
-                    || field.case.is_some()
                     || field.default
                     || field.deny
                     || field.transparent
@@ -258,10 +291,47 @@ fn lower(item: &Item, local: &BTreeSet<String>, mode: Mode) -> Option<(String, S
                 let wire = field
                     .rename
                     .unwrap_or(rename(&label, a.case.as_deref(), true)?);
-                out.push_str(&format!(
-                    "    @std.Json(rename: {}) V{label},\n",
+                if field.other {
+                    if i + 1 != e.variants.len()
+                        || a.tag.is_some()
+                        || e.variants.iter().any(|v| !matches!(v.fields, Fields::Unit))
+                    {
+                        return None;
+                    }
+                    fallback = Some(label.clone());
+                }
+                variants.push((label.clone(), key(&wire)?));
+                let payload = match &v.fields {
+                    Fields::Unit => String::new(),
+                    Fields::Named(fields) if fields.named.is_empty() && a.tag.is_some() => {
+                        String::new()
+                    }
+                    Fields::Named(fields) if !fields.named.is_empty() => {
+                        let args = fields
+                            .named
+                            .iter()
+                            .map(|f| {
+                                field_code(
+                                    f,
+                                    field.case.as_deref(),
+                                    a.tag.as_deref(),
+                                    local,
+                                    mode,
+                                    "",
+                                )
+                            })
+                            .collect::<Option<Vec<_>>>()?;
+                        format!(" {{ {} }}", args.join(", "))
+                    }
+                    _ => return None,
+                };
+                out += &format!(
+                    "    @std.Json(rename: {}) V{label}{payload},\n",
                     key(&wire)?
-                ));
+                );
+            }
+            if let Some(other) = fallback {
+                return Some((name.clone(), other_enum(&name, &variants, &other)));
             }
             out.push_str("}\n");
         }
@@ -339,14 +409,33 @@ fn fixture(item: &Item, local: &BTreeMap<String, usize>) -> (String, String, Vec
         Item::Enum(e) => {
             e.attrs.retain(keep);
             e.vis = syn::Visibility::Inherited;
-            let values = e
-                .variants
-                .iter_mut()
-                .map(|v| {
-                    v.attrs.retain(keep);
-                    format!("{}::{}", e.ident, v.ident)
-                })
-                .collect::<Vec<_>>();
+            let mut values = vec![];
+            for v in &mut e.variants {
+                v.attrs.retain(keep);
+                for f in &mut v.fields {
+                    f.attrs.retain(keep);
+                }
+                let path = format!("{}::{}", e.ident, v.ident);
+                if matches!(v.fields, Fields::Unit) {
+                    values.push(path);
+                    continue;
+                }
+                for present in [true, false] {
+                    let args = v
+                        .fields
+                        .iter()
+                        .map(|f| {
+                            format!(
+                                "{}: {}",
+                                f.ident.as_ref().unwrap(),
+                                sample(&f.ty, present, local)
+                            )
+                        })
+                        .collect::<Vec<_>>()
+                        .join(", ");
+                    values.push(format!("{path} {{ {args} }}"));
+                }
+            }
             (e.ident.unraw().to_string(), values)
         }
         _ => unreachable!(),
@@ -367,6 +456,17 @@ pub struct Schema<'a> {
     items: Vec<&'a Item>,
 }
 impl Schema<'_> {
+    pub fn probe_all(&self, file: &syn::File, ns: &str) -> Result<String, String> {
+        let mut src = PRELUDE.to_string();
+        let mut main = String::from("fn main(){\n");
+        for (i, item) in self.items.iter().enumerate() {
+            let dep = schema(file, item).ok_or("unsupported dependency probe")?;
+            src += &dep.probe(ns, i);
+            main += &format!("r{i}::probe();\n");
+        }
+        Ok(src + &main + "}\n")
+    }
+
     pub fn probe(&self, ns: &str, id: usize) -> String {
         let mut src = format!("mod r{id} {{\n");
         let mut local = BTreeMap::new();
@@ -470,44 +570,49 @@ fn build_schema<'a>(file: &'a syn::File, root: &'a Item, mode: Mode) -> Option<S
         if !visiting.insert(name.clone()) || visiting.len() > 64 {
             return None;
         }
-        if let Item::Struct(s) = item {
-            for f in &s.fields {
-                if ty(&f.ty, local, mode).is_some() {
+        let fields = match item {
+            Item::Struct(s) => s.fields.iter().collect::<Vec<_>>(),
+            Item::Enum(e) => e
+                .variants
+                .iter()
+                .flat_map(|v| v.fields.iter())
+                .collect::<Vec<_>>(),
+            _ => return None,
+        };
+        for f in fields {
+            if ty(&f.ty, local, mode).is_some() {
+                continue;
+            }
+            let mut t = &f.ty;
+            loop {
+                let Type::Path(p) = t else { return None };
+                if p.qself.is_some() || p.path.leading_colon.is_some() || p.path.segments.len() != 1
+                {
+                    return None;
+                }
+                let seg = &p.path.segments[0];
+                if let PathArguments::AngleBracketed(a) = &seg.arguments
+                    && (seg.ident == "Option" || seg.ident == "Vec")
+                    && a.args.len() == 1
+                    && let GenericArgument::Type(inner) = &a.args[0]
+                {
+                    t = inner;
                     continue;
                 }
-                let mut t = &f.ty;
-                loop {
-                    let Type::Path(p) = t else { return None };
-                    if p.qself.is_some()
-                        || p.path.leading_colon.is_some()
-                        || p.path.segments.len() != 1
-                    {
-                        return None;
-                    }
-                    let seg = &p.path.segments[0];
-                    if let PathArguments::AngleBracketed(a) = &seg.arguments
-                        && (seg.ident == "Option" || seg.ident == "Vec")
-                        && a.args.len() == 1
-                        && let GenericArgument::Type(inner) = &a.args[0]
-                    {
-                        t = inner;
-                        continue;
-                    }
-                    if !seg.arguments.is_empty() {
-                        return None;
-                    }
-                    let id = seg.ident.to_string();
-                    let mut matches = file
-                        .items
-                        .iter()
-                        .filter(|v| type_id(v).as_deref() == Some(id.as_str()));
-                    let dep = matches.next()?;
-                    if matches.next().is_some() {
-                        return None;
-                    }
-                    visit(file, dep, visiting, local, schema, mode)?;
-                    break;
+                if !seg.arguments.is_empty() {
+                    return None;
                 }
+                let id = seg.ident.to_string();
+                let mut matches = file
+                    .items
+                    .iter()
+                    .filter(|v| type_id(v).as_deref() == Some(id.as_str()));
+                let dep = matches.next()?;
+                if matches.next().is_some() {
+                    return None;
+                }
+                visit(file, dep, visiting, local, schema, mode)?;
+                break;
             }
         }
         let (_, decl) = lower(item, local, mode)?;
@@ -632,4 +737,123 @@ fn decoder_only_ignores_encoding_predicates() {
     let code = decoder(&file, "Params").unwrap();
     assert!(code.contains("Option<Map<str, std.json.Value>>") && code.contains("default: true"));
     assert!(schema(&file, &file.items[1]).is_none());
+}
+
+#[test]
+fn tagged_records_preserve_field_names_and_reject_collisions() {
+    let parse = |fields: &str| {
+        syn::parse_file(&format!(r#"#[derive(Serialize,Deserialize)] #[serde(tag="type",rename_all="snake_case")] enum Event{{Idle,ValueSet{{{fields}}}}}"#)).unwrap()
+    };
+    let file = parse("data:Option<String>");
+    let s = schema(&file, &file.items[0]).unwrap();
+    assert!(s.code.contains(r#"@std.Json(tag: "type")"#) && s.code.contains("value_set"));
+    assert!(
+        s.probe("demo", 0)
+            .contains("Event::ValueSet { data: None }")
+    );
+    for bad in [
+        r#"#[serde(rename="type")] data:bool"#,
+        r#"#[serde(alias="type")] data:bool"#,
+        "data:Unknown",
+    ] {
+        assert!(declaration(&parse(bad).items[0]).is_none())
+    }
+}
+
+// Decode string-only #[serde(other)] enums through a transparent JSON string
+// so unknown names fall back but wrong JSON types still fail.
+fn other_enum(name: &str, variants: &[(String, String)], other: &str) -> String {
+    let mut defs = String::new();
+    let mut encode = String::new();
+    let mut decode = String::new();
+    for (v, wire) in variants {
+        defs += &format!("    V{v},\n");
+        encode += &format!("            .V{v} => {wire},\n");
+        if v != other {
+            decode += &format!("            {wire} => .V{v},\n")
+        }
+    }
+    format!(
+        r#"pub enum {name} {{
+{defs}}}
+@derive(std.Json)
+@std.Json(transparent)
+priv struct WireKey_{name} {{ value: str }}
+impl std.Json for {name} {{
+    fn to_json(x: Self, mut out: [u8], mut at: u64) {{
+        let text = match x {{
+{encode}        }}
+        text.to_json(mut out, mut at)
+    }}
+    fn from_json(bytes: [u8], mut at: u64) -> Self fails {{ std.json.Bad }} {{
+        {name}.from_json_at(bytes, mut at, 0)?
+    }}
+    fn from_json_at(bytes: [u8], mut at: u64, depth: u64) -> Self fails {{ std.json.Bad }} {{
+        let key = WireKey_{name}.from_json_at(bytes, mut at, depth)?
+        match key.value {{
+{decode}            _ => .V{other},
+        }}
+    }}
+    fn absent() -> Self fails {{ std.json.Bad }} {{
+        fail std.json.Bad {{ at: 0, expected: "string", found: .Missing }}
+    }}
+}}
+"#
+    )
+}
+
+pub fn import(file: &mut syn::File, path: &str, source: &syn::File) -> Result<(), String> {
+    use quote::ToTokens;
+    let path = syn::parse_str::<syn::Path>(path).map_err(|e| e.to_string())?;
+    let expected = quote::quote!(use #path;).to_string();
+    if source.attrs.iter().any(|a| !a.path().is_ident("doc"))
+        || !file
+            .items
+            .iter()
+            .any(|i| matches!(i,Item::Use(u) if u.to_token_stream().to_string()==expected))
+    {
+        return Err("expected an unconditional type import".into());
+    }
+    let id = path
+        .segments
+        .last()
+        .ok_or("missing type")?
+        .ident
+        .to_string();
+    let mut items = source
+        .items
+        .iter()
+        .filter(|i| type_id(i).as_deref() == Some(&id));
+    let item = items.next().ok_or("missing external type")?;
+    if items.next().is_some()
+        || file
+            .items
+            .iter()
+            .any(|i| type_id(i).as_deref() == Some(&id))
+        || declaration(item).is_none()
+        || !matches!(item,Item::Enum(e) if matches!(e.vis,syn::Visibility::Public(_)))
+            && !matches!(item,Item::Struct(s) if matches!(s.vis,syn::Visibility::Public(_)))
+    {
+        return Err("ambiguous, private or unsupported external type".into());
+    }
+    file.items.push(item.clone());
+    Ok(())
+}
+
+#[test]
+fn imported_fallback_enum_requires_exact_use() {
+    let mut root = syn::parse_file("use dep::Plan;").unwrap();
+    let src = syn::parse_file(
+        "#[derive(Serialize,Deserialize)] pub enum Plan { A, #[serde(other)] Other }",
+    )
+    .unwrap();
+    assert!(import(&mut root, "wrong::Plan", &src).is_err());
+    import(&mut root, "dep::Plan", &src).unwrap();
+    assert!(import(&mut root, "dep::Plan", &src).is_err());
+    assert!(
+        declaration(&root.items[1])
+            .unwrap()
+            .1
+            .contains("_ => .VOther")
+    );
 }
