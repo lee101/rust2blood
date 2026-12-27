@@ -1543,6 +1543,25 @@ fn translate_unit(
         }
     }
     sc.full = true;
+    let mut strings = BTreeMap::new();
+    for item in &file.items {
+        if let Item::Const(c) = item
+            && c.attrs.iter().all(|a| a.path().is_ident("doc"))
+            && ty(&c.ty).as_deref() == Ok("str")
+            && let Expr::Lit(l) = &*c.expr
+            && l.attrs.is_empty()
+            && let Lit::Str(value) = &l.lit
+        {
+            let name = c.ident.to_string();
+            if strings
+                .insert(name.clone(), quoted(&value.value()))
+                .is_some()
+            {
+                return Err("duplicate string constant".into());
+            }
+            sc.constants.insert(name, quoted(&value.value()));
+        }
+    }
     sc.char_binding = binding.map(str::to_owned);
     for item in &file.items {
         match item {
@@ -1632,6 +1651,9 @@ fn translate_unit(
                         a.path().is_ident("cfg")
                             && a.parse_args::<syn::Ident>().is_ok_and(|n| n == "test")
                     }) => {}
+            Item::Const(c) if let Some(value) = strings.get(&c.ident.to_string()) => defs.push(
+                format!("pub fn rust_const_{}() -> str {{ {value} }}", c.ident),
+            ),
             Item::Const(c) if sc.constants.contains_key(&c.ident.to_string()) => {}
             Item::Struct(s)
                 if s.generics.params.is_empty() && matches!(&s.fields, Fields::Named(_)) =>
@@ -1941,4 +1963,12 @@ fn rust_expansion_limit_is_not_a_conditional_attribute() {
         let file = syn::parse_file(&format!("{attr} fn f()->bool{{true}}")).unwrap();
         assert_eq!(translate_module(&file, "demo").is_ok(), ok);
     }
+}
+
+#[test]
+fn string_constants_can_be_extracted_and_referenced() {
+    let f = syn::parse_file(r#"const LABEL:&str="a$b"; fn label()->String{LABEL.to_string()}"#)
+        .unwrap();
+    let code = translate_module(&f, "demo").unwrap();
+    assert!(code.contains("rust_const_LABEL()") && code.matches("a$$b").count() == 2);
 }
