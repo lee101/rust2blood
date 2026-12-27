@@ -139,7 +139,7 @@ impl Scope {
             _ => None,
         }
     }
-    fn arg(&self, e: &Expr) -> Result<String> {
+    pub(super) fn arg(&self, e: &Expr) -> Result<String> {
         let a = self.expr(e)?;
         Ok(a.strip_suffix(".clone()").unwrap_or(&a).to_owned())
     }
@@ -260,7 +260,21 @@ impl Scope {
                         ));
                         continue;
                     }
-                    let rhs = self.expr(&init.expr)?;
+                    let rhs = if let Expr::Reference(r) = &*init.expr
+                        && r.mutability.is_none()
+                        && let Expr::Index(i) = &*r.expr
+                        && matches!(&*i.index, Expr::Range(_))
+                        && self.infer(&i.expr) == Some("str")
+                        && let Pat::Ident(id) = &l.pat
+                        && id.mutability.is_none()
+                    {
+                        let view = self.arg(&r.expr)?;
+                        self.borrowed_strings.insert(id.ident.to_string());
+                        self.local_types.insert(id.ident.to_string(), "str".into());
+                        view
+                    } else {
+                        self.expr(&init.expr)?
+                    };
                     let otherwise = if let Some((_, other)) = &init.diverge {
                         format!(" else {}", self.expr(other)?)
                     } else {
@@ -1300,6 +1314,13 @@ pub fn translate_with_char_binding(
     }
     let mut out = format!("namespace {ns}\n\n{}\n", defs.join("\n\n"));
     for (symbol, definition) in [
+        (
+            "rust_first_scalar",
+            r#"priv fn rust_first_scalar(s: str) -> Option<u32> {
+    if s.is_empty() { return .None }
+    .Some(std.text.scalar_at(s, 0))
+}"#,
+        ),
         (
             "rust_command",
             r#"priv fn rust_command(program: [u8]) -> std.sys.RawCommand {

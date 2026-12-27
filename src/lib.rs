@@ -168,7 +168,7 @@ impl Scope {
                 if self.full
                     && matches!(
                         m.method.to_string().as_str(),
-                        "unwrap_or" | "contains" | "any" | "all" | "is_some_and" | "count"
+                        "next" | "unwrap_or" | "contains" | "any" | "all" | "is_some_and" | "count"
                     ) =>
             {
                 self.extended(e)

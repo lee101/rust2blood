@@ -107,3 +107,12 @@ fn interpolation_keeps_inner_string_literals() {
     let out = rust2blood::translate_module(&file, "demo").unwrap();
     assert!(out.contains(r#"${v_s.replace("-", "_")}"#));
 }
+
+#[test]
+fn borrow_local_slices_and_own_returned_strings() {
+    let file = syn::parse_file("fn pair(s:&str)->(&str,&str){let a=&s[..1]; let b=&s[1..];(a,b)}")
+        .unwrap();
+    let out = rust2blood::translate_module(&file, "demo").unwrap();
+    assert!(out.contains("let v_a = v_s[0..1]\n"));
+    assert!(out.contains("(v_a.clone(), v_b.clone())"));
+}

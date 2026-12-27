@@ -26,6 +26,17 @@ impl Scope {
         local.expr(body)
     }
     pub(super) fn iterator_chain(&self, m: &ExprMethodCall) -> Result<Option<String>> {
+        if m.method == "next"
+            && m.args.is_empty()
+            && let Expr::MethodCall(chars) = &*m.receiver
+            && chars.method == "chars"
+            && chars.args.is_empty()
+        {
+            return Ok(Some(format!(
+                "rust_first_scalar({})",
+                self.arg(&chars.receiver)?
+            )));
+        }
         if (m.method == "all" || m.method == "any")
             && m.args.len() == 1
             && let Expr::MethodCall(chars) = &*m.receiver
