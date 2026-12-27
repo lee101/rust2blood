@@ -1,0 +1,47 @@
+priv fn missing(at: u64, expected: str) -> std.json.Bad {
+    std.json.Bad { at, expected: expected.clone(), found: .Missing }
+}
+priv fn metadata(value: Option<std.json.Value>) -> Map<str, std.json.Value> {
+    let out = Map.new<str,std.json.Value>()
+    if value is .Some(.Object { keys: keys, values: values }) {
+        for i in 0..keys.len() { out.insert(keys[i].clone(), values[i].clone()) }
+    }
+    move out
+}
+pub fn deserialize_saved_image_path(path: Option<@PATH@.LegacyAppPathString>) -> Option<@PATH@.LegacyAppPathString> fails { std.json.Bad } {
+    if path is .Some(p) {
+        if p.as_str().contains("\u{0}") || (!p.as_str().starts_with("/") && p.to_inferred_path_uri() is .None) {
+            fail missing(0, "absolute saved image path")
+        }
+    }
+    path.clone()
+}
+
+@derive(std.Json)
+@std.Json(transparent)
+priv struct Row { values: Vec<std.json.Value> }
+
+priv fn variant(value: std.json.Value, names: [str], numeric: bool) -> str fails { std.json.Bad } {
+    if value is .Str { value: label } { return label.clone() }
+    if numeric && value is .Number { value: n } {
+        let index = std.json.decode<u64>(n.text)?
+        if index < names.len { return names[index].clone() }
+        // An unknown label selects serde(other) only where declared.
+        return ""
+    }
+    fail missing(0,"variant name")
+}
+priv fn object_row(values: Vec<std.json.Value>, keys: [str], required: u64, tag: str, label: str) -> str fails { std.json.Bad } {
+    let start: u64 = if tag.is_empty() { 0 } else { 1 }
+    if values.len() < start + required || values.len() > start + keys.len { fail missing(0,"positional fields") }
+    let out = "{"
+    if start > 0 { out.push(std.json.encode(tag)); out.push(":"); out.push(std.json.encode(label)) }
+    for i in start..values.len() {
+        if i > 0 { out.push(",") }
+        out.push(std.json.encode(keys[i-start]))
+        out.push(":")
+        out.push(std.json.encode(values[i]))
+    }
+    out.push("}")
+    move out
+}

@@ -13,6 +13,7 @@ pub enum Backend {
     #[default]
     Generic,
     AbsolutePaths,
+    PathUris,
     ModelIds,
     Home,
     Install,

@@ -874,3 +874,23 @@ string instead of the individual Rust error variants. Unix host paths use the
 UTF-8 AbsolutePathBuf adapter. For arbitrary POSIX filenames use byte joins
 and the byte conversion API. Windows syntax can be processed on Unix without
 opening a file or resolving a session alias.
+
+### Extension turn items
+
+`rust2blood libraries CODEX_RS codex-extension-items` emits the typed
+extension envelopes and their path dependencies. The package backend reads
+the Rust fields, variant order, serde names and defaults. It emits Blood
+records, enum dispatch, positional decoders, and flattened JSON writers.
+The untagged image reference tries a file identifier before inline data.
+The path validator interprets the original machine's spelling without
+opening the file. An unknown search action becomes Other, while an unknown
+extension kind fails.
+
+The backend checks the four production modules against the syntax in
+`src/extensions/*.rs.in`, including the documentation used by the derives.
+It embeds TypeScript and draft-07 schema output from those checked Rust
+declarations in `contracts.json`. This limits support to the recognized
+contracts. Compilation does not execute Rust macros from the input.
+To verify the derive output and serialized values, run
+`make extension-parity` in codex-infinity-blood. Its offline Rust oracle
+prints the contracts as its first JSON line, followed by replay results.

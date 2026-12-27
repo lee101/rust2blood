@@ -9,6 +9,7 @@ mod derives;
 mod dispatch;
 mod display;
 mod endpoints;
+mod extensions;
 mod futures;
 mod headers;
 mod home;

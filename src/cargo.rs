@@ -170,7 +170,9 @@ fn translate(
     };
     let entries = array(pkg, "dependencies")?;
     let uri = !program && crate::path_links::accepts(entries);
+    let extension_items = !program && crate::extensions::accepts(entries);
     let linked = !uri
+        && !extension_items
         && !deps.is_empty()
         && !model_ids
         && !models
@@ -212,7 +214,7 @@ fn translate(
         return crate::resources::translate(dir, &source, namespace);
     }
     target.resolve(&mut file)?;
-    if uri {
+    if uri || extension_items {
         let dependency = |name: &str, kind| {
             entries
                 .iter()
@@ -222,6 +224,12 @@ fn translate(
                 .filter(|l| l.backend == kind && l.name == name.replace('-', "_"))
                 .ok_or_else(|| format!("invalid path dependency {name}"))
         };
+        if extension_items {
+            dependency("codex-utils-absolute-path", links::Backend::AbsolutePaths)?;
+            let paths = dependency("codex-utils-path-uri", links::Backend::PathUris)?;
+            return crate::extensions::translate(&source, namespace, &paths.namespace, types);
+        }
+        *backend = links::Backend::PathUris;
         let ids = dependency("codex-utils-model-facing-id", links::Backend::ModelIds)?;
         let abs = dependency("codex-utils-absolute-path", links::Backend::AbsolutePaths)?;
         if source.file_name().and_then(|n| n.to_str()) != Some("lib.rs") {
