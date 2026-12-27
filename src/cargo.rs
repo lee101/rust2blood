@@ -171,7 +171,11 @@ fn translate(
     let entries = array(pkg, "dependencies")?;
     let uri = !program && crate::path_links::accepts(entries);
     let extension_items = !program && crate::extensions::accepts(entries);
+    let attachments = !program
+        && deps == BTreeSet::from(["serde", "tracing"])
+        && crate::attachments::accepts(entries);
     let linked = !uri
+        && !attachments
         && !extension_items
         && !deps.is_empty()
         && !model_ids
@@ -214,6 +218,9 @@ fn translate(
         return crate::resources::translate(dir, &source, namespace);
     }
     target.resolve(&mut file)?;
+    if attachments {
+        return crate::attachments::translate(file, namespace, types);
+    }
     if uri || extension_items {
         let dependency = |name: &str, kind| {
             entries

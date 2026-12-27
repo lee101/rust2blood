@@ -1,0 +1,252 @@
+// Adapted from OpenAI Codex attachment-store/src/lib.rs (Apache-2.0).
+
+use std::collections::HashMap;
+use std::error::Error;
+use std::fmt;
+use std::future::Future;
+use std::pin::Pin;
+use std::time::Duration;
+
+use serde::Deserialize;
+use serde::Serialize;
+
+pub type AttachmentStoreResult<T> = Result<T, AttachmentStoreError>;
+
+pub type UploadFuture<'a> =
+    Pin<Box<dyn Future<Output = AttachmentStoreResult<UploadResult>> + Send + 'a>>;
+
+pub type ResolveFuture<'a> =
+    Pin<Box<dyn Future<Output = AttachmentStoreResult<AttachmentMetadata>> + Send + 'a>>;
+
+pub type IsResolvableFuture<'a> = Pin<Box<dyn Future<Output = bool> + Send + 'a>>;
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct PreparedImageInfo {
+    pub width: u32,
+    pub height: u32,
+    pub sanitized_color: Option<SanitizedImageColor>,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum SanitizedImageColor {
+    Rgb8,
+    Rgba8,
+    L8,
+    La8,
+    Other,
+}
+
+pub trait AttachmentStore: Send + Sync {
+    fn upload(&self, request: UploadRequest) -> UploadFuture<'_>;
+
+    fn upload_prepared_image(
+        &self,
+        request: UploadRequest,
+        _info: PreparedImageInfo,
+    ) -> UploadFuture<'_> {
+        self.upload(request)
+    }
+
+    fn resolve<'a>(&'a self, request: ResolveRequest<'a>) -> ResolveFuture<'a>;
+
+    fn is_resolvable<'a>(&'a self, _file_id: &'a str) -> IsResolvableFuture<'a> {
+        Box::pin(async { true })
+    }
+}
+
+#[derive(Clone, Eq, PartialEq)]
+pub enum UploadContent {
+    Image {
+        file_name: Option<String>,
+        tags: HashMap<String, String>,
+        data: Vec<u8>,
+    },
+    ToolAudio {
+        declared_mime_type: String,
+        data: Vec<u8>,
+    },
+}
+
+impl fmt::Debug for UploadContent {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Image {
+                file_name, tags, ..
+            } => formatter
+                .debug_struct("Image")
+                .field("file_name", file_name)
+                .field("tags", tags)
+                .field("data", &"<redacted>")
+                .finish(),
+            Self::ToolAudio {
+                declared_mime_type, ..
+            } => formatter
+                .debug_struct("ToolAudio")
+                .field("declared_mime_type", declared_mime_type)
+                .field("data", &"<redacted>")
+                .finish(),
+        }
+    }
+}
+
+#[derive(Clone, Eq, PartialEq)]
+pub struct UploadRequest {
+    pub thread_id: String,
+    pub ephemeral: bool,
+    pub content: UploadContent,
+}
+
+impl fmt::Debug for UploadRequest {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter
+            .debug_struct("UploadRequest")
+            .field("thread_id", &self.thread_id)
+            .field("ephemeral", &self.ephemeral)
+            .field("content", &self.content)
+            .finish()
+    }
+}
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct ResolveRequest<'a> {
+    pub file_id: &'a str,
+    pub tags: HashMap<String, String>,
+    pub download_url_ttl: Option<Duration>,
+}
+
+#[derive(Clone, Default, Deserialize, Eq, PartialEq, Serialize)]
+pub struct AttachmentMetadata {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub file_name: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub digest: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub size_bytes: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub mime_type: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub format_specific: Option<FormatSpecificMetadata>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub file_url: Option<String>,
+}
+
+impl fmt::Debug for AttachmentMetadata {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let file_url = self.file_url.as_ref().map(|_| "<redacted>");
+        formatter
+            .debug_struct("AttachmentMetadata")
+            .field("file_name", &self.file_name)
+            .field("digest", &self.digest)
+            .field("size_bytes", &self.size_bytes)
+            .field("mime_type", &self.mime_type)
+            .field("format_specific", &self.format_specific)
+            .field("file_url", &file_url)
+            .finish()
+    }
+}
+
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(tag = "kind", rename_all = "lowercase")]
+pub enum FormatSpecificMetadata {
+    Image(ImageMetadata),
+    Audio(AudioMetadata),
+}
+
+#[derive(Clone, Debug, Default, Deserialize, Eq, PartialEq, Serialize)]
+pub struct ImageMetadata {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub width: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub height: Option<u32>,
+}
+
+#[derive(Clone, Debug, Default, Deserialize, Eq, PartialEq, Serialize)]
+pub struct AudioMetadata {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub duration_ms: Option<u64>,
+}
+
+#[derive(Clone, Deserialize, Eq, PartialEq, Serialize)]
+pub enum UploadResult {
+    Inline {
+        bytes: Vec<u8>,
+    },
+    File {
+        file_id: String,
+    },
+}
+
+impl fmt::Debug for UploadResult {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Inline { .. } => formatter
+                .debug_struct("Inline")
+                .field("bytes", &"<redacted>")
+                .finish(),
+            Self::File { file_id } => formatter
+                .debug_struct("File")
+                .field("file_id", file_id)
+                .finish(),
+        }
+    }
+}
+
+pub struct InlineAttachmentStore;
+
+impl AttachmentStore for InlineAttachmentStore {
+    #[tracing::instrument(level = "trace", skip_all)]
+    fn upload(&self, request: UploadRequest) -> UploadFuture<'_> {
+        Box::pin(async move {
+            let bytes = match request.content {
+                UploadContent::Image { data, .. } | UploadContent::ToolAudio { data, .. } => data,
+            };
+            Ok(UploadResult::Inline { bytes })
+        })
+    }
+
+    #[tracing::instrument(level = "trace", skip_all)]
+    fn resolve<'a>(&'a self, request: ResolveRequest<'a>) -> ResolveFuture<'a> {
+        let file_id = request.file_id;
+        Box::pin(async move {
+            Err(AttachmentStoreError::new(
+                AttachmentStoreErrorKind::NotFound,
+                format!("attachment `{file_id}` was not found"),
+            ))
+        })
+    }
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum AttachmentStoreErrorKind {
+    NotFound,
+    InvalidAttachment,
+    Backend,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct AttachmentStoreError {
+    kind: AttachmentStoreErrorKind,
+    message: String,
+}
+
+impl AttachmentStoreError {
+    pub fn new(kind: AttachmentStoreErrorKind, message: impl Into<String>) -> Self {
+        Self {
+            kind,
+            message: message.into(),
+        }
+    }
+
+    #[must_use]
+    pub const fn kind(&self) -> AttachmentStoreErrorKind {
+        self.kind
+    }
+}
+
+impl fmt::Display for AttachmentStoreError {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        self.message.fmt(formatter)
+    }
+}
+
+impl Error for AttachmentStoreError {}

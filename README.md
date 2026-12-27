@@ -927,3 +927,22 @@ foreign call cannot be interrupted by this adapter.
 Run `make network-parity` in codex-infinity-blood to compare mixed sequences
 of publications, endpoint decisions, stale loads and revocations against
 the original Rust implementation without opening network sockets.
+
+### Inline attachment store
+
+`rust2blood package ../codex-infinity/codex-rs codex-attachment-store codex_attachment_store`
+emits the attachment records, Serde representations, error types, store
+trait and inline implementation. The compiler checks the production syntax
+including the redaction paths, then maps borrowed inputs to Blood values,
+emits tagged and flattened JSON fields, and moves the media buffer into
+the result. The inline futures contain no suspension points, so their
+Blood methods return completed results directly. The two default trait
+methods are expanded on the inline implementation. Implementations of the
+Blood trait supply all four methods.
+
+This specialization does not provide a general Tokio executor, external
+storage backend or tracing subscriber. Debug output uses sorted tag keys
+and JSON string escaping. It redacts payloads and download URLs. Wire
+serialization retains those fields. The companion CLI's
+`make attachment-parity` runs the original store tests and compares
+generated JSON, error acceptance and redacted diagnostics with Rust.

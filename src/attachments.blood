@@ -1,0 +1,90 @@
+
+// The inline futures complete on first poll. Return the completed result
+// directly, consuming each upload exactly once.
+pub trait AttachmentStore {
+    fn upload(store: Self, move request: UploadRequest) -> Result<UploadResult, AttachmentStoreError> from {}
+    fn upload_prepared_image(store: Self, move request: UploadRequest, info: PreparedImageInfo) -> Result<UploadResult, AttachmentStoreError> from {}
+    fn resolve(store: Self, request: ResolveRequest) -> Result<AttachmentMetadata, AttachmentStoreError> from {}
+    fn is_resolvable(store: Self, file_id: str) -> bool
+}
+
+pub fn AttachmentStoreError.new(kind: AttachmentStoreErrorKind, move message: str) -> AttachmentStoreError {
+    AttachmentStoreError { kind: kind, message: move message }
+}
+pub fn AttachmentStoreError.kind(e: AttachmentStoreError) -> AttachmentStoreErrorKind { e.kind }
+impl std.Show for AttachmentStoreError {
+    fn show(e: Self, mut out: str) { out.push(e.message) }
+}
+
+impl AttachmentStore for InlineAttachmentStore {
+    fn upload(store: Self, move request: UploadRequest) -> Result<UploadResult, AttachmentStoreError> {
+        match move request.content {
+            .Image { data, .. } => .Ok(.Inline { bytes: move data }),
+            .ToolAudio { data, .. } => .Ok(.Inline { bytes: move data }),
+        }
+    }
+    fn upload_prepared_image(store: Self, move request: UploadRequest, info: PreparedImageInfo) -> Result<UploadResult, AttachmentStoreError> {
+        store.upload(move request)
+    }
+    fn resolve(store: Self, request: ResolveRequest) -> Result<AttachmentMetadata, AttachmentStoreError> {
+        .Err(AttachmentStoreError.new(.NotFound, "attachment `${request.file_id}` was not found"))
+    }
+    fn is_resolvable(store: Self, file_id: str) -> bool { true }
+}
+
+priv fn optional_text(value: Option<str>) -> str {
+    if value is .Some(s) { return "Some(${std.json.encode(s)})" }
+    "None"
+}
+
+priv fn optional_num<T: std.Show>(value: Option<T>) -> str {
+    if value is .Some(n) { return "Some($n)" }
+    "None"
+}
+
+priv fn debug_tags(tags: Map<str,str>) -> str {
+    let keys = tags.keys()
+    keys.sort()
+    let out = "{"
+    for k in keys {
+        if tags.get_view(k) is .Some(v) {
+            if out.len() > 1 { out.push(", ") }
+            out.push("${std.json.encode(k)}: ${std.json.encode(v)}")
+        }
+    }
+    out.push("}")
+    move out
+}
+
+impl std.Show for UploadContent {
+    fn show(x: Self, mut out: str) {
+        match x {
+            .Image { file_name, tags, .. } => out.push("Image { file_name: ${optional_text(file_name)}, tags: ${debug_tags(tags)}, data: \"<redacted>\" }"),
+            .ToolAudio { declared_mime_type, .. } => out.push("ToolAudio { declared_mime_type: ${std.json.encode(declared_mime_type)}, data: \"<redacted>\" }"),
+        }
+    }
+}
+impl std.Show for UploadRequest {
+    fn show(x: Self, mut out: str) {
+        out.push("UploadRequest { thread_id: ${std.json.encode(x.thread_id)}, ephemeral: ${x.ephemeral}, content: ${x.content} }")
+    }
+}
+impl std.Show for UploadResult {
+    fn show(x: Self, mut out: str) {
+        match x {
+            .Inline { .. } => out.push("Inline { bytes: \"<redacted>\" }"),
+            .File { file_id } => out.push("File { file_id: ${std.json.encode(file_id)} }"),
+        }
+    }
+}
+impl std.Show for AttachmentMetadata {
+    fn show(x: Self, mut out: str) {
+        let url = if x.file_url is .Some(_) { "Some(\"<redacted>\")" } else { "None" }
+        let format = match x.format_specific {
+            .Some(.Image { value }) => "Some(Image(ImageMetadata { width: ${optional_num(value.width)}, height: ${optional_num(value.height)} }))",
+            .Some(.Audio { value }) => "Some(Audio(AudioMetadata { duration_ms: ${optional_num(value.duration_ms)} }))",
+            .None => "None",
+        }
+        out.push("AttachmentMetadata { file_name: ${optional_text(x.file_name)}, digest: ${optional_text(x.digest)}, size_bytes: ${optional_num(x.size_bytes)}, mime_type: ${optional_text(x.mime_type)}, format_specific: $format, file_url: $url }")
+    }
+}
