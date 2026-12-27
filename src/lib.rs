@@ -88,6 +88,7 @@ impl Scope {
                 Lit::Float(f) if self.full && matches!(f.suffix(), "" | "f64") => {
                     Ok(f.base10_digits().to_owned())
                 }
+                Lit::Byte(b) if self.full => Ok(b.value().to_string()),
                 Lit::Bool(b) => Ok(b.value.to_string()),
                 _ => Err("unsupported literal".into()),
             },

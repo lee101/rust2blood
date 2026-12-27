@@ -629,6 +629,9 @@ impl Scope {
                         Expr::Lit(l) if let Lit::Char(c) = &l.lit => {
                             Ok(format!("{target} == {}", c.value() as u32))
                         }
+                        Expr::Lit(l) if let Lit::Byte(c) = &l.lit => {
+                            Ok(format!("{target} == {}", c.value()))
+                        }
                         _ => Err("expected string or char alternatives".into()),
                     }
                 }
@@ -1262,7 +1265,25 @@ impl Scope {
                             quoted(&c.value().to_string())
                         ))
                     }
-                    ("is_ascii_alphanumeric", 0) => Ok(format!("rust_ascii_alphanumeric({a})")),
+                    (
+                        "is_ascii_digit"
+                        | "is_ascii_lowercase"
+                        | "is_ascii_uppercase"
+                        | "is_ascii_alphabetic"
+                        | "is_ascii_alphanumeric",
+                        0,
+                    ) => {
+                        let input = if self.infer(&m.receiver) == Some("u8") {
+                            format!("({a}).to_u32()")
+                        } else {
+                            a
+                        };
+                        if n == "is_ascii_alphanumeric" {
+                            Ok(format!("rust_ascii_alphanumeric({input})"))
+                        } else {
+                            Ok(format!("rust_{n}({input})"))
+                        }
+                    }
                     ("to_ascii_lowercase", 0) if self.infer(&m.receiver) == Some("str") => {
                         Ok(format!("std.text.ascii_lower_str({a})"))
                     }
@@ -2003,6 +2024,22 @@ pub(super) fn assemble(ns: &str, defs: &[String]) -> String {
         (
             "rust_sat_sub16",
             "priv fn rust_sat_sub16(a: u16, b: u16) -> u16 { if a < b { 0 } else { a - b } }",
+        ),
+        (
+            "rust_is_ascii_lowercase",
+            "priv fn rust_is_ascii_lowercase(c: u32) -> bool { c >= 97 && c <= 122 }",
+        ),
+        (
+            "rust_is_ascii_uppercase",
+            "priv fn rust_is_ascii_uppercase(c: u32) -> bool { c >= 65 && c <= 90 }",
+        ),
+        (
+            "rust_is_ascii_digit",
+            "priv fn rust_is_ascii_digit(c: u32) -> bool { c >= 48 && c <= 57 }",
+        ),
+        (
+            "rust_is_ascii_alphabetic",
+            "priv fn rust_is_ascii_alphabetic(c: u32) -> bool { (c >= 65 && c <= 90) || (c >= 97 && c <= 122) }",
         ),
         (
             "rust_ascii_alphanumeric",

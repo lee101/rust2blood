@@ -3,6 +3,15 @@ use std::{fs, process::Command};
 #[test]
 fn strips_unicode_affixes_and_respects_lazy_fallback() {
     let src = r#"
+        fn word_byte(b:u8)->bool { b.is_ascii_alphanumeric() || b == b'_' }
+        fn allowed(name:&str)->bool {
+            name.bytes().all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b".-".contains(&b))
+              && name.as_bytes().first().is_some_and(u8::is_ascii_alphanumeric)
+              && name.as_bytes().last().is_some_and(u8::is_ascii_alphanumeric)
+        }
+        fn has_separator(name:&str)->bool { name.bytes().any(|b| matches!(b,b'.' | b'-')) }
+        fn high_byte(name:&str)->bool { name.bytes().any(|b| b==b'\xE6') }
+
         fn native_handoff_name(name: &str) -> &str {
             name.strip_prefix("collaboration.")
                 .or_else(|| name.strip_prefix("collaboration__"))
@@ -39,6 +48,17 @@ fn strips_unicode_affixes_and_respects_lazy_fallback() {
         d.join("test.blood"),
         r#"namespace fixture
 test "stripping is optional and preserves Unicode boundaries" {
+    assert word_byte(65)
+    assert !word_byte(255)
+    assert allowed("demo-1.test")
+    assert !allowed("")
+    assert !allowed("-alpha")
+    assert !allowed("demo.")
+    assert !allowed("a海b")
+    assert !allowed("aBc")
+    assert has_separator("a.b")
+    assert !has_separator("")
+    assert high_byte("海")
     assert native_handoff_name("collaboration.move") == "move"
     assert native_handoff_name("collaboration__海") == "海"
     assert native_handoff_name("collaboration.") == ""

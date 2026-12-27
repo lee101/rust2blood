@@ -15,6 +15,12 @@ impl Scope {
             p => p,
         };
         let mut local = self.clone();
+        if variable == "octet" || variable == "scalar" {
+            local.local_types.insert(
+                name(arg)?,
+                if variable == "octet" { "u8" } else { "u32" }.into(),
+            );
+        }
         local.renamed.insert(name(arg)?, variable.to_owned());
         let body = if let Expr::Block(b) = &*c.body
             && let [Stmt::Expr(e, None)] = b.block.stmts.as_slice()
@@ -26,6 +32,66 @@ impl Scope {
         local.expr(body)
     }
     pub(super) fn iterator_chain(&self, m: &ExprMethodCall) -> Result<Option<String>> {
+        if matches!(m.method.to_string().as_str(), "any" | "all")
+            && m.args.len() == 1
+            && let Expr::MethodCall(bytes) = &*m.receiver
+            && bytes.method == "bytes"
+            && bytes.args.is_empty()
+            && self.infer(&bytes.receiver) == Some("str")
+            && matches!(&*bytes.receiver, Expr::Path(_))
+        {
+            let source = self.arg(&bytes.receiver)?;
+            let cond = self.predicate(&m.args[0], "octet")?;
+            let any = m.method == "any";
+            let test = if any { cond } else { format!("!({cond})") };
+            return Ok(Some(format!(
+                "(for byte_index in 0..{source}.len() {{ let octet = {source}.byte(byte_index); if {test} {{ break {any} }} }} else {{ {} }})",
+                !any
+            )));
+        }
+        if m.method == "is_some_and"
+            && m.args.len() == 1
+            && let Expr::Path(f) = &m.args[0]
+            && f.path.segments.len() == 2
+            && f.path.segments[0].ident == "u8"
+            && f.path.segments[1].ident == "is_ascii_alphanumeric"
+            && let Expr::MethodCall(edge) = &*m.receiver
+            && (edge.method == "first" || edge.method == "last")
+            && edge.args.is_empty()
+            && let Expr::MethodCall(bytes) = &*edge.receiver
+            && bytes.method == "as_bytes"
+            && bytes.args.is_empty()
+            && self.infer(&bytes.receiver) == Some("str")
+            && matches!(&*bytes.receiver, Expr::Path(_))
+        {
+            let source = self.arg(&bytes.receiver)?;
+            let index = if edge.method == "first" {
+                "0".into()
+            } else {
+                format!("{source}.len()-1")
+            };
+            return Ok(Some(format!(
+                "(!{source}.is_empty() && rust_ascii_alphanumeric({source}.byte({index}).to_u32()))"
+            )));
+        }
+        if m.method == "contains"
+            && m.args.len() == 1
+            && let Expr::Lit(l) = &*m.receiver
+            && let Lit::ByteStr(list) = &l.lit
+            && let Expr::Reference(r) = &m.args[0]
+            && matches!(&*r.expr, Expr::Path(_))
+            && r.mutability.is_none()
+        {
+            let value = self.arg(&r.expr)?;
+            if list.value().len() > 64 {
+                return Err("byte set too large".into());
+            }
+            return Ok(Some(
+                list.value().iter().fold("false".to_owned(), |s, b| {
+                    format!("({s} || {value} == {b})")
+                }),
+            ));
+        }
         if m.method == "next"
             && m.args.is_empty()
             && let Expr::MethodCall(chars) = &*m.receiver
