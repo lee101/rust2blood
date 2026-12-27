@@ -13,6 +13,7 @@ mod keyed_max;
 mod methods;
 mod modules;
 mod newtype;
+mod openssl;
 mod ordered;
 mod pattern;
 mod probes;
@@ -30,11 +31,11 @@ mod wire;
 use std::{collections::BTreeMap, env, fs, path::Path, process::ExitCode};
 const HELP: &str = "rust2blood 0.1.0
   rust2blood workspace ROOT                   Audit complete production packages
-  rust2blood build ROOT NAME OUTPUT [--release] [--bin TARGET] [--char-map PACKAGE DEPENDENCY FUNCTION TABLE] [--rustls-library ARCHIVE]  Build a translated executable with Blood
+  rust2blood build ROOT NAME OUTPUT [--release] [--bin TARGET] [--char-map PACKAGE DEPENDENCY FUNCTION TABLE] [--rustls-library ARCHIVE | --openssl PREFIX]  Build a translated executable with Blood
   rust2blood package ROOT NAME NS             Translate one complete Cargo package
   rust2blood package ROOT NAME NS --char-map DEP FN TABLE
-  rust2blood workspace ROOT [--char-map NAME DEP FN TABLE] [--rustls-abi]
-  rust2blood package ROOT codex-utils-rustls-provider NS --rustls-abi
+  rust2blood workspace ROOT [--char-map NAME DEP FN TABLE] [--rustls-abi | --openssl-abi]
+  rust2blood package ROOT codex-utils-rustls-provider NS (--rustls-abi | --openssl-abi)
   rust2blood target-module FILE NS CFG        Resolve production cfg before translation
   rust2blood functions|methods|probes|method-probes ROOT --cfg CFG
   rust2blood target-modules ROOT CFG          Scan for one target
@@ -179,9 +180,12 @@ fn run() -> Result<(), String> {
                 }
                 _ => (None, rest),
             };
-            let archive = match rest {
-                [] => None,
-                [flag, archive] if flag == "--rustls-library" => Some(Path::new(archive)),
+            let tls = match rest {
+                [] => build::Tls::None,
+                [flag, prefix] if flag == "--openssl" => build::Tls::OpenSsl(Path::new(prefix)),
+                [flag, archive] if flag == "--rustls-library" => {
+                    build::Tls::Rustls(Path::new(archive))
+                }
                 _ => return Err("unexpected build option".into()),
             };
             build::run(
@@ -189,7 +193,7 @@ fn run() -> Result<(), String> {
                 name,
                 Path::new(output),
                 binary,
-                archive,
+                tls,
                 binding,
                 release,
             )?
@@ -248,8 +252,13 @@ fn run() -> Result<(), String> {
         [cmd, root, name, ns, rest @ ..] if cmd == "package" && ns.split('.').all(ident) => {
             let source;
             let (binding, provider) = match rest {
-                [] => (None, false),
-                [flag] if flag == "--rustls-abi" && name == provider::PACKAGE => (None, true),
+                [] => (None, None),
+                [flag] if flag == "--rustls-abi" && name == provider::PACKAGE => {
+                    (None, Some(provider::Backend::Rustls))
+                }
+                [flag] if flag == "--openssl-abi" && name == provider::PACKAGE => {
+                    (None, Some(provider::Backend::OpenSsl))
+                }
                 [flag, dependency, function, table] if flag == "--char-map" => {
                     source = fs::read_to_string(table).map_err(|e| e.to_string())?;
                     (
@@ -259,7 +268,7 @@ fn run() -> Result<(), String> {
                             function,
                             table: &source,
                         }),
-                        false,
+                        None,
                     )
                 }
                 _ => return Err("unexpected package binding".into()),
@@ -287,8 +296,9 @@ fn run() -> Result<(), String> {
                 _ => (None, rest),
             };
             let provider = match rest {
-                [] => false,
-                [flag] if flag == "--rustls-abi" => true,
+                [] => None,
+                [flag] if flag == "--rustls-abi" => Some(provider::Backend::Rustls),
+                [flag] if flag == "--openssl-abi" => Some(provider::Backend::OpenSsl),
                 _ => return Err("unexpected workspace binding".into()),
             };
             print!("{}", cargo::run(Path::new(root), None, binding, provider)?)

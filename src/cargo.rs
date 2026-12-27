@@ -29,7 +29,7 @@ pub(super) fn inside(root: &Path, src: &str) -> Result<std::path::PathBuf, Strin
 }
 struct Context<'a> {
     libs: &'a BTreeMap<String, links::Library>,
-    provider: bool,
+    provider: Option<crate::provider::Backend>,
     effects: &'a mut BTreeSet<String>,
     unit: &'a Value,
     own: Option<&'a links::Library>,
@@ -50,8 +50,10 @@ fn translate(
         unit: lib,
         own,
     } = context;
-    if provider && pkg["name"] == crate::provider::PACKAGE {
-        let code = crate::provider::library(root, pkg, namespace, target, exports)?;
+    if let Some(backend) = provider
+        && pkg["name"] == crate::provider::PACKAGE
+    {
+        let code = crate::provider::library(root, pkg, namespace, target, exports, backend)?;
         effects.extend(exports.keys().map(|name| format!("{namespace}.{name}")));
         return Ok(code);
     }
@@ -177,7 +179,7 @@ struct Package<'a> {
     root: &'a Path,
     target: &'a crate::target::Target,
     libs: &'a BTreeMap<String, links::Library>,
-    provider: bool,
+    provider: Option<crate::provider::Backend>,
     binding: Option<&'a crate::chartable::Binding<'a>>,
 }
 
@@ -309,7 +311,7 @@ pub fn run(
     root: &Path,
     selected: Option<(&str, &str)>,
     binding: Option<crate::chartable::Binding>,
-    provider: bool,
+    provider: Option<crate::provider::Backend>,
 ) -> Result<String, String> {
     run_inner(root, selected, binding, Selection::All, provider).map(|p| p.source)
 }
@@ -322,7 +324,7 @@ pub fn program(
     root: &Path,
     name: &str,
     binary: Option<&str>,
-    provider: bool,
+    provider: Option<crate::provider::Backend>,
     binding: Option<crate::chartable::Binding>,
 ) -> Result<Output, String> {
     run_inner(
@@ -338,7 +340,7 @@ fn run_inner(
     selected: Option<(&str, &str)>,
     binding: Option<crate::chartable::Binding>,
     selection: Selection<'_>,
-    provider: bool,
+    provider: Option<crate::provider::Backend>,
 ) -> Result<Output, String> {
     let root = root.canonicalize().map_err(|e| e.to_string())?;
     let config = Command::new("rustc")
@@ -426,14 +428,14 @@ fn run_inner(
     let mut libs = BTreeMap::new();
     let mut effects = BTreeSet::new();
     let ordered = links::order(&packages, selected.map(|s| s.0))?;
-    if provider
+    if provider.is_some()
         && !ordered
             .iter()
             .any(|p| p["name"] == crate::provider::PACKAGE)
     {
         return Err("rustls binding is outside selected dependencies".into());
     }
-    if provider
+    if provider.is_some()
         && binding
             .as_ref()
             .is_some_and(|map| map.package == crate::provider::PACKAGE)

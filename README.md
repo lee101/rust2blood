@@ -306,6 +306,36 @@ before traversing dependencies, using the host reported by rustc. Inactive
 target edges are excluded. An unknown predicate stops translation. This pass
 does not infer Cargo feature activation or execute arbitrary build scripts.
 
+### Standalone OpenSSL 3 backend
+
+For a standalone program that uses the Codex provider initializer, select
+a trusted OpenSSL 3 prefix explicitly. The compiler needs its headers and
+static libssl and libcrypto archives, a native C compiler, ar and Blood.
+
+```sh
+rust2blood build ROOT NAME OUTPUT --release --openssl PREFIX
+rust2blood package ROOT codex-utils-rustls-provider NS --openssl-abi
+python3 runtime/openssl/check.py CODEX_RS target/release/rust2blood PREFIX
+```
+
+The first command builds an executable. The second prints the generated
+Blood binding. The third checks the real Cargo package against a test
+caller, builds and runs development and release binaries, checks linked
+symbols, then tests the C backend with in-memory TLS 1.3 connections.
+The test requires nm and cached Cargo metadata. On Apple Silicon with
+Homebrew OpenSSL 3 compiled for macOS 27, use
+`MACOSX_DEPLOYMENT_TARGET=27.0` and `PREFIX=/opt/homebrew/opt/openssl@3`.
+Match the deployment target to the libraries on your host.
+
+The generated initializer checks a process-wide OpenSSL client context
+and its ECDSA P-521/SHA-512 capability. The client factory configures
+peer verification, DNS name validation, SNI and a TLS 1.2 minimum.
+It uses OpenSSL's default trust paths. Keep this backend separate from
+embedded rustls consumers, which require the original process registry
+and the adapter below. The OpenSSL backend links C code and does not
+implement the rest of the Codex HTTP transport. It is opt-in. An
+unrecognized Rust initializer or missing archives fail the build.
+
 ### Optional rustls adapter
 
 `rust2blood provider FILE NS` lowers the supported Once-based AWS-LC

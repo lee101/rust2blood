@@ -1,4 +1,4 @@
-//! Explicit external rustls ABI. Only accept the Once-based installation
+//! Explicit TLS backends for the rustls initializer. Only accept the Once-based installation
 //! pattern, including its existing-host branch and signature capability check.
 use quote::{ToTokens, quote};
 use syn::{Expr, Item, Stmt, Visibility};
@@ -8,7 +8,17 @@ fn eq(actual: &impl ToTokens, expected: proc_macro2::TokenStream) -> bool {
     actual.to_token_stream().to_string() == expected.to_string()
 }
 
+#[derive(Clone, Copy)]
+pub enum Backend {
+    Rustls,
+    OpenSsl,
+}
+
 pub fn translate(file: &syn::File, ns: &str) -> R<String> {
+    emit(file, ns, Backend::Rustls)
+}
+
+fn emit(file: &syn::File, ns: &str, backend: Backend) -> R<String> {
     let mut scheme = None;
     let mut entry = None;
     let mut query = None;
@@ -169,13 +179,24 @@ pub fn translate(file: &syn::File, ns: &str) -> R<String> {
     {
         return Err("expected mandatory scheme assertion".into());
     }
+    let (interface, install) = match backend {
+        Backend::Rustls => (
+            r#"    fn install_aws_lc_once() -> u8 = "r2b_rustls_install_aws_lc_once"
+    fn has_default() -> u8 = "r2b_rustls_has_default"
+    fn supports(scheme: u16) -> u8 = "r2b_rustls_supports""#,
+            "    if Rustls.install_aws_lc_once() == 0 { return }\n    if Rustls.has_default() == 0 { fail ProviderError.Missing }",
+        ),
+        Backend::OpenSsl => (
+            r#"    fn initialize() -> u8 = "r2b_openssl_initialize"
+    fn supports(scheme: u16) -> u8 = "r2b_openssl_supports""#,
+            "    if Rustls.initialize() == 0 { fail ProviderError.Missing }",
+        ),
+    };
     Ok(format!(
         r#"namespace {ns}
 
 extern service Rustls {{
-    fn install_aws_lc_once() -> u8 = "r2b_rustls_install_aws_lc_once"
-    fn has_default() -> u8 = "r2b_rustls_has_default"
-    fn supports(scheme: u16) -> u8 = "r2b_rustls_supports"
+{interface}
 }}
 
 pub enum ProviderError {{ Missing, UnsupportedScheme }}
@@ -185,8 +206,7 @@ priv fn {check}() -> bool needs {{ Rustls }} {{
 }}
 
 pub fn {name}() needs {{ Rustls }} fails {{ ProviderError }} {{
-    if Rustls.install_aws_lc_once() == 0 {{ return }}
-    if Rustls.has_default() == 0 {{ fail ProviderError.Missing }}
+{install}
     if !{check}() {{ fail ProviderError.UnsupportedScheme }}
 }}
 "#
@@ -200,6 +220,7 @@ pub fn library(
     ns: &str,
     target: &crate::target::Target,
     exports: &mut std::collections::BTreeMap<String, usize>,
+    backend: Backend,
 ) -> R<String> {
     let targets = pkg["targets"].as_array().ok_or("provider targets")?;
     let deps = pkg["dependencies"].as_array().ok_or("provider deps")?;
@@ -238,7 +259,7 @@ pub fn library(
     let mut file = syn::parse_file(&std::fs::read_to_string(source).map_err(|e| e.to_string())?)
         .map_err(|e| e.to_string())?;
     target.resolve(&mut file)?;
-    let code = translate(&file, ns)?;
+    let code = emit(&file, ns, backend)?;
     for item in &file.items {
         if let Item::Fn(f) = item
             && matches!(f.vis, Visibility::Public(_))

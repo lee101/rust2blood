@@ -6,6 +6,13 @@ use std::{
     process::Command,
 };
 
+#[derive(Clone, Copy)]
+pub enum Tls<'a> {
+    None,
+    Rustls(&'a Path),
+    OpenSsl(&'a Path),
+}
+
 struct Stage(PathBuf);
 impl Drop for Stage {
     fn drop(&mut self) {
@@ -36,14 +43,16 @@ fn stage(parent: &Path) -> io::Result<Stage> {
 fn compile(
     program: &crate::cargo::Output,
     destination: &Path,
-    archive: Option<&Path>,
+    tls: Tls<'_>,
     release: bool,
 ) -> io::Result<()> {
     let parent = destination
         .parent()
         .ok_or_else(|| io::Error::other("expected output file"))?;
     let stage = stage(parent)?;
-    let manifest = if let Some(path) = archive {
+    let manifest = if let Tls::OpenSsl(prefix) = tls {
+        crate::openssl::stage(&stage.0, prefix)?
+    } else if let Tls::Rustls(path) = tls {
         let dir = stage.0.join("lib");
         fs::create_dir(&dir)?;
         if !path.is_file() {
@@ -87,12 +96,17 @@ pub fn run(
     name: &str,
     destination: &Path,
     binary: Option<&str>,
-    archive: Option<&Path>,
+    tls: Tls<'_>,
     binding: Option<crate::chartable::Binding>,
     release: bool,
 ) -> Result<(), String> {
-    let code = super::cargo::program(root, name, binary, archive.is_some(), binding)?;
-    compile(&code, destination, archive, release)
+    let backend = match tls {
+        Tls::None => None,
+        Tls::Rustls(_) => Some(crate::provider::Backend::Rustls),
+        Tls::OpenSsl(_) => Some(crate::provider::Backend::OpenSsl),
+    };
+    let code = super::cargo::program(root, name, binary, backend, binding)?;
+    compile(&code, destination, tls, release)
         .map_err(|e| format!("cannot build {}: {e}", destination.display()))
 }
 
