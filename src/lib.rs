@@ -2,6 +2,7 @@
 mod generic;
 mod iterators;
 mod maps;
+pub use maps::specialize as specialize_pairs;
 mod module;
 mod variants;
 pub use module::{translate_module, translate_with_char_binding};
@@ -43,6 +44,7 @@ struct Scope {
     full: bool,
     result_return: bool,
     functions: BTreeSet<String>,
+    ok_types: BTreeMap<String, String>,
     methods: BTreeSet<String>,
     unsigned: BTreeSet<String>,
     types: BTreeSet<String>,
@@ -57,6 +59,7 @@ struct Scope {
     local_types: BTreeMap<String, String>,
     locals: BTreeSet<String>,
     borrowed_strings: BTreeSet<String>,
+    read_params: BTreeSet<String>,
 }
 impl Scope {
     fn expr(&self, e: &Expr) -> Result<String> {
@@ -186,6 +189,21 @@ impl Scope {
             {
                 self.replace_test(m)
             }
+            Expr::MethodCall(m)
+                if self.full
+                    && m.method == "map"
+                    && let Expr::MethodCall(it) = &*m.receiver
+                    && self.infer(&it.receiver) == Some("Map<str, bool>")
+                    && it.method == "iter"
+                    && it.args.is_empty()
+                    && m.args.len() == 1
+                    && matches!(&m.args[0],Expr::Path(p) if p.path.segments.len()==2&&p.path.segments[0].ident=="String"&&p.path.segments[1].ident=="as_str") =>
+            {
+                Ok(format!(
+                    "rust_sorted_keys({}.keys())",
+                    self.arg(&it.receiver)?
+                ))
+            }
             Expr::MethodCall(m) if m.turbofish.is_none() => {
                 let a = rec(&m.receiver)?;
                 let method = m.method.to_string();
@@ -211,6 +229,9 @@ impl Scope {
                     _ if self.full => self.extended(e),
                     _ => Err(format!("unsupported method {method}")),
                 }
+            }
+            Expr::If(i) if self.full && matches!(&*i.cond, Expr::Let(_)) => {
+                self.last_mut_variant(i)
             }
             Expr::If(i) => {
                 let (_, other) = i.else_branch.as_ref().ok_or("expected else")?;

@@ -62,6 +62,13 @@ fn sample(t: &Type, index: usize) -> Option<(String, String)> {
         "u8" | "u16" | "u32" | "u64" | "usize" | "i64" | "i32" => {
             pair(["0", "1", "2", "60", "127", "4"][index])
         }
+        "Option<String>" => {
+            if index.is_multiple_of(3) {
+                Some(("None".into(), ".None".into()))
+            } else {
+                Some((format!("Some({s}.to_owned())"), format!(".Some({s})")))
+            }
+        }
         "Option<&str>" => {
             if index == 0 {
                 Some(("None".into(), ".None".into()))

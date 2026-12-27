@@ -34,6 +34,7 @@ pub(super) fn module_type(
                 (PathArguments::None, "String") => Ok("str".into()),
                 (PathArguments::None, "i64" | "u32" | "i32" | "u8" | "u16" | "f64") => Ok(n),
                 (PathArguments::None, _) if types.contains(&n) => Ok(n),
+                (PathArguments::AngleBracketed(a),"BTreeSet") if a.args.len()==1&&matches!(&a.args[0],GenericArgument::Type(Type::Path(t)) if t.path.is_ident("String"))=>Ok("Map<str, bool>".into()),
                 (PathArguments::AngleBracketed(a), "BTreeMap") if a.args.len()==2 && a.args.iter().all(|a|matches!(a,GenericArgument::Type(Type::Path(t)) if t.path.is_ident("String")))=>Ok("Map<str, str>".into()),
                 (PathArguments::AngleBracketed(a), "Result") if a.args.len() == 2 => {
                     let (GenericArgument::Type(value), GenericArgument::Type(error)) =
@@ -64,6 +65,14 @@ pub(super) fn module_type(
                 }
                 _ => Err(format!("unsupported named type {n}")),
             }
+        }
+        Type::ImplTrait(bounds)
+            if quote::ToTokens::to_token_stream(bounds)
+                .to_string()
+                .replace(' ', "")
+                == "implExactSizeIterator<Item=&str>" =>
+        {
+            Ok("Vec<str>".into())
         }
         Type::ImplTrait(bounds)
             if types.contains("std::ffi::OsStr")
@@ -135,6 +144,9 @@ impl Scope {
                 .local_types
                 .get(&p.path.get_ident()?.to_string())
                 .map(String::as_str),
+            Expr::Call(c) if matches!(&*c.func,Expr::Path(p) if p.path.segments.len()==2&&p.path.segments[0].ident=="BTreeSet"&&p.path.segments[1].ident=="new") => {
+                Some("Map<str, bool>")
+            }
             Expr::Call(c) if matches!(&*c.func,Expr::Path(p) if p.path.segments.len()==2&&p.path.segments[0].ident=="BTreeMap"&&p.path.segments[1].ident=="new") => {
                 Some("Map<str, str>")
             }
@@ -208,6 +220,37 @@ impl Scope {
                 }
                 Stmt::Local(l) if l.attrs.is_empty() => {
                     let init = l.init.as_ref().ok_or("uninitialized binding")?;
+                    if init.diverge.is_none()
+                        && let Pat::Tuple(p) = &l.pat
+                        && let Expr::Try(t) = &*init.expr
+                        && self.result_return
+                    {
+                        let rhs = self.expr(&t.expr)?;
+                        let pair = format!("rust_result_{}", self.locals.len());
+                        lines.push(format!("let {pair} = match {rhs} {{ .Ok(value) => move value, .Err(error) => {{ return .Err(move error) }} }}"));
+                        for (i, pat) in p.elems.iter().enumerate() {
+                            let slot = self.bind(pat)?;
+                            lines.push(format!("let {slot} = {pair}.{i}"));
+                        }
+                        continue;
+                    }
+                    if let Pat::Ident(id) = &l.pat
+                        && init.diverge.is_none()
+                        && let Expr::Call(c) = &*init.expr
+                        && c.args.is_empty()
+                        && matches!(&*c.func,Expr::Path(p) if p.path.segments.len()==2&&p.path.segments[0].ident=="Vec"&&p.path.segments[1].ident=="new")
+                        && let Some(owner) = &self.owner
+                        && let Some(t) = self
+                            .field_types
+                            .get(&(owner.clone(), id.ident.to_string()))
+                            .cloned()
+                        && t.starts_with("Vec<")
+                    {
+                        let pin = self.bind(&l.pat)?;
+                        self.local_types.insert(id.ident.to_string(), t.clone());
+                        lines.push(format!("let {pin}: {t} = []"));
+                        continue;
+                    }
                     if let Pat::Ident(id) = &l.pat
                         && init.diverge.is_none()
                         && id.mutability.is_none()
@@ -269,6 +312,13 @@ impl Scope {
                     {
                         let rhs = self.expr(&t.expr)?;
                         let key = id.ident.to_string();
+                        if let Expr::Call(c) = &*t.expr
+                            && let Expr::Path(p) = &*c.func
+                            && let Some(fun) = p.path.get_ident()
+                            && let Some(ty) = self.ok_types.get(&fun.to_string())
+                        {
+                            self.local_types.insert(key.clone(), ty.clone());
+                        }
                         let v = if self.locals.contains(&key) {
                             let v = format!("unwrapped_{key}");
                             if self.renamed.insert(key, v.clone()).is_some() {
@@ -413,6 +463,39 @@ impl Scope {
                 self.expr(&w.cond)?,
                 self.clone().statements(&w.body)?
             )),
+            Expr::ForLoop(f)
+                if f.label.is_none()
+                    && let Expr::Reference(r) = &*f.expr
+                    && r.mutability.is_none()
+                    && self
+                        .infer(&r.expr)
+                        .is_some_and(|t| t.starts_with("Vec<") || t == "Map<str, bool>") =>
+            {
+                let mut child = self.clone();
+                let mut seq = self.arg(&r.expr)?;
+                let v = child.bind(&f.pat)?;
+                if self.infer(&r.expr) == Some("Map<str, bool>") {
+                    seq = format!("rust_sorted_keys({seq}.keys())");
+                    child.local_types.insert(name(&f.pat)?, "str".into());
+                }
+                Ok(format!("for {v} in {seq} {}", child.statements(&f.body)?))
+            }
+            Expr::ForLoop(f)
+                if f.label.is_none()
+                    && let Expr::MethodCall(m) = &*f.expr
+                    && m.method == "keys"
+                    && m.args.is_empty()
+                    && self.infer(&m.receiver) == Some("Map<str, str>") =>
+            {
+                let mut child = self.clone();
+                let v = child.bind(&f.pat)?;
+                child.local_types.insert(name(&f.pat)?, "str".into());
+                Ok(format!(
+                    "for {v} in rust_sorted_keys({}.keys()) {}",
+                    self.arg(&m.receiver)?,
+                    child.statements(&f.body)?
+                ))
+            }
             Expr::ForLoop(f)
                 if matches!(&*f.pat, Pat::Tuple(_))
                     && self.infer(&f.expr) == Some("Vec<(str, str)>") =>
@@ -566,6 +649,13 @@ impl Scope {
                 Ok(format!("{name}.V{v}"))
             }
             Expr::Reference(r) if r.mutability.is_none() => self.expr(&r.expr),
+            Expr::Reference(r)
+                if matches!(&*r.expr, Expr::Path(_))
+                    && self.infer(&r.expr).is_some_and(|t| t.starts_with("Vec<")) =>
+            {
+                Ok(format!("mut {}", self.arg(&r.expr)?))
+            }
+            Expr::Return(r) if r.expr.is_none() => Ok("return".into()),
             Expr::Unary(u) if matches!(u.op, syn::UnOp::Not(_)) => {
                 Ok(format!("!{}", self.expr(&u.expr)?))
             }
@@ -711,8 +801,10 @@ impl Scope {
                         return Err("unnamed field".into());
                     };
                     let mut value = self.expr(&f.expr)?;
-                    if matches!(&f.expr, Expr::Path(_))
-                        && self.infer(&f.expr).is_some_and(|ty| ty.starts_with("Vec<"))
+                    if matches!(&f.expr, Expr::Path(p) if p.path.get_ident().is_some_and(|k|self.read_params.contains(&k.to_string())))
+                        && self
+                            .infer(&f.expr)
+                            .is_some_and(|ty| ty.starts_with("Vec<") || ty == "Option<str>")
                     {
                         value.push_str(".clone()");
                     }
@@ -773,6 +865,9 @@ impl Scope {
                     {
                         "rust_command"
                     }
+                    "BTreeSet::new" if c.args.is_empty() => {
+                        return Ok("Map.new<str, bool>()".into());
+                    }
                     "BTreeMap::new" if c.args.is_empty() => return Ok("Map.new<str, str>()".into()),
                     "String::new" if c.args.is_empty() => return Ok("\"\"".into()),
                     "Vec::new" if c.args.is_empty() => return Ok("[]".into()),
@@ -784,7 +879,17 @@ impl Scope {
                     "{fun}({})",
                     c.args
                         .iter()
-                        .map(|x| self.arg(x))
+                        .map(|x| {
+                            if matches!(x,Expr::Reference(r) if matches!(&*r.expr,Expr::Index(_)))
+                                && c.args.iter().any(
+                                    |a| matches!(a,Expr::Reference(r) if r.mutability.is_some()),
+                                )
+                            {
+                                Ok(format!("{}.clone()", self.arg(x)?))
+                            } else {
+                                self.arg(x)
+                            }
+                        })
                         .collect::<Result<Vec<_>>>()?
                         .join(", ")
                 ))
@@ -1024,6 +1129,22 @@ impl Scope {
                         Ok(format!("{a}.clone()"))
                     }
                     ("as_ref", 0) if self.infer(&m.receiver) == Some("str") => Ok(a),
+                    ("insert", 1) if self.infer(&m.receiver) == Some("Map<str, bool>") => {
+                        Ok(format!("{a}.insert({}, true)", self.expr(&m.args[0])?))
+                    }
+                    ("clone", 0) if matches!(&*m.receiver,Expr::Path(p) if p.path.get_ident().is_some_and(|n|self.locals.contains(&n.to_string()))) => {
+                        Ok(format!("{a}.clone()"))
+                    }
+                    ("as_str", 0) if self.infer(&m.receiver) == Some("str") => Ok(a),
+                    ("contains_key", 1) if self.infer(&m.receiver) == Some("Map<str, str>") => {
+                        Ok(format!("{a}.contains({})", self.arg(&m.args[0])?))
+                    }
+                    ("contains", 1) if self.infer(&m.receiver) == Some("Map<str, bool>") => {
+                        Ok(format!("{a}.contains({})", self.arg(&m.args[0])?))
+                    }
+                    ("get", 1) if self.infer(&m.receiver) == Some("Map<str, str>") => {
+                        Ok(format!("{a}.get_cloned({})", self.arg(&m.args[0])?))
+                    }
                     ("is_empty", 0) => Ok(format!("{a}.is_empty()")),
                     (
                         "floor_char_boundary" | "push_str" | "ceil_char_boundary" | "checked_sub",
@@ -1162,6 +1283,19 @@ impl Scope {
                 }
                 FnArg::Typed(a) => {
                     let key = name(&a.pat)?;
+                    self.read_params.insert(key.clone());
+                    if let Type::Reference(r) = &*a.ty
+                        && r.mutability.is_some()
+                    {
+                        let t = module_type(&r.elem, &self.types, self.owner.as_deref())?;
+                        if !t.starts_with("Vec<") {
+                            return Err("expected mutable vector".into());
+                        }
+                        self.local_types.insert(key.clone(), t.clone());
+                        self.locals.insert(key.clone());
+                        args.push(format!("mut v_{key}: {t}"));
+                        continue;
+                    }
                     let t = module_type(&a.ty, &self.types, self.owner.as_deref())?;
                     self.local_types.insert(key.clone(), t.clone());
                     if t == "str" {
@@ -1224,6 +1358,29 @@ pub fn translate_with_char_binding(
     }
     struct AttributeCheck(Option<String>);
     impl<'a> syn::visit::Visit<'a> for AttributeCheck {
+        fn visit_item_struct(&mut self, s: &'a syn::ItemStruct) {
+            for a in &s.attrs {
+                if a.path().is_ident("derive")
+                    && a.parse_args_with(
+                        syn::punctuated::Punctuated::<syn::Ident, syn::Token![,]>::parse_terminated,
+                    )
+                    .is_ok_and(|ids| {
+                        ids.iter().all(|i| {
+                            matches!(
+                                i.to_string().as_str(),
+                                "Debug" | "Clone" | "PartialEq" | "Eq" | "Copy"
+                            )
+                        })
+                    })
+                {
+                    continue;
+                }
+                self.visit_attribute(a)
+            }
+            for f in &s.fields {
+                self.visit_field(f)
+            }
+        }
         fn visit_item_enum(&mut self, e: &'a syn::ItemEnum) {
             for attr in &e.attrs {
                 if attr.path().is_ident("derive") && attr.parse_args_with(syn::punctuated::Punctuated::<syn::Ident,syn::Token![,]>::parse_terminated).is_ok_and(|ids|ids.iter().all(|n|matches!(n.to_string().as_str(),"Debug"|"Clone"|"Copy"|"Eq"|"PartialEq"|"Ord"|"PartialOrd"|"Hash"))){continue}
@@ -1329,6 +1486,29 @@ pub fn translate_with_char_binding(
             _ => {}
         }
     }
+    for item in &file.items {
+        if let Item::Fn(f) = item
+            && let ReturnType::Type(_, t) = &f.sig.output
+            && let Type::Path(p) = &**t
+            && p.path.segments.len() == 1
+            && p.path.segments[0].ident == "Result"
+            && let PathArguments::AngleBracketed(args) = &p.path.segments[0].arguments
+            && let Some(GenericArgument::Type(ok)) = args.args.first()
+            && let Ok(ty) = module_type(ok, &sc.types, None)
+        {
+            sc.ok_types.insert(f.sig.ident.to_string(), ty);
+        }
+        if let Item::Struct(s) = item {
+            for f in &s.fields {
+                if let Some(k) = &f.ident
+                    && let Ok(ty) = module_type(&f.ty, &sc.types, None)
+                {
+                    sc.field_types
+                        .insert((s.ident.to_string(), k.to_string()), ty);
+                }
+            }
+        }
+    }
     let mut defs = vec![];
     for item in &file.items {
         if let Item::Enum(e) = item
@@ -1361,8 +1541,10 @@ pub fn translate_with_char_binding(
                         module_type(&f.ty, &sc.types, None)?
                     ))
                 }
+                let copy=s.attrs.iter().any(|a|a.path().is_ident("derive")&&a.parse_args_with(syn::punctuated::Punctuated::<syn::Ident,syn::Token![,]>::parse_terminated).is_ok_and(|items|items.iter().any(|i|i=="Copy")));
+                let derive = if copy { "@derive(Copy) " } else { "" };
                 defs.push(format!(
-                    "pub struct {} {{ {} }}",
+                    "{derive}pub struct {} {{ {} }}",
                     s.ident,
                     fields.join(", ")
                 ))
@@ -1390,7 +1572,11 @@ pub fn translate_with_char_binding(
                     let ImplItem::Fn(f) = m else {
                         return Err("unsupported impl item".into());
                     };
-                    defs.push(sc.clone().definition(&f.sig, &f.block, Some(&owner))?)
+                    defs.push(
+                        sc.clone()
+                            .definition(&f.sig, &f.block, Some(&owner))
+                            .map_err(|e| format!("{owner}.{}: {e}", f.sig.ident))?,
+                    )
                 }
             }
             Item::Use(u) if process_import(u).is_some() => {}
@@ -1408,6 +1594,10 @@ pub fn translate_with_char_binding(
 pub(super) fn assemble(ns: &str, defs: &[String]) -> String {
     let mut out = format!("namespace {ns}\n\n{}\n", defs.join("\n\n"));
     for (symbol, definition) in [
+        (
+            "rust_sorted_keys",
+            "priv fn rust_sorted_keys(move keys: Vec<str>) -> Vec<str> { keys.sort(); move keys }",
+        ),
         (
             "rust_map_replace",
             r#"priv fn rust_map_replace(mut m: Map<str, str>, k: str, v: str) -> bool {

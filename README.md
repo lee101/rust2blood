@@ -204,3 +204,16 @@ different capacities are distinct types.
 A string-pair iterator bounded by IntoIterator and two AsRef<str>
 arguments can be specialized to Vec<(str, str)>. The string map lowering
 preserves duplicate detection when testing insert(...).is_some().
+
+### Ordered collections and typed errors
+
+The Cargo pass for ordered string collections lowers the Codex template
+crate. String sets and maps use Blood maps with sorted key snapshots
+for ordered iteration. The placeholders iterator returns an owned vector.
+The compiler handles mutable vector parameters, a string append through
+a matched final enum variant, tuple result propagation and direct
+From conversions in a two-stage result chain. Error source delegation
+is exposed as source_text returning an optional string. Rust trait
+objects are not supported by this pass. Derives for Debug and Clone are
+accepted as metadata. The compiler targets the production parsing and
+rendering API, with Rust impl details expressed as Blood methods.

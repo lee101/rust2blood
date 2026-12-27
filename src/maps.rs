@@ -112,3 +112,49 @@ fn preserve_duplicate_detection() {
     assert!(code.contains("Vec<(str, str)>"));
     assert!(run(&input.replace("V:AsRef<str>", "V:AsRef<[u8]>")).is_err());
 }
+
+impl Scope {
+    pub(super) fn last_mut_variant(&self, i: &syn::ExprIf) -> Result<String> {
+        let Expr::Let(cond) = &*i.cond else {
+            return Err("expected conditional pattern".into());
+        };
+        let Pat::TupleStruct(p) = &*cond.pat else {
+            return Err("expected Some".into());
+        };
+        let Expr::MethodCall(m) = &*cond.expr else {
+            return Err("expected last_mut".into());
+        };
+        if !p.path.is_ident("Some")
+            || p.elems.len() != 1
+            || m.method != "last_mut"
+            || !m.args.is_empty()
+            || m.turbofish.is_some()
+        {
+            return Err("unsupported mutable pattern".into());
+        }
+        let Pat::TupleStruct(case) = &p.elems[0] else {
+            return Err("expected variant".into());
+        };
+        let (owner, variant) = self.variant(&case.path)?;
+        if self.infer(&m.receiver) != Some(&format!("Vec<{owner}>")) || case.elems.len() != 1 {
+            return Err("unexpected vector element".into());
+        }
+        let var = name(&case.elems[0])?;
+        let [Stmt::Expr(Expr::MethodCall(push), Some(_))] = i.then_branch.stmts.as_slice() else {
+            return Err("expected string append".into());
+        };
+        if push.method != "push_str"
+            || push.args.len() != 1
+            || !matches!(&*push.receiver,Expr::Path(path) if path.path.is_ident(var.as_str()))
+        {
+            return Err("expected append to binding".into());
+        }
+        let (_, other) = i.else_branch.as_ref().ok_or("expected alternative")?;
+        let vec = self.arg(&m.receiver)?;
+        let value = self.arg(&push.args[0])?;
+        let otherwise = self.expr(other)?;
+        Ok(format!(
+            "if !{vec}.is_empty() && {vec}[{vec}.len()-1] is .V{variant}(_) {{\n    let previous = {vec}.pop() catch {{ std.NotFound {{ .. }} => {{ return }} }}\n    if previous is .V{variant}(text) {{\n        text.push({value})\n        {vec}.push(.V{variant}(move text))\n    }}\n}} else {otherwise}"
+        ))
+    }
+}

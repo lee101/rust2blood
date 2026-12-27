@@ -8,6 +8,7 @@ mod inventory;
 mod methods;
 mod modules;
 mod newtype;
+mod ordered;
 mod probes;
 mod projection;
 mod resources;

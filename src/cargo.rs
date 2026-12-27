@@ -96,6 +96,9 @@ fn translate(
     {
         return crate::bytebuf::translate(&file, namespace);
     }
+    if file.items.iter().any(|i|matches!(i,syn::Item::Use(u) if quote::ToTokens::to_token_stream(u).to_string().replace(' ',"")=="usestd::collections::BTreeSet;")) {
+        return crate::ordered::translate(&file,namespace);
+    }
     let code = rust2blood::translate_module(&file, namespace)?;
     if !code.contains("pub fn ") {
         return Err("no library functions".into());

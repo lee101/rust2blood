@@ -230,6 +230,12 @@ pub fn inventory(
                         // Isolated comparison fixtures need structural equality even when
                         // the original Rust record has no PartialEq implementation.
                         for line in code.lines() {
+                            if let Some(rest) = line.strip_prefix("@derive(Copy) pub struct ") {
+                                generated.push_str(&format!(
+                                    "@derive(Copy, std.Eq) pub struct {rest}\n"
+                                ));
+                                continue;
+                            }
                             if line.starts_with("pub struct ") {
                                 generated.push_str("@derive(std.Eq)\n")
                             }
