@@ -109,7 +109,7 @@ impl Scope {
             && chars.method == "chars"
             && chars.args.is_empty()
         {
-            let source = self.expr(&chars.receiver)?;
+            let source = self.arg(&chars.receiver)?;
             let cond = self.predicate(&m.args[0], "scalar")?;
             let any = m.method == "any";
             let test = if any { cond } else { format!("!({cond})") };
@@ -124,10 +124,7 @@ impl Scope {
             && chars.method == "chars"
             && chars.args.is_empty()
         {
-            return Ok(Some(format!(
-                "{}.char_count()",
-                self.expr(&chars.receiver)?
-            )));
+            return Ok(Some(format!("{}.char_count()", self.arg(&chars.receiver)?)));
         }
         if m.method == "collect"
             && m.turbofish.is_none()
@@ -141,7 +138,7 @@ impl Scope {
         {
             return Ok(Some(format!(
                 "rust_take_chars({}, {})",
-                self.expr(&chars.receiver)?,
+                self.arg(&chars.receiver)?,
                 self.expr(&take.args[0])?
             )));
         }
@@ -212,4 +209,52 @@ impl Scope {
         }
         Ok(None)
     }
+}
+
+// The comparison immediately after collecting a UTF-8 prefix can compare
+// byte lengths. Both lengths grow strictly with every additional scalar.
+// Restrict the source and bound to side-effect-free operands and never
+// propagate the relationship past a statement that might mutate either.
+pub(super) fn prefix_shorter(prev: &Stmt, cond: &Expr) -> Option<Expr> {
+    use quote::{ToTokens, quote};
+    let Stmt::Local(local) = prev else {
+        return None;
+    };
+    let Pat::Type(typed) = &local.pat else {
+        return None;
+    };
+    let Pat::Ident(binding) = &*typed.pat else {
+        return None;
+    };
+    let Type::Path(ty) = &*typed.ty else {
+        return None;
+    };
+    if !ty.path.is_ident("String") {
+        return None;
+    }
+    let expr = &*local.init.as_ref()?.expr;
+    let Expr::MethodCall(collect) = expr else {
+        return None;
+    };
+    let Expr::MethodCall(take) = &*collect.receiver else {
+        return None;
+    };
+    let Expr::MethodCall(chars) = &*take.receiver else {
+        return None;
+    };
+    let Expr::Path(path) = &*chars.receiver else {
+        return None;
+    };
+    let source = path.path.get_ident()?;
+    let prefix = &binding.ident;
+    let count = take.args.first()?;
+    if !matches!(count, Expr::Path(_) | Expr::Lit(_))
+        || expr.to_token_stream().to_string()
+            != quote!(#source.chars().take(#count).collect()).to_string()
+        || cond.to_token_stream().to_string()
+            != quote!(#prefix.chars().count() < #source.chars().count()).to_string()
+    {
+        return None;
+    }
+    Some(syn::parse_quote!(#prefix.len() < #source.len()))
 }

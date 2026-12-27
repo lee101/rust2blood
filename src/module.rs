@@ -242,7 +242,7 @@ impl Scope {
     }
     pub(super) fn statements(&mut self, b: &Block) -> Result<String> {
         let mut lines = vec![];
-        for s in &b.stmts {
+        for (index, s) in b.stmts.iter().enumerate() {
             match s {
                 Stmt::Macro(m) if self.entry && m.attrs.is_empty() => {
                     lines.push(self.print(&m.mac)?)
@@ -446,6 +446,16 @@ impl Scope {
                     lines.push(format!(
                         "match {rhs} {{ .Ok(_) => {{}}, .Err(error) => {{ return .Err(error) }} }}"
                     ))
+                }
+                Stmt::Expr(Expr::If(branch), _)
+                    if index > 0
+                        && branch.else_branch.is_none()
+                        && let Some(cond) =
+                            crate::iterators::prefix_shorter(&b.stmts[index - 1], &branch.cond) =>
+                {
+                    let mut optimized = branch.clone();
+                    *optimized.cond = cond;
+                    lines.push(self.expr(&Expr::If(optimized))?);
                 }
                 Stmt::Expr(e, _) => lines.push(self.expr(e)?),
                 _ => return Err("unsupported module statement".into()),
@@ -1987,14 +1997,15 @@ pub(super) fn assemble(ns: &str, defs: &[String]) -> String {
         (
             "rust_take_chars",
             r#"priv fn rust_take_chars(s: str, count: u64) -> str {
-    let result = ""
+    if count >= s.len() { return s.clone() }
+    let end: u64 = 0
     let n: u64 = 0
-    for c in s.chars() {
-        if n == count { break }
-        std.text.push_scalar(mut result, c)
+    while n < count && end < s.len() {
+        let lead = s.byte(end)
+        end += if lead < 128 { 1 } else if lead < 224 { 2 } else if lead < 240 { 3 } else { 4 }
         n += 1
     }
-    result
+    s[0..end].clone()
 }"#,
         ),
         (
@@ -2137,6 +2148,26 @@ mod tests {
     use super::*;
     fn compile(src: &str) -> Result<String> {
         translate_module(&syn::parse_file(src).unwrap(), "fixture")
+    }
+    #[test]
+    fn compare_immediate_prefix_without_scanning_suffix() {
+        let src = r#"fn clip(s:&str, n:usize)->String {
+            let mut p:String=s.chars().take(n).collect();
+            if p.chars().count()<s.chars().count() {p.push_str("...");}
+            p
+        }"#;
+        let code = compile(src).unwrap();
+        assert!(code.contains("rust_take_chars(v_s, v_n)"), "{code}");
+        assert!(code.contains("v_p.len() < v_s.len()"), "{code}");
+        assert!(!code.contains("char_count"));
+        let changed = compile(&src.replace("if p.", r#"p.push_str("x"); if p."#)).unwrap();
+        assert!(changed.contains("char_count()"));
+        let other = compile(
+            &src.replace("s:&str,", "s:&str, b:&str,")
+                .replace("<s.chars()", "<b.chars()"),
+        )
+        .unwrap();
+        assert!(other.contains("char_count()"));
     }
     #[test]
     fn scalar_and_unsigned_widening() {

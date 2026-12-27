@@ -331,3 +331,12 @@ The `functions`, `methods`, `probes` and `method-probes` scans accept
 The two passes must use identical configuration. The scan reports files
 with unknown conditions separately. It inspects each tracked file in
 isolation and does not establish reachability from a Cargo entry point.
+
+### UTF-8 prefixes
+
+For `s.chars().take(n).collect()` the generated Blood helper borrows the
+input, walks at most `n` scalar boundaries, and clones the resulting slice.
+When a typed String binding is immediately followed by a check that this
+prefix has fewer characters than its source, the compiler compares byte
+lengths. Every additional UTF-8 scalar adds at least one byte. An intervening
+statement or comparison against a different string retains the scalar counts.
