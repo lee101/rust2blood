@@ -5,6 +5,7 @@ mod shapes;
 use std::{collections::BTreeMap, env, fs, path::Path, process::ExitCode};
 const HELP: &str = "rust2blood 0.1.0
   rust2blood module FILE.rs NAMESPACE         Translate a self-contained module
+  rust2blood module FILE.rs NAMESPACE --char-binding NAME  Bind one external character mapping
   rust2blood emit FILE.rs [FUNCTION ...]     Lower functions into a Blood fragment
   rust2blood audit DIRECTORY                 Report top-level function coverage as TSV
   rust2blood projection FILE NS STRUCT FIELDS...  Emit a scalar JSON decoder
@@ -122,6 +123,19 @@ fn run() -> Result<(), String> {
             println!("{}", projection::generate(&file, ns, name, fields)?);
         }
         [cmd, path] if cmd == "audit" => return scan(Path::new(path)),
+        [cmd, path, ns, flag, binding]
+            if cmd == "module"
+                && ns.split('.').all(ident)
+                && flag == "--char-binding"
+                && ident(binding) =>
+        {
+            let src = fs::read_to_string(path).map_err(|e| e.to_string())?;
+            let f = syn::parse_file(&src).map_err(|e| e.to_string())?;
+            println!(
+                "{}",
+                rust2blood::translate_with_char_binding(&f, ns, Some(binding))?
+            );
+        }
         [cmd, path, ns] if cmd == "module" && ns.split('.').all(ident) => {
             let src = fs::read_to_string(path).map_err(|e| e.to_string())?;
             let f = syn::parse_file(&src).map_err(|e| e.to_string())?;

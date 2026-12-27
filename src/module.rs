@@ -20,6 +20,7 @@ fn module_type(t: &Type, types: &BTreeSet<String>) -> Result<String> {
             let n = s.ident.to_string();
             match (&s.arguments, n.as_str()) {
                 (PathArguments::None, "Duration") => Ok("std.time.Duration".into()),
+                (PathArguments::None, "char") => Ok("u32".into()),
                 (PathArguments::None, "String") => Ok("str".into()),
                 (PathArguments::None, "i64" | "u32" | "i32" | "u8" | "u16" | "f64") => Ok(n),
                 (PathArguments::None, _) if types.contains(&n) => Ok(n),
@@ -64,6 +65,9 @@ impl Scope {
                 .local_types
                 .get(&p.path.get_ident()?.to_string())
                 .map(String::as_str),
+            Expr::Cast(c) if matches!(&*c.ty,Type::Path(t) if t.path.is_ident("i32")) => {
+                Some("i32")
+            }
             Expr::Paren(p) => self.infer(&p.expr),
             Expr::Binary(b) => self.infer(&b.left).or_else(|| self.infer(&b.right)),
             Expr::If(i) => match i.then_branch.stmts.last()? {
@@ -131,6 +135,75 @@ impl Scope {
                 }
                 Stmt::Local(l) if l.attrs.is_empty() => {
                     let init = l.init.as_ref().ok_or("uninitialized binding")?;
+                    if let Pat::Type(typed) = &l.pat {
+                        let Pat::Ident(id) = &*typed.pat else {
+                            return Err("typed pattern".into());
+                        };
+                        let ty = module_type(&typed.ty, &self.types)?;
+                        let rhs = if let Expr::Call(c) = &*init.expr
+                            && let Expr::Path(path) = &*c.func
+                            && path.path.segments.len() == 2
+                            && path.path.segments[0].ident == "Vec"
+                            && ty.starts_with("Vec<")
+                        {
+                            let elem = &ty[4..ty.len() - 1];
+                            match (
+                                path.path.segments[1].ident.to_string().as_str(),
+                                c.args.len(),
+                            ) {
+                                ("new", 0) => format!("Vec.new<{elem}>()"),
+                                ("with_capacity", 1) => {
+                                    format!("Vec.with_capacity<{elem}>({})", self.arg(&c.args[0])?)
+                                }
+                                _ => return Err("vector constructor".into()),
+                            }
+                        } else if ty == "Vec<u32>"
+                            && let Some(rhs) = self.flat_chars(&init.expr, false)?
+                        {
+                            rhs
+                        } else {
+                            self.expr(&init.expr)?
+                        };
+                        let target = self.bind(&typed.pat)?;
+                        self.local_types.insert(id.ident.to_string(), ty.clone());
+                        lines.push(format!("let {target}: {ty} = {rhs}"));
+                        continue;
+                    }
+                    if let Pat::Ident(id) = &l.pat
+                        && let Expr::Try(t) = &*init.expr
+                        && init.diverge.is_none()
+                    {
+                        let rhs = self.expr(&t.expr)?;
+                        let key = id.ident.to_string();
+                        let v = if self.locals.contains(&key) {
+                            let v = format!("unwrapped_{key}");
+                            if self.renamed.insert(key, v.clone()).is_some() {
+                                return Err("duplicate shadow".into());
+                            }
+                            v
+                        } else {
+                            self.bind(&l.pat)?
+                        };
+                        lines.push(format!("let .Some({v}) = {rhs} else {{ return .None }}"));
+                        continue;
+                    }
+                    if let Pat::Ident(id) = &l.pat
+                        && let Expr::MethodCall(m) = &*init.expr
+                        && m.method == "unwrap_or"
+                        && m.args.len() == 1
+                        && let Expr::Path(path) = &*m.receiver
+                        && path.path.is_ident(&id.ident)
+                        && self.locals.contains(&id.ident.to_string())
+                    {
+                        let rhs = self.arg(&m.args[0])?;
+                        let v = format!("defaulted_{}", id.ident);
+                        self.renamed.insert(id.ident.to_string(), v.clone());
+                        lines.push(format!(
+                            "let {v} = if v_{} is .Some(value) {{ value }} else {{ {rhs} }}",
+                            id.ident
+                        ));
+                        continue;
+                    }
                     let rhs = self.expr(&init.expr)?;
                     let otherwise = if let Some((_, other)) = &init.diverge {
                         format!(" else {}", self.expr(other)?)
@@ -173,8 +246,96 @@ impl Scope {
                 .join("\n")
         ))
     }
+    fn flat_chars(&self, e: &Expr, string: bool) -> Result<Option<String>> {
+        if let Expr::MethodCall(c) = e
+            && c.method == "collect"
+            && c.args.is_empty()
+            && c.turbofish.is_none()
+            && let Expr::MethodCall(m) = &*c.receiver
+            && m.method == "flat_map"
+            && m.args.len() == 1
+            && let Expr::Path(map) = &m.args[0]
+            && let Some(f) = &self.char_binding
+            && map.path.is_ident(f)
+            && let Expr::MethodCall(chars) = &*m.receiver
+            && chars.method == "chars"
+            && chars.args.is_empty()
+        {
+            let text = self.arg(&chars.receiver)?;
+            let (init, push) = if string {
+                ("\"\"", "std.text.push_scalar(mut output, mapped)")
+            } else {
+                ("Vec.new<u32>()", "output.push(mapped)")
+            };
+            return Ok(Some(format!(
+                "{{\n    let output = {init}\n    for ch in {text}.chars() {{\n        for mapped in {f}(ch) {{ {push} }}\n    }}\n    output\n}}"
+            )));
+        }
+        Ok(None)
+    }
     pub(super) fn extended(&self, e: &Expr) -> Result<String> {
+        if let Some(code) = self.flat_chars(e, true)? {
+            return Ok(code);
+        }
         match e {
+            Expr::Path(p)
+                if p.path.segments.len() == 2
+                    && p.path.segments[0].ident == "i32"
+                    && p.path.segments[1].ident == "MAX" =>
+            {
+                Ok("2147483647".into())
+            }
+            Expr::While(w) if w.label.is_none() => Ok(format!(
+                "while {} {}",
+                self.expr(&w.cond)?,
+                self.clone().statements(&w.body)?
+            )),
+            Expr::ForLoop(f)
+                if f.label.is_none()
+                    && let Expr::MethodCall(m) = &*f.expr
+                    && m.method == "enumerate"
+                    && m.args.is_empty()
+                    && let Expr::MethodCall(it) = &*m.receiver
+                    && it.method == "chars"
+                    && it.args.is_empty()
+                    && let Pat::Tuple(t) = &*f.pat
+                    && t.elems.len() == 2 =>
+            {
+                let mut scope = self.clone();
+                let idx = scope.bind(&t.elems[0])?;
+                let ch = scope.bind(&t.elems[1])?;
+                let body = scope.statements(&f.body)?;
+                let text = self.arg(&it.receiver)?;
+                Ok(format!(
+                    "let counter_{idx}: u64 = 0\nfor {ch} in {text}.chars() {{\n    let {idx} = counter_{idx}\n    counter_{idx} += 1\n{}",
+                    &body[2..]
+                ))
+            }
+            Expr::ForLoop(f)
+                if f.label.is_none()
+                    && let Expr::MethodCall(m) = &*f.expr
+                    && m.method == "iter"
+                    && m.args.is_empty()
+                    && let Pat::Reference(r) = &*f.pat
+                    && r.mutability.is_none() =>
+            {
+                let mut scope = self.clone();
+                let v = scope.bind(&r.pat)?;
+                Ok(format!(
+                    "for {v} in {} {}",
+                    self.arg(&m.receiver)?,
+                    scope.statements(&f.body)?
+                ))
+            }
+            Expr::ForLoop(f) if f.label.is_none() && matches!(&*f.expr, Expr::Call(_)) => {
+                let mut scope = self.clone();
+                let v = scope.bind(&f.pat)?;
+                Ok(format!(
+                    "for {v} in {} {}",
+                    self.arg(&f.expr)?,
+                    scope.statements(&f.body)?
+                ))
+            }
             Expr::Macro(m) if m.mac.path.is_ident("concat") => {
                 let parts =
                     syn::punctuated::Punctuated::<syn::LitStr, syn::Token![,]>::parse_terminated
@@ -352,6 +513,7 @@ impl Scope {
                     "Some" if c.args.len() == 1 => {
                         return Ok(format!(".Some({})", self.expr(&c.args[0])?));
                     }
+                    "Vec::new" if c.args.is_empty() => return Ok("[]".into()),
                     "String::with_capacity" if c.args.len() == 1 => "std.text.with_capacity",
                     n if self.functions.contains(n) => n,
                     _ => return Err(format!("unresolved call {id}")),
@@ -522,6 +684,21 @@ impl Scope {
                     }
                     ("trim" | "trim_end", 0) => {
                         Ok(format!("rust_trim_space({a}, {})", n == "trim"))
+                    }
+                    ("sort_unstable" | "dedup", 0) => Ok(format!("{a}.{n}()")),
+                    ("get_or_insert", 1) => Ok(format!(
+                        "if {a} is .None {{ {a} = .Some({}) }}",
+                        self.arg(&m.args[0])?
+                    )),
+                    ("push", 1)
+                        if self
+                            .infer(&m.receiver)
+                            .is_some_and(|t| t.starts_with("Vec<")) =>
+                    {
+                        Ok(format!("{a}.push({})", self.arg(&m.args[0])?))
+                    }
+                    ("max", 1) if self.infer(&m.receiver) == Some("i32") => {
+                        Ok(format!("rust_i32_max({a}, {})", self.arg(&m.args[0])?))
                     }
                     ("max", 1) if self.infer(&m.receiver) == Some("i64") => {
                         Ok(format!("rust_signed_max({a}, {})", self.arg(&m.args[0])?))
@@ -710,6 +887,24 @@ impl Scope {
 }
 
 pub fn translate_module(file: &syn::File, ns: &str) -> Result<String> {
+    translate_with_char_binding(file, ns, None)
+}
+pub fn translate_with_char_binding(
+    file: &syn::File,
+    ns: &str,
+    binding: Option<&str>,
+) -> Result<String> {
+    if let Some(name) = binding {
+        let matches=file.items.iter().filter(|item| {
+            let Item::Fn(f)=item else {return false};
+            f.sig.ident==name && f.sig.inputs.len()==1 &&
+            matches!(&f.sig.inputs[0],FnArg::Typed(a) if matches!(&*a.ty,Type::Path(p) if p.path.is_ident("char"))) &&
+            f.sig.asyncness.is_none() && f.sig.unsafety.is_none() && f.sig.generics.params.is_empty() && matches!(&f.sig.output,ReturnType::Type(_, t) if matches!(&**t,Type::Path(p) if p.path.segments.last().is_some_and(|n|n.ident=="ToLowercase"||n.ident=="ToUppercase")))
+        }).count();
+        if matches != 1 {
+            return Err("expected one bound character function".into());
+        }
+    }
     struct AttributeCheck(Option<String>);
     impl<'a> syn::visit::Visit<'a> for AttributeCheck {
         fn visit_attribute(&mut self, a: &'a syn::Attribute) {
@@ -735,6 +930,7 @@ pub fn translate_module(file: &syn::File, ns: &str) -> Result<String> {
     }
     let mut sc = scope(file);
     sc.full = true;
+    sc.char_binding = binding.map(str::to_owned);
     for item in &file.items {
         match item {
             Item::Struct(s) => {
@@ -789,6 +985,7 @@ pub fn translate_module(file: &syn::File, ns: &str) -> Result<String> {
                     fields.join(", ")
                 ))
             }
+            Item::Fn(f) if binding.is_some_and(|n| f.sig.ident == n) => {}
             Item::Fn(f) => {
                 let mut local = sc.clone();
                 for stmt in &f.block.stmts {
@@ -824,6 +1021,10 @@ pub fn translate_module(file: &syn::File, ns: &str) -> Result<String> {
     }
     let mut out = format!("namespace {ns}\n\n{}\n", defs.join("\n\n"));
     for (symbol, definition) in [
+        (
+            "rust_i32_max",
+            "priv fn rust_i32_max(a: i32, b: i32) -> i32 { if a > b { a } else { b } }",
+        ),
         (
             "rust_unsigned_pad",
             r#"priv fn rust_unsigned_pad(n: u64) -> str { if n < 10 { "0$n" } else { "$n" } }"#,
@@ -891,7 +1092,7 @@ pub fn translate_module(file: &syn::File, ns: &str) -> Result<String> {
         ),
         (
             "RustU64Range",
-            "@derive(Copy) pub struct RustU64Range { pub start: u64, pub end: u64 }",
+            "@derive(Copy, std.Eq) pub struct RustU64Range { pub start: u64, pub end: u64 }",
         ),
         (
             "rust_ceil_boundary",

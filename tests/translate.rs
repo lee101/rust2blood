@@ -66,3 +66,13 @@ fn numeric_width_and_ownership() {
         assert!(code.contains(pattern), "{pattern}");
     }
 }
+
+#[test]
+fn char_bindings_are_explicit() {
+    let src=syn::parse_file("fn letters(c:char)->std::char::ToLowercase{c.to_lowercase()} fn lower(s:&str)->String{s.chars().flat_map(letters).collect()}").unwrap();
+    assert!(rust2blood::translate_module(&src, "fixture").is_err());
+    assert!(rust2blood::translate_with_char_binding(&src, "fixture", Some("unknown")).is_err());
+    let blood = rust2blood::translate_with_char_binding(&src, "fixture", Some("letters")).unwrap();
+    assert!(blood.contains("for mapped in letters(ch)"));
+    assert!(!blood.contains("fn letters("));
+}

@@ -1,6 +1,6 @@
 //! Small, strict source-to-source frontend for 64-bit Blood targets.
 mod module;
-pub use module::translate_module;
+pub use module::{translate_module, translate_with_char_binding};
 use std::collections::{BTreeMap, BTreeSet};
 use syn::{BinOp, Block, Expr, FnArg, Item, ItemFn, Lit, Pat, ReturnType, Stmt, Type};
 
@@ -43,6 +43,8 @@ struct Scope {
     types: BTreeSet<String>,
     arrays: BTreeMap<String, Vec<String>>,
     constants: BTreeMap<String, String>,
+    renamed: BTreeMap<String, String>,
+    char_binding: Option<String>,
     local_types: BTreeMap<String, String>,
     locals: BTreeSet<String>,
     borrowed_strings: BTreeSet<String>,
@@ -67,6 +69,9 @@ impl Scope {
             },
             Expr::Path(p) if p.path.get_ident().is_some() => {
                 let k = p.path.get_ident().unwrap().to_string();
+                if let Some(v) = self.renamed.get(&k) {
+                    return Ok(v.clone());
+                }
                 if self.borrowed_strings.contains(&k) {
                     Ok(format!("v_{k}.clone()"))
                 } else if self.locals.contains(&k) {
@@ -91,6 +96,11 @@ impl Scope {
             {
                 rec(&c.expr)
             }
+            Expr::Cast(c)
+                if self.full && matches!(&*c.ty,Type::Path(t) if t.path.is_ident("i32")) =>
+            {
+                Ok(format!("({}).to_i32()", self.expr(&c.expr)?))
+            }
             Expr::Cast(c) if ty(&c.ty)? == "u64" => rec(&c.expr),
             Expr::Binary(b)
                 if self.full
@@ -102,6 +112,20 @@ impl Scope {
             }
             Expr::Binary(b) => {
                 let op = match b.op {
+                    BinOp::AddAssign(_) | BinOp::SubAssign(_)
+                        if self.full && matches!(&*b.left, Expr::Path(_)) =>
+                    {
+                        return Ok(format!(
+                            "{} {}= {}",
+                            rec(&b.left)?,
+                            if matches!(b.op, BinOp::AddAssign(_)) {
+                                "+"
+                            } else {
+                                "-"
+                            },
+                            rec(&b.right)?
+                        ));
+                    }
                     BinOp::Add(_) => "+",
                     BinOp::Sub(_) => "-",
                     BinOp::Mul(_) => "*",

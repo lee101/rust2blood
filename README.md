@@ -59,3 +59,7 @@ For a broader scan, `rust2blood functions ROOT` isolates each file-level free fu
 ### JSON field projections
 
 `rust2blood projection FILE NAMESPACE TYPE FIELD...` emits a Blood decoder for named scalar fields, including selected Option fields, Serde rename and scalar defaults. For a named enum payload, use `Enum::Variant` as TYPE. The caller must check the wire discriminator before decoding a variant. Only selected fields are decoded. This does not reproduce a complete Serde implementation.
+
+### Character iterator bindings
+
+`rust2blood module FILE NS --char-binding NAME` leaves the selected Rust character function external. Supply a Blood implementation with the same name taking a u32 scalar and returning Vec<u32> in that namespace. The companion fuzzy matcher uses this path with an exhaustive lookup table generated from Rust. Binding mode requires a separate comparison of the external function. A successful translation alone does not validate its behavior.

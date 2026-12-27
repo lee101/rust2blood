@@ -4,6 +4,8 @@ use quote::ToTokens;
 use syn::{FnArg, ItemFn, Type};
 pub const PRELUDE: &str = r#"
 #![allow(dead_code, unused_imports,unused_mut)]
+use std::ops::Range;
+impl Expected for Range<usize> {fn blood(&self)->String {format!("RustU64Range {{ start: {}, end: {} }}",self.start,self.end)}}
 trait Expected { fn blood(&self)->String; }
 macro_rules! primitives {
     ($($ty:ty),*)=>{$(impl Expected for $ty {fn blood(&self)->String {self.to_string()}})*}
@@ -11,6 +13,9 @@ macro_rules! primitives {
 primitives!(u8,u16,u32,u64,usize,i8,i16,i32,i64,isize,bool);
 impl Expected for &str {fn blood(&self)->String { format!("{:?}",self.replace('$',"$$")) }}
 impl Expected for String {fn blood(&self)->String {self.as_str().blood()}}
+impl<T:Expected> Expected for Vec<T> {
+    fn blood(&self)->String {format!("[{}]",self.iter().map(Expected::blood).collect::<Vec<_>>().join(", "))}
+}
 impl<T:Expected> Expected for Option<T> {
     fn blood(&self)->String {match self { Some(t)=>format!(".Some({})",t.blood()),None=>".None".into() }}
 }
@@ -33,6 +38,10 @@ fn sample(t: &Type, index: usize) -> Option<(String, String)> {
     let pair = |v: &str| Some((v.to_string(), v.to_string()));
     match t.to_token_stream().to_string().replace(' ', "").as_str() {
         "&str" | "&'staticstr" => pair(s),
+        "char" => {
+            let ch = ['a', 'π', '猫', '🦀', 'é', ' '][index];
+            Some((format!("{ch:?}"), (ch as u32).to_string()))
+        }
         "String" => Some((format!("{s}.to_owned()"), s.into())),
         "bool" => pair(if index.is_multiple_of(2) {
             "false"
@@ -64,7 +73,7 @@ pub fn add(
     function.vis = syn::Visibility::Inherited;
     let name = &function.sig.ident;
     let mut code = format!(
-        "mod case_{id} {{ use super::Expected; {} pub fn probe() {{\n",
+        "mod case_{id} {{ use super::Expected; use std::ops::Range; {} pub fn probe() {{\n",
         function.to_token_stream()
     );
     let header = format!("namespace {ns}\n\ntest \"Rust comparison {name}\" {{");
