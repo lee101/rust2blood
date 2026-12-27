@@ -133,7 +133,7 @@ pub fn translate(file: &File, ns: &str) -> Result<String, String> {
     let mut priority = Vec::new();
     order(expr, &mut priority)?;
     let mut names = BTreeSet::new();
-    let mut methods = BTreeSet::new();
+    let mut methods = BTreeMap::new();
     let mut output = format!("namespace {ns}\n\n{}", include_str!("request_ids.blood"));
     for (field, name) in table.ok_or("missing ID declarations")? {
         if !matches!(
@@ -146,7 +146,7 @@ pub fn translate(file: &File, ns: &str) -> Result<String, String> {
                 | "x-openai-request-id"
                 | "x-ms-request-id"
                 | "cf-ray"
-        ) || !methods.insert(field.clone())
+        ) || methods.insert(field.clone(), name.clone()).is_some()
             || !names.insert(name.clone())
         {
             return Err("invalid or duplicate ID declaration".into());
@@ -156,15 +156,20 @@ pub fn translate(file: &File, ns: &str) -> Result<String, String> {
         );
     }
     output += "\npub fn preferred_request_id(headers: Map<str, str>) -> Option<str> {\n";
+    let mut preferred_names = Vec::new();
     for method in priority {
-        if !methods.contains(&method) {
-            return Err("unknown preferred ID".into());
-        }
+        let name = methods.get(&method).ok_or("unknown preferred ID")?;
+        preferred_names.push(format!("{name:?}"));
         output += &format!(
             "    if {method}(headers) is .Some(value) {{ return .Some(value.clone()) }}\n"
         );
     }
-    Ok(output + "    .None\n}\n")
+    output += "    .None\n}\n";
+    output += &format!(
+        "\npub fn preferred_header_names() -> Vec<str> {{\n    [{}]\n}}\n",
+        preferred_names.join(", ")
+    );
+    Ok(output)
 }
 
 #[cfg(test)]
@@ -201,6 +206,7 @@ impl CodexHeaderMap {
         let first = generated.find("if ms_request_id(headers)").unwrap();
         let second = generated.find("if request_id(headers)").unwrap();
         assert!(first < second);
+        assert!(generated.contains(r#"["x-ms-request-id", "x-request-id"]"#));
     }
 
     #[test]
