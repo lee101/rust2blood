@@ -17,6 +17,7 @@ mod extensions;
 mod futures;
 mod headers;
 mod home;
+mod http_errors;
 mod inventory;
 mod json_equality;
 mod keyed_max;
@@ -81,6 +82,7 @@ const HELP: &str = "rust2blood 0.1.0
   rust2blood network-policy ROOT NS  Translate HTTP permits and server restrictions
   rust2blood redirect FILE NS      Translate route-aware HTTP redirect policy
   rust2blood response-limit FILE NS [RESPONSE POLICY_NS [--transport NS]]  Translate bounded HTTP readers
+  rust2blood http-errors HTTP_SRC NS  Translate HTTP failure classes, URL removal and retry advice access
   rust2blood retry-after FILE NS  Translate monotonic HTTP retry advice
   rust2blood custom-ca FILE NS     Translate environment bundle selection and PEM extraction
   rust2blood path-links PATH_URI_SRC NS ID_NS  Translate lexical file and environment links
@@ -277,6 +279,9 @@ fn run() -> Result<(), String> {
         [cmd, path, ns] if cmd == "response-limit" && ns.split('.').all(ident) => {
             let src = fs::read_to_string(path).map_err(|e| e.to_string())?;
             print!("{}", response_limit::translate(&src, ns)?);
+        }
+        [cmd, path, ns] if cmd == "http-errors" && ns.split('.').all(ident) => {
+            print!("{}", http_errors::translate(Path::new(path), ns)?);
         }
         [cmd, path, ns] if cmd == "retry-after" && ns.split('.').all(ident) => {
             let src = fs::read_to_string(path).map_err(|e| e.to_string())?;

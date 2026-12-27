@@ -1,0 +1,63 @@
+// Boundary representation of reqwest errors. Keep URL separate from the
+// URL-free reason. Do not derive Show/Json for errors containing HTTP data.
+pub struct RequestFailure {
+    pub url: Option<str>, pub reason: str, pub connect: bool, pub timeout: bool
+}
+
+pub fn RouteAwareRequestError.is_timeout(e: RouteAwareRequestError) -> bool {
+    if e is .Request(r) { return r.timeout }
+    e is .Timeout
+}
+pub fn RouteAwareRequestError.is_connect(e: RouteAwareRequestError) -> bool {
+    if e is .Request(r) { return r.connect }
+    false
+}
+pub fn RouteAwareRequestError.without_url(move e: RouteAwareRequestError) -> RouteAwareRequestError {
+    match move e {
+        .Request(r) => { r.url = .None; .Request(move r) },
+        other => move other,
+    }
+}
+
+pub fn map_error(move error: RouteAwareRequestError) -> TransportError {
+    let e = RouteAwareRequestError.without_url(move error)
+    if e is .Policy(denied) { return .Policy(denied) }
+    if e.is_connect() { return .Connection(move e) }
+    if e.is_timeout() { return .Timeout }
+    match move e {
+        .Request(r) => .Network(move r.reason),
+        .Route(message) => .Network(move message),
+        .Build(message) => .Network("failed to build route-aware request: $message"),
+        .UnsupportedRedirectScheme(s) => .Network("redirect target uses unsupported URL scheme: $s"),
+        .TooManyRedirects => .Network("too many redirects"),
+        .Timeout => .Timeout,
+        .Policy(p) => .Policy(p),
+    }
+}
+
+pub fn map_route_aware_error(move error: RouteAwareRequestError) -> TransportError {
+    match move error {
+        .Request(r) => map_error(.Request(move r)),
+        .Route(message) => .Build(move message),
+        .Build(message) => .Build(move message),
+        other => map_error(move other),
+    }
+}
+
+pub fn TransportError.retry_after(e: TransportError) -> Option<@PARENT@.retry_after.RetryAfter> {
+    if e is .Http { retry_after: advice, .. } { return advice.clone() }
+    .None
+}
+
+// Display only trusted fields at the CLI boundary. Body, URL, free-form
+// reasons and arbitrary response headers may contain secrets.
+pub fn TransportError.summary(e: TransportError) -> str {
+    match e {
+        .Http { status: code, .. } => "HTTP $code",
+        .Policy(p) => std.text.show(p),
+        .Connection(_) => "connection failed",
+        .Network(_) => "network error",
+        .Build(_) => "request build error",
+@SAFE_ARMS@
+    }
+}
