@@ -177,7 +177,11 @@ fn translate(
     let cache = !program
         && deps == BTreeSet::from(["lru", "sha1", "tokio"])
         && crate::cache::accepts(entries);
+    let atom = !program
+        && deps == BTreeSet::from(["schemars", "serde", "string_cache", "ts-rs"])
+        && crate::cached_str::accepts(entries);
     let linked = !uri
+        && !atom
         && !cache
         && !attachments
         && !extension_items
@@ -222,6 +226,9 @@ fn translate(
         return crate::resources::translate(dir, &source, namespace);
     }
     target.resolve(&mut file)?;
+    if atom {
+        return crate::cached_str::translate(file, namespace, types);
+    }
     if cache {
         return crate::cache::translate(file, namespace, types, exports);
     }

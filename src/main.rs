@@ -2,6 +2,7 @@ mod attachments;
 mod build;
 mod bytebuf;
 mod cache;
+mod cached_str;
 mod cargo;
 mod chartable;
 mod commands;
@@ -20,6 +21,7 @@ mod json_equality;
 mod keyed_max;
 mod methods;
 mod model_id;
+mod model_instructions;
 mod modules;
 mod network_policy;
 mod newtype;
@@ -69,6 +71,7 @@ const HELP: &str = "rust2blood 0.1.0
   rust2blood emit FILE.rs [FUNCTION ...]     Lower functions into a Blood fragment
   rust2blood audit DIRECTORY                 Report top-level function coverage as TSV
   rust2blood provider FILE NS                 Bind a rustls provider initializer
+  rust2blood model-instructions ROOT NS  Translate catalog instruction selection and personality removal
   rust2blood network-policy ROOT NS  Translate HTTP permits and server restrictions
   rust2blood redirect FILE NS      Translate route-aware HTTP redirect policy
   rust2blood response-limit FILE NS  Translate bounded HTTP stream and body readers
@@ -226,6 +229,9 @@ fn run() -> Result<(), String> {
                 binding,
                 release,
             )?
+        }
+        [cmd, path, ns] if cmd == "model-instructions" && ns.split('.').all(ident) => {
+            print!("{}", model_instructions::translate(Path::new(path), ns)?);
         }
         [cmd, path, ns] if cmd == "network-policy" && ns.split('.').all(ident) => {
             print!("{}", network_policy::translate(Path::new(path), ns)?);

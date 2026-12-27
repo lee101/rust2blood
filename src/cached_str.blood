@@ -1,0 +1,196 @@
+
+// Each pool indexes live long strings. Handles retain both their allocation
+// and the table, so reads require no table lock and can outlive the loader.
+priv struct Slot { hash: u64, id: u64, value: std.sync.Shared<str> }
+priv struct Table {
+    buckets: Map<u64,Vec<u64>>
+    slots: Vec<Slot>
+    bytes: u64
+}
+pub struct StringPool { priv table: std.sync.Shared<std.sync.Mutex<Table>> }
+priv struct Handle { pool: StringPool, slot: Slot }
+pub struct @TYPE@ { priv short: str, priv handle: Option<Handle> }
+
+pub fn StringPool.new() -> StringPool {
+    let t = Table { buckets: Map.new<u64,Vec<u64>>(), slots: Vec.new_linear<Slot>(), bytes: 0 }
+    StringPool { table: std.sync.Shared.new_mutex(move t) }
+}
+pub fn StringPool.share(p: StringPool) -> StringPool {
+    StringPool { table: p.table.share() }
+}
+pub fn StringPool.close(move p: StringPool) {
+    std.sync.Shared.release_mutex_with(move p.table) { move t =>
+        Vec.drain_with(move t.slots) { move slot => std.sync.Shared.release(move slot.value) }
+    }
+}
+pub fn StringPool.len(p: StringPool) -> u64 { p.table.with_mutex { mut t => t.slots.len() } }
+pub fn StringPool.text_bytes(p: StringPool) -> u64 { p.table.with_mutex { mut t => t.bytes } }
+
+priv fn Slot.share(s: Slot) -> Slot {
+    Slot { hash: s.hash, id: s.id, value: s.value.share() }
+}
+priv fn intern(mut t: Table, hash: u64, text: str) -> Slot {
+    if t.buckets.get_view(hash) is .Some(bucket) {
+        for index in bucket {
+            let same = t.slots[index].value.with { atom => atom == text }
+            if same { return t.slots[index].share() }
+        }
+    }
+    let id = std.sync.next_unique_id()
+    let value = std.sync.Shared.new(text.clone())
+    let slot = Slot { hash, id, value: move value }
+    let bucket = t.buckets.remove(hash) ?? []
+    bucket.push(t.slots.len())
+    t.buckets.insert(hash,move bucket)
+    t.bytes += text.len()
+    t.slots.push_linear(slot.share())
+    move slot
+}
+
+// The only way to acquire a new handle to an unreferenced slot is under
+// this mutex. A concurrent lookup can claim it before we get here.
+priv fn reap(mut t: Table, hash: u64, id: u64) {
+    let .Some(bucket) = t.buckets.remove(hash) else { return }
+    let index = std.u64.MAX
+    for i in 0..bucket.len() {
+        let n = bucket[i]
+        if t.slots[n].id == id && t.slots[n].value.strong_count() == 1 {
+            index = n
+            let _ = bucket.swap_remove(i) ?? 0
+            break
+        }
+    }
+    if !bucket.is_empty() { t.buckets.insert(hash,move bucket) }
+    if index == std.u64.MAX { return }
+    let removed = t.slots.swap_remove(index) catch { std.NotFound { .. } => { return } }
+    t.bytes -= removed.value.with { atom => atom.len() }
+    std.sync.Shared.release(move removed.value)
+    // swap_remove moved the tail into the hole. Fix its bucket, including
+    // the case where the removed and moved strings have the same hash.
+    if index < t.slots.len() {
+        let moved = t.slots[index].hash
+        let .Some(indices) = t.buckets.remove(moved) else { return }
+        for i in 0..indices.len() {
+            if indices[i] == t.slots.len() { indices[i] = index; break }
+        }
+        t.buckets.insert(moved,move indices)
+    }
+}
+
+pub fn @TYPE@.default() -> @TYPE@ { @TYPE@ { short: "", handle: .None } }
+pub fn @TYPE@.from_str(pool: StringPool, text: str) -> @TYPE@ {
+    if text.len() <= 7 { return @TYPE@ { short: text.clone(), handle: .None } }
+    let hash = std.Hash.hash(text)
+    let slot = pool.table.with_mutex { mut t => intern(mut t,hash,text) }
+    @TYPE@ { short: "", handle: .Some(Handle { pool: pool.share(), slot: move slot }) }
+}
+pub fn @TYPE@.from_string(pool: StringPool, move text: str) -> @TYPE@ {
+    @TYPE@.from_str(pool,text)
+}
+pub fn @TYPE@.share(s: @TYPE@) -> @TYPE@ {
+    let .Some(h) = s.handle else { return @TYPE@ { short: s.short.clone(), handle: .None } }
+    @TYPE@ { short: "", handle: .Some(Handle { pool: h.pool.share(), slot: h.slot.share() }) }
+}
+priv fn release_handle(move h: Handle) {
+    let hash = h.slot.hash
+    let id = h.slot.id
+    std.sync.Shared.release(move h.slot.value)
+    h.pool.table.with_mutex { mut t => reap(mut t,hash,id) }
+    StringPool.close(move h.pool)
+}
+pub fn @TYPE@.close(move s: @TYPE@) {
+    if move s.handle is .Some(h) { release_handle(move h) }
+}
+pub fn @TYPE@.is_inline(s: @TYPE@) -> bool { s.handle is .None }
+pub fn @TYPE@.shares_storage(a: @TYPE@, b: @TYPE@) -> bool {
+    let .Some(x) = a.handle else { return false }
+    let .Some(y) = b.handle else { return false }
+    x.slot.id == y.slot.id
+}
+pub fn @TYPE@.as_str<R>(s: @TYPE@, f: |str| -> R from {}) -> R {
+    let .Some(h) = s.handle else { return f(s.short) }
+    h.slot.value.with { atom => f(atom) }
+}
+pub fn @TYPE@.as_cow<R>(s: @TYPE@, f: |str| -> R from {}) -> R { s.as_str { text => f(text) } }
+pub fn @TYPE@.borrow<R>(s: @TYPE@, f: |str| -> R from {}) -> R { s.as_str { text => f(text) } }
+pub fn @TYPE@.deref<R>(s: @TYPE@, f: |str| -> R from {}) -> R { s.as_str { text => f(text) } }
+pub fn @TYPE@.encode(s: @TYPE@) -> str { s.as_str { text => std.json.encode(text) } }
+pub fn @TYPE@.decode(pool: StringPool, raw: str) -> @TYPE@ fails { std.json.Bad } {
+    @TYPE@.from_string(pool,std.json.decode<str>(raw)?)
+}
+impl std.Show for @TYPE@ {
+    fn show(s: Self, mut out: str) {
+        if s.handle is .Some(h) { h.slot.value.with { atom => out.push(atom) } }
+        else { out.push(s.short) }
+    }
+}
+impl std.Eq for @TYPE@ {
+    fn eq(a: Self, b: Self) -> bool {
+        if a.shares_storage(b) { return true }
+        a.as_str { left => b.as_str { right => left == right } }
+    }
+}
+impl std.Ord for @TYPE@ {
+    fn cmp(a: Self, b: Self) -> std.Ordering {
+        if a.shares_storage(b) { return .Equal }
+        a.as_str { left => b.as_str { right => left.cmp(right) } }
+    }
+    fn unordered(s: Self) -> bool { false }
+}
+
+pub fn @TYPE@.json_schema() -> str { r#"{"$schema":"http://json-schema.org/draft-07/schema#","title":"String","type":"string"}"# }
+pub fn @TYPE@.ts_name() -> str { "string" }
+pub fn @TYPE@.ts_inline() -> str { "string" }
+@derive(Copy,std.Eq)
+pub enum PrimitiveTypeError { CannotDeclare, CannotFlatten }
+pub fn @TYPE@.ts_decl() -> str fails { PrimitiveTypeError } { fail .CannotDeclare }
+pub fn @TYPE@.ts_decl_concrete() -> str fails { PrimitiveTypeError } { fail .CannotDeclare }
+pub fn @TYPE@.ts_inline_flattened() -> str fails { PrimitiveTypeError } { fail .CannotFlatten }
+
+// Rust Debug escapes non-printing scalars, including combining marks.
+// Consecutive boundaries toggle between escaped and literal output.
+priv const ESCAPE_BOUNDARIES: [u32; @COUNT@] = [
+@RANGES@
+]
+priv fn escaped(c: u32) -> bool {
+    let lo: u64 = 0
+    let hi: u64 = @COUNT@
+    while lo < hi {
+        let mid = (lo + hi)/2
+        if ESCAPE_BOUNDARIES[mid] <= c { lo = mid+1 } else { hi = mid }
+    }
+    lo%2 == 1
+}
+priv fn unicode_escape(mut out: str, code: u32) {
+    out.push("\\u{")
+    let shift: u32 = 20
+    while shift > 0 && (code >> shift) == 0 { shift -= 4 }
+    loop {
+        let digit = (code >> shift) & 15
+        std.text.push_scalar(mut out,if digit < 10 { 48+digit } else { 87+digit })
+        if shift == 0 { break }
+        shift -= 4
+    }
+    out.push("}")
+}
+pub fn @TYPE@.debug(s: @TYPE@) -> str {
+    s.as_str { text =>
+        let out = "\""
+        for c in text.chars() {
+            match c {
+                0 => out.push("\\0"),
+                9 => out.push("\\t"),
+                10 => out.push("\\n"),
+                13 => out.push("\\r"),
+                34 => out.push("\\\""),
+                92 => out.push("\\\\"),
+                _ => {
+                    if escaped(c) { unicode_escape(mut out,c) }
+                    else { std.text.push_scalar(mut out,c) }
+                },
+            }
+        }
+        out.push("\"")
+        move out
+    }
+}

@@ -1,0 +1,74 @@
+
+@derive(std.Json)
+priv struct Messages { instructions_template: Option<str> }
+@derive(std.Json)
+priv struct Input { slug: str, base_instructions: Option<str>, model_messages: Option<Messages> }
+priv struct Record { slug: str, template: codex_utils_cached_str.CodexCachedStr }
+pub struct Catalog { priv rows: Vec<Record> }
+
+pub fn Catalog.close(move c: Catalog) {
+    Vec.drain_with(move c.rows) { move row => codex_utils_cached_str.CodexCachedStr.close(move row.template) }
+}
+
+priv fn invalid(reason: str) -> std.json.Bad {
+    std.json.Bad { at: 0, expected: reason.clone(), found: .Missing }
+}
+
+priv fn add(mut c: Catalog, pool: codex_utils_cached_str.StringPool, item: Input) fails { std.json.Bad } {
+    if item.model_messages is .Some(messages) {
+        if messages.instructions_template is .Some(template) {
+            c.rows.push_linear(Record { slug: item.slug.clone(), template: codex_utils_cached_str.CodexCachedStr.from_str(pool,template) })
+            return
+        }
+    }
+    let .Some(legacy) = item.base_instructions else { fail invalid("model instruction template") }
+    c.rows.push_linear(Record { slug: item.slug.clone(), template: codex_utils_cached_str.CodexCachedStr.from_str(pool,legacy) })
+}
+
+// Project a single row at a time so the full catalog of duplicate strings
+// never has to be retained in decoded form.
+pub fn Catalog.decode(pool: codex_utils_cached_str.StringPool, json: str) -> Catalog fails { std.json.Bad } {
+    let c = Catalog { rows: Vec.new_linear<Record>() }
+    errdefer Catalog.close(move c)
+    let root = std.json.Cursor.new(json)
+    let found = false
+    loop {
+        let .Some(field) = root.next_field()? else { break }
+        if field.key_str()? != "models" { continue }
+        if found { fail invalid("one models array") }
+        found = true
+        let list = field.value
+        loop {
+            let .Some(obj) = list.next_elem()? else { break }
+            let input = std.json.decode<Input>(std.bytes.to_str(obj.raw()?) ?? "")?
+            add(mut c,pool,input)?
+        }
+    }
+    if !found || !root.at_end() { fail invalid("models response") }
+    move c
+}
+pub fn Catalog.len(c: Catalog) -> u64 { c.rows.len() }
+pub fn Catalog.by_slug(c: Catalog, slug: str) -> Option<codex_utils_cached_str.CodexCachedStr> {
+    for row in c.rows {
+        if row.slug == slug { return .Some(row.template.share()) }
+    }
+    .None
+}
+pub fn strip_personality_section(instructions: str) -> str {
+    let section = instructions.len()
+    let start: u64 = 0
+    while start < instructions.len() {
+        let end = start
+        while end < instructions.len() && instructions.byte(end) != 10 { end += 1 }
+        let tail = end
+        if end < instructions.len() && end > start && instructions.byte(end-1) == 13 { tail -= 1 }
+        let line = instructions[start..tail]
+        if section < instructions.len() {
+            if line == "#" || line.starts_with("# ") || line.starts_with("#\t") {
+                return "${instructions[0..section]}${instructions[start..instructions.len()]}"
+            }
+        } else if line == "@HEADER@" { section = start }
+        start = end+1
+    }
+    instructions[0..section].clone()
+}

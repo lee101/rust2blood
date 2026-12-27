@@ -1,0 +1,86 @@
+// Adapted from OpenAI Codex protocol and models-manager (Apache-2.0).
+#[derive(Deserialize)]
+struct ModelInfoWithLegacyBaseInstructions {
+    #[serde(default)]
+    base_instructions: Option<CodexCachedStr>,
+    #[serde(flatten)]
+    model: ModelInfo,
+}
+
+pub fn deserialize_model_infos_with_legacy_base<'de, D>(
+    deserializer: D,
+) -> Result<Vec<ModelInfo>, D::Error>
+where
+    D: Deserializer<'de>,
+{
+    let models = Vec::<ModelInfoWithLegacyBaseInstructions>::deserialize(deserializer)?;
+    models
+        .into_iter()
+        .map(|legacy_model| {
+            let ModelInfoWithLegacyBaseInstructions {
+                base_instructions,
+                mut model,
+            } = legacy_model;
+            if let Some(base_instructions) = base_instructions
+                && model
+                    .model_messages
+                    .as_ref()
+                    .and_then(|messages| messages.instructions_template.as_ref())
+                    .is_none()
+            {
+                let messages = model.model_messages.get_or_insert_default();
+                messages.instructions_template = Some(base_instructions);
+            }
+            if model
+                .model_messages
+                .as_ref()
+                .and_then(|messages| messages.instructions_template.as_ref())
+                .is_none()
+            {
+                let model_slug = &model.slug;
+                return Err(D::Error::custom(format!(
+                    "model `{model_slug}` is missing both `base_instructions` and \
+                     `model_messages.instructions_template`"
+                )));
+            }
+            Ok(model)
+        })
+        .collect()
+}
+
+fn strip_personality_section(instructions: &mut CodexCachedStr) {
+    let mut section_start = None;
+    let mut section_end = None;
+    let mut offset = 0;
+
+    for line_with_ending in instructions.split_inclusive('\n') {
+        let line = match line_with_ending.strip_suffix('\n') {
+            Some(line) => line.strip_suffix('\r').unwrap_or(line),
+            None => line_with_ending,
+        };
+        if section_start.is_some() {
+            if is_h1_heading(line) {
+                section_end = Some(offset);
+                break;
+            }
+        } else if line == PERSONALITY_SECTION_HEADER {
+            section_start = Some(offset);
+        }
+        offset += line_with_ending.len();
+    }
+
+    if let Some(section_start) = section_start {
+        let section_end = section_end.unwrap_or(instructions.len());
+        let mut text = String::with_capacity(instructions.len() - (section_end - section_start));
+        text.push_str(&instructions[..section_start]);
+        text.push_str(&instructions[section_end..]);
+        *instructions = text.into();
+    }
+}
+
+fn is_h1_heading(line: &str) -> bool {
+    let Some(rest) = line.strip_prefix('#') else {
+        return false;
+    };
+    rest.is_empty() || rest.starts_with(' ') || rest.starts_with('\t')
+}

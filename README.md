@@ -971,3 +971,22 @@ The companion CLI runs the upstream tests and compares ordered cache
 contents and return values with Rust using `make cache-parity`. This
 specialization does not lower arbitrary Tokio futures or third-party
 LRU implementations.
+
+### Shared strings and model instructions
+
+`rust2blood package ../codex-infinity/codex-rs codex-utils-cached-str codex_utils_cached_str`
+translates the transparent atom wrapper, including string comparison, JSON,
+debug formatting, schema and TypeScript metadata. Blood callers supply a
+`StringPool` to constructors and decoders, share handles with `share()` and
+release them with `close`. Each pool keeps one reference per live long
+string. Values of seven UTF-8 bytes or fewer bypass the table. The compiler
+derives Unicode debug escape boundaries from its Rust toolchain.
+Primitive TypeScript declarations and flattening return typed errors where
+the Rust library panics.
+
+`rust2blood model-instructions ../codex-infinity/codex-rs codex_infinity_blood.model_instructions`
+checks the selected Rust fields, legacy fallback and personality removal
+functions before emitting a catalog projection that uses this package.
+It ignores unrelated model fields. Changes to the checked algorithms
+require a corresponding compiler update. Run `make cached-str-parity` in
+Codex Infinity Blood to compare the generated code against the Rust sources.
