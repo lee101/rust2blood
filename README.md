@@ -224,3 +224,8 @@ constant JSON serializer. A transparent wrapper still encodes the raw
 string unless the Rust type implements the constant serializer.
 DerefMut becomes a replacement method. The string schema is the
 Schemars 0.8 draft-07 root schema used by this checkout.
+
+The package translator recognizes recursive serde_json::Value to toml::Value
+matches. It verifies all six arms, recursive call targets and numeric fallback
+order. Callers must supply JSON values representable by serde_json. The emitted
+enum covers the TOML variants reachable from JSON, excluding date/time.

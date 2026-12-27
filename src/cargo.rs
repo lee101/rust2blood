@@ -50,13 +50,14 @@ fn translate(
         .map(|dep| string(dep, "name"))
         .collect::<Result<BTreeSet<_>, _>>()?;
     let schema_wrappers = deps.len() == 2 && deps.contains("schemars") && deps.contains("serde");
+    let json_toml = deps.len() == 2 && deps.contains("serde_json") && deps.contains("toml");
     let serde_only = deps.len() == 1 && deps.contains("serde");
     if let Some(map) = binding
         && (deps.len() != 1 || !deps.contains(map.dependency))
     {
         return Err("character dependency mismatch".into());
     }
-    if !deps.is_empty() && !serde_only && !schema_wrappers && binding.is_none() {
+    if !deps.is_empty() && !serde_only && !schema_wrappers && !json_toml && binding.is_none() {
         return Err(format!(
             "unresolved dependencies: {}",
             deps.into_iter().collect::<Vec<_>>().join(",")
@@ -86,6 +87,9 @@ fn translate(
             rust2blood::translate_with_char_binding(&file, namespace, Some(map.function))?;
         code.push_str(&crate::chartable::emit(map.function, map.table)?);
         return Ok(code);
+    }
+    if json_toml {
+        return crate::values::translate(&file, namespace);
     }
     if schema_wrappers {
         return crate::transparent::translate(&file, namespace);

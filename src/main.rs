@@ -16,6 +16,7 @@ mod shapes;
 mod slice;
 mod target;
 mod transparent;
+mod values;
 mod wire;
 use std::{collections::BTreeMap, env, fs, path::Path, process::ExitCode};
 const HELP: &str = "rust2blood 0.1.0
