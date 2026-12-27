@@ -1373,7 +1373,7 @@ impl Scope {
                         .iter()
                         .map(|x| self.arg(x))
                         .collect::<Result<Vec<_>>>()?;
-                    let suffix = if self.provider_calls.contains(&format!(".{name}")) {
+                    let suffix = if self.effects.provider.contains(&format!(".{name}")) {
                         "?"
                     } else {
                         ""
@@ -1395,7 +1395,7 @@ impl Scope {
                         .iter()
                         .map(|arg| self.expr(arg))
                         .collect::<Result<Vec<_>>>()?;
-                    let suffix = if self.provider_calls.contains(&id) {
+                    let suffix = if self.effects.provider.contains(&id) {
                         "?"
                     } else {
                         ""
@@ -1442,7 +1442,7 @@ impl Scope {
                     n if self.functions.contains(n) => n,
                     _ => return Err(format!("unresolved call {id}")),
                 };
-                let suffix = if self.provider_calls.contains(&id) {
+                let suffix = if self.effects.provider.contains(&id) {
                     "?"
                 } else {
                     ""
@@ -1897,7 +1897,7 @@ impl Scope {
                             .map(|x| self.call_arg(x))
                             .collect::<Result<Vec<_>>>()?
                             .join(", "),
-                        if self.provider_calls.contains(&format!(".{n}")) {
+                        if self.effects.provider.contains(&format!(".{n}")) {
                             "?"
                         } else {
                             ""
@@ -2136,11 +2136,23 @@ impl Scope {
         } else {
             s.ident.to_string()
         };
-        let effects = if self.provider_calls.contains(&effect_key) {
+        let mut caps = vec![];
+        if self.effects.env.contains(&effect_key) {
+            caps.push("std.sys.Env".to_string());
+        }
+        if self.effects.stdio.contains(&effect_key) {
+            caps.push("std.sys.Stdio".to_string());
+        }
+        let mut errors = String::new();
+        if self.effects.provider.contains(&effect_key) {
             let ns = crate::effects::PROVIDER_NS;
-            format!(" needs {{ {ns}.Rustls }} fails {{ {ns}.ProviderError }}")
-        } else {
+            caps.push(format!("{ns}.Rustls"));
+            errors = format!(" fails {{ {ns}.ProviderError }}");
+        }
+        let effects = if caps.is_empty() {
             String::new()
+        } else {
+            format!(" needs {{ {} }}{errors}", caps.join(", "))
         };
         Ok(format!(
             "pub fn {prefix}{}{params}({}){result}{effects} {}",
@@ -2175,7 +2187,7 @@ pub fn translate_linked(
     binding: Option<&str>,
     imports: &BTreeMap<String, (String, usize)>,
 ) -> Result<String> {
-    translate_unit(file, ns, binding, imports, false, &BTreeSet::new())
+    translate_unit(file, ns, binding, imports, false, &Effects::default())
 }
 
 pub fn translate_program(
@@ -2183,7 +2195,7 @@ pub fn translate_program(
     ns: &str,
     imports: &BTreeMap<String, (String, usize)>,
 ) -> Result<String> {
-    translate_unit(file, ns, None, imports, true, &BTreeSet::new())
+    translate_unit(file, ns, None, imports, true, &Effects::default())
 }
 
 // Only statically known immutable string lists can be expanded in searches.
@@ -2245,7 +2257,7 @@ pub(super) fn translate_unit(
     binding: Option<&str>,
     imports: &BTreeMap<String, (String, usize)>,
     program: bool,
-    provider_calls: &BTreeSet<String>,
+    effects: &Effects,
 ) -> Result<String> {
     if program
         && file
@@ -2335,7 +2347,7 @@ pub(super) fn translate_unit(
     }
     let mut sc = scope(file);
     sc.imports.clone_from(imports);
-    sc.provider_calls.clone_from(provider_calls);
+    sc.effects.clone_from(effects);
     fn process_import(u: &syn::ItemUse) -> Option<&'static str> {
         if !matches!(u.vis, syn::Visibility::Inherited) {
             return None;
@@ -2517,7 +2529,7 @@ pub(super) fn translate_unit(
                 if body.stmts.iter().any(|s| {
                     if let Stmt::Expr(Expr::Call(call), _) = s
                         && crate::effects::call_id(call)
-                            .is_some_and(|name| sc.provider_calls.contains(&name))
+                            .is_some_and(|name| sc.effects.provider.contains(&name))
                     {
                         return false;
                     }
@@ -2533,10 +2545,15 @@ pub(super) fn translate_unit(
                 entry.entry = true;
                 entry.functions.remove("main");
                 let body = entry.statements(&body)?;
-                if provider_calls.contains("main") {
-                    defs.push(crate::effects::entry(&body));
+                let env = if effects.env.contains("main") {
+                    ", std.sys.Env"
                 } else {
-                    defs.push(format!("pub fn main() -> u8 needs {{ std.sys.Stdio }} fails {{ std.sys.IoError }} {body}"));
+                    ""
+                };
+                if effects.provider.contains("main") {
+                    defs.push(crate::effects::entry(&body, env));
+                } else {
+                    defs.push(format!("pub fn main() -> u8 needs {{ std.sys.Stdio{env} }} fails {{ std.sys.IoError }} {body}"));
                 }
             }
             Item::Fn(f) if binding.is_some_and(|n| f.sig.ident == n) => {}

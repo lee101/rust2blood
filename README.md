@@ -176,6 +176,23 @@ supply every required method with matching parameter and result types.
 Async methods, default methods, external traits and blanket implementations
 remain unsupported. Use type-checked Rust as input.
 
+### Terminal detection
+
+`rust2blood libraries ../codex-infinity/codex-rs codex-terminal-detection`
+checks the identity and color modules on 64-bit Unix. It extracts the Rust
+program aliases and rejects duplicate aliases or changes to probe precedence,
+header sanitization and color overrides. The runtime implements supports-color
+3.0.2 and is_ci 1.2.0 for Unix. Linked callers inherit Blood Env and Stdio
+requirements through helpers and imports. Only TLS calls require provider
+error propagation.
+
+Capture `terminal_info()` and `stdout_color_level()` once per session.
+Blood reads the current environment on each call instead of using Rust's
+process-global OnceLock. Non-UTF-8 values are absent in Blood's Env service.
+This differs for non-UTF-8 SSH markers and omits Rust tracing warnings.
+The companion CLI's `make terminal-parity` compares separate processes
+with synthetic environments.
+
 ### Async utilities
 
 ```sh

@@ -93,37 +93,72 @@ pub fn translate_provider_calls(
     program: bool,
     symbols: &mut BTreeSet<String>,
 ) -> Result<String> {
-    let imported = imports
-        .iter()
-        .filter(|(_, (symbol, _))| symbols.contains(symbol))
-        .map(|(name, _)| name.clone())
-        .collect::<BTreeSet<_>>();
-    if imported.is_empty() {
-        return if program {
-            translate_program(file, ns, imports)
+    let mut effects = Effects {
+        provider: symbols.clone(),
+        ..Default::default()
+    };
+    let code = translate_effects(file, ns, imports, program, &mut effects)?;
+    *symbols = effects.provider;
+    Ok(code)
+}
+
+/// Per-capability call sets. In Cargo these contain qualified exported symbols.
+/// Within a translation unit they contain local function and method names.
+#[derive(Clone, Default)]
+pub struct Effects {
+    pub provider: BTreeSet<String>,
+    pub env: BTreeSet<String>,
+    pub stdio: BTreeSet<String>,
+}
+
+pub fn translate_effects(
+    file: &syn::File,
+    ns: &str,
+    imports: &BTreeMap<String, (String, usize)>,
+    program: bool,
+    symbols: &mut Effects,
+) -> Result<String> {
+    let required = |known: &BTreeSet<String>| {
+        let calls: BTreeSet<_> = imports
+            .iter()
+            .filter(|(_, (id, _))| known.contains(id))
+            .map(|(name, _)| name.clone())
+            .collect();
+        if calls.is_empty() {
+            Ok(calls)
         } else {
-            translate_linked(file, ns, None, imports)
-        };
-    }
-    let required = requirements(file, imported)?;
-    let code = module::translate_unit(file, ns, None, imports, program, &required)?;
-    for item in &file.items {
-        if let Item::Fn(f) = item
-            && matches!(f.vis, syn::Visibility::Public(_))
-            && required.contains(&f.sig.ident.to_string())
-        {
-            symbols.insert(format!("{ns}.{}", f.sig.ident));
+            requirements(file, calls)
+        }
+    };
+    let local = Effects {
+        provider: required(&symbols.provider)?,
+        env: required(&symbols.env)?,
+        stdio: required(&symbols.stdio)?,
+    };
+    let code = module::translate_unit(file, ns, None, imports, program, &local)?;
+    for (export, calls) in [
+        (&mut symbols.provider, &local.provider),
+        (&mut symbols.env, &local.env),
+        (&mut symbols.stdio, &local.stdio),
+    ] {
+        for item in &file.items {
+            if let Item::Fn(f) = item
+                && matches!(f.vis, syn::Visibility::Public(_))
+                && calls.contains(&f.sig.ident.to_string())
+            {
+                export.insert(format!("{ns}.{}", f.sig.ident));
+            }
         }
     }
     Ok(code)
 }
 
-pub(super) fn entry(body: &str) -> String {
+pub(super) fn entry(body: &str, env: &str) -> String {
     let ns = PROVIDER_NS;
     format!(
-        r#"priv fn rust_provider_entry() -> u8 needs {{ std.sys.Stdio, {ns}.Rustls }} fails {{ std.sys.IoError, {ns}.ProviderError }} {body}
+        r#"priv fn rust_provider_entry() -> u8 needs {{ std.sys.Stdio{env}, {ns}.Rustls }} fails {{ std.sys.IoError, {ns}.ProviderError }} {body}
 
-pub fn main() -> u8 needs {{ std.sys.Stdio }} fails {{ std.sys.IoError }} {{
+pub fn main() -> u8 needs {{ std.sys.Stdio{env} }} fails {{ std.sys.IoError }} {{
     provide {{ {ns}.Rustls }} {{
         rust_provider_entry() catch {{
             {ns}.ProviderError.Missing => {{ return 2 }},
@@ -138,6 +173,32 @@ pub fn main() -> u8 needs {{ std.sys.Stdio }} fails {{ std.sys.IoError }} {{
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn host_capabilities_propagate_without_spurious_provider_errors() {
+        let mut effects = Effects::default();
+        effects.env.insert("terminal.ssh".into());
+        effects.stdio.insert("terminal.color".into());
+        let file = syn::parse_quote! {
+            fn local()->bool { ssh() }
+            pub fn remote()->bool { local() }
+            pub fn display()->bool { remote() && color() }
+        };
+        let imports = BTreeMap::from([
+            ("ssh".into(), ("terminal.ssh".into(), 0)),
+            ("color".into(), ("terminal.color".into(), 0)),
+        ]);
+        let code = translate_effects(&file, "ui", &imports, false, &mut effects).unwrap();
+        assert!(code.contains("remote() -> bool needs { std.sys.Env }"));
+        assert!(code.contains("display() -> bool needs { std.sys.Env, std.sys.Stdio }"));
+        assert!(!code.contains("fails"));
+        let main = syn::parse_quote! { fn main(){let value=remote();println!("{value}");} };
+        let imports = BTreeMap::from([("remote".into(), ("ui.remote".into(), 0))]);
+        let code = translate_effects(&main, "program", &imports, true, &mut effects).unwrap();
+        assert!(code.contains("main() -> u8 needs { std.sys.Stdio, std.sys.Env }"));
+        assert!(code.contains("ui.remote()"));
+        assert!(!code.contains("ui.remote()?"));
+    }
+
     #[test]
     fn follows_cycles_and_only_required_callers() {
         let file = syn::parse_quote! {

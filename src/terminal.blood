@@ -1,0 +1,182 @@
+// Adapted from OpenAI Codex terminal-detection. Capture once per UI session.
+@derive(Copy, std.Eq, std.Show)
+pub enum TerminalName {
+    AppleTerminal, Ghostty, Rex, Orca, Iterm2, WarpTerminal, VsCode, WezTerm,
+    Kitty, Alacritty, Konsole, GnomeTerminal, Vte, WindowsTerminal, Dumb, Unknown
+}
+@derive(Copy, std.Eq, std.Show)
+pub enum StdoutColorLevel { TrueColor, Ansi256, Ansi16, Unknown }
+@derive(Copy, std.Eq)
+pub enum TerminalBackend { Vte { version: Option<u32> } }
+@derive(std.Eq)
+pub enum Multiplexer { Tmux { version: Option<str> }, Zellij { version: Option<str> } }
+@derive(std.Eq)
+pub struct TerminalInfo {
+    pub name: TerminalName, pub term_program: Option<str>, pub version: Option<str>,
+    pub term: Option<str>, pub multiplexer: Option<Multiplexer>, pub backend: Option<TerminalBackend>
+}
+
+priv fn program_name(value: str) -> TerminalName {
+    let key = ""
+    for c in rust_trim_space(value, true).chars() {
+        if c == 32 || c == 45 || c == 95 || c == 46 { continue }
+        std.text.push_scalar(mut key, if c >= 65 && c <= 90 { c+32 } else { c })
+    }
+@ALIASES@
+    .Unknown
+}
+
+priv fn nonempty(key: str) -> Option<str> needs { std.sys.Env } {
+    let .Some(value) = std.sys.Env.var(key) else { return .None }
+    if rust_trim_space(value,true).is_empty() { return .None }
+    .Some(move value)
+}
+priv fn has(key: str) -> bool needs { std.sys.Env } { std.sys.Env.var(key) is .Some(_) }
+priv fn present(key: str) -> bool needs { std.sys.Env } { nonempty(key) is .Some(_) }
+priv fn tmux() -> bool needs { std.sys.Env } {
+    std.text.ascii_lower_str(std.sys.Env.var("TERM_PROGRAM") ?? "") == "tmux"
+}
+priv fn mux() -> Option<Multiplexer> needs { std.sys.Env } {
+    if present("TMUX") || present("TMUX_PANE") {
+        let v: Option<str> = if tmux() { nonempty("TERM_PROGRAM_VERSION") } else { .None }
+        return .Some(.Tmux { version: move v })
+    }
+    if present("ZELLIJ") || present("ZELLIJ_SESSION_NAME") || present("ZELLIJ_VERSION") {
+        return .Some(.Zellij { version: nonempty("ZELLIJ_VERSION") })
+    }
+    .None
+}
+
+priv fn identity(mut t: TerminalInfo) needs { std.sys.Env } {
+    if nonempty("TERM_PROGRAM") is .Some(p) && !tmux() {
+        t.name = program_name(p)
+        t.term_program = .Some(p.clone())
+        t.version = nonempty("TERM_PROGRAM_VERSION")
+        return
+    }
+    let term = std.sys.Env.var("TERM") ?? ""
+    if present("GHOSTTY_RESOURCES_DIR") { t.name = .Ghostty }
+    else if has("WEZTERM_VERSION") { t.name = .WezTerm; t.version = nonempty("WEZTERM_VERSION") }
+    else if has("ITERM_SESSION_ID") || has("ITERM_PROFILE") || has("ITERM_PROFILE_NAME") { t.name = .Iterm2 }
+    else if has("KITTY_WINDOW_ID") || term.contains("kitty") { t.name = .Kitty }
+    else if has("ALACRITTY_SOCKET") || term == "alacritty" { t.name = .Alacritty }
+    else if has("KONSOLE_VERSION") { t.name = .Konsole; t.version = nonempty("KONSOLE_VERSION") }
+    else if has("GNOME_TERMINAL_SCREEN") { t.name = .GnomeTerminal }
+    else if has("VTE_VERSION") { t.name = .Vte; t.version = nonempty("VTE_VERSION") }
+    else if has("WT_SESSION") { t.name = .WindowsTerminal }
+    else if !rust_trim_space(term,true).is_empty() {
+        if term == "dumb" { t.name = .Dumb }
+        else if term == "xterm-ghostty" { t.name = .Ghostty }
+        else if term == "xterm-rex" { t.name = .Rex }
+        else if term == "wezterm" || term == "wezterm-mux" { t.name = .WezTerm }
+        t.term = .Some(move term)
+    }
+}
+
+priv fn unsigned(value: str) -> Option<u64> {
+    let start: u64 = if value.starts_with("+") { 1 } else { 0 }
+    if start == value.len() { return .None }
+    for i in start..value.len() {
+        if value.byte(i) < 48 || value.byte(i) > 57 { return .None }
+    }
+    let n = std.num.parse_u64(value[start..value.len()]) catch { _ => { return .None } }
+    .Some(n)
+}
+
+pub fn terminal_info() -> TerminalInfo needs { std.sys.Env } {
+    let t = TerminalInfo { name: .Unknown, term_program: .None, version: .None,
+        term: .None, multiplexer: mux(), backend: .None }
+    identity(mut t)
+    if has("VTE_VERSION") || t.name is .Vte {
+        let raw = std.sys.Env.var("VTE_VERSION") ?? (t.version.clone() ?? "")
+        let version: Option<u32> = .None
+        if unsigned(raw) is .Some(n) && n <= 4294967295 { version = .Some(n.to_u32()) }
+        t.backend = .Some(.Vte { version: version })
+    }
+    move t
+}
+pub fn TerminalInfo.is_zellij(t: TerminalInfo) -> bool {
+    t.multiplexer is .Some(.Zellij { .. })
+}
+pub fn TerminalInfo.is_vscode_dev_container(t: TerminalInfo) -> bool needs { std.sys.Env } {
+    t.name is .VsCode && (std.sys.Env.var("REMOTE_CONTAINERS") ?? "") == "true"
+}
+pub fn is_ssh_session() -> bool needs { std.sys.Env } { has("SSH_TTY") || has("SSH_CONNECTION") }
+
+pub fn TerminalInfo.user_agent_token(t: TerminalInfo) -> str {
+    let token = match t.name {
+        .AppleTerminal => "Apple_Terminal", .Ghostty => "Ghostty", .Rex => "rex", .Orca => "Orca",
+        .Iterm2 => "iTerm.app", .WarpTerminal => "WarpTerminal", .VsCode => "vscode", .WezTerm => "WezTerm",
+        .Kitty => "kitty", .Alacritty => "Alacritty", .Konsole => "Konsole", .GnomeTerminal => "gnome-terminal",
+        .Vte => "VTE", .WindowsTerminal => "WindowsTerminal", .Dumb => "dumb", .Unknown => "unknown",
+    }
+    if t.term_program is .Some(p) { token = p.clone() }
+    else if t.term is .Some(s) { token = s.clone() }
+    if t.version is .Some(v) && !v.is_empty() { token.push("/$v") }
+    let out = ""
+    for c in token.chars() {
+        if (c >= 48 && c <= 57) || (c >= 65 && c <= 90) || (c >= 97 && c <= 122)
+            || c == 45 || c == 95 || c == 46 || c == 47 { std.text.push_scalar(mut out,c) }
+        else { out.push("_") }
+    }
+    move out
+}
+pub fn user_agent() -> str needs { std.sys.Env } { terminal_info().user_agent_token() }
+priv fn rust_trim_space(s: str, both: bool) -> str {
+    let start: u64 = 0
+    let end: u64 = 0
+    let offset: u64 = 0
+    for c in s.chars() {
+        let space = (c >= 9 && c <= 13) || c == 32 || c == 133 || c == 160 || c == 5760 || (c >= 8192 && c <= 8202) || c == 8232 || c == 8233 || c == 8239 || c == 8287 || c == 12288
+        if !space && both && end == 0 { start = offset }
+        offset += rust_utf8_width(c)
+        if !space { end = offset }
+    }
+    s[start..end].clone()
+}
+
+priv fn rust_utf8_width(c: u32) -> u64 {
+    if c < 128 { 1 } else if c < 2048 { 2 } else if c < 65536 { 3 } else { 4 }
+}
+
+// supports-color 3.0.2 (Unix) and is_ci 1.2.0. See NOTICE.
+priv fn ci() -> bool needs { std.sys.Env } {
+    let label = std.sys.Env.var("CI") ?? ""
+    if label == "true" || label == "1" || label == "woodpecker" { return true }
+    if (std.sys.Env.var("NODE") ?? "").ends_with("//heroku/node/bin/node") { return true }
+    for key in ["CI_NAME", "GITHUB_ACTION", "GITLAB_CI", "NETLIFY", "TRAVIS", "CODEBUILD_SRC_DIR", "BUILDER_OUTPUT", "GITLAB_DEPLOYMENT", "NOW_GITHUB_DEPLOYMENT", "NOW_BUILDER", "BITBUCKET_DEPLOYMENT", "GERRIT_PROJECT", "SYSTEM_TEAMFOUNDATIONCOLLECTIONURI", "BITRISE_IO", "BUDDY_WORKSPACE_ID", "BUILDKITE", "CIRRUS_CI", "APPVEYOR", "CIRCLECI", "SEMAPHORE", "DRONE", "DSARI", "TDDIUM", "STRIDER", "TASKCLUSTER_ROOT_URL", "JENKINS_URL", "bamboo.buildKey", "GO_PIPELINE_NAME", "HUDSON_URL", "WERCKER", "MAGNUM", "NEVERCODE", "RENDER", "SAIL_CI", "SHIPPABLE"] {
+        if has(key) { return true }
+    }
+    false
+}
+priv fn enabled(key: str) -> bool needs { std.sys.Env } {
+    (std.sys.Env.var(key) ?? "0") != "0"
+}
+
+pub fn stdout_color_level() -> StdoutColorLevel needs { std.sys.Env, std.sys.Stdio } {
+    if std.sys.Env.var("FORCE_COLOR") is .Some(f) {
+        let depth = if f == "false" { 0 } else { unsigned(f) ?? 1 }
+        if depth >= 3 { return .TrueColor }
+        if depth == 2 { return .Ansi256 }
+        if depth == 1 { return .Ansi16 }
+    } else if enabled("CLICOLOR_FORCE") { return .Ansi16 }
+    let term = std.sys.Env.var("TERM") ?? ""
+    if enabled("NO_COLOR") || term == "dumb" || (!std.sys.Stdio.is_tty(1) && !enabled("IGNORE_IS_TERMINAL")) { return .Unknown }
+    let color = std.sys.Env.var("COLORTERM") ?? ""
+    let program = std.sys.Env.var("TERM_PROGRAM") ?? ""
+    if color == "truecolor" || color == "24bit" || term.ends_with("direct")
+        || term.ends_with("truecolor") || program == "iTerm.app" { return .TrueColor }
+    if program == "Apple_Terminal" || term.ends_with("256") || term.ends_with("256color") { return .Ansi256 }
+    if term == "xterm-ghostty" && !has("FORCE_COLOR") && !enabled("CLICOLOR_FORCE") { return .TrueColor }
+    if has("COLORTERM") || has("TERM") || enabled("CLICOLOR") || ci() { return .Ansi16 }
+    .Unknown
+}
+pub fn interactive_level(level: StdoutColorLevel, name: TerminalName) -> StdoutColorLevel needs { std.sys.Env } {
+    if (has("WT_SESSION") || (level is .Ansi16 && name is .WindowsTerminal)) && !has("FORCE_COLOR") {
+        return .TrueColor
+    }
+    level
+}
+pub fn terminal_color_level() -> StdoutColorLevel needs { std.sys.Env, std.sys.Stdio } {
+    interactive_level(stdout_color_level(), terminal_info().name)
+}

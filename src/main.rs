@@ -48,6 +48,7 @@ mod schema_records;
 mod shapes;
 mod slice;
 mod target;
+mod terminal;
 mod text_utils;
 mod tls_fallback;
 mod tool_timing;

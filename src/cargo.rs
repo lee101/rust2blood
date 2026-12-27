@@ -35,7 +35,7 @@ struct Context<'a> {
     libs: &'a BTreeMap<String, links::Library>,
     target_env: Option<&'a build_script::TargetEnv<'a>>,
     provider: Option<crate::provider::Backend>,
-    effects: &'a mut BTreeSet<String>,
+    effects: &'a mut rust2blood::Effects,
     unit: &'a Value,
     backend: &'a mut links::Backend,
     types: &'a mut BTreeMap<String, String>,
@@ -64,7 +64,9 @@ fn translate(
         && pkg["name"] == crate::provider::PACKAGE
     {
         let code = crate::provider::library(root, pkg, namespace, target, exports, backend)?;
-        effects.extend(exports.keys().map(|name| format!("{namespace}.{name}")));
+        effects
+            .provider
+            .extend(exports.keys().map(|name| format!("{namespace}.{name}")));
         return Ok(code);
     }
     let manifest = inside(root, string(pkg, "manifest_path")?)?;
@@ -183,7 +185,11 @@ fn translate(
     let async_utils = !program
         && deps == BTreeSet::from(["rand", "tokio", "tokio-util"])
         && crate::async_utils::accepts(entries);
+    let terminal = !program
+        && deps == BTreeSet::from(["supports-color", "tracing"])
+        && crate::terminal::accepts(entries);
     let linked = !uri
+        && !terminal
         && !async_utils
         && !atom
         && !cache
@@ -230,6 +236,23 @@ fn translate(
         return crate::resources::translate(dir, &source, namespace);
     }
     target.resolve(&mut file)?;
+    if terminal {
+        let child = source.with_file_name("color.rs");
+        let path = inside(dir, child.to_str().ok_or("invalid module path")?)?;
+        let color = fs::read_to_string(path).map_err(|e| e.to_string())?;
+        if !target.dependency("cfg(unix)", "")? {
+            return Err("terminal detection requires a Unix target".into());
+        }
+        let code = crate::terminal::translate(file, &color, namespace, types, exports)?;
+        effects
+            .env
+            .extend(exports.keys().map(|name| format!("{namespace}.{name}")));
+        effects.stdio.extend(
+            ["stdout_color_level", "terminal_color_level"]
+                .map(|name| format!("{namespace}.{name}")),
+        );
+        return Ok(code);
+    }
     if async_utils {
         let child = source.with_file_name("backoff.rs");
         let path = inside(dir, child.to_str().ok_or("invalid module path")?)?;
@@ -384,14 +407,14 @@ fn translate(
     if program {
         exports.clear();
         links::bind(&mut file, &mut imports)?;
-        return rust2blood::translate_provider_calls(&file, namespace, &imports, true, effects);
+        return rust2blood::translate_effects(&file, namespace, &imports, true, effects);
     }
     if linked {
         links::bind(&mut file, &mut imports)?;
         if exports.is_empty() {
             return Err("no public library functions".into());
         }
-        return rust2blood::translate_provider_calls(&file, namespace, &imports, false, effects);
+        return rust2blood::translate_effects(&file, namespace, &imports, false, effects);
     }
     if let Some(map) = binding {
         let mut code =
@@ -455,7 +478,7 @@ impl Package<'_> {
         pkg: &Value,
         ns: &str,
         selection: Selection<'_>,
-        effects: &mut BTreeSet<String>,
+        effects: &mut rust2blood::Effects,
     ) -> Result<(String, Option<links::Library>), String> {
         let mut library = None;
         let mut bins = Vec::new();
@@ -711,7 +734,7 @@ fn run_inner(
     let mut output = String::new();
     let mut namespaces = BTreeSet::new();
     let mut libs = BTreeMap::new();
-    let mut effects = BTreeSet::new();
+    let mut effects = rust2blood::Effects::default();
     let strict = selected.is_some() || roots.is_some();
     let mut graph = Vec::new();
     let ordered = if let Some(names) = roots {
