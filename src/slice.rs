@@ -34,6 +34,7 @@ impl<'a> Index<'a> {
                 Item::Fn(f) => &f.sig.ident,
                 Item::Const(c) => &c.ident,
                 Item::Enum(e) => &e.ident,
+                Item::Struct(s) => &s.ident,
                 _ => continue,
             };
             names.entry(ident.to_string()).or_default().push(i);

@@ -169,3 +169,9 @@ re-export chains and applies the target configuration before loading
 children. The generated namespace is flat, so colliding definitions,
 ambiguous module files, path overrides, wildcard imports, and cycles
 are rejected. Rust visibility boundaries are not reproduced in Blood.
+
+`slice` can also select named record declarations and their local field
+dependencies. For generic records, the compiler preserves Clone and Eq
+constraints written inline or as simple where predicates. It rejects
+unknown bounds. Selecting a record alone translates its data layout,
+excluding impl blocks.

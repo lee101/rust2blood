@@ -18,6 +18,83 @@ fn parameters(g: &Generics) -> Result<Vec<String>> {
         })
         .collect()
 }
+// Keep declaration constraints distinct from use-site type arguments.
+fn record_parameters(g: &Generics) -> Result<(Vec<String>, Vec<String>)> {
+    let mut names = vec![];
+    let mut limits = BTreeMap::<String, Vec<String>>::new();
+    for p in &g.params {
+        let GenericParam::Type(t) = p else {
+            return Err("expected type parameter".into());
+        };
+        if t.default.is_some() || !t.attrs.is_empty() {
+            return Err("generic default or attribute".into());
+        }
+        let name = t.ident.to_string();
+        if limits.insert(name.clone(), vec![]).is_some() {
+            return Err("duplicate parameter".into());
+        }
+        names.push(name);
+    }
+    let mut add = |name: String,
+                   bounds: &syn::punctuated::Punctuated<syn::TypeParamBound, syn::Token![+]>|
+     -> Result<()> {
+        let list = limits.get_mut(&name).ok_or("unknown constrained type")?;
+        for bound in bounds {
+            let syn::TypeParamBound::Trait(t) = bound else {
+                return Err("unsupported lifetime bound".into());
+            };
+            if t.lifetimes.is_some() || !matches!(t.modifier, syn::TraitBoundModifier::None) {
+                return Err("conditional trait bound".into());
+            }
+            let b = if t.path.is_ident("Clone") {
+                "std.Clone"
+            } else if t.path.is_ident("Eq") {
+                "std.Eq"
+            } else {
+                return Err("unsupported record bound".into());
+            };
+            if !list.iter().any(|s| s == b) {
+                list.push(b.into())
+            }
+        }
+        Ok(())
+    };
+    for p in g.type_params() {
+        add(p.ident.to_string(), &p.bounds)?
+    }
+    if let Some(c) = &g.where_clause {
+        for p in &c.predicates {
+            let syn::WherePredicate::Type(t) = p else {
+                return Err("expected bounded parameter".into());
+            };
+            let Type::Path(ty) = &t.bounded_ty else {
+                return Err("expected type parameter".into());
+            };
+            if ty.qself.is_some() || t.lifetimes.is_some() {
+                return Err("unsupported associated bound".into());
+            }
+            add(
+                ty.path
+                    .get_ident()
+                    .ok_or("expected simple parameter")?
+                    .to_string(),
+                &t.bounds,
+            )?;
+        }
+    }
+    let declarations = names
+        .iter()
+        .map(|name| {
+            let bounds = &limits[name];
+            if bounds.is_empty() {
+                name.clone()
+            } else {
+                format!("{name}: {}", bounds.join(" + "))
+            }
+        })
+        .collect();
+    Ok((names, declarations))
+}
 fn checked(attrs: &[syn::Attribute], record: bool) -> Result<bool> {
     let mut eq = false;
     for a in attrs {
@@ -32,7 +109,7 @@ fn checked(attrs: &[syn::Attribute], record: bool) -> Result<bool> {
                 .map_err(|e| e.to_string())?
             {
                 match d.to_string().as_str() {
-                    "Debug" | "Clone" | "PartialEq" => {}
+                    "Debug" | "Clone" | "Copy" | "PartialEq" => {}
                     "Eq" => eq = true,
                     _ => return Err("unsupported generic derive".into()),
                 }
@@ -178,7 +255,7 @@ pub fn translate(file: &syn::File, ns: &str) -> Result<String> {
     sc.full = true;
     for item in &file.items {
         if let Item::Struct(s) = item {
-            let params = parameters(&s.generics)?;
+            let (params, _) = record_parameters(&s.generics)?;
             records.insert(s.ident.to_string(), params.len());
         }
     }
@@ -190,7 +267,7 @@ pub fn translate(file: &syn::File, ns: &str) -> Result<String> {
                 } else {
                     ""
                 };
-                let params = parameters(&s.generics)?;
+                let (params, declarations) = record_parameters(&s.generics)?;
                 let types = params.iter().cloned().collect();
                 let mut fields = Vec::new();
                 for f in &s.fields {
@@ -203,7 +280,7 @@ pub fn translate(file: &syn::File, ns: &str) -> Result<String> {
                 }
                 defs.push(format!(
                     "{derive}pub struct {} {{ {} }}",
-                    apply(&s.ident.to_string(), &params),
+                    apply(&s.ident.to_string(), &declarations),
                     fields.join(", ")
                 ));
             }
@@ -277,7 +354,7 @@ mod tests {
     #[test]
     fn reject_bounds_or_unresolved_associated_outputs() {
         for source in [
-            "struct S<T: Clone>{p:T}",
+            "struct S<T: Send>{p:T}",
             "struct S<T>{p:T} impl<T> S<T>{fn f(&self){#[cfg(unix)] return;}}",
             "struct S<T>{v:T} trait X{type T:Clone;}",
             "struct S<T>{v:T} trait X{fn read(&self)->Self::Other;}",
@@ -285,4 +362,16 @@ mod tests {
             assert!(translate(&syn::parse_file(source).unwrap(), "demo").is_err());
         }
     }
+}
+
+#[test]
+fn record_bound_preservation() {
+    let file = syn::parse_file(
+        "struct State<T> where T: Clone+Eq {value:T} struct Wrap<A:Clone+Eq>{inner:State<A>}",
+    )
+    .unwrap();
+    let code = translate(&file, "demo").unwrap();
+    assert!(code.contains("State<T: std.Clone + std.Eq>"));
+    assert!(code.contains("Wrap<A: std.Clone + std.Eq>"));
+    assert!(code.contains("inner: State<A>"));
 }
