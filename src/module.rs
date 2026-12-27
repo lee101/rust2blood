@@ -1417,6 +1417,16 @@ pub fn translate_linked(
             }
         }
         fn visit_attribute(&mut self, a: &'a syn::Attribute) {
+            // A crate-level Rust expansion depth limit has no runtime effect.
+            if a.path().is_ident("recursion_limit")
+                && matches!(a.style, syn::AttrStyle::Inner(_))
+                && let syn::Meta::NameValue(m) = &a.meta
+                && let Expr::Lit(l) = &m.value
+                && let Lit::Str(limit) = &l.lit
+                && limit.value().parse::<usize>().is_ok()
+            {
+                return;
+            }
             if ![
                 "doc", "inline", "must_use", "allow", "warn", "deny", "forbid", "cold",
             ]
@@ -1825,5 +1835,17 @@ mod tests {
         assert!(out.contains("scalar == 65 || scalar == 66"));
         assert!(out.contains("priv fn rust_trim_space"));
         assert!(out.contains("priv fn rust_utf8_width"));
+    }
+}
+
+#[test]
+fn rust_expansion_limit_is_not_a_conditional_attribute() {
+    for (attr, ok) in [
+        (r#"#![recursion_limit="256"]"#, true),
+        (r#"#![recursion_limit="bad"]"#, false),
+        ("#![cfg(test)]", false),
+    ] {
+        let file = syn::parse_file(&format!("{attr} fn f()->bool{{true}}")).unwrap();
+        assert_eq!(translate_module(&file, "demo").is_ok(), ok);
     }
 }
