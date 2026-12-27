@@ -122,6 +122,28 @@ pub fn guarded(source: &str, ns: &str, response: &str, policy: &str) -> Result<S
     Ok(out)
 }
 
+/// An external transport owns the pending transfer. Its read operation
+/// borrows the permit so each poll can check for revocation as well.
+pub fn with_transport(
+    source: &str,
+    ns: &str,
+    response: &str,
+    policy: &str,
+    transport: &str,
+) -> Result<String, String> {
+    let code = guarded(source, ns, response, policy)?;
+    Ok(code
+        .replace("std.sys.IoChild", &format!("{transport}.Transfer"))
+        .replace(
+            "needs { std.sys.Process }",
+            &format!("needs {{ std.sys.Process, {transport}.Driver }}"),
+        )
+        .replace(
+            "body.child.read_stdout_some(mut bytes)",
+            "body.child.read_stdout_some(mut bytes,body.permit)",
+        ))
+}
+
 fn lower(source: &str, ns: &str, reader: &str) -> Result<String, String> {
     let file = syn::parse_file(source).map_err(|e| e.to_string())?;
     let stream = normalize(functions(&file, "bounded_response_stream")?);
@@ -198,6 +220,18 @@ mod tests {
             assert!(guarded(&source(), "demo", &changed, "policy").is_err());
         }
     }
+    #[test]
+    fn transport_keeps_revocation_and_byte_guards() {
+        let code =
+            with_transport(&source(), "demo", RESPONSE, "example.policy", "demo.http").unwrap();
+        assert!(code.contains("demo.http.Transfer.abort(move body.child)"));
+        assert!(code.contains("body.child.read_stdout_some(mut bytes,body.permit)"));
+        assert!(code.contains("std.sys.Process, demo.http.Driver"));
+        assert!(code.contains("bytes.clear(); body.ended = true"));
+        assert!(code.contains("size <= budget.remaining"));
+        assert!(with_transport(&source(), "demo", "", "example.policy", "demo.http").is_err());
+    }
+
     fn source() -> String {
         let mut s = stream_pattern(">", "<=").to_string();
         s.push_str(&collector_pattern().to_string());

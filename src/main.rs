@@ -76,7 +76,7 @@ const HELP: &str = "rust2blood 0.1.0
   rust2blood model-instructions ROOT NS  Translate catalog instruction selection and personality removal
   rust2blood network-policy ROOT NS  Translate HTTP permits and server restrictions
   rust2blood redirect FILE NS      Translate route-aware HTTP redirect policy
-  rust2blood response-limit FILE NS  Translate bounded HTTP stream and body readers
+  rust2blood response-limit FILE NS [RESPONSE POLICY_NS [--transport NS]]  Translate bounded HTTP readers
   rust2blood retry-after FILE NS  Translate monotonic HTTP retry advice
   rust2blood custom-ca FILE NS     Translate environment bundle selection and PEM extraction
   rust2blood path-links PATH_URI_SRC NS ID_NS  Translate lexical file and environment links
@@ -244,14 +244,21 @@ fn run() -> Result<(), String> {
             let src = fs::read_to_string(path).map_err(|e| e.to_string())?;
             print!("{}", redirect::translate(&src, ns)?);
         }
-        [cmd, path, ns, response, policy]
+        [cmd, path, ns, response, policy, rest @ ..]
             if cmd == "response-limit"
                 && ns.split('.').all(ident)
                 && policy.split('.').all(ident) =>
         {
             let src = fs::read_to_string(path).map_err(|e| e.to_string())?;
             let guard = fs::read_to_string(response).map_err(|e| e.to_string())?;
-            print!("{}", response_limit::guarded(&src, ns, &guard, policy)?);
+            let code = match rest {
+                [] => response_limit::guarded(&src, ns, &guard, policy)?,
+                [flag, transport] if flag == "--transport" && transport.split('.').all(ident) => {
+                    response_limit::with_transport(&src, ns, &guard, policy, transport)?
+                }
+                _ => return Err("invalid response transport".into()),
+            };
+            print!("{code}");
         }
         [cmd, path, ns] if cmd == "response-limit" && ns.split('.').all(ident) => {
             let src = fs::read_to_string(path).map_err(|e| e.to_string())?;
