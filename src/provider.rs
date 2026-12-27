@@ -192,3 +192,119 @@ pub fn {name}() needs {{ Rustls }} fails {{ ProviderError }} {{
 "#
     ))
 }
+
+pub const PACKAGE: &str = "codex-utils-rustls-provider";
+const NS: &str = "codex_packages.p_codex_utils_rustls_provider";
+
+pub fn library(
+    root: &std::path::Path,
+    pkg: &serde_json::Value,
+    ns: &str,
+    target: &crate::target::Target,
+    exports: &mut std::collections::BTreeMap<String, usize>,
+) -> R<String> {
+    let targets = pkg["targets"].as_array().ok_or("provider targets")?;
+    let deps = pkg["dependencies"].as_array().ok_or("provider deps")?;
+    let [dep] = deps.as_slice() else {
+        return Err("unexpected provider dependencies".into());
+    };
+    let targets = targets
+        .iter()
+        .filter(|t| !matches!(t["kind"][0].as_str(), Some("test" | "example" | "bench")))
+        .collect::<Vec<_>>();
+    let [lib] = targets.as_slice() else {
+        return Err("expected one provider library".into());
+    };
+    if ns != NS
+        || lib["kind"] != serde_json::json!(["lib"])
+        || dep["name"] != "rustls"
+        || dep["source"] != "registry+https://github.com/rust-lang/crates.io-index"
+        || !dep["kind"].is_null()
+        || !dep["rename"].is_null()
+        || dep["optional"] != false
+        || dep["uses_default_features"] != false
+        || !matches!(dep["req"].as_str(), Some("^0.23.46" | "=0.23.46"))
+        || dep["features"] != serde_json::json!(["aws_lc_rs", "std"])
+    {
+        return Err("unmatched rustls dependency or target".into());
+    }
+    let manifest = crate::cargo::inside(
+        root,
+        pkg["manifest_path"]
+            .as_str()
+            .ok_or("missing provider manifest")?,
+    )?;
+    let source = crate::cargo::inside(
+        manifest.parent().ok_or("missing provider directory")?,
+        lib["src_path"].as_str().ok_or("missing provider source")?,
+    )?;
+    let mut file = syn::parse_file(&std::fs::read_to_string(source).map_err(|e| e.to_string())?)
+        .map_err(|e| e.to_string())?;
+    target.resolve(&mut file)?;
+    let code = translate(&file, ns)?;
+    for item in &file.items {
+        if let Item::Fn(f) = item
+            && matches!(f.vis, Visibility::Public(_))
+        {
+            exports.insert(f.sig.ident.to_string(), 0);
+        }
+    }
+    Ok(code)
+}
+
+// Consume only a direct, unconditional leading call. The original body stays
+// in a separate namespace, so normal lowering cannot reorder it with setup.
+pub fn program(
+    file: &mut syn::File,
+    imports: &mut std::collections::BTreeMap<String, (String, usize)>,
+) -> R<String> {
+    let main = file
+        .items
+        .iter_mut()
+        .find_map(|i| match i {
+            Item::Fn(f) if f.sig.ident == "main" => Some(f),
+            _ => None,
+        })
+        .ok_or("missing provider caller")?;
+    let Some(Stmt::Expr(Expr::Call(call), _)) = main.block.stmts.first() else {
+        return Err("expected provider initialization first".into());
+    };
+    let Expr::Path(path) = &*call.func else {
+        return Err("expected direct initializer".into());
+    };
+    let key = path.to_token_stream().to_string().replace(' ', "");
+    let prefix = format!("{NS}.");
+    let (symbol, 0) = imports
+        .get(&key)
+        .cloned()
+        .ok_or("unbound provider initializer")?
+    else {
+        return Err("provider arguments".into());
+    };
+    if !call.attrs.is_empty()
+        || !call.args.is_empty()
+        || !path.attrs.is_empty()
+        || !symbol.starts_with(&prefix)
+    {
+        return Err("unsupported provider call".into());
+    }
+    main.block.stmts.remove(0);
+    imports.retain(|_, (s, _)| !s.starts_with(&prefix));
+    let body = rust2blood::translate_program(file, "app_body", imports)?;
+    Ok(format!(
+        r#"{body}
+
+namespace program
+
+pub fn main() -> u8 needs {{ std.sys.Stdio }} fails {{ std.sys.IoError }} {{
+    provide {{ {NS}.Rustls }} {{
+        {symbol}() catch {{
+            {NS}.ProviderError.Missing => {{ return 2 }},
+            {NS}.ProviderError.UnsupportedScheme => {{ return 3 }},
+        }}
+    }}
+    app_body.main()?
+}}
+"#
+    ))
+}

@@ -17,12 +17,17 @@ fn array<'a>(v: &'a Value, field: &str) -> Result<&'a [Value], String> {
         .map(Vec::as_slice)
         .ok_or_else(|| format!("missing array {field}"))
 }
-fn inside(root: &Path, src: &str) -> Result<std::path::PathBuf, String> {
+pub(super) fn inside(root: &Path, src: &str) -> Result<std::path::PathBuf, String> {
     let path = Path::new(src).canonicalize().map_err(|e| e.to_string())?;
     if !path.starts_with(root) || !path.is_file() {
         return Err("target outside package".into());
     }
     Ok(path)
+}
+struct Context<'a> {
+    libs: &'a BTreeMap<String, links::Library>,
+    provider: bool,
+    dependency: bool,
 }
 fn translate(
     root: &Path,
@@ -30,9 +35,17 @@ fn translate(
     namespace: &str,
     target: &crate::target::Target,
     binding: Option<&crate::chartable::Binding>,
-    libs: &BTreeMap<String, links::Library>,
+    context: Context<'_>,
     exports: &mut BTreeMap<String, usize>,
 ) -> Result<String, String> {
+    let Context {
+        libs,
+        provider,
+        dependency,
+    } = context;
+    if provider && pkg["name"] == crate::provider::PACKAGE {
+        return crate::provider::library(root, pkg, namespace, target, exports);
+    }
     let manifest = inside(root, string(pkg, "manifest_path")?)?;
     let dir = manifest.parent().ok_or("missing package directory")?;
     let targets = array(pkg, "targets")?;
@@ -49,8 +62,9 @@ fn translate(
         }
     }
     let (lib, program) = match (lib_targets.as_slice(), bins.as_slice()) {
+        ([lib], _) if dependency => (lib, false),
         ([lib], []) => (lib, false),
-        ([], [bin]) => (bin, true),
+        ([], [bin]) if !dependency => (bin, true),
         _ => return Err("expected one library or binary target".into()),
     };
     let deps = array(pkg, "dependencies")?
@@ -115,6 +129,9 @@ fn translate(
     if program {
         exports.clear();
         links::bind(&mut file, &mut imports)?;
+        if provider && !dependency {
+            return crate::provider::program(&mut file, &mut imports);
+        }
         return rust2blood::translate_program(&file, namespace, &imports);
     }
     if linked {
@@ -160,16 +177,17 @@ pub fn run(
     selected: Option<(&str, &str)>,
     binding: Option<crate::chartable::Binding>,
 ) -> Result<String, String> {
-    run_inner(root, selected, binding, false)
+    run_inner(root, selected, binding, false, false)
 }
-pub fn program(root: &Path, name: &str) -> Result<String, String> {
-    run_inner(root, Some((name, "program")), None, true)
+pub fn program(root: &Path, name: &str, provider: bool) -> Result<String, String> {
+    run_inner(root, Some((name, "program")), None, true, provider)
 }
 fn run_inner(
     root: &Path,
     selected: Option<(&str, &str)>,
     binding: Option<crate::chartable::Binding>,
     executable: bool,
+    provider: bool,
 ) -> Result<String, String> {
     let root = root.canonicalize().map_err(|e| e.to_string())?;
     let config = Command::new("rustc")
@@ -272,7 +290,19 @@ fn run_inner(
             return Err(format!("invalid or duplicate namespace {ns}"));
         }
         let mut exports = BTreeMap::new();
-        match translate(&root, pkg, &ns, &target, active, &libs, &mut exports) {
+        match translate(
+            &root,
+            pkg,
+            &ns,
+            &target,
+            active,
+            Context {
+                libs: &libs,
+                provider,
+                dependency: selected.is_some_and(|(s, _)| s != name),
+            },
+            &mut exports,
+        ) {
             Ok(code) => {
                 let dir = Path::new(string(pkg, "manifest_path")?)
                     .parent()

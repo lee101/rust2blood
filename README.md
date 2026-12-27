@@ -299,3 +299,15 @@ the path to utils/rustls-provider/src/lib.rs. The probe links the pinned
 external rustls library with an isolated Blood executable and checks
 repeated initialization, provider preservation and rejected source changes.
 This opt-in adapter is separate from the ordinary package pass.
+
+The build command accepts an explicit external archive for the inspected
+provider package. For example, after running the probe, use
+`rust2blood build ROOT NAME OUTPUT --rustls-library runtime/rustls/target/release/libr2b_rustls.a`.
+Only use trusted archives. The caller must begin with a direct unconditional
+call to the imported initializer. The generated entry point exits with status
+2 for an absent provider or 3 for an unsupported scheme. Other call sites
+still require effect propagation. The executable contains Rust library code.
+
+When following a path dependency, Cargo selects its library even if the
+dependency also ships binaries. The workspace report and direct package
+translation continue to reject mixed targets until all targets are supported.

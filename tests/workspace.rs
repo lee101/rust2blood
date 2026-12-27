@@ -129,6 +129,18 @@ fn transitive_path_calls_follow_cargo_aliases_and_fail_closed() {
             .output()
             .unwrap()
     };
+    // Cargo only selects the library when this package is a dependency.
+    fs::write(
+        root.join("leaf-lib/src/main.rs"),
+        "compile_error!(\"unselected binary\");",
+    )
+    .unwrap();
+    let whole = Command::new(env!("CARGO_BIN_EXE_rust2blood"))
+        .args(["package", ".", "leaf-lib", "leaf"])
+        .current_dir(&root)
+        .output()
+        .unwrap();
+    assert!(!whole.status.success() && whole.stdout.is_empty());
     let out = run();
     assert!(
         out.status.success(),

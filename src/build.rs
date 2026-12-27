@@ -33,15 +33,23 @@ fn stage(parent: &Path) -> io::Result<Stage> {
     ))
 }
 
-fn compile(source: &str, destination: &Path) -> io::Result<()> {
+fn compile(source: &str, destination: &Path, archive: Option<&Path>) -> io::Result<()> {
     let parent = destination
         .parent()
         .ok_or_else(|| io::Error::other("expected output file"))?;
     let stage = stage(parent)?;
-    fs::write(
-        stage.0.join("package.blood"),
-        "Package { name: \"program\", version: \"0.1.0\", entry: \"program.main\" }\n",
-    )?;
+    let manifest = if let Some(path) = archive {
+        let dir = stage.0.join("lib");
+        fs::create_dir(&dir)?;
+        if !path.is_file() {
+            return Err(io::Error::other("expected rustls static archive"));
+        }
+        fs::copy(path, dir.join("libr2b_rustls.a"))?;
+        include_str!("../runtime/rustls/probe/package.blood").replace("binding", "program")
+    } else {
+        "Package { name: \"program\", version: \"0.1.0\", entry: \"program.main\" }\n".to_owned()
+    };
+    fs::write(stage.0.join("package.blood"), manifest)?;
     fs::write(stage.0.join("main.blood"), source)?;
     let status = Command::new("blood")
         .args(["build", "-o", "executable"])
@@ -52,7 +60,13 @@ fn compile(source: &str, destination: &Path) -> io::Result<()> {
     }
     fs::hard_link(stage.0.join("executable"), destination)
 }
-pub fn run(root: &Path, name: &str, destination: &Path) -> Result<(), String> {
-    let code = super::cargo::program(root, name)?;
-    compile(&code, destination).map_err(|e| format!("cannot build {}: {e}", destination.display()))
+pub fn run(
+    root: &Path,
+    name: &str,
+    destination: &Path,
+    archive: Option<&Path>,
+) -> Result<(), String> {
+    let code = super::cargo::program(root, name, archive.is_some())?;
+    compile(&code, destination, archive)
+        .map_err(|e| format!("cannot build {}: {e}", destination.display()))
 }

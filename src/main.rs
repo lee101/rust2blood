@@ -25,7 +25,7 @@ mod wire;
 use std::{collections::BTreeMap, env, fs, path::Path, process::ExitCode};
 const HELP: &str = "rust2blood 0.1.0
   rust2blood workspace ROOT                   Audit complete production packages
-  rust2blood build ROOT NAME OUTPUT           Build a translated executable with Blood
+  rust2blood build ROOT NAME OUTPUT [--rustls-library ARCHIVE]  Build a translated executable with Blood
   rust2blood package ROOT NAME NS             Translate one complete Cargo package
   rust2blood package ROOT NAME NS --char-map DEP FN TABLE
   rust2blood workspace ROOT --char-map NAME DEP FN TABLE
@@ -145,7 +145,17 @@ fn run() -> Result<(), String> {
     let a = env::args().skip(1).collect::<Vec<_>>();
     match a.as_slice() {
         [cmd, root, name, output] if cmd == "build" => {
-            build::run(Path::new(root), name, Path::new(output))?
+            build::run(Path::new(root), name, Path::new(output), None)?
+        }
+        [cmd, root, name, output, flag, archive]
+            if cmd == "build" && flag == "--rustls-library" =>
+        {
+            build::run(
+                Path::new(root),
+                name,
+                Path::new(output),
+                Some(Path::new(archive)),
+            )?
         }
         [cmd, path, ns] if cmd == "provider" && ns.split('.').all(ident) => {
             let src = fs::read_to_string(path).map_err(|e| e.to_string())?;

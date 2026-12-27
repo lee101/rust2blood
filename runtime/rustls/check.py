@@ -63,6 +63,56 @@ def main(source, compiler):
             ["./verify"],
         ]:
             subprocess.run(command, cwd=stage, env=env, check=True)
+        workspace = Path(tmp) / "caller"
+        (workspace / "src").mkdir(parents=True)
+        (workspace / "provider/src").mkdir(parents=True)
+        (workspace / "provider/src/lib.rs").write_text(original)
+        (workspace / "Cargo.toml").write_text("""
+[workspace]
+members = ["provider"]
+[package]
+name = "caller"
+version = "0.1.0"
+edition = "2024"
+[dependencies]
+tls = { package = "codex-utils-rustls-provider", path = "provider" }
+""")
+        (workspace / "provider/Cargo.toml").write_text("""
+[package]
+name = "codex-utils-rustls-provider"
+version = "0.1.0"
+edition = "2024"
+[dependencies]
+rustls = { version = "=0.23.46", default-features = false, features = ["aws_lc_rs","std"] }
+""")
+        caller = workspace / "src/main.rs"
+        caller.write_text(
+            'use tls::ensure_rustls_crypto_provider as init; fn main(){ init(); println!("initialized"); }'
+        )
+        subprocess.run(
+            ["cargo", "generate-lockfile", "--offline"],
+            cwd=workspace,
+            check=True,
+            env=env,
+        )
+        dest = workspace / "compiled"
+        build = [compiler, "build", workspace, "caller", dest]
+        flags = ["--rustls-library", project / "target/release/libr2b_rustls.a"]
+
+        def reject(command):
+            result = subprocess.run(command, check=False, capture_output=True, env=env)
+            if result.returncode == 0 or dest.exists():
+                raise ValueError("unexpected build success")
+
+        reject(build)
+        subprocess.run(build + flags, env=env, check=True)
+        if subprocess.check_output([dest]) != b"initialized\n":
+            raise ValueError("missing provider consumer output")
+        dest.unlink()
+        caller.write_text(
+            'fn main(){ println!("early"); tls::ensure_rustls_crypto_provider(); }'
+        )
+        reject(build + flags)
     print(
         "rustls ABI: original initializer linked, repeated installation and scheme check passed"
     )
