@@ -2,6 +2,7 @@ mod cargo;
 mod chartable;
 mod dispatch;
 mod display;
+mod futures;
 mod inventory;
 mod methods;
 mod newtype;
@@ -22,6 +23,7 @@ const HELP: &str = "rust2blood 0.1.0
   rust2blood target-modules ROOT CFG          Scan for one target
   rust2blood module FILE.rs NAMESPACE         Translate a self-contained module
   rust2blood module FILE.rs NAMESPACE --char-binding NAME  Bind one external character mapping
+  rust2blood async FILE NS NAMES...            Lower resumable Boolean decisions
   rust2blood display FILE NS ROOTS...           Include enum Display match arms
   rust2blood slice FILE NS FUNCTIONS...      Include referenced same-file helpers
   rust2blood emit FILE.rs [FUNCTION ...]     Lower functions into a Blood fragment
@@ -129,6 +131,11 @@ fn run() -> Result<(), String> {
     let a = env::args().skip(1).collect::<Vec<_>>();
     match a.as_slice() {
         [cmd] if cmd == "--help" || cmd == "-h" => println!("{HELP}"),
+        [cmd, path, ns, names @ ..] if cmd == "async" && ns.split('.').all(ident) => {
+            let file = syn::parse_file(&fs::read_to_string(path).map_err(|e| e.to_string())?)
+                .map_err(|e| e.to_string())?;
+            print!("{}", futures::generate(&file, ns, names)?);
+        }
         [cmd, root, name, ns, flag, dependency, function, table]
             if cmd == "package" && ns.split('.').all(ident) && flag == "--char-map" =>
         {

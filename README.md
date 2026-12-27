@@ -144,3 +144,12 @@ inherent methods, Default constructors and trait signatures with associated
 output types. The compiler maps associated outputs to explicit Blood trait
 parameters. Bounds, async trait methods and general trait implementations
 remain unsupported.
+
+### Polling asynchronous decisions
+
+`rust2blood async FILE NS NAME...` emits a Blood state machine for each
+selected async Boolean expression. Arguments can be booleans or owned
+`impl Future<Output=bool>` values. The caller drives `poll()` and provides
+the child future implementations. Short-circuit branches skip unused children,
+Pending preserves the current child, and polling after Ready returns Complete.
+This pass has no executor, wake registration, or general I/O support.
