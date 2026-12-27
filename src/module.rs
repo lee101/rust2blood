@@ -1050,6 +1050,19 @@ pub fn translate_with_char_binding(
     let mut out = format!("namespace {ns}\n\n{}\n", defs.join("\n\n"));
     for (symbol, definition) in [
         (
+            "rust_take_chars",
+            r#"priv fn rust_take_chars(s: str, count: u64) -> str {
+    let result = ""
+    let n: u64 = 0
+    for c in s.chars() {
+        if n == count { break }
+        std.text.push_scalar(mut result, c)
+        n += 1
+    }
+    result
+}"#,
+        ),
+        (
             "rust_inclusive_lines",
             r#"priv fn rust_inclusive_lines(s: str) -> Vec<str> {
     let result = Vec.new<str>()

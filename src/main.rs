@@ -3,10 +3,12 @@ mod probes;
 mod projection;
 mod resources;
 mod shapes;
+mod slice;
 use std::{collections::BTreeMap, env, fs, path::Path, process::ExitCode};
 const HELP: &str = "rust2blood 0.1.0
   rust2blood module FILE.rs NAMESPACE         Translate a self-contained module
   rust2blood module FILE.rs NAMESPACE --char-binding NAME  Bind one external character mapping
+  rust2blood slice FILE NS FUNCTIONS...      Include referenced same-file helpers
   rust2blood emit FILE.rs [FUNCTION ...]     Lower functions into a Blood fragment
   rust2blood audit DIRECTORY                 Report top-level function coverage as TSV
   rust2blood projection FILE NS STRUCT FIELDS...  Emit a scalar JSON decoder
@@ -129,6 +131,12 @@ fn run() -> Result<(), String> {
                 "{}",
                 resources::translate(Path::new(root), Path::new(file), ns)?
             );
+        }
+        [cmd, path, ns, roots @ ..] if cmd == "slice" && ns.split('.').all(ident) => {
+            let text = fs::read_to_string(path).map_err(|e| e.to_string())?;
+            let file = syn::parse_file(&text).map_err(|e| e.to_string())?;
+            let selected = slice::Index::new(&file).select(roots)?;
+            println!("{}", rust2blood::translate_module(&selected, ns)?);
         }
         [cmd, path] if cmd == "audit" => return scan(Path::new(path)),
         [cmd, path, ns, flag, binding]

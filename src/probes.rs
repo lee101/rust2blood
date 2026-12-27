@@ -38,6 +38,13 @@ fn sample(t: &Type, index: usize) -> Option<(String, String)> {
     let pair = |v: &str| Some((v.to_string(), v.to_string()));
     match t.to_token_stream().to_string().replace(' ', "").as_str() {
         "&str" | "&'staticstr" => pair(s),
+        "Duration" => {
+            let ms = [0, 999, 1125, 60000, 61000, 3600000][index];
+            Some((
+                format!("Duration::from_millis({ms})"),
+                format!("std.time.millis({ms})"),
+            ))
+        }
         "char" => {
             let ch = ['a', 'π', '猫', '🦀', 'é', ' '][index];
             Some((format!("{ch:?}"), (ch as u32).to_string()))
@@ -66,15 +73,27 @@ pub fn add(
     output: &mut String,
     calls: &mut String,
     f: &ItemFn,
+    items: &[syn::Item],
     ns: &str,
     id: usize,
 ) -> Result<(), String> {
-    let mut function = f.clone();
-    function.vis = syn::Visibility::Inherited;
-    let name = &function.sig.ident;
+    let name = &f.sig.ident;
+    let source = items
+        .iter()
+        .map(|item| {
+            let mut item = item.clone();
+            match &mut item {
+                syn::Item::Fn(f) => f.vis = syn::Visibility::Inherited,
+                syn::Item::Const(c) => c.vis = syn::Visibility::Inherited,
+                _ => {}
+            }
+            item.to_token_stream().to_string()
+        })
+        .collect::<Vec<_>>()
+        .join("\n");
     let mut code = format!(
-        "mod case_{id} {{ use super::Expected; use std::ops::Range; {} pub fn probe() {{\n",
-        function.to_token_stream()
+        "mod case_{id} {{ use super::Expected; use std::ops::Range; use std::time::Duration; {} pub fn probe() {{\n",
+        source
     );
     let header = format!("namespace {ns}\n\ntest \"Rust comparison {name}\" {{");
     code.push_str(&format!("println!(\"{{}}\", {header:?});\n"));

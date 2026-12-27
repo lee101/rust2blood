@@ -26,6 +26,33 @@ impl Scope {
         local.expr(body)
     }
     pub(super) fn iterator_chain(&self, m: &ExprMethodCall) -> Result<Option<String>> {
+        if m.method == "count"
+            && m.args.is_empty()
+            && let Expr::MethodCall(chars) = &*m.receiver
+            && chars.method == "chars"
+            && chars.args.is_empty()
+        {
+            return Ok(Some(format!(
+                "{}.char_count()",
+                self.expr(&chars.receiver)?
+            )));
+        }
+        if m.method == "collect"
+            && m.turbofish.is_none()
+            && m.args.is_empty()
+            && let Expr::MethodCall(take) = &*m.receiver
+            && take.method == "take"
+            && take.args.len() == 1
+            && let Expr::MethodCall(chars) = &*take.receiver
+            && chars.method == "chars"
+            && chars.args.is_empty()
+        {
+            return Ok(Some(format!(
+                "rust_take_chars({}, {})",
+                self.expr(&chars.receiver)?,
+                self.expr(&take.args[0])?
+            )));
+        }
         if m.method == "collect"
             && m.args.is_empty()
             && let Expr::MethodCall(split) = &*m.receiver

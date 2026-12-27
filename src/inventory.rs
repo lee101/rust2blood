@@ -112,12 +112,13 @@ pub fn inventory(path: &Path, mode: &str) -> Result<(), String> {
             return Err(format!("namespace collision: {file}"));
         }
         if matches!(mode, "functions" | "probes") {
+            let index = crate::slice::Index::new(&parsed);
             let mut unit = syn::File {
                 shebang: None,
-                attrs: parsed.attrs,
+                attrs: parsed.attrs.clone(),
                 items: Vec::new(),
             };
-            for (i, item) in parsed.items.into_iter().enumerate() {
+            for (i, item) in parsed.items.iter().enumerate() {
                 let syn::Item::Fn(f) = item else { continue };
                 let name = f.sig.ident.to_string();
                 if f.sig.asyncness.is_some()
@@ -127,16 +128,24 @@ pub fn inventory(path: &Path, mode: &str) -> Result<(), String> {
                     eprintln!("unsupported\t{file}\t{name}\tsignature");
                     continue;
                 }
-                unit.items.push(syn::Item::Fn(f));
-                match rust2blood::translate_module(&unit, &format!("{ns}.item_{i}")) {
+                unit.items.push(syn::Item::Fn(f.clone()));
+                let namespace = format!("{ns}.item_{i}");
+                let mut result = rust2blood::translate_module(&unit, &namespace);
+                if result.as_ref().is_err_and(|e| {
+                    e.contains("unresolved call") || e.contains("unresolved identifier")
+                }) && let Ok(selected) = index.select(std::slice::from_ref(&name))
+                    && selected.items.len() > 1
+                {
+                    unit = selected;
+                    result = rust2blood::translate_module(&unit, &namespace);
+                }
+                match result {
                     Ok(_) if mode == "probes" => {
-                        let syn::Item::Fn(f) = &unit.items[0] else {
-                            unreachable!()
-                        };
                         crate::probes::add(
                             &mut generated,
                             &mut calls,
                             f,
+                            &unit.items,
                             &format!("{ns}.item_{i}"),
                             id,
                         )
