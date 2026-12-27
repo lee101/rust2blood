@@ -340,3 +340,23 @@ When a typed String binding is immediately followed by a check that this
 prefix has fewer characters than its source, the compiler compares byte
 lengths. Every additional UTF-8 scalar adds at least one byte. An intervening
 statement or comparison against a different string retains the scalar counts.
+
+### Selecting shared streaming types
+
+`rust2blood types NS FILE TYPE [FILE TYPE ...]` joins explicitly selected
+records, enums and inherent methods into one Blood namespace. Supply the
+owner separately when selecting a method. For example, from Codex's
+`utils/stream-parser/src` directory run
+
+```sh
+rust2blood types stream proposed_plan.rs ProposedPlanSegment \
+  assistant_text.rs AssistantTextChunk assistant_text.rs AssistantTextChunk::is_empty
+```
+
+Each selection must be unique. The caller identifies the Rust declarations
+that belong together. This command does not resolve module imports or
+aliases. Method selection accepts simple non-generic owners. Generic enum
+declarations support unit and tuple variants, including nested vectors and
+options. The type pass translates Copy, Clone and Eq bounds. Derived record
+defaults support empty strings, empty vectors, absent options, booleans
+and selected integers. An unknown field default fails translation.

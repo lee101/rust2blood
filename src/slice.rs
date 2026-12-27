@@ -92,3 +92,62 @@ mod tests {
         }
     }
 }
+
+// Explicitly selected declarations share one namespace. Do not infer
+// dependencies by matching unqualified names across unrelated Rust modules.
+pub fn type_member(file: &File, selector: &str) -> Result<Item, String> {
+    if file.attrs.iter().any(|a| !a.path().is_ident("doc")) {
+        return Err("unsupported source file attribute".into());
+    }
+    let mut found = vec![];
+    for item in &file.items {
+        match item {
+            Item::Struct(s) if s.ident == selector => found.push(item.clone()),
+            Item::Enum(e) if e.ident == selector => found.push(item.clone()),
+            Item::Impl(block) if block.trait_.is_none() => {
+                let Some((owner, method)) = selector.split_once("::") else {
+                    continue;
+                };
+                let syn::Type::Path(path) = &*block.self_ty else {
+                    continue;
+                };
+                if path.qself.is_some() || !path.path.is_ident(owner) {
+                    continue;
+                }
+                for member in &block.items {
+                    if matches!(member,syn::ImplItem::Fn(f) if f.sig.ident==method) {
+                        let mut selected = block.clone();
+                        selected.items = vec![member.clone()];
+                        found.push(Item::Impl(selected));
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+    if found.len() != 1 {
+        return Err(format!("expected a unique declaration for {selector}"));
+    }
+    Ok(found.remove(0))
+}
+
+#[test]
+fn joined_types() {
+    let source=syn::parse_file("struct Chunk{parts:Vec<Part>} impl Chunk{fn is_empty(&self)->bool{self.parts.is_empty()} fn ignore(&self){panic!()}}").unwrap();
+    let other = syn::parse_file("enum Part{Text(String)}").unwrap();
+    let joined = File {
+        shebang: None,
+        attrs: vec![],
+        items: vec![
+            type_member(&source, "Chunk").unwrap(),
+            type_member(&source, "Chunk::is_empty").unwrap(),
+            type_member(&other, "Part").unwrap(),
+        ],
+    };
+    let code = rust2blood::translate_types(&joined, "fixture").unwrap();
+    assert!(
+        code.contains("Vec<Part>") && code.contains("Chunk.is_empty") && !code.contains("ignore")
+    );
+    assert!(type_member(&source, "Other::is_empty").is_err());
+    assert!(type_member(&syn::parse_file("enum A{} enum A{}").unwrap(), "A").is_err());
+}

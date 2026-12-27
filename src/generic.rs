@@ -48,6 +48,8 @@ fn record_parameters(g: &Generics) -> Result<(Vec<String>, Vec<String>)> {
             }
             let b = if t.path.is_ident("Clone") {
                 "std.Clone"
+            } else if t.path.is_ident("Copy") {
+                "std.Copy"
             } else if t.path.is_ident("Eq") {
                 "std.Eq"
             } else {
@@ -95,8 +97,9 @@ fn record_parameters(g: &Generics) -> Result<(Vec<String>, Vec<String>)> {
         .collect();
     Ok((names, declarations))
 }
-fn checked(attrs: &[syn::Attribute], record: bool) -> Result<bool> {
+fn checked(attrs: &[syn::Attribute], record: bool) -> Result<(bool, bool)> {
     let mut eq = false;
+    let mut default = false;
     for a in attrs {
         if a.path().is_ident("doc") {
             continue;
@@ -111,6 +114,7 @@ fn checked(attrs: &[syn::Attribute], record: bool) -> Result<bool> {
                 match d.to_string().as_str() {
                     "Debug" | "Clone" | "Copy" | "PartialEq" => {}
                     "Eq" => eq = true,
+                    "Default" if !default => default = true,
                     _ => return Err("unsupported generic derive".into()),
                 }
             }
@@ -118,7 +122,7 @@ fn checked(attrs: &[syn::Attribute], record: bool) -> Result<bool> {
             return Err("unsupported generic attribute".into());
         }
     }
-    Ok(eq)
+    Ok((eq, default))
 }
 fn apply(name: &str, params: &[String]) -> String {
     if params.is_empty() {
@@ -144,6 +148,9 @@ fn resolve(
         if p.path.segments.len() == 1 {
             let seg = &p.path.segments[0];
             let key = seg.ident.to_string();
+            if matches!(seg.arguments, PathArguments::None) && records.get(&key) == Some(&0) {
+                return Ok(key);
+            }
             if let PathArguments::AngleBracketed(a) = &seg.arguments
                 && (records.get(&key) == Some(&a.args.len())
                     || (a.args.len() == 1 && matches!(key.as_str(), "Vec" | "Option")))
@@ -408,35 +415,94 @@ pub fn translate(file: &syn::File, ns: &str) -> Result<String> {
     let mut sc = scope(file);
     sc.full = true;
     for item in &file.items {
-        if let Item::Struct(s) = item {
-            let (params, _) = record_parameters(&s.generics)?;
-            records.insert(s.ident.to_string(), params.len());
+        let (name, generics) = match item {
+            Item::Struct(s) => (&s.ident, &s.generics),
+            Item::Enum(e) => (&e.ident, &e.generics),
+            _ => continue,
+        };
+        let (params, _) = record_parameters(generics)?;
+        if records.insert(name.to_string(), params.len()).is_some() {
+            return Err("duplicate generic type".into());
         }
     }
     sc.types.extend(records.keys().cloned());
     for item in &file.items {
         match item {
             Item::Struct(s) if matches!(s.fields, syn::Fields::Named(_)) => {
-                let derive = if checked(&s.attrs, true)? {
-                    "@derive(std.Eq)\n"
-                } else {
-                    ""
-                };
+                let (eq, default) = checked(&s.attrs, true)?;
+                let derive = if eq { "@derive(std.Eq)\n" } else { "" };
                 let (params, declarations) = record_parameters(&s.generics)?;
                 let types = params.iter().cloned().collect();
                 let mut fields = Vec::new();
+                let mut initializers = Vec::new();
                 for f in &s.fields {
                     checked(&f.attrs, false)?;
-                    fields.push(format!(
-                        "pub {}: {}",
-                        f.ident.as_ref().unwrap(),
-                        resolve(&f.ty, &types, &params, &records)?
-                    ));
+                    let name = f.ident.as_ref().unwrap();
+                    let ty = resolve(&f.ty, &types, &params, &records)?;
+                    if default {
+                        let value = match ty.as_str() {
+                            "bool" => "false",
+                            "str" => r#""""#,
+                            "u8" | "u16" | "u32" | "u64" | "i32" | "i64" => "0",
+                            _ if ty.starts_with("Option<") => ".None",
+                            _ if ty.starts_with("Vec<") => "[]",
+                            _ => return Err(format!("unknown field default for {ty}")),
+                        };
+                        initializers.push(format!("{name}: {value}"));
+                    }
+                    fields.push(format!("pub {name}: {ty}"));
                 }
                 defs.push(format!(
                     "{derive}pub struct {} {{ {} }}",
                     apply(&s.ident.to_string(), &declarations),
                     fields.join(", ")
+                ));
+                if default {
+                    let name = s.ident.to_string();
+                    defs.push(format!(
+                        "pub fn {name}.{}() -> {} {{\n    {name} {{ {} }}\n}}",
+                        apply("default", &declarations),
+                        apply(&name, &params),
+                        initializers.join(", ")
+                    ));
+                }
+            }
+            Item::Enum(e) => {
+                let (eq, default) = checked(&e.attrs, true)?;
+                if default {
+                    return Err("generic enum default".into());
+                }
+                let derive = if eq { "@derive(std.Eq)\n" } else { "" };
+                let (params, declarations) = record_parameters(&e.generics)?;
+                let types = params.iter().cloned().collect();
+                let mut variants = vec![];
+                for variant in &e.variants {
+                    checked(&variant.attrs, false)?;
+                    if variant.discriminant.is_some() {
+                        return Err("generic enum discriminant".into());
+                    }
+                    let mut name = format!("V{}", variant.ident);
+                    match &variant.fields {
+                        syn::Fields::Unit => {}
+                        syn::Fields::Unnamed(fields) if !fields.unnamed.is_empty() => {
+                            let mut values = vec![];
+                            for f in fields.unnamed.iter() {
+                                checked(&f.attrs, false)?;
+                                values.push(resolve(&f.ty, &types, &params, &records)?);
+                            }
+                            name.push_str(&format!("({})", values.join(", ")));
+                        }
+                        _ => return Err("unsupported generic variant fields".into()),
+                    }
+                    variants.push(name);
+                }
+                if variants.is_empty() {
+                    return Err("empty generic enum".into());
+                }
+                defs.push(format!(
+                    "{derive}pub enum {} {{ {}, }}",
+                    apply(&e.ident.to_string(), &declarations),
+                    variants.join(", ")
                 ));
             }
             Item::Trait(t) => defs.push(contract(t, &records)?),
@@ -574,4 +640,32 @@ impl Counter for Tally {
     ] {
         assert!(run(&source.replace(from, to)).is_err(), "{to}")
     }
+}
+
+#[test]
+fn generic_segments() {
+    let run = |source: &str| crate::translate_module(&syn::parse_file(source).unwrap(), "test");
+    let code=run("#[derive(PartialEq, Eq)] enum Segment<T:Copy + Eq>{Empty,Text(String),Delta(T,String),List(Vec<T>)}").unwrap();
+    assert!(code.contains("@derive(std.Eq)"));
+    assert!(code.contains(
+        "Segment<T: std.Copy + std.Eq> { VEmpty, VText(str), VDelta(T, str), VList(Vec<T>)"
+    ));
+    for bad in [
+        "enum S<T>{A(T)=1}",
+        "enum S<T>{A{field:T}}",
+        "enum S<T>{A(Missing<T>)}",
+        "enum S<T>{#[cfg(unix)] A(T)}",
+    ] {
+        assert!(run(bad).is_err(), "{bad}");
+    }
+}
+
+#[test]
+fn derived_generic_defaults_are_concrete() {
+    let run = |source: &str| crate::translate_module(&syn::parse_file(source).unwrap(), "fixture");
+    let code=run("#[derive(Default)] struct State<T:Copy+Eq>{enabled:bool, text:String, ids:Vec<T>, current:Option<T>}").unwrap();
+    assert!(code.contains("State.default<T: std.Copy + std.Eq>() -> State<T>"));
+    assert!(code.contains(r#"enabled: false, text: "", ids: [], current: .None"#));
+    assert!(run("#[derive(Default)] struct Bad<T>{ item:T }").is_err());
+    assert!(run("#[derive(Default)] enum Bad<T>{Item(T)}").is_err());
 }

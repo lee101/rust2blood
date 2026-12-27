@@ -1,5 +1,6 @@
 //! Small, strict source-to-source frontend for 64-bit Blood targets.
 mod generic;
+pub use generic::translate as translate_types;
 mod iterators;
 mod maps;
 pub use maps::specialize as specialize_pairs;

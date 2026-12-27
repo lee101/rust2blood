@@ -1532,6 +1532,7 @@ pub fn translate_module(file: &syn::File, ns: &str) -> Result<String> {
     if file.items.iter().any(|item| {
         matches!(item, Item::Trait(_))
             || matches!(item,Item::Struct(s) if !s.generics.params.is_empty())
+            || matches!(item,Item::Enum(e) if !e.generics.params.is_empty())
     }) {
         return crate::generic::translate(file, ns);
     }

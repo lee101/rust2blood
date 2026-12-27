@@ -36,6 +36,7 @@ const HELP: &str = "rust2blood 0.1.0
   rust2blood module FILE.rs NAMESPACE --char-binding NAME  Bind one external character mapping
   rust2blood async FILE NS [--types FILE] NAMES...  Lower resumable Boolean decisions
   rust2blood display FILE NS ROOTS...           Include enum Display match arms
+  rust2blood types NS FILE TYPE ...          Join selected records, enums and Type::method entries
   rust2blood slice FILE NS FUNCTIONS...      Include referenced same-file helpers
   rust2blood emit FILE.rs [FUNCTION ...]     Lower functions into a Blood fragment
   rust2blood audit DIRECTORY                 Report top-level function coverage as TSV
@@ -307,6 +308,26 @@ fn run() -> Result<(), String> {
                 "{}",
                 resources::translate(Path::new(root), Path::new(file), ns)?
             );
+        }
+        [cmd, ns, pairs @ ..] if cmd == "types" && ns.split('.').all(ident) => {
+            if pairs.is_empty() || pairs.len() % 2 != 0 {
+                return Err("expected FILE TYPE pairs".into());
+            }
+            let mut selected = syn::File {
+                attrs: vec![],
+                shebang: None,
+                items: vec![],
+            };
+            let mut seen = std::collections::BTreeSet::new();
+            for pair in pairs.chunks_exact(2) {
+                if !seen.insert(&pair[1]) {
+                    return Err(format!("duplicate selection {}", pair[1]));
+                }
+                let text = fs::read_to_string(&pair[0]).map_err(|e| e.to_string())?;
+                let file = syn::parse_file(&text).map_err(|e| e.to_string())?;
+                selected.items.push(slice::type_member(&file, &pair[1])?);
+            }
+            println!("{}", rust2blood::translate_types(&selected, ns)?);
         }
         [cmd, path, ns, roots @ ..]
             if (cmd == "slice" || cmd == "display") && ns.split('.').all(ident) =>
