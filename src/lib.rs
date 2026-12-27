@@ -1,0 +1,258 @@
+//! Small, strict source-to-source frontend for 64-bit Blood targets.
+use std::collections::{BTreeMap, BTreeSet};
+use syn::{BinOp, Block, Expr, FnArg, Item, ItemFn, Lit, Pat, ReturnType, Stmt, Type};
+
+type Result<T> = std::result::Result<T, String>;
+fn ty(t: &Type) -> Result<String> {
+    match t {
+        Type::Path(p) if p.path.is_ident("usize") || p.path.is_ident("u64") => Ok("u64".into()),
+        Type::Path(p) if p.path.is_ident("bool") => Ok("bool".into()),
+        Type::Reference(r)
+            if r.mutability.is_none()
+                && matches!(&*r.elem,Type::Path(p) if p.path.is_ident("str")) =>
+        {
+            Ok("str".into())
+        }
+        Type::Tuple(t) if t.elems.len() >= 2 => Ok(format!(
+            "({})",
+            t.elems
+                .iter()
+                .map(ty)
+                .collect::<Result<Vec<_>>>()?
+                .join(", ")
+        )),
+        _ => Err("unsupported type".into()),
+    }
+}
+fn name(p: &Pat) -> Result<String> {
+    match p {
+        Pat::Ident(i) if i.by_ref.is_none() && i.mutability.is_none() && i.subpat.is_none() => {
+            Ok(i.ident.to_string())
+        }
+        _ => Err("expected immutable name".into()),
+    }
+}
+#[derive(Clone, Default)]
+struct Scope {
+    constants: BTreeMap<String, String>,
+    locals: BTreeSet<String>,
+    borrowed_strings: BTreeSet<String>,
+}
+impl Scope {
+    fn expr(&self, e: &Expr) -> Result<String> {
+        let rec = |e: &Expr| self.expr(e);
+        match e {
+            Expr::Lit(l) => match &l.lit {
+                Lit::Int(n) if matches!(n.suffix(), "" | "usize" | "u64") => Ok(n
+                    .base10_parse::<u64>()
+                    .map_err(|e| e.to_string())?
+                    .to_string()),
+                Lit::Bool(b) => Ok(b.value.to_string()),
+                _ => Err("unsupported literal".into()),
+            },
+            Expr::Path(p) if p.path.get_ident().is_some() => {
+                let k = p.path.get_ident().unwrap().to_string();
+                if self.borrowed_strings.contains(&k) {
+                    Ok(format!("v_{k}.clone()"))
+                } else if self.locals.contains(&k) {
+                    Ok(format!("v_{k}"))
+                } else {
+                    self.constants
+                        .get(&k)
+                        .cloned()
+                        .ok_or(format!("unresolved identifier {k}"))
+                }
+            }
+            Expr::Paren(p) => rec(&p.expr),
+            Expr::Cast(c) if ty(&c.ty)? == "u64" => rec(&c.expr),
+            Expr::Binary(b) => {
+                let op = match b.op {
+                    BinOp::Add(_) => "+",
+                    BinOp::Sub(_) => "-",
+                    BinOp::Mul(_) => "*",
+                    BinOp::Div(_) => "/",
+                    BinOp::Rem(_) => "%",
+                    BinOp::Eq(_) => "==",
+                    BinOp::Ne(_) => "!=",
+                    BinOp::Lt(_) => "<",
+                    BinOp::Le(_) => "<=",
+                    BinOp::Gt(_) => ">",
+                    BinOp::Ge(_) => ">=",
+                    BinOp::And(_) => "&&",
+                    BinOp::Or(_) => "||",
+                    _ => return Err("unsupported binary operator".into()),
+                };
+                Ok(format!("({} {op} {})", rec(&b.left)?, rec(&b.right)?))
+            }
+            Expr::Tuple(t) if t.elems.len() >= 2 => Ok(format!(
+                "({})",
+                t.elems
+                    .iter()
+                    .map(rec)
+                    .collect::<Result<Vec<_>>>()?
+                    .join(", ")
+            )),
+            Expr::MethodCall(m) if m.turbofish.is_none() => {
+                let a = rec(&m.receiver)?;
+                let method = m.method.to_string();
+                match (method.as_str(), m.args.len()) {
+                    ("saturating_mul" | "saturating_add" | "saturating_sub", 1) => {
+                        Ok(format!("std.u64.{method}({a}, {})", rec(&m.args[0])?))
+                    }
+                    ("len", 0) => Ok(format!(
+                        "{}.len()",
+                        a.strip_suffix(".clone()").unwrap_or(&a)
+                    )),
+                    ("div_ceil", 1) => {
+                        let b = rec(&m.args[0])?;
+                        Ok(format!(
+                            "(({a} / {b}) + (if {a} % {b} == 0 {{ 0 }} else {{ 1 }}))"
+                        ))
+                    }
+                    _ => Err(format!("unsupported method {method}")),
+                }
+            }
+            Expr::If(i) => {
+                let (_, other) = i.else_branch.as_ref().ok_or("expected else")?;
+                Ok(format!(
+                    "if {} {} else {}",
+                    rec(&i.cond)?,
+                    self.clone().block(&i.then_branch)?,
+                    rec(other)?
+                ))
+            }
+            Expr::Block(b) if b.label.is_none() => self.clone().block(&b.block),
+            _ => Err("unsupported expression".into()),
+        }
+    }
+    fn block(&mut self, b: &Block) -> Result<String> {
+        let mut lines = vec![];
+        for (index, s) in b.stmts.iter().enumerate() {
+            match s {
+                Stmt::Local(l) if l.attrs.is_empty() => {
+                    let k = name(&l.pat)?;
+                    let init = l.init.as_ref().ok_or("missing initializer")?;
+                    if init.diverge.is_some() || self.locals.contains(&k) {
+                        return Err("let-else or shadowing".into());
+                    }
+                    lines.push(format!("let v_{k} = {}", self.expr(&init.expr)?));
+                    self.locals.insert(k);
+                }
+                Stmt::Expr(e, None) if index + 1 == b.stmts.len() => lines.push(self.expr(e)?),
+                _ => return Err("unsupported statement".into()),
+            }
+        }
+        if !matches!(b.stmts.last(), Some(Stmt::Expr(_, None))) {
+            return Err("expected tail expression".into());
+        }
+        Ok(format!(
+            "{{\n    {}\n}}",
+            lines.join("\n    ").replace("\n}", "\n    }")
+        ))
+    }
+    fn function(mut self, f: &ItemFn) -> Result<String> {
+        let s = &f.sig;
+        if s.asyncness.is_some()
+            || s.unsafety.is_some()
+            || s.abi.is_some()
+            || s.variadic.is_some()
+            || !s.generics.params.is_empty()
+            || s.generics.where_clause.is_some()
+            || f.attrs.iter().any(|a| !a.path().is_ident("doc"))
+        {
+            return Err("unsupported signature or attributes".into());
+        }
+        let ReturnType::Type(_, t) = &s.output else {
+            return Err("missing return type".into());
+        };
+        let mut args = vec![];
+        for a in &s.inputs {
+            let FnArg::Typed(a) = a else {
+                return Err("receiver".into());
+            };
+            if !a.attrs.is_empty() {
+                return Err("parameter attributes".into());
+            }
+            let k = name(&a.pat)?;
+            if ty(&a.ty)? == "str" {
+                self.borrowed_strings.insert(k.clone());
+            }
+            args.push(format!("v_{k}: {}", ty(&a.ty)?));
+            self.locals.insert(k);
+        }
+        Ok(format!(
+            "pub fn {}({}) -> {} {}",
+            s.ident,
+            args.join(", "),
+            ty(t)?,
+            self.block(&f.block)?
+        ))
+    }
+}
+fn scope(file: &syn::File) -> Scope {
+    let mut sc = Scope::default();
+    for item in &file.items {
+        if let Item::Const(c) = item
+            && c.attrs.iter().all(|a| a.path().is_ident("doc"))
+            && ty(&c.ty).is_ok()
+            && let Ok(val) = sc.expr(&c.expr)
+        {
+            sc.constants.insert(c.ident.to_string(), val);
+        }
+    }
+    sc
+}
+pub fn translate(file: &syn::File, selected: &[String]) -> Result<String> {
+    let sc = scope(file);
+    let mut seen = BTreeSet::new();
+    let mut out = vec![];
+    for item in &file.items {
+        match item {
+            Item::Fn(f) => {
+                let n = f.sig.ident.to_string();
+                if !selected.is_empty() && !selected.contains(&n) {
+                    continue;
+                }
+                if !seen.insert(n.clone()) {
+                    return Err(format!("ambiguous function {n}"));
+                }
+                out.push(sc.clone().function(f).map_err(|e| format!("{n}: {e}"))?);
+            }
+            Item::Const(c) if sc.constants.contains_key(&c.ident.to_string()) => {}
+            _ if !selected.is_empty() => {}
+            _ => {
+                return Err(
+                    "unsupported top-level item (select individual functions explicitly)".into(),
+                );
+            }
+        }
+    }
+    for n in selected {
+        if !seen.contains(n) {
+            return Err(format!("missing function {n}"));
+        }
+    }
+    if out.is_empty() {
+        return Err("no functions selected".into());
+    }
+    Ok(out.join("\n\n"))
+}
+pub fn audit(file: &syn::File) -> Vec<(String, String)> {
+    let sc = scope(file);
+    file.items
+        .iter()
+        .filter_map(|item| {
+            if let Item::Fn(f) = item {
+                Some((
+                    f.sig.ident.to_string(),
+                    sc.clone()
+                        .function(f)
+                        .err()
+                        .unwrap_or_else(|| "candidate".into()),
+                ))
+            } else {
+                None
+            }
+        })
+        .collect()
+}

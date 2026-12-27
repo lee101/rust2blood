@@ -1,0 +1,41 @@
+# rust2blood
+
+A small Rust-to-[Blood](https://github.com/anomalyco/blood) source compiler for incremental ports. It parses files with `syn`, selects top-level functions, inlines supported constants, and emits Blood source. The Blood compiler checks ownership and types and produces the native binary.
+
+## Try it
+
+Use Rust 1.88 or newer on a 64-bit host. The companion CLI targets Blood 0.0.24.
+
+```sh
+cargo test --locked
+cargo install --locked --path .
+echo 'pub fn bytes(n: usize) -> usize { n.saturating_mul(4) }' > example.rs
+rust2blood emit example.rs
+```
+
+```rust
+pub fn bytes(v_n: u64) -> u64 {
+    std.u64.saturating_mul(v_n, 4)
+}
+```
+
+## Port a workspace incrementally
+
+```sh
+rust2blood audit ../codex-infinity/codex-rs > audit.tsv
+rust2blood emit ../codex-infinity/codex-rs/utils/string/src/truncate.rs approx_token_count
+rust2blood port ../codex-infinity/codex-rs ../codex-infinity-blood/port.tsv codex_infinity_blood > /tmp/port.blood
+```
+
+The audit reports path, function name and outcome, separated by tabs. It walks regular Rust files, skips symlinks and common build/vendor directories, and counts file-level free functions only. A candidate still needs Blood checks and behavioral tests. The audit includes test sources and does not evaluate Cargo features or expand macros.
+
+Each manifest row contains a relative Rust file path, a tab and one function name. The compiler maps path separators and hyphens to underscores in module names and rejects collisions. It checks the whole selection before printing. Without a selection, `emit` rejects unsupported top-level items. Use a temporary output file before replacing tracked sources.
+
+## Scope and limitations
+
+- Supported inputs include 64-bit `usize` and `u64`, booleans, borrowed strings, tuples, immutable bindings, simple constants, tail expressions, if/else, comparison and arithmetic, string length, saturating arithmetic and unsigned ceiling division.
+- The translator assumes valid, trusted 64-bit Rust. It does not run rustc type or borrow checking. It treats casts between the two supported unsigned types as identity. Avoid casts from other types, unchecked overflow, division by zero, custom methods and conditional compilation. Blood arithmetic may trap where optimized Rust wraps.
+- No general support for traits, async, generics, user-defined types, cross-module resolution, macros or FFI. Unknown syntax or a missing symbol can stop a port. Review generated output and compare to Rust before relying on it.
+- Blood is pre-alpha. Pin its version and check each module with `blood check`, `blood test` and `blood build`.
+
+The companion project **codex-infinity-blood** contains an example manifest, a native CLI and differential tests. Both projects use Apache-2.0. Output derived from other projects remains subject to their licenses.
