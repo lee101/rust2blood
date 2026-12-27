@@ -1,0 +1,126 @@
+pub fn take_bytes_at_char_boundary(s: str, limit: u64) -> view str from { s } {
+    let end = if limit < s.len() { s.floor_char_boundary(limit) } else { s.len() }
+    s[0..end]
+}
+
+priv fn r2b_alnum(c: u32) -> bool {
+    (48 <= c && c <= 57) || (65 <= c && c <= 90) || (97 <= c && c <= 122)
+}
+
+pub fn sanitize_metric_tag_value(value: str) -> str {
+    let out = std.bytes.Bytes.new()
+    let end: u64 = 0
+    let alnum = false
+    for c in value.chars() {
+        let valid = r2b_alnum(c)
+        if valid { alnum = true }
+        if valid || c == 46 || c == 45 || c == 47 {
+            if out.len() < R2B_MAX { out.push_byte(c.to_u8()) }
+            end = out.len()
+        } else if !out.is_empty() && out.len() < R2B_MAX {
+            out.push_byte(95)
+        }
+    }
+    if !alnum { return "unspecified" }
+    std.bytes.to_str(out.view_of()[0..end]) ?? ""
+}
+
+priv fn r2b_hex_run(s: str, at: u64, widths: Vec<u64>) -> bool {
+    let i = at
+    for width in widths {
+        if i != at {
+            if s.byte(i) != 45 { return false }
+            i += 1
+        }
+        for _ in 0..width {
+            let c = s.byte(i)
+            if !((48 <= c && c <= 57) || (65 <= c && c <= 70) || (97 <= c && c <= 102)) { return false }
+            i += 1
+        }
+    }
+    true
+}
+
+pub fn find_uuids(s: str) -> Vec<str> {
+    let groups: Vec<u64> = R2B_WIDTHS
+    let matches = Vec.new<str>()
+    let i: u64 = 0
+    while s.len() - i >= R2B_SIZE {
+        if r2b_hex_run(s, i, groups) {
+            matches.push(s[i..i+R2B_SIZE].clone())
+            i += R2B_SIZE
+        } else { i += 1 }
+    }
+    move matches
+}
+
+priv fn r2b_point(point: str) -> Option<str> {
+    if !point.starts_with("L") { return .None }
+    let pos = point.find("C") ?? point.len()
+    let out = point[1..pos].clone()
+    if pos < point.len() {
+        out.push(":")
+        out.push(point[pos+1..point.len()])
+    }
+    .Some(move out)
+}
+
+pub fn normalize_markdown_hash_location_suffix(suffix: str) -> Option<str> {
+    if !suffix.starts_with("#") { return .None }
+    let split = suffix.find("-") ?? suffix.len()
+    let start = r2b_point(suffix[1..split])?
+    let normalized = ":$start"
+    if split < suffix.len() {
+        let end = r2b_point(suffix[split+1..suffix.len()])?
+        normalized.push("-")
+        normalized.push(end)
+    }
+    .Some(move normalized)
+}
+
+// The std.Json sizing pass advances its cursor beyond the output slice.
+pub fn serialized_json_bytes<T: std.Json>(value: T) -> u64 {
+    let scratch: [u8; 1] = [0u8; 1]
+    let count: u64 = 0
+    std.Json.to_json(value, mut scratch, mut count)
+    count
+}
+
+pub fn to_json_string_bounded<T: std.Json>(value: T, maximum: u64) -> Option<str> {
+    let size = serialized_json_bytes<T>(value)
+    if size > maximum || size == std.u64.MAX { return .None }
+    let bytes = Vec.filled<u8>(size, 0)
+    let at: u64 = 0
+    {
+        let dst = bytes.slice_mut(0, size)
+        std.Json.to_json(value, mut dst, mut at)
+    }
+    if at != size { return .None }
+    let encoded = std.Vec.into_str(move bytes) catch { _ => { return .None } }
+    .Some(move encoded)
+}
+
+priv fn r2b_escape(mut out: std.bytes.Bytes, code: u32) {
+    let digits = "0123456789abcdef"
+    out.push_str("\\u")
+    let n = code.to_u64()
+    out.push_byte(digits.byte(n / 4096))
+    out.push_byte(digits.byte((n / 256) % 16))
+    out.push_byte(digits.byte((n / 16) % 16))
+    out.push_byte(digits.byte(n % 16))
+}
+
+pub fn to_ascii_json_string<T: std.Json>(value: T) -> str {
+    let encoded = std.json.encode<T>(value)
+    let out = std.bytes.Bytes.with_capacity(encoded.len())
+    for c in encoded.chars() {
+        if c < 128 { out.push_byte(c.to_u8()) }
+        else if c <= 65535 { r2b_escape(mut out, c) }
+        else {
+            let pair = c - 65536
+            r2b_escape(mut out, 55296 + pair / 1024)
+            r2b_escape(mut out, 56320 + pair % 1024)
+        }
+    }
+    std.bytes.Bytes.into_str(move out) ?? ""
+}

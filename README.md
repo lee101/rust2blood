@@ -605,3 +605,21 @@ The Blood function takes two strings, validates each JSON value and compares
 decimal digits and checked exponents without converting to floating point.
 The companion CIB repository runs the original Rust test inputs against both
 implementations with `make json-equality-parity`.
+
+### UTF-8 utilities and JSON sizing
+
+`rust2blood package ROOT codex-utils-string codex_utils_string` checks the
+three production modules together. The normal module translator compiles
+truncation and the Cargo resolver publishes its re-exported functions to
+dependent packages. For the root helpers and JSON writers, specialized
+patterns check the Rust implementations. The compiler extracts the metric
+tag bound and compiles hyphen-separated fixed-width hexadecimal regex runs
+to a non-overlapping byte scanner. Other regex forms fail translation.
+
+Generated JSON functions use Blood's `std.Json` contract. The sizing pass
+counts UTF-8 bytes with a one-byte scratch slice. Bounded output checks
+that size before allocating the final buffer, verifies the written length,
+then transfers the buffer into a string. It returns None on overflow or
+invalid output. The ASCII writer escapes supplementary characters as two
+lowercase UTF-16 escapes. These helpers operate on Blood JSON types and
+do not translate arbitrary custom Rust Serialize implementations.

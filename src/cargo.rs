@@ -72,6 +72,9 @@ fn translate(
         && deps.contains("serde_json")
         && !program
         && crate::json_equality::accepts(array(pkg, "dependencies")?);
+    let text_utils = !program
+        && deps == BTreeSet::from(["regex-lite", "serde", "serde_json"])
+        && crate::text_utils::accepts(array(pkg, "dependencies")?);
     let serde_only = deps.len() == 1 && deps.contains("serde");
     if let Some(map) = binding
         && (deps.len() != 1 || !deps.contains(map.dependency))
@@ -82,6 +85,7 @@ fn translate(
         && !serde_only
         && !schema_wrappers
         && !json_toml
+        && !text_utils
         && !raw_json
         && binding.is_none();
     if program && binding.is_some() {
@@ -119,6 +123,9 @@ fn translate(
         {
             exports.insert(f.sig.ident.to_string(), f.sig.inputs.len());
         }
+    }
+    if text_utils {
+        return crate::text_utils::translate(file, &source, dir, target, namespace, exports);
     }
     if file.items.iter().any(|i| matches!(i, syn::Item::Mod(_))) {
         file = crate::modules::join(file, &source, dir, target)?;

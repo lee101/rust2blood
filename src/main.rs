@@ -28,6 +28,7 @@ mod schema_records;
 mod shapes;
 mod slice;
 mod target;
+mod text_utils;
 mod transparent;
 mod values;
 mod wire;
