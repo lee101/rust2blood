@@ -1,6 +1,7 @@
 """Build a translated provider caller and exercise its native backend offline."""
 
 import argparse
+import os
 import platform
 import shutil
 import subprocess
@@ -78,7 +79,8 @@ fn main() {
     exe = root / "probe"
     build = [args.compiler.resolve(), "build", root, "probe", exe]
     for flags in [
-        [],
+        ["--no-tls"],
+        ["--no-tls", "--openssl", prefix],
         ["--openssl", root],
         ["--openssl", prefix, "--rustls-library", "other"],
     ]:
@@ -86,6 +88,17 @@ fn main() {
         if not bad.returncode or exe.exists():
             raise ValueError(
                 "Unexpected acceptance of missing or conflicting TLS bindings"
+            )
+    for override in [".", str(root / "missing")]:
+        bad = subprocess.run(
+            build,
+            env={**os.environ, "R2B_OPENSSL_PREFIX": override},
+            check=False,
+            capture_output=True,
+        )
+        if not bad.returncode or exe.exists():
+            raise ValueError(
+                "Invalid override silently fell back to another installation"
             )
     provider = root / "provider/src/lib.rs"
     source = provider.read_text()
@@ -100,8 +113,19 @@ fn main() {
     ):
         raise ValueError("Unrecognized signature scheme was not rejected")
     provider.write_text(source)
-    for flags in [[], ["--release"]]:
-        subprocess.run(build + flags + ["--openssl", prefix], check=True)
+    for flags in [
+        [],
+        ["--release"],
+        ["--openssl", prefix],
+        ["--release", "--openssl", prefix],
+    ]:
+        # The explicit backend takes precedence even over a broken override.
+        override = root / "missing" if "--openssl" in flags else prefix
+        subprocess.run(
+            build + flags,
+            env={**os.environ, "R2B_OPENSSL_PREFIX": str(override)},
+            check=True,
+        )
         output = subprocess.check_output(
             [exe], env={"HOME": tmp, "PATH": tmp}, timeout=10
         )
@@ -112,6 +136,32 @@ fn main() {
             raise ValueError("Unexpected linked TLS backend")
         print(f"Standalone provider {flags or ['dev']} {exe.stat().st_size} bytes")
         exe.unlink()
+    (root / "Cargo.toml").write_text("""
+[package]
+name = "probe"
+version = "0.1.0"
+edition = "2024"
+""")
+    (root / "src/main.rs").write_text('fn main() { println!("offline"); }')
+    subprocess.run(["cargo", "generate-lockfile", "--offline"], cwd=root, check=True)
+    subprocess.run(build, env={**os.environ, "R2B_OPENSSL_PREFIX": "."}, check=True)
+    if subprocess.check_output([exe], timeout=10) != b"offline\n":
+        raise ValueError("Non-TLS program failed")
+    symbols = subprocess.check_output(["nm", exe])
+    if b"r2b_openssl_" in symbols or b"r2b_rustls_" in symbols:
+        raise ValueError("Non-TLS program linked a provider")
+    staged = root / "staged"
+    runtime = [args.compiler.resolve(), "openssl-runtime", staged, "example"]
+    bad = subprocess.run(runtime + [root], capture_output=True, check=False)
+    if not bad.returncode or staged.exists():
+        raise ValueError("Incomplete runtime was published")
+    subprocess.run(runtime + [prefix], check=True)
+    manifest = (staged / "package.blood").read_bytes()
+    bad = subprocess.run(runtime + [prefix], capture_output=True, check=False)
+    if not bad.returncode or (staged / "package.blood").read_bytes() != manifest:
+        raise ValueError("Existing runtime was overwritten")
+    if b'entry: "example.main"' not in manifest:
+        raise ValueError("Unexpected runtime package")
     check = root / "handshake"
     subprocess.run(
         [

@@ -57,7 +57,8 @@ mod wire;
 use std::{collections::BTreeMap, env, fs, path::Path, process::ExitCode};
 const HELP: &str = "rust2blood 0.1.0
   rust2blood workspace ROOT                   Audit complete production packages
-  rust2blood build ROOT NAME OUTPUT [--release] [--bin TARGET] [--char-map PACKAGE DEPENDENCY FUNCTION TABLE] [--rustls-library ARCHIVE | --openssl PREFIX]  Build a translated executable with Blood
+  rust2blood build ROOT NAME OUTPUT [--release] [--bin TARGET] [--char-map PACKAGE DEPENDENCY FUNCTION TABLE] [--rustls-library ARCHIVE | --openssl PREFIX | --no-tls]  Build a translated executable with Blood
+  rust2blood openssl-runtime NEW_DIRECTORY NAME [PREFIX]  Stage native TLS for a standalone Blood package
   rust2blood libraries ROOT NAME...          Emit a JSON graph of separate Blood libraries
   rust2blood package ROOT NAME NS             Translate one complete Cargo package
   rust2blood package ROOT NAME NS --char-map DEP FN TABLE
@@ -194,6 +195,14 @@ fn port(root: &Path, manifest: &str, namespace: &str) -> Result<String, String> 
 fn run() -> Result<(), String> {
     let a = env::args().skip(1).collect::<Vec<_>>();
     match a.as_slice() {
+        [cmd, destination, name, rest @ ..] if cmd == "openssl-runtime" && ident(name) => {
+            let prefix = match rest {
+                [] => openssl::discover().map_err(|e| e.to_string())?,
+                [prefix] => std::path::PathBuf::from(prefix),
+                _ => return Err("expected at most one OpenSSL prefix".into()),
+            };
+            openssl::package(Path::new(destination), name, &prefix).map_err(|e| e.to_string())?;
+        }
         [cmd, root, name, output, rest @ ..] if cmd == "build" => {
             let (release, rest) = match rest {
                 [flag, tail @ ..] if flag == "--release" => (true, tail),
@@ -220,7 +229,8 @@ fn run() -> Result<(), String> {
                 _ => (None, rest),
             };
             let tls = match rest {
-                [] => build::Tls::None,
+                [] => build::Tls::Auto,
+                [flag] if flag == "--no-tls" => build::Tls::None,
                 [flag, prefix] if flag == "--openssl" => build::Tls::OpenSsl(Path::new(prefix)),
                 [flag, archive] if flag == "--rustls-library" => {
                     build::Tls::Rustls(Path::new(archive))

@@ -350,9 +350,17 @@ does not infer Cargo feature activation or execute arbitrary build scripts.
 
 ### Standalone OpenSSL 3 backend
 
-For a standalone program that uses the Codex provider initializer, select
-a trusted OpenSSL 3 prefix explicitly. The compiler needs its headers and
+Standalone executable builds select OpenSSL 3 when the active dependency
+graph includes the supported Codex TLS provider. Programs without that
+dependency skip discovery and linking. The compiler needs OpenSSL 3 headers,
 static libssl and libcrypto archives, a native C compiler, ar and Blood.
+
+The default prefix is `/opt/homebrew/opt/openssl@3` on Apple Silicon,
+`/usr/local/opt/openssl@3` on Intel Macs and `/usr` on Linux. Set
+`R2B_OPENSSL_PREFIX` to an absolute trusted installation path to override
+discovery. Explicit `--openssl PREFIX` and `--rustls-library ARCHIVE` take
+precedence. Use `--no-tls` to reject a required provider. Source-only
+package and workspace translations still require an explicit ABI choice.
 
 ```sh
 rust2blood build ROOT NAME OUTPUT --release --openssl PREFIX
@@ -375,8 +383,14 @@ peer verification, DNS name validation, SNI and a TLS 1.2 minimum.
 It uses OpenSSL's default trust paths. Keep this backend separate from
 embedded rustls consumers, which require the original process registry
 and the adapter below. The OpenSSL backend links C code and does not
-implement the rest of the Codex HTTP transport. It is opt-in. An
-unrecognized Rust initializer or missing archives fail the build.
+implement the rest of the Codex HTTP transport. An unrecognized Rust
+initializer or missing archives fail the build.
+
+For a translated workspace, `rust2blood openssl-runtime NEW_DIRECTORY NAME [PREFIX]`
+stages the native libraries and a Blood manifest with entry point `NAME.main`.
+Add the source emitted by `workspace ROOT --openssl-abi` and the corresponding
+entry point before running `blood build` in that directory. Staging refuses
+existing destinations. The native binary uses no rustls runtime archive.
 
 ### Optional rustls adapter
 

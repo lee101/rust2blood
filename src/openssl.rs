@@ -1,7 +1,37 @@
-//! Build the standalone TLS backend using only an explicitly supplied OpenSSL 3 prefix.
-use std::{fs, io, path::Path, process::Command};
+//! Build the standalone TLS backend using a local OpenSSL 3 installation.
+use std::{
+    fs, io,
+    path::{Path, PathBuf},
+    process::Command,
+};
 
-pub fn stage(dir: &Path, prefix: &Path) -> io::Result<String> {
+// Never search the input workspace, current directory, PATH or a package
+// manager when choosing code to link. Other installations require an override.
+pub fn discover() -> io::Result<PathBuf> {
+    if let Some(value) = std::env::var_os("R2B_OPENSSL_PREFIX") {
+        let prefix = PathBuf::from(value);
+        if !prefix.is_absolute() {
+            return Err(io::Error::other(
+                "R2B_OPENSSL_PREFIX must be an absolute installation path",
+            ));
+        }
+        installation(&prefix)?;
+        return Ok(prefix);
+    }
+    let candidates: &[&str] = if cfg!(all(target_os = "macos", target_arch = "aarch64")) {
+        &["/opt/homebrew/opt/openssl@3"]
+    } else if cfg!(target_os = "macos") {
+        &["/usr/local/opt/openssl@3"]
+    } else if cfg!(target_os = "linux") {
+        &["/usr"]
+    } else {
+        &[]
+    };
+    candidates.iter().map(PathBuf::from).find(|p|installation(p).is_ok())
+        .ok_or_else(||io::Error::other("standalone TLS needs OpenSSL 3 headers and static archives. Use --openssl PREFIX or --rustls-library ARCHIVE"))
+}
+
+fn installation(prefix: &Path) -> io::Result<(PathBuf, PathBuf)> {
     let prefix = prefix.canonicalize()?;
     let headers = prefix.join("include");
     if !headers.join("openssl/ssl.h").is_file() {
@@ -16,6 +46,30 @@ pub fn stage(dir: &Path, prefix: &Path) -> io::Result<String> {
         .into_iter()
         .find(|d| d.join("libssl.a").is_file() && d.join("libcrypto.a").is_file())
         .ok_or_else(|| io::Error::other("missing static libssl and libcrypto archives"))?;
+    Ok((headers, lib))
+}
+
+/// Materialize a runtime package for already emitted workspace source.
+/// Never reuse an existing directory, including a symlink or an empty tree.
+pub fn package(dir: &Path, name: &str, prefix: &Path) -> io::Result<()> {
+    let mut builder = fs::DirBuilder::new();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::DirBuilderExt;
+        builder.mode(0o700);
+    }
+    builder.create(dir)?;
+    let result = stage(dir, prefix).and_then(|manifest| {
+        fs::write(dir.join("package.blood"), manifest.replace("program", name))
+    });
+    if result.is_err() {
+        let _ = fs::remove_dir_all(dir);
+    }
+    result
+}
+
+pub fn stage(dir: &Path, prefix: &Path) -> io::Result<String> {
+    let (headers, lib) = installation(prefix)?;
     let out = dir.join("lib");
     fs::create_dir(&out)?;
     for name in ["ssl", "crypto"] {

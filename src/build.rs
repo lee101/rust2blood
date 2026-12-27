@@ -8,6 +8,7 @@ use std::{
 
 #[derive(Clone, Copy)]
 pub enum Tls<'a> {
+    Auto,
     None,
     Rustls(&'a Path),
     OpenSsl(&'a Path),
@@ -101,12 +102,26 @@ pub fn run(
     release: bool,
 ) -> Result<(), String> {
     let backend = match tls {
+        Tls::Auto => Some(crate::provider::Backend::Standalone),
         Tls::None => None,
         Tls::Rustls(_) => Some(crate::provider::Backend::Rustls),
         Tls::OpenSsl(_) => Some(crate::provider::Backend::OpenSsl),
     };
     let code = super::cargo::program(root, name, binary, backend, binding)?;
-    compile(&code, destination, tls, release)
+    let prefix;
+    let selected = match tls {
+        Tls::Auto if code.uses_provider => {
+            prefix = crate::openssl::discover().map_err(|e| e.to_string())?;
+            eprintln!(
+                "rust2blood: standalone TLS uses OpenSSL 3 at {}",
+                prefix.display()
+            );
+            Tls::OpenSsl(&prefix)
+        }
+        Tls::Auto => Tls::None,
+        other => other,
+    };
+    compile(&code, destination, selected, release)
         .map_err(|e| format!("cannot build {}: {e}", destination.display()))
 }
 

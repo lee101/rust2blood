@@ -598,6 +598,7 @@ pub fn libraries(root: &Path, names: &[String]) -> Result<String, String> {
 }
 
 pub struct Output {
+    pub uses_provider: bool,
     pub source: String,
     pub link: Link,
 }
@@ -727,13 +728,16 @@ fn run_inner(
     } else {
         links::order(&packages, selected.map(|s| s.0))?
     };
-    if provider.is_some()
-        && !ordered
-            .iter()
-            .any(|p| p["name"] == crate::provider::PACKAGE)
-    {
-        return Err("rustls binding is outside selected dependencies".into());
-    }
+    let uses_provider = ordered
+        .iter()
+        .any(|p| p["name"] == crate::provider::PACKAGE);
+    let provider = match provider {
+        Some(crate::provider::Backend::Standalone) if !uses_provider => None,
+        Some(_) if !uses_provider => {
+            return Err("rustls binding is outside selected dependencies".into());
+        }
+        other => other,
+    };
     if provider.is_some()
         && binding
             .as_ref()
@@ -872,6 +876,7 @@ fn run_inner(
         output = serde_json::to_string(&graph).map_err(|e| e.to_string())?;
     }
     Ok(Output {
+        uses_provider,
         source: output,
         link,
     })

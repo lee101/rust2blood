@@ -127,7 +127,7 @@ rustls = { version = "=0.23.46", default-features = false, features = ["aws_lc_r
             raise ValueError("provider ABI was not explicitly enabled")
         if subprocess.check_output(package + ["--rustls-abi"], env=env) != code.stdout:
             raise ValueError("package translation differs from checked initializer")
-        reject(build)
+        reject(build + ["--no-tls"])
         expect_run(build + flags, b"initialized\n")
         caller.write_text(
             'fn main(){ println!("early"); tls::ensure_rustls_crypto_provider(); println!("late"); }'

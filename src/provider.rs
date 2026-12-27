@@ -10,6 +10,7 @@ fn eq(actual: &impl ToTokens, expected: proc_macro2::TokenStream) -> bool {
 
 #[derive(Clone, Copy)]
 pub enum Backend {
+    Standalone,
     Rustls,
     OpenSsl,
 }
@@ -186,7 +187,7 @@ fn emit(file: &syn::File, ns: &str, backend: Backend) -> R<String> {
     fn supports(scheme: u16) -> u8 = "r2b_rustls_supports""#,
             "    if Rustls.install_aws_lc_once() == 0 { return }\n    if Rustls.has_default() == 0 { fail ProviderError.Missing }",
         ),
-        Backend::OpenSsl => (
+        Backend::OpenSsl | Backend::Standalone => (
             r#"    fn initialize() -> u8 = "r2b_openssl_initialize"
     fn supports(scheme: u16) -> u8 = "r2b_openssl_supports""#,
             "    if Rustls.initialize() == 0 { fail ProviderError.Missing }",
