@@ -670,3 +670,21 @@ function may create the new directory, copy the configuration and link
 existing legacy credentials. `preview_codex_home` only resolves the path.
 Explicit overrides must already name an existing directory. The same
 UTF-8 and HOME limitations as the absolute-path adapter apply.
+
+### POSIX installation context
+
+`rust2blood libraries "$root" codex-install-context` emits the absolute path,
+home and installation libraries in dependency order. This specialization
+compares the target-resolved Rust syntax against the supported installation
+policy, binds package components from string constants, and requires both
+translated path backends. Changed lookup logic or unsafe names fail closed.
+The compiler also resolves target-specific expressions in free and associated
+constants.
+
+The Blood representation uses a snapshot with optional release and resource
+paths. Standalone implies Unix. Call `current()` once at startup and pass
+the snapshot to consumers in place of a process-global Rust OnceLock.
+`inspect(exe, home)` takes explicit paths and skips home migration. Executable
+stamps use file size and signed Unix nanoseconds. Manifest versions are
+validated SemVer 2 strings. This adapter does not provide general-purpose
+semver crate operations, Windows installation support or non-UTF-8 paths.

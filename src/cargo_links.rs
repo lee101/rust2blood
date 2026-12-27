@@ -8,12 +8,20 @@ use std::{
 };
 use syn::{Item, UseTree, Visibility};
 
+#[derive(Clone, Copy, Default, PartialEq)]
+pub enum Backend {
+    #[default]
+    Generic,
+    AbsolutePaths,
+    Home,
+}
+
 #[derive(Default)]
 pub struct Library {
     pub name: String,
     pub namespace: String,
     pub exports: BTreeMap<String, usize>,
-    pub absolute_paths: bool,
+    pub backend: Backend,
 }
 pub type Imports = BTreeMap<String, (String, usize)>;
 

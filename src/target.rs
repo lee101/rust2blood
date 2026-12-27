@@ -212,6 +212,9 @@ impl Target {
                 _ => return Err("unrecognized item".into()),
             };
             if self.keep(attrs)? {
+                if let Item::Const(c) = &mut item {
+                    *c.expr = TargetExpressions(self).fold_expr(*c.expr.clone());
+                }
                 if let Item::Fn(function) = &mut item {
                     self.resolve_statements(&mut function.block)?;
                 }
@@ -227,6 +230,9 @@ impl Target {
                         };
                         if !self.keep(attrs)? {
                             continue;
+                        }
+                        if let syn::ImplItem::Const(c) = &mut member {
+                            c.expr = TargetExpressions(self).fold_expr(c.expr.clone());
                         }
                         if let syn::ImplItem::Fn(method) = &mut member {
                             self.resolve_statements(&mut method.block)?;
@@ -286,6 +292,21 @@ mod tests {
                 }
             )
             .to_string()
+        );
+    }
+    #[test]
+    fn resolves_cfg_in_constants_without_evaluating_unknown_features() {
+        let mut file = syn::parse_quote! {
+            const TOOL: &str = if cfg!(windows) { "tool.exe" } else { "tool" };
+            impl App {
+                const POSIX: bool = cfg!(unix);
+                const UNKNOWN: bool = cfg!(feature="other");
+            }
+        };
+        Target::parse(LINUX).unwrap().resolve(&mut file).unwrap();
+        let source = quote::quote!(#file).to_string();
+        assert!(
+            !source.contains("tool.exe") && source.contains("true") && source.contains("feature")
         );
     }
     #[test]

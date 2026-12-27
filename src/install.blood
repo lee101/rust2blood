@@ -1,0 +1,212 @@
+@derive(std.Json, std.Eq, Copy)
+pub enum InstallMethod { Standalone, Npm, Bun, Pnpm, VitePlus, Brew, Other }
+
+@derive(std.Json)
+pub struct CodexPackageLayout {
+    pub package_dir: str, pub bin_dir: str, pub resources_dir: Option<str>, pub path_dir: Option<str>,
+}
+
+@derive(std.Json, std.Eq, Copy)
+pub struct ExecutableStamp { pub size: u64, pub modified_ns: i64 }
+
+@derive(std.Json)
+pub struct InstallContext {
+    pub method: InstallMethod,
+    pub package_layout: Option<CodexPackageLayout>,
+    pub release_dir: Option<str>,
+    pub resources_dir: Option<str>,
+    pub executable_stamp: Option<ExecutableStamp>,
+}
+
+priv fn kind(path: str) -> Option<std.sys.FileKind> needs { std.sys.Fs } {
+    let meta = std.sys.Fs.stat_follow_os(std.path.OsPath.from_str(path)) catch { _ => { return .None } }
+    .Some(meta.kind)
+}
+
+priv fn canonical(path: str) -> str needs { std.sys.Fs, std.sys.Env } {
+    if path.is_empty() || kind(path) is .None { return "" }
+    let resolved = std.sys.Fs.resolve(path) ?? ""
+    if resolved.is_empty() { return "" }
+    let absolute = @paths@.AbsolutePathBuf.from_absolute_path_checked(resolved) catch { _ => { return "" } }
+    absolute.display()
+}
+
+priv fn existing_dir(root: str, name: str) -> Option<str> needs { std.sys.Fs } {
+    let path = std.path.join(root, name)
+    if kind(path) == .Some(.Dir) { return .Some(move path) }
+    .None
+}
+
+priv fn layout(exe: str) -> Option<CodexPackageLayout> needs { std.sys.Fs } {
+    let dir = std.path.parent(exe) ?? ""
+    let name = std.path.file_name(dir) ?? ""
+    let root = std.path.parent(dir) ?? ""
+    if name == "MacOS" {
+        if (std.path.file_name(root) ?? "") != "Contents" { return .None }
+        let bundle = std.path.parent(root) ?? ""
+        if (std.path.file_name(bundle) ?? "") != "CodexCLI.app" { return .None }
+        root = std.path.parent(bundle) ?? ""
+    } else if name != "@BIN_DIRNAME@" && name != "@RESOURCES_DIRNAME@" { return .None }
+    if root.is_empty() || kind(std.path.join(root, "@PACKAGE_METADATA_FILENAME@")) != .Some(.File) { return .None }
+    let .Some(bin) = existing_dir(root, "@BIN_DIRNAME@") else { return .None }
+    let resources = existing_dir(root, "@RESOURCES_DIRNAME@")
+    let path = existing_dir(root, "@PATH_DIRNAME@")
+    .Some(CodexPackageLayout { package_dir: move root, bin_dir: move bin, resources_dir: move resources, path_dir: move path })
+}
+
+priv fn stamp(path: str) -> Option<ExecutableStamp> needs { std.sys.Fs } {
+    if path.is_empty() { return .None }
+    let meta = std.sys.Fs.stat_follow_os(std.path.OsPath.from_str(path)) catch { _ => { return .None } }
+    .Some(ExecutableStamp { size: meta.len, modified_ns: meta.modified.ns })
+}
+
+pub fn InstallContext.matches_executable_stamp(c: InstallContext, path: str) -> Option<bool> needs { std.sys.Fs } {
+    let .Some(original) = c.executable_stamp else { return .None }
+    let .Some(current) = stamp(path) else { return .None }
+    .Some(original == current)
+}
+
+pub fn manager() -> Option<InstallMethod> needs { std.sys.Env } {
+    if std.sys.Env.var_bytes("CODEX_MANAGED_BY_VITE_PLUS") is .Some(_) { return .Some(.VitePlus) }
+    if std.sys.Env.var_bytes("CODEX_MANAGED_BY_PNPM") is .Some(_) { return .Some(.Pnpm) }
+    if std.sys.Env.var_bytes("CODEX_MANAGED_BY_NPM") is .Some(_) { return .Some(.Npm) }
+    if std.sys.Env.var_bytes("CODEX_MANAGED_BY_BUN") is .Some(_) { return .Some(.Bun) }
+    .None
+}
+
+priv fn under(path: str, root: str) -> bool { path == root || path.starts_with("$root/") }
+
+// Path::starts_with compares components. Interior "." and repeated separators
+// disappear, but ".." must not be resolved before testing the prefix.
+priv fn brew_path(path: str) -> bool {
+    if !path.starts_with("/") { return false }
+    let prefix = ""
+    for part in path.split("/") {
+        if part.is_empty() || part == "." { continue }
+        if !prefix.is_empty() {
+            return (prefix == "opt" && part == "homebrew") || (prefix == "usr" && part == "local")
+        }
+        prefix = part.clone()
+    }
+    false
+}
+
+pub fn detect(mac: bool, exe: str, managed: Option<InstallMethod>, home: str) -> InstallContext needs { std.sys.Fs, std.sys.Env } {
+    let real = canonical(exe)
+    let pkg = layout(real)
+    let method = InstallMethod.Other
+    let release: Option<str> = .None
+    let resources: Option<str> = .None
+    if managed is .Some(m) {
+        method = m
+    } else {
+        let base = canonical(home)
+        let dir = if pkg is .Some(p) { p.package_dir.clone() } else { std.path.parent(real) ?? "" }
+        if !base.is_empty() && under(dir, std.path.join(base, "packages/@STANDALONE_PACKAGES_DIRNAME@/@RELEASES_DIRNAME@")) {
+            method = .Standalone
+            resources = existing_dir(dir, "@RESOURCES_DIRNAME@")
+            release = .Some(move dir)
+        } else if mac && brew_path(exe) { method = .Brew }
+    }
+    InstallContext { method: method, release_dir: move release, resources_dir: move resources, package_layout: move pkg, executable_stamp: stamp(exe) }
+}
+
+pub fn from_exe(mac: bool, exe: str, managed: Option<InstallMethod>) -> InstallContext needs { std.sys.Fs, std.sys.Env, std.sys.Stdio } {
+    let home = @home@.find_codex_home() catch { _ => { return detect(mac, exe, managed, "") } }
+    detect(mac, exe, managed, home.display())
+}
+
+// Capture once at startup and pass this snapshot to consumers.
+pub fn current() -> InstallContext needs { std.sys.Process, std.sys.Fs, std.sys.Env, std.sys.Stdio } {
+    from_exe(@mac@, std.sys.Process.self_path() ?? "", manager())
+}
+
+priv fn candidate(dir: Option<str>, name: str) -> Option<str> needs { std.sys.Fs } {
+    let .Some(base) = dir else { return .None }
+    let path = std.path.join(base, name)
+    if kind(path) == .Some(.File) { return .Some(move path) }
+    .None
+}
+
+pub fn InstallContext.bundled_resource(c: InstallContext, name: str) -> Option<str> needs { std.sys.Fs } {
+    if c.package_layout is .Some(pkg) {
+        if candidate(pkg.resources_dir, name) is .Some(file) { return .Some(move file) }
+    }
+    candidate(c.resources_dir, name)
+}
+
+pub fn InstallContext.rg_command(c: InstallContext) -> str needs { std.sys.Fs } {
+    if c.package_layout is .Some(pkg) {
+        if candidate(pkg.path_dir, "rg") is .Some(file) { return move file }
+    }
+    if candidate(c.resources_dir, "rg") is .Some(file) { return move file }
+    "rg"
+}
+
+pub fn InstallContext.code_mode_host_from(c: InstallContext, exe: str) -> str needs { std.sys.Fs, std.sys.Env } {
+    let name = "@CODE_MODE_HOST_EXECUTABLE_NAME@"
+    if c.bundled_resource(name) is .Some(file) { return move file }
+    let parent = std.path.parent(exe) ?? ""
+    let dir = if c.package_layout is .Some(pkg) { pkg.bin_dir.clone() } else if c.release_dir is .Some(release) { release.clone() } else { canonical(parent) }
+    if !dir.is_empty() {
+        if candidate(.Some(move dir), name) is .Some(file) { return move file }
+    }
+    if parent.is_empty() { return name.clone() }
+    std.path.join(parent, name)
+}
+
+pub fn InstallContext.code_mode_host_program(c: InstallContext) -> str needs { std.sys.Process, std.sys.Fs, std.sys.Env } {
+    c.code_mode_host_from(std.sys.Process.self_path() ?? "")
+}
+
+@derive(std.Json)
+pub struct CodexPackageManifest { pub version: str }
+
+priv fn identifiers(text: str, pre: bool) -> bool {
+    for part in text.split(".") {
+        if part.is_empty() { return false }
+        let numeric = true
+        for b in std.bytes.of_str(part) {
+            if b >= 48 && b <= 57 { continue }
+            if !(b == 45 || (b >= 65 && b <= 90) || (b >= 97 && b <= 122)) { return false }
+            numeric = false
+        }
+        if pre && numeric && part.len() > 1 && part.starts_with("0") { return false }
+    }
+    !text.is_empty() && !text.ends_with(".")
+}
+
+priv fn valid_version(text: str) -> bool {
+    let plus = text.find("+") ?? text.len()
+    if plus < text.len() && !identifiers(text[plus+1..text.len()], false) { return false }
+    let dash = text[0..plus].find("-") ?? plus
+    if dash < plus && !identifiers(text[dash+1..plus], true) { return false }
+    let core = text[0..dash].clone()
+    let parts = core.split(".")
+    if parts.len() != 3 || core.ends_with(".") { return false }
+    for part in parts {
+        if part.is_empty() || (part.len() > 1 && part.starts_with("0")) { return false }
+        for b in std.bytes.of_str(part) {
+            if b < 48 || b > 57 { return false }
+        }
+        let _ = std.num.parse_u64(part) catch { _ => { return false } }
+    }
+    true
+}
+
+pub fn InstallContext.package_manifest(c: InstallContext) -> Option<CodexPackageManifest> needs { std.sys.Fs } {
+    let .Some(pkg) = c.package_layout else { return .None }
+    let text = std.sys.Fs.read_text(std.path.join(pkg.package_dir, "@PACKAGE_METADATA_FILENAME@")) catch { _ => { return .None } }
+    // Serde also accepts the positional representation of a single-field struct.
+    let manifest = std.json.decode<CodexPackageManifest>(text) catch { _ => {
+        let fields = std.json.decode<Vec<str>>(text) catch { _ => { return .None } }
+        if fields.len() != 1 { return .None }
+        CodexPackageManifest { version: fields[0].clone() }
+    } }
+    if !valid_version(manifest.version) { return .None }
+    .Some(move manifest)
+}
+
+pub fn inspect(exe: str, home: str) -> InstallContext needs { std.sys.Fs, std.sys.Env } {
+    detect(@mac@, exe, manager(), home)
+}

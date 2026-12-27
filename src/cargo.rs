@@ -3,6 +3,8 @@
 #[path = "build_script.rs"]
 mod build_script;
 pub use build_script::Link;
+#[path = "install.rs"]
+mod install;
 #[path = "cargo_links.rs"]
 mod links;
 use serde_json::Value;
@@ -32,7 +34,7 @@ struct Context<'a> {
     provider: Option<crate::provider::Backend>,
     effects: &'a mut BTreeSet<String>,
     unit: &'a Value,
-    absolute_paths: &'a mut bool,
+    backend: &'a mut links::Backend,
     own: Option<&'a links::Library>,
 }
 fn translate(
@@ -49,7 +51,7 @@ fn translate(
         provider,
         effects,
         unit: lib,
-        absolute_paths,
+        backend,
         own,
     } = context;
     if let Some(backend) = provider
@@ -91,10 +93,23 @@ fn translate(
         .and_then(|d| d["path"].as_str())
         .and_then(|p| libs.get(p))
         .filter(|lib| {
-            lib.absolute_paths
+            lib.backend == links::Backend::AbsolutePaths
                 && lib.name == "codex_utils_absolute_path"
                 && crate::home::accepts(deps)
         })
+    } else {
+        None
+    };
+    let install = if !program
+        && deps
+            == BTreeSet::from([
+                "codex-utils-absolute-path",
+                "codex-utils-home-dir",
+                "serde",
+                "serde_json",
+                "semver",
+            ]) {
+        install::bindings(array(pkg, "dependencies")?, libs)
     } else {
         None
     };
@@ -112,6 +127,7 @@ fn translate(
         && !schema_wrappers
         && !json_toml
         && home.is_none()
+        && install.is_none()
         && !paths
         && !text_utils
         && !raw_json
@@ -152,11 +168,15 @@ fn translate(
             exports.insert(f.sig.ident.to_string(), f.sig.inputs.len());
         }
     }
+    if let Some((paths, home)) = install {
+        return install::translate(file, target, namespace, paths, home);
+    }
     if let Some(dependency) = home {
+        *backend = links::Backend::Home;
         return crate::home::translate(file, target, namespace, &dependency.namespace);
     }
     if paths {
-        *absolute_paths = true;
+        *backend = links::Backend::AbsolutePaths;
         return crate::paths::translate(file, &source, dir, target, namespace);
     }
     if text_utils {
@@ -290,7 +310,7 @@ impl Package<'_> {
                 ns
             };
             let mut exports = BTreeMap::new();
-            let mut absolute_paths = false;
+            let mut backend = links::Backend::Generic;
             code = translate(
                 self.root,
                 pkg,
@@ -303,7 +323,7 @@ impl Package<'_> {
                     effects,
                     unit,
                     own: None,
-                    absolute_paths: &mut absolute_paths,
+                    backend: &mut backend,
                 },
                 &mut exports,
             )
@@ -318,7 +338,7 @@ impl Package<'_> {
                 name: string(unit, "name")?.into(),
                 namespace: library_ns.into(),
                 exports,
-                absolute_paths,
+                backend,
             });
         }
         let separate = matches!(selection, Selection::All) && (library.is_some() || bins.len() > 1);
@@ -351,7 +371,7 @@ impl Package<'_> {
                     effects,
                     unit,
                     own: own.as_ref(),
-                    absolute_paths: &mut false,
+                    backend: &mut links::Backend::Generic,
                 },
                 &mut BTreeMap::new(),
             )
