@@ -4,6 +4,7 @@ use quote::ToTokens;
 use syn::{Expr, File, ImplItem, Item, Stmt, Token, parse::Parser, punctuated::Punctuated};
 
 pub fn attach(file: &File, selected: &mut File) -> Result<(), String> {
+    let mut delegated = std::collections::BTreeSet::new();
     let mut owners = std::collections::BTreeSet::new();
     for item in &file.items {
         let Item::Impl(block) = item else { continue };
@@ -75,6 +76,52 @@ pub fn attach(file: &File, selected: &mut File) -> Result<(), String> {
             {
                 body = inner
             }
+            if let Expr::MethodCall(call) = body
+                && call.attrs.is_empty()
+                && call.method == "fmt"
+                && call.turbofish.is_none()
+                && call.args.len() == 1
+                && matches!(&call.args[0],Expr::Path(p) if p.attrs.is_empty()&&p.path.is_ident(&arg.ident))
+                && let syn::Pat::TupleStruct(pat) = &arm.pat
+                && pat.elems.len() == 1
+                && pat.path.segments.len() == 2
+                && (pat.path.segments[0].ident == "Self" || pat.path.segments[0].ident == *ty)
+                && let syn::Pat::Ident(binding) = &pat.elems[0]
+                && let Expr::Path(receiver) = &*call.receiver
+                && receiver.attrs.is_empty()
+                && receiver.path.is_ident(&binding.ident)
+            {
+                let name = &pat.path.segments[1].ident;
+                let field = selected
+                    .items
+                    .iter()
+                    .find_map(|i| match i {
+                        Item::Enum(e) if e.ident == *ty => {
+                            e.variants.iter().find(|v| v.ident == *name)
+                        }
+                        _ => None,
+                    })
+                    .and_then(|v| {
+                        if v.fields.len() == 1 {
+                            v.fields.iter().next()
+                        } else {
+                            None
+                        }
+                    })
+                    .ok_or("expected single payload")?;
+                let syn::Type::Path(inner) = &field.ty else {
+                    return Err("expected display payload".into());
+                };
+                delegated.insert(
+                    inner
+                        .path
+                        .get_ident()
+                        .ok_or("expected local display type")?
+                        .clone(),
+                );
+                *arm.body = syn::parse_quote!(#receiver.display_text());
+                continue;
+            }
             let Expr::Macro(expr) = body else {
                 return Err("expected write!".into());
             };
@@ -94,6 +141,9 @@ pub fn attach(file: &File, selected: &mut File) -> Result<(), String> {
         selected
             .items
             .push(syn::parse_quote!(impl #ty {fn display_text(&self)->String {#output}}));
+    }
+    if !delegated.is_subset(&owners) {
+        return Err("missing delegated Display".into());
     }
     if owners.is_empty() {
         return Err("no matching Display implementation".into());
@@ -115,4 +165,29 @@ fn display_contract() {
     assert!(out.contains("E.display_text"));
     assert!(out.contains("{${v_id}}"));
     assert!(run(r#"write!(other, "bad")"#).is_err());
+}
+
+#[test]
+fn delegated_formatter_requires_payload_impl_and_same_writer() {
+    let source = r#"
+        enum Cause { Bad }
+        enum Outer { Nested(Cause) }
+        impl fmt::Display for Outer {fn fmt(&self, f:&mut fmt::Formatter<'_>)->fmt::Result {
+            match self { Self::Nested(inner)=>inner.fmt(f) }
+        }}
+        impl fmt::Display for Cause {fn fmt(&self, f:&mut fmt::Formatter<'_>)->fmt::Result {
+            match self { Self::Bad=>write!(f,"bad") }
+        }}
+    "#;
+    let run = |s: &str| {
+        let file = syn::parse_file(s).unwrap();
+        let mut selected = crate::slice::Index::new(&file).select(&["Outer".into()])?;
+        attach(&file, &mut selected)?;
+        rust2blood::translate_module(&selected, "demo")
+    };
+    assert!(run(source).unwrap().contains("v_inner.display_text()"));
+    for bad in ["inner.fmt(other)", "wrong.fmt(f)", "inner.fmt(f,f)"] {
+        assert!(run(&source.replace("inner.fmt(f)", bad)).is_err());
+    }
+    assert!(run(source.split("impl fmt::Display for Cause").next().unwrap()).is_err());
 }

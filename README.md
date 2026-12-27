@@ -178,3 +178,7 @@ dependencies. For generic records, the compiler preserves Clone and Eq
 constraints written inline or as simple where predicates. It rejects
 unknown bounds. Selecting a record alone translates its data layout,
 excluding impl blocks.
+
+The display pass supports a single-payload match arm delegating to
+`inner.fmt(f)` when the wrapped type has a selected Display implementation
+and the formatter is the original argument.
