@@ -1,0 +1,123 @@
+pub struct ConfiguredCaBundle { pub source_env: str, pub path: str }
+
+pub fn configured_ca_bundle() -> Option<ConfiguredCaBundle> needs { std.sys.Env } {
+    if std.sys.Env.var_non_empty("@primary@") is .Some(path) {
+        return .Some(ConfiguredCaBundle { source_env: "@primary@", path: move path })
+    }
+    if std.sys.Env.var_non_empty("@fallback@") is .Some(path) {
+        return .Some(ConfiguredCaBundle { source_env: "@fallback@", path: move path })
+    }
+    .None
+}
+
+pub fn has_custom_trust() -> bool needs { std.sys.Env } {
+    std.sys.Env.var_non_empty("@primary@") is .Some(_)
+        || std.sys.Env.var_bytes("@fallback@") is .Some(_)
+        || std.sys.Env.var_bytes("SSL_CERT_DIR") is .Some(_)
+}
+
+// Read only the leading item's outer length. The TLS backend validates X.509.
+pub fn der_item_length(der: [u8]) -> Option<u64> {
+    if der.len < 2 { return .None }
+    let octet = der[1].to_u64()
+    if octet < 128 {
+        if octet + 2 > der.len { return .None }
+        return .Some(octet + 2)
+    }
+    let end = 2 + octet - 128
+    if end == 2 || end > der.len { return .None }
+    let length: u64 = 0
+    for i in 2..end {
+        if length > (std.u64.MAX / 256) { return .None }
+        length = length * 256 + der[i].to_u64()
+    }
+    if length > der.len - end { return .None }
+    .Some(end + length)
+}
+
+priv fn decode_section(raw: [u8]) -> Option<Vec<u8>> {
+    let buf = std.bytes.Bytes.with_capacity(raw.len)
+    let pad: u64 = 0
+    for b in raw {
+        if b == 32 || (b >= 9 && b <= 13) { continue }
+        if b == 61 { pad += 1; continue }
+        if pad != 0 { return .None }
+        buf.push_byte(b)
+    }
+    if buf.len() % 4 == 1 || pad > 2 || (pad != 0 && (buf.len() + pad) % 4 != 0) { return .None }
+    let bytes = std.enc.base64_decode_vec_with(buf, .Standard, .Lenient) catch {
+        std.Malformed { .. } => { return .None }
+    }
+    .Some(move bytes)
+}
+
+priv fn recognized(label: str) -> bool {
+    label == "CERTIFICATE" || label == "X509 CRL" || label == "CERTIFICATE REQUEST"
+        || label == "PUBLIC KEY" || label == "RSA PRIVATE KEY" || label == "PRIVATE KEY"
+        || label == "EC PRIVATE KEY" || label == "ECHCONFIG"
+}
+
+priv fn append_certificate(mut out: str, der: [u8]) {
+    let encoded = std.enc.base64_str(der, .Standard)
+    out.push("-----BEGIN CERTIFICATE-----\n")
+    let i: u64 = 0
+    while i < encoded.len() {
+        let end = if encoded.len() - i < 64 { encoded.len() } else { i + 64 }
+        out.push(encoded[i..end])
+        out.push("\n")
+        i = end
+    }
+    out.push("-----END CERTIFICATE-----\n")
+}
+
+// Preserve rustls-pki-types section recognition, including bare CR line endings.
+// Only certificate sections are emitted into the transport's private bundle.
+pub fn normalize(raw: [u8]) -> Option<str> {
+    let text = std.text.from_utf8_lossy(raw)
+    let trusted = text.contains("TRUSTED CERTIFICATE")
+    if trusted {
+        text = text.replace("BEGIN TRUSTED CERTIFICATE", "BEGIN CERTIFICATE").replace("END TRUSTED CERTIFICATE", "END CERTIFICATE")
+    }
+    let output = ""
+    let label = ""
+    let marker = ""
+    let body = std.bytes.Bytes.new()
+    // Borrow one line at a time. A line table would cost one string per
+    // byte on newline-heavy inputs, even when those lines are empty.
+    let start: u64 = 0
+    while start < text.len() {
+        let stop = std.text.find_byte_from(text, start, |b: u8| { b == 10 || b == 13 }) ?? text.len()
+        let line = text[start..stop]
+        start = stop + 1
+        if line.is_empty() { continue }
+        if line.starts_with("-----BEGIN ") {
+            let pos = line.len()
+            let last = pos
+            let count: u64 = 0
+            while pos > 11 {
+                pos -= 1
+                if line.byte(pos) == 45 { count += 1; last = pos }
+                else if line.byte(pos) != 32 { break }
+            }
+            if count != 5 { return .None }
+            label = line[11..last].clone()
+            marker = "-----END ${label}-----"
+            continue
+        }
+        if marker.is_empty() { continue }
+        if !line.starts_with(marker) { body.push_str(line); continue }
+        if recognized(label) {
+            let .Some(bytes) = decode_section(body) else { return .None }
+            if label == "CERTIFICATE" {
+                if trusted {
+                    let .Some(end) = der_item_length(bytes) else { return .None }
+                    append_certificate(mut output, bytes[0..end])
+                } else { append_certificate(mut output, bytes) }
+            }
+        }
+        marker = ""
+        body.clear()
+    }
+    if !marker.is_empty() || output.is_empty() { return .None }
+    .Some(move output)
+}

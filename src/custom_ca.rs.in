@@ -1,0 +1,211 @@
+// Adapted from OpenAI Codex, Apache-2.0, http-client/src/custom_ca.rs.
+pub const CODEX_CA_CERT_ENV: &str = "CODEX_CA_CERTIFICATE";
+pub const SSL_CERT_FILE_ENV: &str = "SSL_CERT_FILE";
+type PemSection = (SectionKind, Vec<u8>);
+trait EnvSource {
+    fn var(&self, key: &str) -> Option<String>;
+
+    fn non_empty_path(&self, key: &str) -> Option<PathBuf> {
+        self.var(key)
+            .filter(|value| !value.is_empty())
+            .map(PathBuf::from)
+    }
+
+    fn configured_ca_bundle(&self) -> Option<ConfiguredCaBundle> {
+        self.non_empty_path(CODEX_CA_CERT_ENV)
+            .map(|path| ConfiguredCaBundle {
+                source_env: CODEX_CA_CERT_ENV,
+                path,
+            })
+            .or_else(|| {
+                self.non_empty_path(SSL_CERT_FILE_ENV)
+                    .map(|path| ConfiguredCaBundle {
+                        source_env: SSL_CERT_FILE_ENV,
+                        path,
+                    })
+            })
+    }
+}
+
+pub(crate) fn has_custom_trust() -> bool {
+    ProcessEnv.non_empty_path(CODEX_CA_CERT_ENV).is_some()
+        || env::var_os(SSL_CERT_FILE_ENV).is_some()
+        || env::var_os("SSL_CERT_DIR").is_some()
+}
+
+struct ProcessEnv;
+
+impl EnvSource for ProcessEnv {
+    fn var(&self, key: &str) -> Option<String> {
+        env::var(key).ok()
+    }
+}
+
+struct ConfiguredCaBundle {
+    source_env: &'static str,
+    path: PathBuf,
+}
+
+impl ConfiguredCaBundle {
+    fn load_certificates(
+        &self,
+    ) -> Result<Vec<CertificateDer<'static>>, BuildCustomCaTransportError> {
+        match self.parse_certificates() {
+            Ok(certificates) => {
+                info!(
+                    source_env = self.source_env,
+                    ca_path = %self.path.display(),
+                    certificate_count = certificates.len(),
+                    "loaded certificates from custom CA bundle"
+                );
+                Ok(certificates)
+            }
+            Err(error) => {
+                warn!(
+                    source_env = self.source_env,
+                    ca_path = %self.path.display(),
+                    error = %error,
+                    "failed to load custom CA bundle"
+                );
+                Err(error)
+            }
+        }
+    }
+
+    fn parse_certificates(
+        &self,
+    ) -> Result<Vec<CertificateDer<'static>>, BuildCustomCaTransportError> {
+        let pem_data = self.read_pem_data()?;
+        let normalized_pem = NormalizedPem::from_pem_data(self.source_env, &self.path, &pem_data);
+
+        let mut certificates = Vec::new();
+        let mut logged_crl_presence = false;
+        for section_result in normalized_pem.sections() {
+            let (section_kind, der) = match section_result {
+                Ok(section) => section,
+                Err(error) => return Err(self.pem_parse_error(&error)),
+            };
+            match section_kind {
+                SectionKind::Certificate => {
+                    let cert_der = normalized_pem.certificate_der(&der).ok_or_else(|| {
+                        self.invalid_ca_file(
+                            "failed to extract certificate data from TRUSTED CERTIFICATE: invalid DER length",
+                        )
+                    })?;
+                    certificates.push(CertificateDer::from(cert_der.to_vec()));
+                }
+                SectionKind::Crl if !logged_crl_presence => {
+                    info!(
+                        source_env = self.source_env,
+                        ca_path = %self.path.display(),
+                        "ignoring X509 CRL entries found in custom CA bundle"
+                    );
+                    logged_crl_presence = true;
+                }
+                _ => {}
+            }
+        }
+
+        if certificates.is_empty() {
+            return Err(self.pem_parse_error(&pem::Error::NoItemsFound));
+        }
+
+        Ok(certificates)
+    }
+
+    fn read_pem_data(&self) -> Result<Vec<u8>, BuildCustomCaTransportError> {
+        fs::read(&self.path).map_err(|source| BuildCustomCaTransportError::ReadCaFile {
+            source_env: self.source_env,
+            path: self.path.clone(),
+            source,
+        })
+    }
+
+    fn pem_parse_error(&self, error: &pem::Error) -> BuildCustomCaTransportError {
+        let detail = match error {
+            pem::Error::NoItemsFound => "no certificates found in PEM file".to_string(),
+            _ => format!("failed to parse PEM file: {error}"),
+        };
+
+        self.invalid_ca_file(detail)
+    }
+
+    fn invalid_ca_file(&self, detail: impl std::fmt::Display) -> BuildCustomCaTransportError {
+        BuildCustomCaTransportError::InvalidCaFile {
+            source_env: self.source_env,
+            path: self.path.clone(),
+            detail: detail.to_string(),
+        }
+    }
+}
+
+enum NormalizedPem {
+    Standard(String),
+    TrustedCertificate(String),
+}
+
+impl NormalizedPem {
+    fn from_pem_data(source_env: &'static str, path: &Path, pem_data: &[u8]) -> Self {
+        let pem = String::from_utf8_lossy(pem_data);
+        if pem.contains("TRUSTED CERTIFICATE") {
+            info!(
+                source_env,
+                ca_path = %path.display(),
+                "normalizing OpenSSL TRUSTED CERTIFICATE labels in custom CA bundle"
+            );
+            Self::TrustedCertificate(
+                pem.replace("BEGIN TRUSTED CERTIFICATE", "BEGIN CERTIFICATE")
+                    .replace("END TRUSTED CERTIFICATE", "END CERTIFICATE"),
+            )
+        } else {
+            Self::Standard(pem.into_owned())
+        }
+    }
+
+    fn contents(&self) -> &str {
+        match self {
+            Self::Standard(contents) | Self::TrustedCertificate(contents) => contents,
+        }
+    }
+
+    fn sections(&self) -> impl Iterator<Item = Result<PemSection, pem::Error>> + '_ {
+        PemSection::pem_slice_iter(self.contents().as_bytes())
+    }
+
+    fn certificate_der<'a>(&self, der: &'a [u8]) -> Option<&'a [u8]> {
+        match self {
+            Self::Standard(_) => Some(der),
+            Self::TrustedCertificate(_) => first_der_item(der),
+        }
+    }
+}
+
+fn first_der_item(der: &[u8]) -> Option<&[u8]> {
+    der_item_length(der).map(|length| &der[..length])
+}
+
+fn der_item_length(der: &[u8]) -> Option<usize> {
+    let &length_octet = der.get(1)?;
+    if length_octet & 0x80 == 0 {
+        return Some(2 + usize::from(length_octet)).filter(|length| *length <= der.len());
+    }
+
+    let length_octets = usize::from(length_octet & 0x7f);
+    if length_octets == 0 {
+        return None;
+    }
+
+    let length_start = 2usize;
+    let length_end = length_start.checked_add(length_octets)?;
+    let length_bytes = der.get(length_start..length_end)?;
+    let mut content_length = 0usize;
+    for &byte in length_bytes {
+        content_length = content_length
+            .checked_mul(256)?
+            .checked_add(usize::from(byte))?;
+    }
+
+    length_end
+        .checked_add(content_length)
+        .filter(|length| *length <= der.len())
+}

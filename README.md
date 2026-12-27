@@ -724,3 +724,15 @@ bidirectional or contextual character checks. Keep credential destinations
 limited to known ASCII API origins. The general validator permits loopback
 HTTP. `trusted_api_url` combines HTTPS validation and the first-party
 classifier before returning a canonical URL.
+
+### Custom CA bundles
+
+`rust2blood custom-ca "$root/http-client/src/custom_ca.rs" app.custom_ca`
+extracts the production environment-selection and PEM parsing policy.
+It binds the CA variable names from source constants. Changes to precedence,
+section handling, or checked DER lengths require a matching adapter update.
+`normalize` produces a certificate-only PEM stream, trimming the leading
+DER item in OpenSSL trusted bundles and omitting CRLs and unrelated
+sections. It borrows one line at a time and checks length bounds before
+slicing. Inner X.509 and hostname verification belong to the TLS backend.
+This module does not translate the Rust HTTP client or root-store builders.
