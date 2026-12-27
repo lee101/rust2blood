@@ -67,3 +67,9 @@ For a broader scan, `rust2blood functions ROOT` isolates each file-level free fu
 `rust2blood resources ROOT FILE NS` embeds UTF-8 string constants initialized with literal `include_str!` paths. Both the source and each canonical resource path must be regular files under ROOT. Only run it on trusted, stable source trees.
 
 The shapes pass follows conventional library module paths and explicit imports and re-exports within a crate. It materializes immutable borrowed data as owned snapshots. It skips unresolved names and ambiguous modules. It does not preserve pointer identity, lifetimes, mutation through references or collection iteration order.
+
+### Serde wire types
+
+`rust2blood wire FILE NS TYPE` generates a Blood JSON codec for a selected standalone record, transparent scalar wrapper or unit-variant enum deriving both Serialize and Deserialize. It supports a subset of serde attributes including explicit names, case conversion, aliases, scalar defaults and rejection of unknown fields. Other data types, custom codecs and unmodeled attributes still need work.
+
+`wire-types ROOT` emits supported file-level declarations in isolated namespaces. `wire-probes ROOT` emits reference Rust that retains the data declarations and serde attributes and samples nonempty and empty fields and every supported enum variant. Use the companion project's `make wire-parity` on trusted input.

@@ -4,6 +4,7 @@ mod projection;
 mod resources;
 mod shapes;
 mod slice;
+mod wire;
 use std::{collections::BTreeMap, env, fs, path::Path, process::ExitCode};
 const HELP: &str = "rust2blood 0.1.0
   rust2blood module FILE.rs NAMESPACE         Translate a self-contained module
@@ -13,6 +14,9 @@ const HELP: &str = "rust2blood 0.1.0
   rust2blood audit DIRECTORY                 Report top-level function coverage as TSV
   rust2blood projection FILE NS STRUCT FIELDS...  Emit a scalar JSON decoder
   rust2blood resources ROOT FILE NS          Translate include_str! constants
+  rust2blood wire FILE NS TYPE                Generate a standalone Serde data type
+  rust2blood wire-probes ROOT                Emit a Rust Serde reference program
+  rust2blood wire-types ROOT                 Scan supported Serde records
   rust2blood probes ROOT                     Emit a Rust reference harness for trusted sources
   rust2blood functions ROOT                  Translate independent free functions
   rust2blood modules ROOT                    Emit whole module candidates with per-file diagnostics
@@ -111,7 +115,13 @@ fn run() -> Result<(), String> {
         [cmd, path]
             if matches!(
                 cmd.as_str(),
-                "inventory" | "modules" | "shapes" | "functions" | "probes"
+                "inventory"
+                    | "modules"
+                    | "shapes"
+                    | "functions"
+                    | "probes"
+                    | "wire-types"
+                    | "wire-probes"
             ) =>
         {
             return inventory::inventory(Path::new(path), cmd);
@@ -137,6 +147,20 @@ fn run() -> Result<(), String> {
             let file = syn::parse_file(&text).map_err(|e| e.to_string())?;
             let selected = slice::Index::new(&file).select(roots)?;
             println!("{}", rust2blood::translate_module(&selected, ns)?);
+        }
+        [cmd, path, ns, name] if cmd == "wire" && ns.split('.').all(ident) && ident(name) => {
+            let src = fs::read_to_string(path).map_err(|e| e.to_string())?;
+            let file = syn::parse_file(&src).map_err(|e| e.to_string())?;
+            let mut defs = file
+                .items
+                .iter()
+                .filter_map(wire::declaration)
+                .filter(|(id, _)| id == name);
+            let (_, code) = defs.next().ok_or("unsupported or unknown Serde type")?;
+            if defs.next().is_some() {
+                return Err("duplicate declaration".into());
+            }
+            print!("namespace {ns}\n\n{code}");
         }
         [cmd, path] if cmd == "audit" => return scan(Path::new(path)),
         [cmd, path, ns, flag, binding]

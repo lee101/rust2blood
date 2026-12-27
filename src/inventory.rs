@@ -112,6 +112,25 @@ pub fn inventory(path: &Path, mode: &str) -> Result<(), String> {
         if !namespaces.insert(ns.clone()) {
             return Err(format!("namespace collision: {file}"));
         }
+        if mode == "wire-probes" {
+            for (i, item) in parsed.items.iter().enumerate() {
+                if crate::wire::declaration(item).is_some() {
+                    generated.push_str(&crate::wire::probe(item, &format!("{ns}.wire_{i}"), id));
+                    calls.push_str(&format!("r{id}::probe();\n"));
+                    id += 1;
+                }
+            }
+            continue;
+        }
+        if mode == "wire-types" {
+            for (i, item) in parsed.items.iter().enumerate() {
+                if let Some((id, code)) = crate::wire::declaration(item) {
+                    generated.push_str(&format!("namespace {ns}.wire_{i}\n\n{code}\n"));
+                    eprintln!("candidate\t{file}\t{id}");
+                }
+            }
+            continue;
+        }
         if matches!(mode, "functions" | "probes") {
             let index = crate::slice::Index::new(&parsed);
             let mut unit = syn::File {
@@ -204,7 +223,10 @@ pub fn inventory(path: &Path, mode: &str) -> Result<(), String> {
         for name in skipped {
             eprintln!("unsupported\t{name}")
         }
-        if mode == "probes" {
+        if mode == "wire-probes" {
+            generated.insert_str(0, crate::wire::PRELUDE);
+        }
+        if matches!(mode, "probes" | "wire-probes") {
             generated.push_str(&format!("fn main(){{{calls}}}"));
         }
         print!("{generated}");
