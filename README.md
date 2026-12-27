@@ -861,9 +861,16 @@ share lists. It checks the selected Rust syntax before emitting the reader
 guards, normalization, containment, owner classification and JSON codecs.
 Unsupported changes to those methods stop generation.
 
-This command translates part of the path-uri crate. Native path joining,
-config resolution and legacy app path rendering remain separate work. The
-Blood reader reports a reason string and does not reproduce every Rust error
-variant. A parsed link does not authorize filesystem access or resolve a
-session alias. The companion CLI runs `make path-links-parity` against the
-original Rust library.
+For the package backend, run `rust2blood libraries CODEX_RS codex-utils-path-uri`.
+It checks syntax across all nine Rust production modules, dependency versions
+and features, and both local library bindings. It generates the model ID and
+absolute path dependencies before the URI library. The package adds native
+joins, descendant and parent-component guards, POSIX and Windows rendering,
+home and glob resolution, and Unix host conversions. The companion CLI runs
+`make path-links-parity` against the original Rust library.
+
+This is a specialized lowering for these source shapes. Errors carry a reason
+string instead of the individual Rust error variants. Unix host paths use the
+UTF-8 AbsolutePathBuf adapter. For arbitrary POSIX filenames use byte joins
+and the byte conversion API. Windows syntax can be processed on Unix without
+opening a file or resolving a session alias.

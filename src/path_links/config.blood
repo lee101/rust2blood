@@ -1,0 +1,52 @@
+
+priv fn glob_chars(path: str) -> bool {
+    for c in path.chars() {
+        if c == 42 || c == 63 || c == 91 || c == 93 || c == 123 || c == 125 { return true }
+    }
+    false
+}
+pub fn PathUri.validate_config_path_text(input: str, c: PathConvention) fails { PathUriParseError } {
+    if input.contains("\u{0}") { fail bad("NUL in config path") }
+    if c == .Posix { return }
+    let path = @ABS@.normalize_windows_device_path(input) ?? input.clone()
+    let start: u64 = if has_drive(path) { 2 } else { 0 }
+    if (start == 2 && path.len() == 2) || path[start..path.len()].contains(":") { fail bad("invalid Windows drive or stream") }
+    if c.home_relative_suffix(input) is .Some(suffix) && !suffix.is_empty() {
+        let i: u64 = 1
+        while i < suffix.len() && suffix.byte(i) == suffix.byte(0) { i += 1 }
+        if i < suffix.len() && sep(suffix.byte(i)) { fail bad("mixed home separators") }
+    }
+}
+pub fn PathUri.validate_config_path(p: PathUri, c: PathConvention) fails { PathUriParseError } {
+    if p.infer_path_convention() != .Some(c) || p.lexical_depth() is .None { fail bad("incompatible config path") }
+    let decoded = std.text.from_utf8_slice(p.decoded_path_bytes()) catch { _ => { fail bad("invalid UTF-8") } }
+    if decoded.contains("\u{0}") { fail bad("NUL in config path") }
+    PathUri.validate_config_path_text(render_native(p,c)?,c)?
+}
+pub fn PathUri.validate_glob_directory(p: PathUri, c: PathConvention) fails { PathUriParseError } {
+    p.validate_config_path(c)?
+    let text = render_native(p,c)?
+    if glob_chars(text) || (c == .Posix && text.contains("\\")) { fail bad("ambiguous glob directory") }
+}
+pub fn PathUri.to_config_path_string(p: PathUri, c: PathConvention) -> str fails { PathUriParseError } {
+    let out = render_native(p,c)?
+    if !p.url.host.is_empty() && p.parent() is .None { out.push("\\") }
+    move out
+}
+pub fn PathUri.resolve_config_path_uri(input: str, c: PathConvention, base: Option<PathUri>, home: Option<PathUri>) -> PathUri fails { PathUriParseError } {
+    PathUri.validate_config_path_text(input,c)?
+    let relative_home = c.home_relative_suffix(input) is .Some(_)
+    if !relative_home && absolute_native(input,c) is .Some(uri) {
+        uri.validate_config_path(c)?
+        return uri.join(".")?
+    }
+    let anchor = if relative_home { home.clone() } else { base.clone() }
+    let .Some(dir) = anchor else { fail bad("missing home or base directory") }
+    if glob_chars(input) { dir.validate_glob_directory(c)? } else { dir.validate_config_path(c)? }
+    let resolved = LegacyAppPathString.from_string(input).resolve_against(dir,home)?
+    resolved.validate_config_path(c)?
+    resolved.join(".")?
+}
+pub fn PathUri.resolve_config_path(input: str, c: PathConvention, base: Option<PathUri>, home: Option<PathUri>) -> str fails { PathUriParseError } {
+    PathUri.resolve_config_path_uri(input,c,base,home)?.to_config_path_string(c)?
+}

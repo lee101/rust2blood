@@ -1,0 +1,123 @@
+
+@derive(std.Eq, std.Hash, std.Json)
+@std.Json(transparent)
+pub struct LegacyAppPathString { value: str }
+impl std.Show for LegacyAppPathString { fn show(p: Self, mut out: str) { out.push(p.value) } }
+impl std.JsonSchema for LegacyAppPathString {
+    fn json_schema() -> std.json.Value { std.JsonSchema.json_schema<str>() }
+}
+pub fn LegacyAppPathString.from_string(path: str) -> LegacyAppPathString { LegacyAppPathString { value: path.clone() } }
+pub fn LegacyAppPathString.from_path(path: str) -> LegacyAppPathString { LegacyAppPathString.from_string(path) }
+pub fn LegacyAppPathString.as_path(p: LegacyAppPathString) -> view str { p.value }
+pub fn LegacyAppPathString.as_str(p: LegacyAppPathString) -> view str { p.value }
+pub fn LegacyAppPathString.into_string(p: LegacyAppPathString) -> str { p.value.clone() }
+pub fn LegacyAppPathString.to_path_buf(p: LegacyAppPathString) -> str { p.value.clone() }
+priv fn read_unit(bytes: [u8], i: u64) -> u32 { bytes[i].to_u32() + (bytes[i+1].to_u32() << 8) }
+priv fn render_wide(bytes: [u8]) -> str fails { PathUriParseError } {
+    if bytes.len % 2 != 0 { fail bad("odd Windows byte length") }
+    let out = ""
+    let i: u64 = 0
+    while i < bytes.len {
+        let scalar = read_unit(bytes,i)
+        i += 2
+        if scalar >= 55296 && scalar <= 56319 && i < bytes.len {
+            let low = read_unit(bytes,i)
+            if low >= 56320 && low <= 57343 {
+                scalar = 65536 + ((scalar - 55296) << 10) + (low - 56320)
+                i += 2
+            }
+        }
+        if scalar >= 55296 && scalar <= 57343 { scalar = 65533 }
+        std.text.push_scalar(mut out,scalar)
+    }
+    if !drive_root(out) && !unc(out) { fail bad("invalid Windows fallback") }
+    move out
+}
+priv fn render_native(p: PathUri, c: PathConvention) -> str fails { PathUriParseError } {
+    if opaque(p.url) is .Some(bytes) {
+        if c == .Windows { return render_wide(bytes)? }
+        if bytes.is_empty() || bytes[0] != 47 { fail bad("invalid POSIX fallback") }
+        return std.text.from_utf8_lossy(bytes)
+    }
+    if c == .Posix {
+        if !p.url.host.is_empty() { fail bad("UNC authority on POSIX") }
+        return std.text.from_utf8_lossy(decode(p.url.path))
+    }
+    let parts = p.url.path.split("/")
+    if parts.len() < 2 || parts[1].is_empty() { fail bad("missing Windows root") }
+    let out = ""
+    if p.url.host.is_empty() {
+        if !drive(parts[1]) { fail bad("missing Windows drive") }
+    } else { out.push("\\\\"); out.push(p.url.host); out.push("\\") }
+    for i in 1..parts.len() {
+        if i > 1 { out.push("\\") }
+        out.push(std.text.from_utf8_lossy(decode(parts[i])))
+    }
+    if out.len() == 2 { out.push("\\") }
+    move out
+}
+pub fn LegacyAppPathString.from_path_uri(p: PathUri, c: PathConvention) -> LegacyAppPathString fails { PathUriParseError } {
+    LegacyAppPathString.from_string(render_native(p,c)?)
+}
+pub fn LegacyAppPathString.from_path_uri_exact(p: PathUri, c: PathConvention) -> Option<LegacyAppPathString> {
+    let text = render_native(p,c) catch { _ => { return .None } }
+    let .Some(parsed) = absolute_native(text,c) else { return .None }
+    if parsed.relative_path_from(p) != .Some("") { return .None }
+    .Some(LegacyAppPathString.from_string(text))
+}
+pub fn LegacyAppPathString.from_inferred_path_uri_exact(p: PathUri) -> Option<LegacyAppPathString> {
+    let .Some(c) = p.infer_path_convention() else { return .None }
+    LegacyAppPathString.from_path_uri_exact(p,c)
+}
+pub fn PathUri.inferred_native_path_string(p: PathUri) -> str {
+    let .Some(c) = p.infer_path_convention() else { return p.url.text.clone() }
+    render_native(p,c) catch { _ => { p.url.text.clone() } }
+}
+pub fn PathUri.to_path_buf(p: PathUri) -> str { p.inferred_native_path_string() }
+pub fn LegacyAppPathString.infer_absolute_path_convention(p: LegacyAppPathString) -> Option<PathConvention> {
+    if drive_root(p.value) || unc(p.value) { return .Some(.Windows) }
+    if p.value.starts_with("/") { return .Some(.Posix) }
+    .None
+}
+pub fn LegacyAppPathString.to_path_uri(p: LegacyAppPathString, c: PathConvention) -> PathUri fails { PathUriParseError } {
+    let .Some(uri) = absolute_native(p.value,c) else { fail bad("invalid native path") }
+    uri.clone()
+}
+pub fn LegacyAppPathString.to_inferred_path_uri(p: LegacyAppPathString) -> Option<PathUri> {
+    let .Some(c) = p.infer_absolute_path_convention() else { return .None }
+    absolute_native(p.value,c)
+}
+pub fn LegacyAppPathString.render_for_ui(p: LegacyAppPathString) -> str {
+    let .Some(uri) = p.to_inferred_path_uri() else { return p.value.clone() }
+    uri.inferred_native_path_string()
+}
+pub fn LegacyAppPathString.resolve_against(p: LegacyAppPathString, cwd: PathUri, home: Option<PathUri>) -> PathUri fails { PathUriParseError } {
+    let .Some(c) = cwd.infer_path_convention() else { fail bad("missing base convention") }
+    if c.home_relative_suffix(p.value) is .Some(suffix) {
+        let .Some(dir) = home else { fail bad("missing home directory") }
+        let i: u64 = 0
+        while i < suffix.len() && (suffix.byte(i) == 47 || (c == .Windows && suffix.byte(i) == 92)) { i += 1 }
+        return dir.join(suffix[i..suffix.len()])?
+    }
+    if p.infer_absolute_path_convention() is .Some(kind) {
+        if kind == c { return p.to_path_uri(c)? }
+        if c != .Windows { fail bad("mismatched path convention") }
+    }
+    cwd.join(p.value)?
+}
+pub struct LabeledReference { pub label: LegacyAppPathString, pub link: Option<EnvironmentPathUri> }
+pub fn LegacyAppPathString.with_file_reference(p: PathUri, owner: Option<str>) -> LabeledReference {
+    let label = LegacyAppPathString.from_inferred_path_uri_exact(p) ?? LegacyAppPathString.from_string(p.url.text)
+    if owner is .Some(id) {
+        let link = make_link(id,p)
+        if link is .None && id != "local" { return LabeledReference { label: LegacyAppPathString.from_string("[remote] $label"), link: .None } }
+        return LabeledReference { label: move label, link: move link }
+    }
+    LabeledReference { label: move label, link: .None }
+}
+priv fn make_link(id: str, p: PathUri) -> Option<EnvironmentPathUri> {
+    let link = EnvironmentPathUri.new(id,p) catch { _ => { return .None } }
+    link.path().check_file_link_target() catch { _ => { return .None } }
+    .Some(move link)
+}
+pub fn LegacyAppPathString.ts_decl() -> str { "type LegacyAppPathString = string;" }

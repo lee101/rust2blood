@@ -1,8 +1,8 @@
-//! Compile the URI and environment reference subset independently of host
-//! filesystem operations. Unrelated inherent methods remain outside this slice.
+//! Lower the URI package after comparing production module syntax. The standalone
+//! link reader needs only the five modules that implement URI and owner checks.
 use quote::ToTokens;
 use std::{collections::BTreeMap, path::Path};
-use syn::{Expr, Item, visit_mut::VisitMut};
+use syn::{Expr, visit_mut::VisitMut};
 type Result<T> = std::result::Result<T, String>;
 
 #[derive(Default)]
@@ -58,61 +58,6 @@ impl VisitMut for Policy {
         }
     }
 }
-fn select(text: &str, policy: &mut Policy) -> Result<BTreeMap<String, String>> {
-    let mut parsed = syn::parse_file(text).map_err(|e| e.to_string())?;
-    policy.visit_file_mut(&mut parsed);
-    if !parsed.attrs.is_empty() {
-        return Err("unexpected module attributes".into());
-    }
-    let mut out = BTreeMap::<String, String>::new();
-    for item in parsed.items {
-        let key = match &item {
-            Item::Fn(f) => f.sig.ident.to_string(),
-            Item::Struct(s) => s.ident.to_string(),
-            Item::Enum(e) => e.ident.to_string(),
-            Item::Const(c) => c.ident.to_string(),
-            Item::Use(u) => format!("use {}", u.tree.to_token_stream()),
-            Item::Impl(i) if i.trait_.is_none() => {
-                let owner = i.self_ty.to_token_stream().to_string();
-                for m in &i.items {
-                    if let syn::ImplItem::Fn(f) = m {
-                        let key = format!("{owner}::{}", f.sig.ident);
-                        let mut single = i.clone();
-                        single.items = vec![m.clone()];
-                        // Multiple cfg alternatives outside the selected slice are legal.
-                        // A second definition of a selected method makes the tokens differ.
-                        out.entry(key)
-                            .or_default()
-                            .push_str(&single.into_token_stream().to_string());
-                    }
-                }
-                continue;
-            }
-            Item::Impl(i) => format!(
-                "{} for {}",
-                i.trait_.as_ref().unwrap().1.to_token_stream(),
-                i.self_ty.to_token_stream()
-            ),
-            _ => continue,
-        };
-        if out
-            .insert(key, item.into_token_stream().to_string())
-            .is_some()
-        {
-            return Err("ambiguous path symbol".into());
-        }
-    }
-    Ok(out)
-}
-fn validate(src: &str, shape: &str, p: &mut Policy) -> Result<()> {
-    let actual = select(src, p)?;
-    for (key, code) in select(shape, &mut Policy::default())? {
-        if actual.get(&key) != Some(&code) {
-            return Err(format!("unsupported path link semantics in {key}"));
-        }
-    }
-    Ok(())
-}
 fn predicate(names: &[String]) -> Result<String> {
     if names.is_empty()
         || names
@@ -128,10 +73,70 @@ fn predicate(names: &[String]) -> Result<String> {
         .join(" || "))
 }
 pub fn translate(root: &Path, ns: &str, ids: &str) -> Result<String> {
+    compile(root, ns, ids, None)
+}
+pub fn package(root: &Path, ns: &str, ids: &str, abs: &str) -> Result<String> {
+    compile(root, ns, ids, Some(abs))
+}
+pub fn accepts(deps: &[serde_json::Value]) -> bool {
+    use serde_json::json;
+    let mut expected = BTreeMap::from([
+        ("base64", "^0.22.1"),
+        ("codex-utils-absolute-path", "*"),
+        ("codex-utils-model-facing-id", "*"),
+        ("schemars", "^0.8.22"),
+        ("serde", "^1"),
+        ("thiserror", "^2.0.17"),
+        ("ts-rs", "^11"),
+        ("url", "^2"),
+        ("urlencoding", "^2.1"),
+    ]);
+    for dep in deps.iter().filter(|d| d["kind"] != "dev") {
+        let Some(name) = dep["name"].as_str() else {
+            return false;
+        };
+        let Some(req) = expected.remove(name) else {
+            return false;
+        };
+        let features = match name {
+            "serde" => json!(["rc", "derive"]),
+            "ts-rs" => json!(["no-serde-warnings"]),
+            _ => json!([]),
+        };
+        if dep["req"] != req
+            || dep["features"] != features
+            || dep["optional"] != false
+            || dep["uses_default_features"] != true
+            || !dep["rename"].is_null()
+            || !dep["kind"].is_null()
+            || !dep["target"].is_null()
+        {
+            return false;
+        }
+        if req == "*" {
+            if !dep["path"].is_string() {
+                return false;
+            }
+        } else if dep["source"] != "registry+https://github.com/rust-lang/crates.io-index" {
+            return false;
+        }
+    }
+    expected.is_empty()
+}
+fn syntax(text: &str, policy: &mut Policy) -> Result<String> {
+    let mut file = syn::parse_file(text).map_err(|e| e.to_string())?;
+    policy.visit_file_mut(&mut file);
+    Ok(file.into_token_stream().to_string())
+}
+fn compile(root: &Path, ns: &str, ids: &str, abs: Option<&str>) -> Result<String> {
     let root = root.canonicalize().map_err(|e| e.to_string())?;
     let mut p = Policy::default();
     for (name, shape) in [
         ("lib", include_str!("lib.rs.in")),
+        ("api_path_string", include_str!("api_path_string.rs.in")),
+        ("platform", include_str!("platform.rs.in")),
+        ("config_path", include_str!("config_path.rs.in")),
+        ("native_path_bytes", include_str!("native_path_bytes.rs.in")),
         ("windows", include_str!("windows.rs.in")),
         (
             "absolute_path_normalization",
@@ -143,14 +148,23 @@ pub fn translate(root: &Path, ns: &str, ids: &str) -> Result<String> {
             include_str!("environment_path_uri.rs.in"),
         ),
     ] {
+        if abs.is_none()
+            && matches!(
+                name,
+                "api_path_string" | "config_path" | "platform" | "native_path_bytes"
+            )
+        {
+            continue;
+        }
+        if name != "lib" && root.join(name).join("mod.rs").exists() {
+            return Err(format!("ambiguous path module {name}"));
+        }
         let path = root.join(format!("{name}.rs"));
         let path = crate::cargo::inside(&root, path.to_str().ok_or("invalid path source")?)?;
-        validate(
-            &std::fs::read_to_string(path).map_err(|e| e.to_string())?,
-            shape,
-            &mut p,
-        )
-        .map_err(|e| format!("{name}: {e}"))?;
+        let actual = std::fs::read_to_string(path).map_err(|e| e.to_string())?;
+        if syntax(&actual, &mut p)? != syntax(shape, &mut Policy::default())? {
+            return Err(format!("unsupported path module {name}"));
+        }
     }
     let choices = |key: &str| predicate(p.choices.get(key).ok_or("missing device policy")?);
     if !p.prefix.starts_with("file:///%00/")
@@ -178,6 +192,18 @@ pub fn translate(root: &Path, ns: &str, ids: &str) -> Result<String> {
             .replace("@TYPE@", name)
             .replace("@PARSE@", parse);
     }
+    if let Some(abs) = abs {
+        for template in [
+            include_str!("native.blood"),
+            include_str!("legacy.blood"),
+            include_str!("config.blood"),
+            include_str!("host.blood"),
+        ] {
+            code += &template
+                .replace("@ABS@", abs)
+                .replace("@OPAQUE@", &p.prefix);
+        }
+    }
     Ok(code)
 }
 
@@ -192,7 +218,10 @@ mod tests {
             .replace("\"PRN\"", "\"EXTRA\"")
             .replace("\"pipe\"", "\"hidden\"");
         let mut policy = Policy::default();
-        validate(&source, shape, &mut policy).unwrap();
+        assert_eq!(
+            syntax(&source, &mut policy).unwrap(),
+            syntax(shape, &mut Policy::default()).unwrap()
+        );
         assert!(
             predicate(&policy.choices["stem"])
                 .unwrap()
@@ -216,6 +245,26 @@ mod tests {
             (link, "path.check_file_link_target()?;", ""),
             (link, "require_model_path(&uri)?;", ""),
             (link, "!alias", "alias"),
+            (
+                include_str!("native_path_bytes.rs.in"),
+                "path.contains(&0)",
+                "false",
+            ),
+            (
+                include_str!("config_path.rs.in"),
+                "bare_windows_drive",
+                "ignored",
+            ),
+            (
+                include_str!("platform.rs.in"),
+                "Self::Macos",
+                "Self::Windows",
+            ),
+            (
+                include_str!("api_path_string.rs.in"),
+                "remote && link.is_none()",
+                "false",
+            ),
             (core, "raw !=", "raw =="),
             (core, "self.0.host_str() != base.0.host_str()", "false"),
             (windows, "is_windows_device_name(last)", "false"),
@@ -223,7 +272,8 @@ mod tests {
             let changed = shape.replace(old, new);
             assert_ne!(changed, shape);
             assert!(
-                validate(&changed, shape, &mut Policy::default()).is_err(),
+                syntax(&changed, &mut Policy::default()).unwrap()
+                    != syntax(shape, &mut Policy::default()).unwrap(),
                 "{old}"
             );
         }

@@ -168,7 +168,10 @@ fn translate(
     } else {
         None
     };
-    let linked = !deps.is_empty()
+    let entries = array(pkg, "dependencies")?;
+    let uri = !program && crate::path_links::accepts(entries);
+    let linked = !uri
+        && !deps.is_empty()
         && !model_ids
         && !models
         && !serde_only
@@ -209,6 +212,43 @@ fn translate(
         return crate::resources::translate(dir, &source, namespace);
     }
     target.resolve(&mut file)?;
+    if uri {
+        let dependency = |name: &str, kind| {
+            entries
+                .iter()
+                .find(|d| d["name"] == name && d["kind"].is_null())
+                .and_then(|d| d["path"].as_str())
+                .and_then(|p| libs.get(p))
+                .filter(|l| l.backend == kind && l.name == name.replace('-', "_"))
+                .ok_or_else(|| format!("invalid path dependency {name}"))
+        };
+        let ids = dependency("codex-utils-model-facing-id", links::Backend::ModelIds)?;
+        let abs = dependency("codex-utils-absolute-path", links::Backend::AbsolutePaths)?;
+        if source.file_name().and_then(|n| n.to_str()) != Some("lib.rs") {
+            return Err("unexpected path module root".into());
+        }
+        let code = crate::path_links::package(
+            source.parent().ok_or("missing path source")?,
+            namespace,
+            &ids.namespace,
+            &abs.namespace,
+        )?;
+        for name in [
+            "PathUri",
+            "PathConvention",
+            "Platform",
+            "LegacyAppPathString",
+            "RegisteredPath",
+            "EnvironmentPathUri",
+            "EnvironmentFileOwner",
+            "PathUriParseError",
+        ] {
+            types.insert(name.into(), format!("{namespace}.{name}"));
+        }
+        exports.insert("is_windows_device_name".into(), 1);
+        exports.insert("parse_environment_path".into(), 1);
+        return Ok(code);
+    }
     for item in &file.items {
         if let syn::Item::Fn(f) = item
             && matches!(f.vis, syn::Visibility::Public(_))

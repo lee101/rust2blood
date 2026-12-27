@@ -1,0 +1,47 @@
+
+// Unix host conversions. Keep bytes intact until the string-only AbsolutePathBuf boundary.
+pub fn PathUri.from_host_native_bytes(bytes: [u8]) -> PathUri fails { PathUriParseError } {
+    if bytes.len == 0 || bytes[0] != 47 { fail bad("expected absolute POSIX path") }
+    let root = PathUri.parse("file:///")?
+    let uri = root.join_native_bytes(bytes) catch { _ => { return opaque_uri(bytes)? } }
+    if uri.infer_path_convention() != .Some(.Posix) { return opaque_uri(bytes)? }
+    uri.clone()
+}
+pub fn PathUri.from_abs_path(path: @ABS@.AbsolutePathBuf) -> PathUri fails { PathUriParseError } {
+    PathUri.from_host_native_bytes(path.as_path())?
+}
+pub fn PathUri.from_host_native_path(path: str) -> PathUri needs { std.sys.Env } fails { PathUriParseError } {
+    let abs = @ABS@.AbsolutePathBuf.from_absolute_path_checked(path) catch { _ => { fail bad("expected absolute path") } }
+    PathUri.from_abs_path(abs)?
+}
+pub fn PathUri.to_abs_bytes(p: PathUri) -> Vec<u8> fails { PathUriParseError } {
+    if p.infer_path_convention() != .Some(.Posix) { fail bad("incompatible host path") }
+    if opaque(p.url) is .Some(bytes) {
+        if PathUri.from_host_native_bytes(bytes)?.url.text != p.url.text { fail bad("invalid opaque fallback") }
+        return bytes.clone()
+    }
+    p.decoded_path_bytes()
+}
+pub fn PathUri.to_abs_path(p: PathUri) -> @ABS@.AbsolutePathBuf needs { std.sys.Env } fails { PathUriParseError } {
+    let text = std.text.from_utf8_slice(p.to_abs_bytes()?) catch { _ => { fail bad("host path requires byte API") } }
+    @ABS@.AbsolutePathBuf.from_absolute_path_checked(text) catch { _ => { fail bad("invalid absolute path") } }
+}
+pub fn PathUri.for_file_link(path: str) -> Option<PathUri> needs { std.sys.Env } {
+    let uri = PathUri.from_host_native_path(path) catch { _ => { return .None } }
+    let decoded = std.text.from_utf8_slice(uri.decoded_path_bytes()) catch { _ => { return .None } }
+    if decoded != path { return .None }
+    let link = canonical_link(uri) catch { _ => { return .None } }
+    .Some(move link)
+}
+pub fn LegacyAppPathString.from_abs_path(path: @ABS@.AbsolutePathBuf) -> LegacyAppPathString {
+    LegacyAppPathString.from_string(path.display())
+}
+pub fn LegacyAppPathString.from_abs_paths(paths: Vec<@ABS@.AbsolutePathBuf>) -> Vec<LegacyAppPathString> {
+    let out = Vec.new<LegacyAppPathString>()
+    for p in paths { out.push(LegacyAppPathString.from_abs_path(p)) }
+    move out
+}
+pub fn LegacyAppPathString.to_inferred_abs_path(p: LegacyAppPathString) -> Option<@ABS@.AbsolutePathBuf> needs { std.sys.Env } {
+    let path = @ABS@.AbsolutePathBuf.from_absolute_path_checked(p.value) catch { _ => { return .None } }
+    .Some(move path)
+}
