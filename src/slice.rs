@@ -4,6 +4,14 @@ use std::collections::{BTreeMap, BTreeSet};
 use syn::{File, Item, visit::Visit};
 struct References(BTreeSet<String>);
 impl<'a> Visit<'a> for References {
+    fn visit_path(&mut self, p: &'a syn::Path) {
+        if p.leading_colon.is_none()
+            && let Some(s) = p.segments.first()
+        {
+            self.0.insert(s.ident.to_string());
+        }
+        syn::visit::visit_path(self, p)
+    }
     fn visit_expr_path(&mut self, p: &'a syn::ExprPath) {
         if p.qself.is_none()
             && let Some(id) = p.path.get_ident()
@@ -25,6 +33,7 @@ impl<'a> Index<'a> {
             let ident = match item {
                 Item::Fn(f) => &f.sig.ident,
                 Item::Const(c) => &c.ident,
+                Item::Enum(e) => &e.ident,
                 _ => continue,
             };
             names.entry(ident.to_string()).or_default().push(i);

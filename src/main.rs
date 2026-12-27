@@ -1,5 +1,6 @@
 mod dispatch;
 mod inventory;
+mod methods;
 mod probes;
 mod projection;
 mod resources;
@@ -19,6 +20,9 @@ const HELP: &str = "rust2blood 0.1.0
   rust2blood wire FILE NS TYPE                Generate a standalone Serde data type
   rust2blood wire-probes ROOT                Emit a Rust Serde reference program
   rust2blood wire-types ROOT                 Scan supported Serde records
+  rust2blood method FILE NS TYPE NAME            Translate one enum query
+  rust2blood methods ROOT                       Translate isolated unit-enum queries
+  rust2blood method-probes ROOT                 Emit Rust reference queries
   rust2blood probes ROOT                     Emit a Rust reference harness for trusted sources
   rust2blood functions ROOT                  Translate independent free functions
   rust2blood modules ROOT                    Emit whole module candidates with per-file diagnostics
@@ -120,6 +124,8 @@ fn run() -> Result<(), String> {
                 "inventory"
                     | "modules"
                     | "shapes"
+                    | "methods"
+                    | "method-probes"
                     | "functions"
                     | "probes"
                     | "wire-types"
@@ -149,6 +155,13 @@ fn run() -> Result<(), String> {
             let file = syn::parse_file(&text).map_err(|e| e.to_string())?;
             let selected = slice::Index::new(&file).select(roots)?;
             println!("{}", rust2blood::translate_module(&selected, ns)?);
+        }
+        [cmd, path, ns, owner, name]
+            if cmd == "method" && ns.split('.').all(ident) && ident(owner) && ident(name) =>
+        {
+            let source = fs::read_to_string(path).map_err(|e| e.to_string())?;
+            let file = syn::parse_file(&source).map_err(|e| e.to_string())?;
+            println!("{}", methods::select(&file, ns, owner, name)?);
         }
         [cmd, path, ns, name] if cmd == "dispatch" && ns.split('.').all(ident) && ident(name) => {
             let src = fs::read_to_string(path).map_err(|e| e.to_string())?;

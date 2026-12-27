@@ -92,19 +92,51 @@ pub fn add(
         .collect::<Vec<_>>()
         .join("\n");
     let mut code = format!(
-        "mod case_{id} {{ use super::Expected; use std::ops::Range; use std::time::Duration; {} pub fn probe() {{\n",
+        "mod case_{id} {{ use super::Expected; use std::ops::Range; use std::time::Duration; {} ",
         source
     );
+    let mut sizes = std::collections::BTreeMap::new();
+    for item in items {
+        if let syn::Item::Enum(e) = item {
+            let ty = &e.ident;
+            let labels = e
+                .variants
+                .iter()
+                .map(|v| v.ident.to_string())
+                .collect::<Vec<_>>();
+            let arms = labels
+                .iter()
+                .map(|v| format!("{ty}::{v} => \"{ty}.V{v}\".to_string(),"))
+                .collect::<String>();
+            code.push_str(&format!(
+                "impl Expected for {ty} {{fn blood(&self)->String {{match self {{{arms}}}}}}}\n"
+            ));
+            sizes.insert(ty.to_string(), labels);
+        }
+    }
+    code.push_str("pub fn probe() {\n");
     let header = format!("namespace {ns}\n\ntest \"Rust comparison {name}\" {{");
     code.push_str(&format!("println!(\"{{}}\", {header:?});\n"));
-    for k in 0..if f.sig.inputs.is_empty() { 1 } else { 6 } {
+    let samples = if f.sig.inputs.is_empty() {
+        1
+    } else {
+        sizes.values().map(Vec::len).max().unwrap_or(0).max(6)
+    };
+    for k in 0..samples {
         let mut rust = vec![];
         let mut blood = vec![];
         for (i, arg) in f.sig.inputs.iter().enumerate() {
             let FnArg::Typed(arg) = arg else {
                 return Err("receiver".into());
             };
-            let (r, b) = sample(&arg.ty, (k + i) % 6)
+            let name = arg.ty.to_token_stream().to_string();
+            let (r, b) = sizes
+                .get(&name)
+                .map(|variants| {
+                    let v = &variants[(k + i) % variants.len()];
+                    (format!("{name}::{v}"), format!("{name}.V{v}"))
+                })
+                .or_else(|| sample(&arg.ty, (k + i) % 6))
                 .ok_or_else(|| format!("unsupported probe type {}", arg.ty.to_token_stream()))?;
             rust.push(r);
             blood.push(b);

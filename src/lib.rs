@@ -42,6 +42,8 @@ struct Scope {
     methods: BTreeSet<String>,
     unsigned: BTreeSet<String>,
     types: BTreeSet<String>,
+    variants: BTreeMap<String, BTreeSet<String>>,
+    owner: Option<String>,
     arrays: BTreeMap<String, Vec<String>>,
     constants: BTreeMap<String, String>,
     renamed: BTreeMap<String, String>,

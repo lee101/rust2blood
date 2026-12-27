@@ -66,7 +66,7 @@ pub fn inventory(path: &Path, mode: &str) -> Result<(), String> {
     let mut generated = String::new();
     let mut calls = String::new();
     let mut id = 0;
-    if mode == "probes" {
+    if matches!(mode, "method-probes" | "probes") {
         generated.push_str(crate::probes::PRELUDE);
     }
     let mut skipped = vec![];
@@ -131,6 +131,46 @@ pub fn inventory(path: &Path, mode: &str) -> Result<(), String> {
             }
             continue;
         }
+        if matches!(mode, "methods" | "method-probes") {
+            for (i, item) in parsed.items.iter().enumerate() {
+                let syn::Item::Impl(block) = item else {
+                    continue;
+                };
+                for (j, member) in block.items.iter().enumerate() {
+                    let syn::ImplItem::Fn(method) = member else {
+                        continue;
+                    };
+                    let name = &method.sig.ident;
+                    let namespace = format!("{ns}.impl_{i}_{j}");
+                    let result = crate::methods::isolate(&parsed, block, method).and_then(
+                        |(unit, adapter)| {
+                            let code = rust2blood::translate_module(&unit, &namespace)?;
+                            Ok((code, unit, adapter))
+                        },
+                    );
+                    match result {
+                        Ok((_, unit, adapter)) if mode == "method-probes" => {
+                            crate::probes::add(
+                                &mut generated,
+                                &mut calls,
+                                &adapter,
+                                &unit.items,
+                                &namespace,
+                                id,
+                            )?;
+                            id += 1;
+                        }
+                        Ok((code, _, _)) => {
+                            generated.push_str(&code);
+                            generated.push('\n');
+                            eprintln!("candidate\t{file}\t{name}\t{namespace}");
+                        }
+                        Err(e) => eprintln!("unsupported\t{file}\t{name}\t{e}"),
+                    }
+                }
+            }
+            continue;
+        }
         if matches!(mode, "functions" | "probes") {
             let index = crate::slice::Index::new(&parsed);
             let mut unit = syn::File {
@@ -152,7 +192,10 @@ pub fn inventory(path: &Path, mode: &str) -> Result<(), String> {
                 let namespace = format!("{ns}.item_{i}");
                 let mut result = rust2blood::translate_module(&unit, &namespace);
                 if result.as_ref().is_err_and(|e| {
-                    e.contains("unresolved call") || e.contains("unresolved identifier")
+                    e.contains("unresolved call")
+                        || e.contains("unresolved identifier")
+                        || e.contains("unsupported named type")
+                        || e.contains("unresolved variant")
                 }) && let Ok(selected) = index.select(std::slice::from_ref(&name))
                     && selected.items.len() > 1
                 {
@@ -226,7 +269,7 @@ pub fn inventory(path: &Path, mode: &str) -> Result<(), String> {
         if mode == "wire-probes" {
             generated.insert_str(0, crate::wire::PRELUDE);
         }
-        if matches!(mode, "probes" | "wire-probes") {
+        if matches!(mode, "probes" | "wire-probes" | "method-probes") {
             generated.push_str(&format!("fn main(){{{calls}}}"));
         }
         print!("{generated}");

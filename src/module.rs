@@ -59,6 +59,28 @@ fn quoted(s: &str) -> String {
 }
 
 impl Scope {
+    fn variant(&self, path: &syn::Path) -> Result<(String, String)> {
+        if path.leading_colon.is_some()
+            || path.segments.len() != 2
+            || path.segments.iter().any(|s| !s.arguments.is_none())
+        {
+            return Err("unsupported variant path".into());
+        }
+        let mut name = path.segments[0].ident.to_string();
+        if name == "Self" {
+            name = self.owner.clone().ok_or("Self outside impl")?;
+        }
+        let variant = path.segments[1].ident.to_string();
+        if !self
+            .variants
+            .get(&name)
+            .is_some_and(|vs| vs.contains(&variant))
+        {
+            return Err(format!("unresolved variant {name}::{variant}"));
+        }
+        Ok((name, variant))
+    }
+
     pub(super) fn infer(&self, e: &Expr) -> Option<&str> {
         match e {
             Expr::Path(p) => self
@@ -377,6 +399,8 @@ impl Scope {
                 let subject = self.arg(&m.expr)?;
                 let mut arms = Vec::new();
                 let mut fallback = false;
+                let mut seen = BTreeSet::new();
+                let mut domain = None;
                 for arm in &m.arms {
                     if arm.guard.is_some() || fallback {
                         return Err("guard or unreachable branch".into());
@@ -388,6 +412,17 @@ impl Scope {
                     };
                     for pat in pats {
                         let key = match pat {
+                            Pat::Path(p) if p.qself.is_none() => {
+                                let (name, v) = self.variant(&p.path)?;
+                                if domain
+                                    .replace(name.clone())
+                                    .is_some_and(|prev| prev != name)
+                                    || !seen.insert(v.clone())
+                                {
+                                    return Err("mixed or duplicate enum pattern".into());
+                                }
+                                format!(".V{v}")
+                            }
                             Pat::Lit(l) if let Lit::Str(s) = &l.lit => quoted(&s.value()),
                             Pat::Wild(_) => {
                                 fallback = true;
@@ -398,13 +433,17 @@ impl Scope {
                         arms.push(format!("    {key} => {result},"));
                     }
                 }
-                if !fallback {
-                    return Err("nonexhaustive string match".into());
+                if !fallback && !domain.is_some_and(|name| self.variants[&name] == seen) {
+                    return Err("nonexhaustive match".into());
                 }
                 Ok(format!("match {subject} {{\n{}\n}}", arms.join("\n")))
             }
             Expr::Lit(s) if let Lit::Str(v) = &s.lit => Ok(quoted(&v.value())),
             Expr::Path(p) if p.path.is_ident("None") => Ok(".None".into()),
+            Expr::Path(p) if p.qself.is_none() && p.path.segments.len() == 2 => {
+                let (name, v) = self.variant(&p.path)?;
+                Ok(format!("{name}.V{v}"))
+            }
             Expr::Reference(r) if r.mutability.is_none() => self.expr(&r.expr),
             Expr::Unary(u) if matches!(u.op, syn::UnOp::Not(_)) => {
                 Ok(format!("!{}", self.expr(&u.expr)?))
@@ -880,10 +919,16 @@ impl Scope {
         {
             return Err("unsupported function signature".into());
         }
+        self.owner = owner.map(str::to_owned);
         let mut args = vec![];
         for a in &s.inputs {
             match a {
-                FnArg::Receiver(r) if r.reference.is_some() && r.mutability.is_none() => {
+                FnArg::Receiver(r)
+                    if (r.reference.is_some()
+                        || owner.is_some_and(|n| self.variants.contains_key(n)))
+                        && r.mutability.is_none()
+                        && r.colon_token.is_none() =>
+                {
                     args.push(format!("v_self: {}", owner.ok_or("receiver")?));
                     self.locals.insert("self".into());
                 }
@@ -935,6 +980,15 @@ pub fn translate_with_char_binding(
     }
     struct AttributeCheck(Option<String>);
     impl<'a> syn::visit::Visit<'a> for AttributeCheck {
+        fn visit_item_enum(&mut self, e: &'a syn::ItemEnum) {
+            for attr in &e.attrs {
+                if attr.path().is_ident("derive") && attr.parse_args_with(syn::punctuated::Punctuated::<syn::Ident,syn::Token![,]>::parse_terminated).is_ok_and(|ids|ids.iter().all(|n|matches!(n.to_string().as_str(),"Debug"|"Clone"|"Copy"|"Eq"|"PartialEq"|"Ord"|"PartialOrd"|"Hash"))){continue}
+                self.visit_attribute(attr);
+            }
+            for v in &e.variants {
+                self.visit_variant(v);
+            }
+        }
         fn visit_attribute(&mut self, a: &'a syn::Attribute) {
             if ![
                 "doc", "inline", "must_use", "allow", "warn", "deny", "forbid", "cold",
@@ -961,6 +1015,25 @@ pub fn translate_with_char_binding(
     sc.char_binding = binding.map(str::to_owned);
     for item in &file.items {
         match item {
+            Item::Enum(e)
+                if e.generics.params.is_empty()
+                    && e.generics.where_clause.is_none()
+                    && !e.variants.is_empty()
+                    && e.variants
+                        .iter()
+                        .all(|v| matches!(v.fields, Fields::Unit) && v.discriminant.is_none()) =>
+            {
+                let name = e.ident.to_string();
+                let variants = e
+                    .variants
+                    .iter()
+                    .map(|v| v.ident.to_string())
+                    .collect::<BTreeSet<_>>();
+                if !sc.types.insert(name.clone()) || variants.len() != e.variants.len() {
+                    return Err("duplicate enum definition".into());
+                }
+                sc.variants.insert(name, variants);
+            }
             Item::Struct(s) => {
                 sc.types.insert(s.ident.to_string());
             }
@@ -1041,6 +1114,18 @@ pub fn translate_with_char_binding(
             }
             Item::Use(_) => return Err("unresolved import".into()),
             Item::Mod(_) => return Err("external or nested module".into()),
+            Item::Enum(e) if sc.variants.contains_key(&e.ident.to_string()) => {
+                let variants = e
+                    .variants
+                    .iter()
+                    .map(|v| format!("V{}", v.ident))
+                    .collect::<Vec<_>>()
+                    .join(", ");
+                defs.push(format!(
+                    "@derive(Copy, std.Eq, std.Ord)\npub enum {} {{ {variants}, }}",
+                    e.ident
+                ));
+            }
             Item::Enum(_) => return Err("enum".into()),
             Item::Trait(_) => return Err("trait".into()),
             Item::Macro(_) => return Err("item macro".into()),

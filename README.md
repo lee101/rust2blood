@@ -79,3 +79,10 @@ The shapes pass follows conventional library module paths and explicit imports a
 preserve method identities. This pass treats payloads as opaque and leaves
 implementation and capability checks to the server. Duplicate entries,
 conditional compilation and unknown outer attributes fail generation.
+
+`method FILE NS TYPE NAME` selects one inherent query taking only a
+unit-enum receiver. `methods ROOT` and `method-probes ROOT` emit isolated
+queries and Rust comparisons that exercise each variant. They preserve
+built-in comparison derives, exclude serialization metadata and omit
+unrelated impl members. These checks cover variant behavior only. The
+compiler rejects conditional variants, discriminants and payloads here.
