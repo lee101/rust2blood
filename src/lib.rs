@@ -1,4 +1,6 @@
 //! Small, strict source-to-source frontend for 64-bit Blood targets.
+mod module;
+pub use module::translate_module;
 use std::collections::{BTreeMap, BTreeSet};
 use syn::{BinOp, Block, Expr, FnArg, Item, ItemFn, Lit, Pat, ReturnType, Stmt, Type};
 
@@ -34,6 +36,12 @@ fn name(p: &Pat) -> Result<String> {
 }
 #[derive(Clone, Default)]
 struct Scope {
+    full: bool,
+    functions: BTreeSet<String>,
+    methods: BTreeSet<String>,
+    unsigned: BTreeSet<String>,
+    types: BTreeSet<String>,
+    arrays: BTreeMap<String, Vec<String>>,
     constants: BTreeMap<String, String>,
     locals: BTreeSet<String>,
     borrowed_strings: BTreeSet<String>,
@@ -42,11 +50,17 @@ impl Scope {
     fn expr(&self, e: &Expr) -> Result<String> {
         let rec = |e: &Expr| self.expr(e);
         match e {
+            Expr::Lit(s) if self.full && matches!(s.lit, Lit::Str(_)) => self.extended(e),
+            Expr::Path(p) if self.full && p.path.is_ident("None") => self.extended(e),
+            Expr::If(i) if self.full && i.else_branch.is_none() => self.extended(e),
             Expr::Lit(l) => match &l.lit {
                 Lit::Int(n) if matches!(n.suffix(), "" | "usize" | "u64") => Ok(n
                     .base10_parse::<u64>()
                     .map_err(|e| e.to_string())?
                     .to_string()),
+                Lit::Float(f) if self.full && matches!(f.suffix(), "" | "f64") => {
+                    Ok(f.base10_digits().to_owned())
+                }
                 Lit::Bool(b) => Ok(b.value.to_string()),
                 _ => Err("unsupported literal".into()),
             },
@@ -64,6 +78,18 @@ impl Scope {
                 }
             }
             Expr::Paren(p) => rec(&p.expr),
+            Expr::Cast(c)
+                if self.full && matches!(&*c.ty, Type::Path(t) if t.path.is_ident("f64")) =>
+            {
+                Ok(format!("({}).to_f64()", rec(&c.expr)?))
+            }
+            Expr::Cast(c)
+                if self.full
+                    && matches!(&*c.ty, Type::Path(t) if t.path.is_ident("i64"))
+                    && matches!(&*c.expr,Expr::MethodCall(m) if m.method=="as_millis") =>
+            {
+                rec(&c.expr)
+            }
             Expr::Cast(c) if ty(&c.ty)? == "u64" => rec(&c.expr),
             Expr::Binary(b) => {
                 let op = match b.op {
@@ -92,6 +118,15 @@ impl Scope {
                     .collect::<Result<Vec<_>>>()?
                     .join(", ")
             )),
+            Expr::MethodCall(m)
+                if self.full
+                    && matches!(
+                        m.method.to_string().as_str(),
+                        "unwrap_or" | "contains" | "any"
+                    ) =>
+            {
+                self.extended(e)
+            }
             Expr::MethodCall(m) if m.turbofish.is_none() => {
                 let a = rec(&m.receiver)?;
                 let method = m.method.to_string();
@@ -109,6 +144,7 @@ impl Scope {
                             "(({a} / {b}) + (if {a} % {b} == 0 {{ 0 }} else {{ 1 }}))"
                         ))
                     }
+                    _ if self.full => self.extended(e),
                     _ => Err(format!("unsupported method {method}")),
                 }
             }
@@ -122,10 +158,14 @@ impl Scope {
                 ))
             }
             Expr::Block(b) if b.label.is_none() => self.clone().block(&b.block),
+            _ if self.full => self.extended(e),
             _ => Err("unsupported expression".into()),
         }
     }
     fn block(&mut self, b: &Block) -> Result<String> {
+        if self.full {
+            return self.statements(b);
+        }
         let mut lines = vec![];
         for (index, s) in b.stmts.iter().enumerate() {
             match s {

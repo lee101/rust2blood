@@ -1,0 +1,154 @@
+//! Inventory the checked-out, Git-tracked source, independent of local build output.
+use std::{collections::BTreeMap, fs, path::Path, process::Command};
+use syn::visit::{self, Visit};
+#[derive(Default)]
+struct Counts(BTreeMap<&'static str, usize>);
+impl Counts {
+    fn add(&mut self, key: &'static str, n: usize) {
+        *self.0.entry(key).or_default() += n;
+    }
+    fn signature(&mut self, s: &syn::Signature) {
+        if s.asyncness.is_some() {
+            self.add("async_signatures", 1)
+        }
+        if s.unsafety.is_some() {
+            self.add("unsafe_signatures", 1)
+        }
+        if !s.generics.params.is_empty() {
+            self.add("generic_signatures", 1)
+        }
+    }
+}
+impl<'ast> Visit<'ast> for Counts {
+    fn visit_item_fn(&mut self, f: &'ast syn::ItemFn) {
+        self.add("free_functions", 1);
+        self.signature(&f.sig);
+        visit::visit_item_fn(self, f)
+    }
+    fn visit_impl_item_fn(&mut self, f: &'ast syn::ImplItemFn) {
+        self.add("impl_methods", 1);
+        self.signature(&f.sig);
+        visit::visit_impl_item_fn(self, f)
+    }
+    fn visit_trait_item_fn(&mut self, f: &'ast syn::TraitItemFn) {
+        self.add("trait_methods", 1);
+        self.signature(&f.sig);
+        visit::visit_trait_item_fn(self, f)
+    }
+    fn visit_item(&mut self, item: &'ast syn::Item) {
+        use syn::Item::*;
+        match item {
+            Struct(_) => self.add("structs", 1),
+            Enum(_) => self.add("enums", 1),
+            Trait(_) => self.add("traits", 1),
+            Impl(_) => self.add("impls", 1),
+            Mod(_) => self.add("modules", 1),
+            Union(_) => self.add("unions", 1),
+            ForeignMod(_) => self.add("foreign_modules", 1),
+            _ => {}
+        }
+        visit::visit_item(self, item)
+    }
+    fn visit_macro(&mut self, m: &'ast syn::Macro) {
+        self.add("macros", 1);
+        visit::visit_macro(self, m)
+    }
+}
+pub fn inventory(path: &Path, mode: &str) -> Result<(), String> {
+    let listing = Command::new("git")
+        .current_dir(path)
+        .args(["ls-files", "-z", "--", "*.rs"])
+        .output()
+        .map_err(|e| e.to_string())?;
+    if !listing.status.success() {
+        return Err(String::from_utf8_lossy(&listing.stderr).into_owned());
+    }
+    let mut generated = String::new();
+    let mut skipped = vec![];
+    let mut namespaces = std::collections::BTreeSet::new();
+    let mut stats = Counts::default();
+    let root = path.canonicalize().map_err(|e| e.to_string())?;
+    for file in std::str::from_utf8(&listing.stdout)
+        .map_err(|e| e.to_string())?
+        .split_terminator('\0')
+    {
+        let p = root.join(file);
+        if !p
+            .canonicalize()
+            .map_err(|e| format!("{file}: {e}"))?
+            .starts_with(&root)
+        {
+            return Err(format!("{file}: outside workspace"));
+        }
+        let src = fs::read_to_string(p).map_err(|e| format!("{file}: {e}"))?;
+        stats.add("files", 1);
+        stats.add("lines", src.lines().count());
+        let parsed = match syn::parse_file(&src) {
+            Ok(f) => f,
+            Err(e) => {
+                eprintln!("{file}: {e}");
+                stats.add("parse_errors", 1);
+                continue;
+            }
+        };
+        let module = file
+            .trim_end_matches(".rs")
+            .bytes()
+            .map(|b| {
+                if b.is_ascii_alphanumeric() {
+                    char::from(b).to_string()
+                } else {
+                    format!("_{b:02x}")
+                }
+            })
+            .collect::<String>();
+        let ns = format!("codex_types.r_{module}");
+        if !namespaces.insert(ns.clone()) {
+            return Err(format!("namespace collision: {file}"));
+        }
+        if mode == "modules" {
+            match rust2blood::translate_module(&parsed, &ns) {
+                Ok(code) if code.contains("pub fn ") => {
+                    eprintln!("candidate\t{file}");
+                    generated.push_str(&code);
+                    generated.push('\n');
+                }
+                Ok(_) => eprintln!("no_functions\t{file}"),
+                Err(e) => eprintln!("unsupported\t{file}\t{e}"),
+            }
+            continue;
+        }
+        let count = crate::shapes::shapes(&parsed.items, &ns, &mut generated, &mut skipped);
+        stats.add("data_declarations_emitted", count);
+        if mode == "shapes" {
+            continue;
+        }
+        stats.visit_file(&parsed);
+        for (_, reason) in rust2blood::audit(&parsed) {
+            stats.add("top_level_functions", 1);
+            if reason == "candidate" {
+                stats.add("function_candidates", 1)
+            }
+        }
+    }
+    if stats.0.is_empty() {
+        return Err("no tracked Rust files".into());
+    }
+    if mode != "inventory" {
+        if stats.0.contains_key("parse_errors") {
+            return Err("incomplete parse".into());
+        }
+        for name in skipped {
+            eprintln!("unsupported\t{name}")
+        }
+        print!("{generated}");
+        return Ok(());
+    }
+    for (k, v) in &stats.0 {
+        println!("{k}\t{v}")
+    }
+    if stats.0.contains_key("parse_errors") {
+        return Err("incomplete inventory".into());
+    }
+    Ok(())
+}

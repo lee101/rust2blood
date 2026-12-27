@@ -39,3 +39,15 @@ Each manifest row contains a relative Rust file path, a tab and one function nam
 - Blood is pre-alpha. Pin its version and check each module with `blood check`, `blood test` and `blood build`.
 
 The companion project **codex-infinity-blood** contains an example manifest, a native CLI and differential tests. Both projects use Apache-2.0. Output derived from other projects remains subject to their licenses.
+
+## Whole modules and migration reports
+
+`rust2blood module FILE.rs NAMESPACE` translates a restricted synchronous Rust module, including named structs, inherent methods, selected string operations, ranges, Option patterns and formatting. The emitter rejects unsupported declarations and excludes conventional cfg(test) test modules. Validate each output with Blood and compare behavior against Rust. This is a syntax-based compiler without Rust type inference, macro expansion or Cargo feature resolution.
+
+The following commands use tracked Rust files under ROOT.
+
+- `inventory ROOT` counts syntax including methods, nested items and test code.
+- `modules ROOT` writes whole-file function candidates to stdout and per-file diagnostics to stderr. Each unsupported file reports its first blocker.
+- `shapes ROOT` writes standalone structural declarations to stdout and skipped names to stderr. These declarations do not provide ABI compatibility, derives, method bodies or serialization.
+
+The companion project's `make coverage` checks modules and shapes in separate temporary Blood packages.

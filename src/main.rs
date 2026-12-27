@@ -1,7 +1,13 @@
+mod inventory;
+mod shapes;
 use std::{collections::BTreeMap, env, fs, path::Path, process::ExitCode};
 const HELP: &str = "rust2blood 0.1.0
+  rust2blood module FILE.rs NAMESPACE         Translate a self-contained module
   rust2blood emit FILE.rs [FUNCTION ...]     Lower functions into a Blood fragment
   rust2blood audit DIRECTORY                 Report top-level function coverage as TSV
+  rust2blood modules ROOT                    Emit whole module candidates with per-file diagnostics
+  rust2blood shapes ROOT                     Emit supported owned data layouts
+  rust2blood inventory ROOT                  Count tracked declarations and feature usage
   rust2blood port ROOT MANIFEST.tsv NAMESPACE Emit a reviewed Blood module tree";
 fn scan(p: &Path) -> Result<(), String> {
     if p.is_symlink() {
@@ -92,7 +98,15 @@ fn run() -> Result<(), String> {
     match a.as_slice() {
         [cmd] if cmd == "--help" || cmd == "-h" => println!("{HELP}"),
         [cmd] if cmd == "--version" => println!("rust2blood {}", env!("CARGO_PKG_VERSION")),
+        [cmd, path] if matches!(cmd.as_str(), "inventory" | "modules" | "shapes") => {
+            return inventory::inventory(Path::new(path), cmd);
+        }
         [cmd, path] if cmd == "audit" => return scan(Path::new(path)),
+        [cmd, path, ns] if cmd == "module" && ns.split('.').all(ident) => {
+            let src = fs::read_to_string(path).map_err(|e| e.to_string())?;
+            let f = syn::parse_file(&src).map_err(|e| e.to_string())?;
+            println!("{}", rust2blood::translate_module(&f, ns)?);
+        }
         [cmd, path, names @ ..] if cmd == "emit" => println!("{}", emit(Path::new(path), names)?),
         [cmd, root, manifest, namespace] if cmd == "port" => println!(
             "{}",
