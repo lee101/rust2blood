@@ -22,6 +22,7 @@ mod newtype;
 mod openapi;
 mod openssl;
 mod ordered;
+mod path_links;
 mod path_utils;
 mod paths;
 mod pattern;
@@ -68,6 +69,7 @@ const HELP: &str = "rust2blood 0.1.0
   rust2blood response-limit FILE NS  Translate bounded HTTP stream and body readers
   rust2blood retry-after FILE NS  Translate monotonic HTTP retry advice
   rust2blood custom-ca FILE NS     Translate environment bundle selection and PEM extraction
+  rust2blood path-links PATH_URI_SRC NS ID_NS  Translate lexical file and environment links
   rust2blood endpoints HTTP_SRC NS   Translate destination policy, host rules and URL validators
   rust2blood request-body REQUEST_FILE CLIENT_FILE NS  Translate wire body preparation and compression policy
   rust2blood request-ids FILE NS  Translate request ID lookups on normalized first header values
@@ -235,6 +237,11 @@ fn run() -> Result<(), String> {
         [cmd, path, ns] if cmd == "custom-ca" && ns.split('.').all(ident) => {
             let src = fs::read_to_string(path).map_err(|e| e.to_string())?;
             print!("{}", custom_ca::translate(&src, ns)?);
+        }
+        [cmd, path, ns, ids]
+            if cmd == "path-links" && ns.split('.').all(ident) && ids.split('.').all(ident) =>
+        {
+            print!("{}", path_links::translate(Path::new(path), ns, ids)?);
         }
         [cmd, path, ns] if cmd == "endpoints" && ns.split('.').all(ident) => {
             print!("{}", endpoints::from_dir(Path::new(path), ns)?);

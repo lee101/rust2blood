@@ -850,3 +850,20 @@ method. The linker resolves both reexports back to the original package.
 This specialization covers the environment binding, and general associated
 type translation is still outstanding. The companion CLI's
 `make model-id-parity` compares the two implementations offline.
+
+### File and environment references
+
+`rust2blood path-links PATH_URI_SRC NS ID_NS` emits Blood for the lexical URI
+and file-link methods used by the native CLI. Pass the Rust path-uri source
+directory, output namespace and namespace of the generated model ID library.
+The compiler extracts the opaque URI prefix and Windows device, port and
+share lists. It checks the selected Rust syntax before emitting the reader
+guards, normalization, containment, owner classification and JSON codecs.
+Unsupported changes to those methods stop generation.
+
+This command translates part of the path-uri crate. Native path joining,
+config resolution and legacy app path rendering remain separate work. The
+Blood reader reports a reason string and does not reproduce every Rust error
+variant. A parsed link does not authorize filesystem access or resolve a
+session alias. The companion CLI runs `make path-links-parity` against the
+original Rust library.
