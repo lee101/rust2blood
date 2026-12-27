@@ -70,6 +70,7 @@ pub fn inventory(path: &Path, mode: &str) -> Result<(), String> {
         generated.push_str(crate::probes::PRELUDE);
     }
     let mut skipped = vec![];
+    let mut workspace = crate::shapes::Workspace::default();
     let mut namespaces = std::collections::BTreeSet::new();
     let mut stats = Counts::default();
     let root = path.canonicalize().map_err(|e| e.to_string())?;
@@ -175,8 +176,7 @@ pub fn inventory(path: &Path, mode: &str) -> Result<(), String> {
             }
             continue;
         }
-        let count = crate::shapes::shapes(&parsed.items, &ns, &mut generated, &mut skipped);
-        stats.add("data_declarations_emitted", count);
+        workspace.add(file, &ns, &parsed.items);
         if mode == "shapes" {
             continue;
         }
@@ -190,6 +190,12 @@ pub fn inventory(path: &Path, mode: &str) -> Result<(), String> {
     }
     if stats.0.is_empty() {
         return Err("no tracked Rust files".into());
+    }
+    if mode == "inventory" || mode == "shapes" {
+        stats.add(
+            "data_declarations_emitted",
+            workspace.emit(&mut generated, &mut skipped),
+        );
     }
     if mode != "inventory" {
         if stats.0.contains_key("parse_errors") {

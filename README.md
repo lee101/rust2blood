@@ -65,3 +65,5 @@ For a broader scan, `rust2blood functions ROOT` isolates each file-level free fu
 `rust2blood module FILE NS --char-binding NAME` leaves the selected Rust character function external. Supply a Blood implementation with the same name taking a u32 scalar and returning Vec<u32> in that namespace. The companion fuzzy matcher uses this path with an exhaustive lookup table generated from Rust. Binding mode requires a separate comparison of the external function. A successful translation alone does not validate its behavior.
 
 `rust2blood resources ROOT FILE NS` embeds UTF-8 string constants initialized with literal `include_str!` paths. Both the source and each canonical resource path must be regular files under ROOT. Only run it on trusted, stable source trees.
+
+The shapes pass follows conventional library module paths and explicit imports and re-exports within a crate. It materializes immutable borrowed data as owned snapshots. It skips unresolved names and ambiguous modules. It does not preserve pointer identity, lifetimes, mutation through references or collection iteration order.
