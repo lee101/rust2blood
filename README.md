@@ -385,3 +385,15 @@ The module pass also handles unsigned inclusive reverse loops, UTF-8
 boundary checks, and direct field projections from consuming vector
 iterators. The CIB release probe exercises these with real Codex citation
 delimiters and checks the result after each input chunk.
+
+### Borrowed vector reductions
+
+The types pass can join free functions with generic record methods and
+pass mutable records to associated helpers. A borrowed vector can map to
+unsigned 64-bit values and take a maximum with zero as the empty fallback.
+For indexed literal searches the compiler fuses enumeration, filtering
+by a successful string search, tuple key construction, minimum selection
+and tuple projection into one scan. Each comparison must pair the same
+key from both candidates. Reversing the operands reverses that key's
+order. Equal keys retain the first match. Custom comparison functions
+and closures containing extra statements are rejected.

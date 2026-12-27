@@ -102,6 +102,7 @@ pub fn type_member(file: &File, selector: &str) -> Result<Item, String> {
     let mut found = vec![];
     for item in &file.items {
         match item {
+            Item::Fn(f) if f.sig.ident == selector => found.push(item.clone()),
             Item::Struct(s) if s.ident == selector => found.push(item.clone()),
             Item::Enum(e) if e.ident == selector => found.push(item.clone()),
             Item::Impl(block) if block.trait_.is_none() => {

@@ -1102,7 +1102,12 @@ impl Scope {
                     && p.path.segments.len() == 2
                     && p.path.segments.iter().all(|s| s.arguments.is_empty())
                     && let Some((name, method)) = id.split_once("::")
-                    && let Some(sig) = self.associated.get(&(name.into(), method.into()))
+                    && let Some(receiver) = (if name == "Self" {
+                        self.owner.as_deref().and_then(|s| s.split('<').next())
+                    } else {
+                        Some(name)
+                    })
+                    && let Some(sig) = self.associated.get(&(receiver.into(), method.into()))
                 {
                     if c.args.len() != sig.arity {
                         return Err(format!("wrong arity for {id}"));
@@ -1112,7 +1117,17 @@ impl Scope {
                         .iter()
                         .enumerate()
                         .map(|(i, arg)| {
-                            if sig.owned_vectors.contains(&i) {
+                            if sig.mutable.contains(&i) {
+                                let Expr::Reference(r) = arg else {
+                                    return Err("expected explicit mutable argument".into());
+                                };
+                                if r.mutability.is_none()
+                                    || !matches!(&*r.expr, Expr::Path(_) | Expr::Field(_))
+                                {
+                                    return Err("expected mutable place".into());
+                                }
+                                Ok(format!("mut {}", self.arg(&r.expr)?))
+                            } else if sig.owned_vectors.contains(&i) {
                                 let value = self.expr(arg)?;
                                 if matches!(arg, Expr::Path(_) | Expr::Field(_)) {
                                     Ok(format!("move {value}"))
@@ -1124,7 +1139,7 @@ impl Scope {
                             }
                         })
                         .collect::<Result<Vec<_>>>()?;
-                    return Ok(format!("{name}.{method}({})", args.join(", ")));
+                    return Ok(format!("{receiver}.{method}({})", args.join(", ")));
                 }
                 if let Some(name) = id.strip_prefix("Self::")
                     && self.methods.contains(name)
@@ -1703,9 +1718,18 @@ impl Scope {
                     if let Type::Reference(r) = &*a.ty
                         && r.mutability.is_some()
                     {
-                        let t = module_type(&r.elem, &self.types, self.owner.as_deref())?;
-                        if !t.starts_with("Vec<") {
-                            return Err("expected mutable vector".into());
+                        let t = crate::generic::resolve(
+                            &r.elem,
+                            &self.types,
+                            &[],
+                            &self.generic_records,
+                        )?;
+                        if !t.starts_with("Vec<")
+                            && !self
+                                .generic_records
+                                .contains_key(t.split('<').next().unwrap())
+                        {
+                            return Err("expected mutable vector or record".into());
                         }
                         self.local_types.insert(key.clone(), t.clone());
                         self.locals.insert(key.clone());

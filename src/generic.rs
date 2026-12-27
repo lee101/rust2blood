@@ -483,7 +483,13 @@ pub fn translate_with_defaults(
                             f.sig.ident.to_string(),
                         );
                         let mut owned_vectors = BTreeSet::new();
+                        let mut mutable = BTreeSet::new();
                         for (index, arg) in f.sig.inputs.iter().enumerate() {
+                            if let FnArg::Typed(a) = arg
+                                && matches!(&*a.ty, Type::Reference(r) if r.mutability.is_some())
+                            {
+                                mutable.insert(index);
+                            }
                             if let FnArg::Typed(a) = arg
                                 && let Type::Path(t) = &*a.ty
                                 && t.qself.is_none()
@@ -499,6 +505,7 @@ pub fn translate_with_defaults(
                             arity: f.sig.inputs.len(),
                             returns_self,
                             owned_vectors,
+                            mutable,
                         };
                         if sc.associated.insert(key, signature).is_some() {
                             return Err("duplicate associated function".into());
@@ -544,12 +551,12 @@ pub fn translate_with_defaults(
         }
     }
     for item in &file.items {
-        if let Item::Struct(s) = item
-            && s.generics.params.is_empty()
-        {
+        if let Item::Struct(s) = item {
+            let (params, _) = record_parameters(&s.generics)?;
+            let types = params.iter().cloned().collect();
             for f in &s.fields {
                 if let Some(field) = &f.ident {
-                    let ty = resolve(&f.ty, &BTreeSet::new(), &[], &records)?;
+                    let ty = resolve(&f.ty, &types, &params, &records)?;
                     sc.field_types
                         .insert((s.ident.to_string(), field.to_string()), ty);
                 }

@@ -4,6 +4,7 @@ pub use generic::translate as translate_types;
 pub use generic::translate_with_defaults;
 mod iterators;
 mod maps;
+mod reductions;
 pub use maps::specialize as specialize_pairs;
 mod module;
 mod variants;
@@ -48,6 +49,7 @@ struct AssociatedFunction {
     arity: usize,
     returns_self: bool,
     owned_vectors: BTreeSet<usize>,
+    mutable: BTreeSet<usize>,
 }
 
 #[derive(Clone, Default)]
@@ -232,6 +234,7 @@ impl Scope {
                     self.arg(&it.receiver)?
                 ))
             }
+            Expr::MethodCall(m) if self.full && m.method == "map" => self.extended(e),
             Expr::MethodCall(m) if m.turbofish.is_none() => {
                 let a = rec(&m.receiver)?;
                 let method = m.method.to_string();

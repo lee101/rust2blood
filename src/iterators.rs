@@ -32,6 +32,9 @@ impl Scope {
         local.expr(body)
     }
     pub(super) fn iterator_chain(&self, m: &ExprMethodCall) -> Result<Option<String>> {
+        if let Some(code) = self.reduction(m)? {
+            return Ok(Some(code));
+        }
         if m.method == "collect"
             && m.args.is_empty()
             && m.turbofish.is_none()
