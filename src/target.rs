@@ -1,6 +1,7 @@
 //! Explicit target configuration for production module translation.
 //! Unknown build-script flags and Cargo features cannot be inferred from rustc.
 use std::collections::BTreeSet;
+use syn::fold::Fold;
 use syn::{Attribute, Expr, Item, Lit, Meta, Token, punctuated::Punctuated};
 
 #[derive(Default)]
@@ -22,7 +23,44 @@ fn atom(meta: &Meta) -> Result<(String, Option<String>), String> {
         _ => Err("invalid cfg atom".into()),
     }
 }
+// Specialize only expression-only branches. Keeping blocks containing
+// statements intact preserves scopes, bindings and destruction order.
+struct TargetExpressions<'a>(&'a Target);
+impl Fold for TargetExpressions<'_> {
+    fn fold_expr(&mut self, expr: Expr) -> Expr {
+        if let Expr::If(branch) = &expr
+            && branch.attrs.is_empty()
+            && let Some(active) = self.0.cfg_value(&branch.cond)
+            && let Some((_, otherwise)) = &branch.else_branch
+            && let Expr::Block(other) = otherwise.as_ref()
+            && other.attrs.is_empty()
+            && other.label.is_none()
+        {
+            let selected = if active {
+                &branch.then_branch
+            } else {
+                &other.block
+            };
+            if let [syn::Stmt::Expr(value, None)] = selected.stmts.as_slice() {
+                return self.fold_expr(value.clone());
+            }
+        }
+        if let Some(active) = self.0.cfg_value(&expr) {
+            return syn::parse_quote!(#active);
+        }
+        syn::fold::fold_expr(self, expr)
+    }
+}
 impl Target {
+    fn cfg_value(&self, expr: &Expr) -> Option<bool> {
+        let Expr::Macro(m) = expr else { return None };
+        if !m.attrs.is_empty() || !m.mac.path.is_ident("cfg") {
+            return None;
+        }
+        // Keep unresolved macros intact so lowering refuses dependent functions.
+        self.matches(&m.mac.parse_body().ok()?).ok()
+    }
+
     pub fn parse(text: &str) -> Result<Self, String> {
         let mut target = Self::default();
         for line in text.lines().filter(|s| !s.trim().is_empty()) {
@@ -137,7 +175,10 @@ impl Target {
             }
             stmts.push(stmt)
         }
-        block.stmts = stmts;
+        block.stmts = stmts
+            .into_iter()
+            .map(|stmt| TargetExpressions(self).fold_stmt(stmt))
+            .collect();
         Ok(())
     }
     pub fn resolve(&self, file: &mut syn::File) -> Result<(), String> {
@@ -218,6 +259,27 @@ mod tests {
                 .resolve(&mut unsupported)
                 .is_err()
         );
+    }
+    #[test]
+    fn selects_cfg_expressions_from_explicit_target() {
+        let input = r#"fn same(a: &str,b: &str)->bool {
+            if cfg!(windows) { a.eq_ignore_ascii_case(b) } else { a == b }
+        }
+        fn portable()->bool { cfg!(all(unix,not(windows))) }"#;
+        let mut file = syn::parse_file(input).unwrap();
+        Target::parse(LINUX).unwrap().resolve(&mut file).unwrap();
+        let code = rust2blood::translate_module(&file, "demo").unwrap();
+        assert!(code.contains("==") && code.contains("true"));
+        let mut file = syn::parse_file(input).unwrap();
+        Target::parse(&LINUX.replace("unix", "windows").replace("linux", "windows"))
+            .unwrap()
+            .resolve(&mut file)
+            .unwrap();
+        let source = quote::quote!(#file).to_string();
+        assert!(source.contains("eq_ignore_ascii_case") && source.contains("false"));
+        let mut file = syn::parse_file(r#"fn unknown()->bool { cfg!(feature="other") }"#).unwrap();
+        Target::parse(LINUX).unwrap().resolve(&mut file).unwrap();
+        assert!(rust2blood::translate_module(&file, "demo").is_err());
     }
     #[test]
     fn selects_one_definition() {

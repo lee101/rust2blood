@@ -92,7 +92,9 @@ compiler rejects conditional variants, discriminants and payloads here.
 Generate a production target file with `rustc --print cfg -C opt-level=3`.
 Use `target-module FILE NS CFG` for one input or `target-modules ROOT CFG`
 to check all tracked files for that configuration. This resolves top-level
-cfg predicates for a 64-bit target. Unknown Cargo and build-script flags
+cfg predicates for a 64-bit target. Inside functions and methods it evaluates
+known `cfg!()` expressions and selects single-expression `if cfg!() { … } else { … }`
+branches using that target. Unknown Cargo and build-script flags
 produce diagnostics. Nested conditions and cfg_attr remain unsupported.
 
 Whole-module lowering also supports simple tuple and named enum payloads,
