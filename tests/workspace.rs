@@ -587,3 +587,71 @@ exec /usr/bin/clang "$@"
     assert!(!failed.status.success() && !root.join("out").exists() && !log.exists());
     fs::remove_dir_all(root).unwrap();
 }
+
+#[test]
+fn cargo_target_env_binding_is_local_and_cannot_read_host_overrides() {
+    let root = std::env::temp_dir().join(format!("r2b-env-{}", std::process::id()));
+    fs::create_dir_all(root.join("src")).unwrap();
+    fs::write(
+        root.join("Cargo.toml"),
+        "[package]\nname='target-probe'\nversion='0.1.0'\nedition='2024'\n",
+    )
+    .unwrap();
+    let script = r#"fn main()->Result<(),std::env::VarError>{
+        let triple=std::env::var("TARGET")?;
+        println!("cargo:rustc-env=PROBE_TARGET={triple}");
+        println!("cargo:rerun-if-changed=build.rs");
+        Ok(())
+    }"#;
+    fs::write(root.join("build.rs"), script).unwrap();
+    fs::write(
+        root.join("src/lib.rs"),
+        r#"pub fn target_name()->&'static str{env!("PROBE_TARGET")}"#,
+    )
+    .unwrap();
+    assert!(
+        Command::new("cargo")
+            .args(["generate-lockfile", "--offline"])
+            .current_dir(&root)
+            .status()
+            .unwrap()
+            .success()
+    );
+    let run = || {
+        Command::new(env!("CARGO_BIN_EXE_rust2blood"))
+            .args(["package", ".", "target-probe", "probe"])
+            .env("PROBE_TARGET", "spoofed")
+            .current_dir(&root)
+            .output()
+            .unwrap()
+    };
+    let output = run();
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let triple = Command::new("rustc")
+        .args(["--print", "host-tuple"])
+        .output()
+        .unwrap();
+    let source = String::from_utf8(output.stdout).unwrap();
+    assert!(
+        source.contains(String::from_utf8_lossy(&triple.stdout).trim())
+            && !source.contains("spoofed")
+    );
+    for other in [
+        script.replace("PROBE_TARGET", "DIFFERENT"),
+        script.replace(
+            "Ok(())",
+            r#"std::fs::write("executed", "no").unwrap();Ok(())"#,
+        ),
+    ] {
+        fs::write(root.join("build.rs"), other).unwrap();
+        let fail = run();
+        assert!(
+            !fail.status.success() && fail.stdout.is_empty() && !root.join("executed").exists()
+        );
+    }
+    fs::remove_dir_all(root).unwrap();
+}

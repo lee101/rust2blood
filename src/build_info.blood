@@ -1,0 +1,121 @@
+@derive(std.Eq)
+pub struct BuildInfo {
+    pub version: str,
+    pub build_commit: str,
+    pub target: Option<str>,
+}
+
+@derive(std.Json)
+priv struct BuildWire {
+    version: str,
+    build_commit: str,
+    @std.Json(omit_empty) target: Option<str>,
+}
+
+@derive(std.Json)
+@std.Json(transparent)
+priv struct PositionalBuild { fields: Vec<Option<str>> }
+
+priv fn read_build(bytes: [u8], mut at: u64, depth: u64) -> BuildWire fails { std.json.Bad } {
+    let start = std.json.skip_ws(bytes, at)
+    if start >= bytes.len || bytes[start] != 91 { return BuildWire.from_json_at(bytes, mut at, depth)? }
+    let row = PositionalBuild.from_json_at(bytes, mut at, depth)?
+    if row.fields.len() < 2 || row.fields.len() > 3 {
+        fail std.json.Bad { at: start, expected: "two or three build fields", found: .Missing }
+    }
+    let .Some(version) = row.fields[0] else { fail std.json.Bad { at: start, expected: "version", found: .Missing } }
+    let .Some(commit) = row.fields[1] else { fail std.json.Bad { at: start, expected: "build commit", found: .Missing } }
+    let target: Option<str> = if row.fields.len() == 3 { row.fields[2].clone() } else { .None }
+    BuildWire { version: version.clone(), build_commit: commit.clone(), target: move target }
+}
+
+impl std.Json for BuildInfo {
+    fn to_json(info: Self, mut out: [u8], mut at: u64) {
+        let wire = BuildWire { version: info.version.clone(), build_commit: info.build_commit.clone(), target: info.target.clone() }
+        wire.to_json(mut out, mut at)
+    }
+    fn from_json(bytes: [u8], mut at: u64) -> Self fails { std.json.Bad } {
+        BuildInfo.from_json_at(bytes, mut at, 0)?
+    }
+    fn from_json_at(bytes: [u8], mut at: u64, depth: u64) -> Self fails { std.json.Bad } {
+        let wire = read_build(bytes, mut at, depth)?
+        if !@install@.valid_version(wire.version) {
+            fail std.json.Bad { at, expected: "semantic version", found: .Str }
+        }
+        BuildInfo { version: wire.version.clone(), build_commit: wire.build_commit.clone(), target: wire.target.clone() }
+    }
+    fn absent() -> Self fails { std.json.Bad } {
+        fail std.json.Bad { at: 0, expected: "build information", found: .Missing }
+    }
+}
+
+pub fn build_target() -> str { "@target@" }
+
+priv fn zero(version: str) -> bool {
+    version == "0.0.0" || version.starts_with("0.0.0-") || version.starts_with("0.0.0+")
+}
+
+pub fn BuildInfo.from_version(version: str) -> BuildInfo {
+    let valid = @install@.valid_version(version)
+    let commit = if !valid || zero(version) { version.clone() } else { "unknown" }
+    let parsed = if valid { version.clone() } else { "0.0.0" }
+    BuildInfo { version: move parsed, build_commit: move commit, target: .None }
+}
+
+pub fn BuildInfo.is_source_build(info: BuildInfo) -> bool { zero(info.version) }
+
+pub fn BuildInfo.display(info: BuildInfo) -> str {
+    if info.is_source_build() { return info.build_commit.clone() }
+    info.version.clone()
+}
+
+impl std.Show for BuildInfo {
+    fn show(info: Self, mut out: str) { out.push(info.display()) }
+}
+
+pub fn BuildInfo.display_version(info: BuildInfo) -> str {
+    if info.build_commit == "dev" { return "dev" }
+    let version = info.display()
+    "v$version"
+}
+
+pub fn BuildInfo.resolve(context: @install@.InstallContext, commit: str) -> BuildInfo needs { std.sys.Fs } {
+    let version = if context.package_manifest() is .Some(manifest) { manifest.version.clone() } else { "0.0.0" }
+    BuildInfo { version: move version, build_commit: commit.clone(), target: .Some(build_target()) }
+}
+
+// The entry point owns this cell, so separate processes and tests have independent stamps.
+pub struct BuildState { value: Option<BuildInfo> }
+pub fn BuildState.new() -> BuildState { BuildState { value: .None } }
+
+pub fn BuildState.initialize(mut state: BuildState, context: @install@.InstallContext, commit: str) needs { std.sys.Fs } {
+    if state.value is .None { state.value = .Some(BuildInfo.resolve(context, commit)) }
+}
+
+pub fn BuildState.get(mut state: BuildState, context: @install@.InstallContext) -> BuildInfo needs { std.sys.Fs } {
+    if state.value is .Some(info) { return info.clone() }
+    let info = BuildInfo.resolve(context, "dev")
+    state.value = .Some(info.clone())
+    move info
+}
+
+pub fn build_id(commit: str, target: str) -> Option<str> {
+    if commit.len() != 40 || target.is_empty() { return .None }
+    let lower = ""
+    for c in commit.chars() {
+        if c >= 65 && c <= 70 { std.text.push_scalar(mut lower, c + 32) }
+        else if (c >= 97 && c <= 102) || (c >= 48 && c <= 57) { std.text.push_scalar(mut lower, c) }
+        else { return .None }
+    }
+    let identity = "git:${lower}:${target}"
+    let digest = std.crypto.sha256(identity)
+    let hex = "0123456789abcdef"
+    let result = "sha256:"
+    for b in digest {
+        let hi: u64 = (b / 16).to_u64()
+        let lo: u64 = (b % 16).to_u64()
+        result.push(hex[hi..hi+1])
+        result.push(hex[lo..lo+1])
+    }
+    .Some(move result)
+}

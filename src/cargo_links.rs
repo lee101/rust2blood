@@ -14,6 +14,7 @@ pub enum Backend {
     Generic,
     AbsolutePaths,
     Home,
+    Install,
 }
 
 #[derive(Default)]

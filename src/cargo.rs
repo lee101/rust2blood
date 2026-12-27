@@ -3,6 +3,8 @@
 #[path = "build_script.rs"]
 mod build_script;
 pub use build_script::Link;
+#[path = "build_info.rs"]
+mod build_info;
 #[path = "install.rs"]
 mod install;
 #[path = "cargo_links.rs"]
@@ -31,6 +33,7 @@ pub(super) fn inside(root: &Path, src: &str) -> Result<std::path::PathBuf, Strin
 }
 struct Context<'a> {
     libs: &'a BTreeMap<String, links::Library>,
+    target_env: Option<&'a build_script::TargetEnv<'a>>,
     provider: Option<crate::provider::Backend>,
     effects: &'a mut BTreeSet<String>,
     unit: &'a Value,
@@ -48,6 +51,7 @@ fn translate(
 ) -> Result<String, String> {
     let Context {
         libs,
+        target_env,
         provider,
         effects,
         unit: lib,
@@ -113,6 +117,13 @@ fn translate(
     } else {
         None
     };
+    let info = if !program
+        && deps == BTreeSet::from(["codex-install-context", "semver", "serde", "sha2"])
+    {
+        build_info::bindings(array(pkg, "dependencies")?, libs)
+    } else {
+        None
+    };
     let text_utils = !program
         && deps == BTreeSet::from(["regex-lite", "serde", "serde_json"])
         && crate::text_utils::accepts(array(pkg, "dependencies")?);
@@ -128,6 +139,7 @@ fn translate(
         && !json_toml
         && home.is_none()
         && install.is_none()
+        && info.is_none()
         && !paths
         && !text_utils
         && !raw_json
@@ -169,7 +181,11 @@ fn translate(
         }
     }
     if let Some((paths, home)) = install {
+        *backend = links::Backend::Install;
         return install::translate(file, target, namespace, paths, home);
+    }
+    if let Some(install) = info {
+        return build_info::translate(file, namespace, install, target_env);
     }
     if let Some(dependency) = home {
         *backend = links::Backend::Home;
@@ -184,6 +200,9 @@ fn translate(
     }
     if file.items.iter().any(|i| matches!(i, syn::Item::Mod(_))) {
         file = crate::modules::join(file, &source, dir, target)?;
+    }
+    if let Some(env) = target_env {
+        env.expand(&mut file);
     }
     if file.items.iter().any(
         |item| matches!(item,syn::Item::Const(c) if !matches!(c.vis,syn::Visibility::Inherited)),
@@ -253,6 +272,7 @@ struct Package<'a> {
     root: &'a Path,
     target: &'a crate::target::Target,
     libs: &'a BTreeMap<String, links::Library>,
+    target_env: Option<&'a build_script::TargetEnv<'a>>,
     provider: Option<crate::provider::Backend>,
     binding: Option<&'a crate::chartable::Binding<'a>>,
 }
@@ -319,6 +339,7 @@ impl Package<'_> {
                 self.binding,
                 Context {
                     libs: self.libs,
+                    target_env: self.target_env,
                     provider: self.provider,
                     effects,
                     unit,
@@ -367,6 +388,7 @@ impl Package<'_> {
                 None,
                 Context {
                     libs: self.libs,
+                    target_env: self.target_env,
                     provider: self.provider,
                     effects,
                     unit,
@@ -553,6 +575,7 @@ fn run_inner(
     let mut link = Link::Normal;
     for pkg in ordered {
         let name = string(pkg, "name")?;
+        let mut target_env = None;
         let mut filtered;
         let pkg = if let Some(script) = array(pkg, "targets")?
             .iter()
@@ -562,10 +585,12 @@ fn run_inner(
                 let manifest = inside(&root, string(pkg, "manifest_path")?)?;
                 let dir = manifest.parent().ok_or("missing manifest directory")?;
                 let path = inside(dir, string(script, "src_path")?)?;
-                let directive = build_script::directive(
-                    &fs::read_to_string(path).map_err(|e| e.to_string())?,
-                    &target,
-                )?;
+                let source = fs::read_to_string(path).map_err(|e| e.to_string())?;
+                target_env = build_script::TargetEnv::parse(&source, triple);
+                if target_env.is_some() {
+                    return Ok(());
+                }
+                let directive = build_script::directive(&source, &target)?;
                 if directive == Link::MacObjC {
                     if selected.is_some_and(|(s, _)| s != name) {
                         // Cargo does not apply rustc-link-arg to an rlib dependency.
@@ -617,6 +642,7 @@ fn run_inner(
             root: &root,
             target: &target,
             libs: &libs,
+            target_env: target_env.as_ref(),
             provider,
             binding: active,
         };

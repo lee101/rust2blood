@@ -688,3 +688,23 @@ the snapshot to consumers in place of a process-global Rust OnceLock.
 stamps use file size and signed Unix nanoseconds. Manifest versions are
 validated SemVer 2 strings. This adapter does not provide general-purpose
 semver crate operations, Windows installation support or non-UTF-8 paths.
+
+### Build targets and runtime provenance
+
+The Cargo frontend recognizes a build script that reads `TARGET`, forwards it
+to an uppercase key with `cargo:rustc-env`, and declares
+`cargo:rerun-if-changed=build.rs`. It replaces matching `env!` expressions
+with the selected Rust host triple. It does not execute the script, read the
+same key from the caller's environment, or apply it to other packages.
+Extra statements or an unrecognized script are rejected.
+
+`rust2blood libraries "$root" codex-build-info` translates the POSIX
+installation chain and the supported Codex build metadata policy. It
+requires the verified `CODEX_BUILD_TARGET` directive and the translated
+installation backend. The Blood module uses the standard SHA-256 function
+for Codex build IDs and preserves historical records without a target.
+Pass one mutable `BuildState` through startup for first-initialization
+semantics. The executable supplies its Git stamp, so library generation is
+independent of that stamp. This is a source-specific adapter for the
+validated policy. General Rust macros and arbitrary build scripts remain
+unsupported. Regenerate for the intended host before compiling Blood.
