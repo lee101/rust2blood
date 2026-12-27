@@ -51,3 +51,7 @@ The following commands use tracked Rust files under ROOT.
 - `shapes ROOT` writes standalone structural declarations to stdout and skipped names to stderr. These declarations do not provide ABI compatibility, derives, method bodies or serialization.
 
 The companion project's `make coverage` checks modules and shapes in separate temporary Blood packages.
+
+For a broader scan, `rust2blood functions ROOT` isolates each file-level free function, emits candidates in unique namespaces and writes a TSV report to stderr. This mode does not pull in other functions, types, constants or imports from the original file. The older `audit` command uses the narrower manifest translator.
+
+`rust2blood probes ROOT` emits Rust source for the same independent functions. Compiling and running this program on **trusted inputs only** produces Blood tests with Rust reference outputs. The companion `make differential` command verifies that the two namespace sets agree before running them. This samples a small set of arguments per signature. Results do not establish general equivalence, production reachability or coverage of a containing crate.

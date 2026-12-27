@@ -64,6 +64,11 @@ pub fn inventory(path: &Path, mode: &str) -> Result<(), String> {
         return Err(String::from_utf8_lossy(&listing.stderr).into_owned());
     }
     let mut generated = String::new();
+    let mut calls = String::new();
+    let mut id = 0;
+    if mode == "probes" {
+        generated.push_str(crate::probes::PRELUDE);
+    }
     let mut skipped = vec![];
     let mut namespaces = std::collections::BTreeSet::new();
     let mut stats = Counts::default();
@@ -106,6 +111,49 @@ pub fn inventory(path: &Path, mode: &str) -> Result<(), String> {
         if !namespaces.insert(ns.clone()) {
             return Err(format!("namespace collision: {file}"));
         }
+        if matches!(mode, "functions" | "probes") {
+            let mut unit = syn::File {
+                shebang: None,
+                attrs: parsed.attrs,
+                items: Vec::new(),
+            };
+            for (i, item) in parsed.items.into_iter().enumerate() {
+                let syn::Item::Fn(f) = item else { continue };
+                let name = f.sig.ident.to_string();
+                if f.sig.asyncness.is_some()
+                    || f.sig.unsafety.is_some()
+                    || !f.sig.generics.params.is_empty()
+                {
+                    eprintln!("unsupported\t{file}\t{name}\tsignature");
+                    continue;
+                }
+                unit.items.push(syn::Item::Fn(f));
+                match rust2blood::translate_module(&unit, &format!("{ns}.item_{i}")) {
+                    Ok(_) if mode == "probes" => {
+                        let syn::Item::Fn(f) = &unit.items[0] else {
+                            unreachable!()
+                        };
+                        crate::probes::add(
+                            &mut generated,
+                            &mut calls,
+                            f,
+                            &format!("{ns}.item_{i}"),
+                            id,
+                        )
+                        .map_err(|e| format!("{file} {name}: {e}"))?;
+                        id += 1;
+                    }
+                    Ok(code) => {
+                        generated.push_str(&code);
+                        generated.push('\n');
+                        eprintln!("candidate\t{file}\t{name}\t{ns}.item_{i}");
+                    }
+                    Err(e) => eprintln!("unsupported\t{file}\t{name}\t{e}"),
+                }
+                unit.items.clear();
+            }
+            continue;
+        }
         if mode == "modules" {
             match rust2blood::translate_module(&parsed, &ns) {
                 Ok(code) if code.contains("pub fn ") => {
@@ -140,6 +188,9 @@ pub fn inventory(path: &Path, mode: &str) -> Result<(), String> {
         }
         for name in skipped {
             eprintln!("unsupported\t{name}")
+        }
+        if mode == "probes" {
+            generated.push_str(&format!("fn main(){{{calls}}}"));
         }
         print!("{generated}");
         return Ok(());

@@ -41,3 +41,28 @@ fn string_result_is_owned() {
         .unwrap();
     assert!(out.contains("v_a.clone()") && out.contains("v_b.clone()"));
 }
+
+#[test]
+fn numeric_width_and_ownership() {
+    let file = syn::parse_file(
+        r#"
+        fn signed(a:i64,b:i64)->i64{a.saturating_sub(b).max(0)}
+        fn width(a:u16,b:u16)->u16{let x=a.saturating_sub(b);x.saturating_mul(2)}
+        fn label(a:usize)->String{a.to_string()}
+        fn name(a:String)->Option<String>{Some(a)}
+        fn domain(s:&str)->String{s.trim_end_matches('.').to_ascii_lowercase()}
+    "#,
+    )
+    .unwrap();
+    let code = rust2blood::translate_module(&file, "sample").unwrap();
+    for pattern in [
+        "std.i64.saturating_sub",
+        "rust_sat_sub16",
+        "std.u16.saturating_mul",
+        r#""${v_a}""#,
+        ".Some(v_a.clone())",
+        "std.text.ascii_lower_str",
+    ] {
+        assert!(code.contains(pattern), "{pattern}");
+    }
+}

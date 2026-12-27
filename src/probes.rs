@@ -1,0 +1,94 @@
+//! Emit a standalone reference program for trusted input only. No source is
+//! executed by the compiler. Its stdout becomes a Blood differential suite.
+use quote::ToTokens;
+use syn::{FnArg, ItemFn, Type};
+pub const PRELUDE: &str = r#"
+#![allow(dead_code, unused_imports,unused_mut)]
+trait Expected { fn blood(&self)->String; }
+macro_rules! primitives {
+    ($($ty:ty),*)=>{$(impl Expected for $ty {fn blood(&self)->String {self.to_string()}})*}
+}
+primitives!(u8,u16,u32,u64,usize,i8,i16,i32,i64,isize,bool);
+impl Expected for &str {fn blood(&self)->String { format!("{:?}",self.replace('$',"$$")) }}
+impl Expected for String {fn blood(&self)->String {self.as_str().blood()}}
+impl<T:Expected> Expected for Option<T> {
+    fn blood(&self)->String {match self { Some(t)=>format!(".Some({})",t.blood()),None=>".None".into() }}
+}
+impl<A:Expected,B:Expected> Expected for (A,B) {
+    fn blood(&self)->String {format!("({}, {})",self.0.blood(),self.1.blood())}
+}
+impl<A:Expected,B:Expected,C:Expected> Expected for (A,B,C) {
+    fn blood(&self)->String {format!("({}, {}, {})",self.0.blood(),self.1.blood(),self.2.blood())}
+}
+"#;
+fn sample(t: &Type, index: usize) -> Option<(String, String)> {
+    let s = [
+        "\"\"",
+        "\"abc\"",
+        "\" a-B.猫 \"",
+        "\"dumb\"",
+        "\"a/b/v1\"",
+        "\"AbC\"",
+    ][index];
+    let pair = |v: &str| Some((v.to_string(), v.to_string()));
+    match t.to_token_stream().to_string().replace(' ', "").as_str() {
+        "&str" | "&'staticstr" => pair(s),
+        "String" => Some((format!("{s}.to_owned()"), s.into())),
+        "bool" => pair(if index.is_multiple_of(2) {
+            "false"
+        } else {
+            "true"
+        }),
+        "u8" | "u16" | "u32" | "u64" | "usize" | "i64" | "i32" => {
+            pair(["0", "1", "2", "60", "127", "4"][index])
+        }
+        "Option<&str>" => {
+            if index == 0 {
+                Some(("None".into(), ".None".into()))
+            } else {
+                Some((format!("Some({s})"), format!(".Some({s})")))
+            }
+        }
+        "&[String]" => Some((format!("&[{s}.into()]"), format!("[{s}]"))),
+        _ => None,
+    }
+}
+pub fn add(
+    output: &mut String,
+    calls: &mut String,
+    f: &ItemFn,
+    ns: &str,
+    id: usize,
+) -> Result<(), String> {
+    let mut function = f.clone();
+    function.vis = syn::Visibility::Inherited;
+    let name = &function.sig.ident;
+    let mut code = format!(
+        "mod case_{id} {{ use super::Expected; {} pub fn probe() {{\n",
+        function.to_token_stream()
+    );
+    let header = format!("namespace {ns}\n\ntest \"Rust comparison {name}\" {{");
+    code.push_str(&format!("println!(\"{{}}\", {header:?});\n"));
+    for k in 0..if f.sig.inputs.is_empty() { 1 } else { 6 } {
+        let mut rust = vec![];
+        let mut blood = vec![];
+        for (i, arg) in f.sig.inputs.iter().enumerate() {
+            let FnArg::Typed(arg) = arg else {
+                return Err("receiver".into());
+            };
+            let (r, b) = sample(&arg.ty, (k + i) % 6)
+                .ok_or_else(|| format!("unsupported probe type {}", arg.ty.to_token_stream()))?;
+            rust.push(r);
+            blood.push(b);
+        }
+        let lhs = format!("    assert {name}({}) == ", blood.join(", "));
+        code.push_str(&format!(
+            "println!(\"{{}}{{}}\",{lhs:?},{name}({}).blood());\n",
+            rust.join(", ")
+        ));
+    }
+    code.push_str("println!(\"}}\"); } }\n");
+    output.push_str(&code);
+    calls.push_str(&format!("case_{id}::probe();\n"));
+    Ok(())
+}

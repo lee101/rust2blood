@@ -58,6 +58,31 @@ fn quoted(s: &str) -> String {
 }
 
 impl Scope {
+    pub(super) fn infer(&self, e: &Expr) -> Option<&str> {
+        match e {
+            Expr::Path(p) => self
+                .local_types
+                .get(&p.path.get_ident()?.to_string())
+                .map(String::as_str),
+            Expr::Paren(p) => self.infer(&p.expr),
+            Expr::Binary(b) => self.infer(&b.left).or_else(|| self.infer(&b.right)),
+            Expr::If(i) => match i.then_branch.stmts.last()? {
+                Stmt::Expr(e, None) => self.infer(e),
+                _ => None,
+            },
+            Expr::MethodCall(m) => match m.method.to_string().as_str() {
+                "len" | "len_utf8" => "u64".into(),
+                "saturating_mul" | "saturating_sub" | "saturating_add" | "max" | "min" => {
+                    self.infer(&m.receiver)
+                }
+                "trim" | "trim_matches" | "trim_end" | "trim_end_matches" | "to_string" => {
+                    Some("str")
+                }
+                _ => None,
+            },
+            _ => None,
+        }
+    }
     fn arg(&self, e: &Expr) -> Result<String> {
         let a = self.expr(e)?;
         Ok(a.strip_suffix(".clone()").unwrap_or(&a).to_owned())
@@ -125,6 +150,11 @@ impl Scope {
                     {
                         lines.push(format!("v_{} = {rhs}", id.ident));
                         continue;
+                    }
+                    if let Pat::Ident(id) = &l.pat
+                        && let Some(ty) = self.infer(&init.expr).map(str::to_owned)
+                    {
+                        self.local_types.insert(id.ident.to_string(), ty);
                     }
                     let pattern = self.bind(&l.pat)?;
                     lines.push(format!("let {pattern} = {rhs}{otherwise}"));
@@ -319,7 +349,9 @@ impl Scope {
                     .collect::<Vec<_>>()
                     .join("::");
                 let fun = match id.as_str() {
-                    "Some" if c.args.len() == 1 => ".Some",
+                    "Some" if c.args.len() == 1 => {
+                        return Ok(format!(".Some({})", self.expr(&c.args[0])?));
+                    }
                     "String::with_capacity" if c.args.len() == 1 => "std.text.with_capacity",
                     n if self.functions.contains(n) => n,
                     _ => return Err(format!("unresolved call {id}")),
@@ -491,10 +523,21 @@ impl Scope {
                     ("trim" | "trim_end", 0) => {
                         Ok(format!("rust_trim_space({a}, {})", n == "trim"))
                     }
+                    ("max", 1) if self.infer(&m.receiver) == Some("i64") => {
+                        Ok(format!("rust_signed_max({a}, {})", self.arg(&m.args[0])?))
+                    }
                     ("max", 1) => Ok(format!("rust_max({a}, {})", self.arg(&m.args[0])?)),
                     ("as_millis", 0) => Ok(format!("({a}.ns / 1000000)")),
                     ("to_string", 0) if matches!(&*m.receiver,Expr::Lit(l) if matches!(l.lit,Lit::Str(_))) => {
                         Ok(a)
+                    }
+                    ("to_string", 0)
+                        if matches!(
+                            self.infer(&m.receiver),
+                            Some("u64" | "u16" | "u8" | "u32" | "i32" | "i64" | "bool")
+                        ) =>
+                    {
+                        Ok(format!("\"${{{a}}}\""))
                     }
                     ("to_string", 0) => Ok(format!("{a}.clone()")),
                     ("replace", 2) => Ok(format!(
@@ -512,6 +555,9 @@ impl Scope {
                         ))
                     }
                     ("is_ascii_alphanumeric", 0) => Ok(format!("rust_ascii_alphanumeric({a})")),
+                    ("to_ascii_lowercase", 0) if self.infer(&m.receiver) == Some("str") => {
+                        Ok(format!("std.text.ascii_lower_str({a})"))
+                    }
                     ("to_ascii_lowercase", 0) => Ok(format!("rust_ascii_lower({a})")),
                     ("push", 1) => {
                         let v = match &m.args[0] {
@@ -599,6 +645,9 @@ impl Scope {
                     };
                     let formatted = match spec {
                         "" => val,
+                        "02" if self.local_types.get(key).is_some_and(|k| k == "u64") => {
+                            format!("rust_unsigned_pad({val})")
+                        }
                         "02" => format!("rust_pad_two({val})"),
                         ".2" => format!("std.text.fmt_f64_fixed_ties_even({val}, 2)"),
                         _ => return Err(format!("unsupported format {spec}")),
@@ -636,6 +685,7 @@ impl Scope {
                 FnArg::Typed(a) => {
                     let key = name(&a.pat)?;
                     let t = module_type(&a.ty, &self.types)?;
+                    self.local_types.insert(key.clone(), t.clone());
                     if t == "str" {
                         self.borrowed_strings.insert(key.clone());
                     }
@@ -774,6 +824,18 @@ pub fn translate_module(file: &syn::File, ns: &str) -> Result<String> {
     }
     let mut out = format!("namespace {ns}\n\n{}\n", defs.join("\n\n"));
     for (symbol, definition) in [
+        (
+            "rust_unsigned_pad",
+            r#"priv fn rust_unsigned_pad(n: u64) -> str { if n < 10 { "0$n" } else { "$n" } }"#,
+        ),
+        (
+            "rust_signed_max",
+            "priv fn rust_signed_max(a: i64, b: i64) -> i64 { if a > b { a } else { b } }",
+        ),
+        (
+            "rust_sat_sub16",
+            "priv fn rust_sat_sub16(a: u16, b: u16) -> u16 { if a < b { 0 } else { a - b } }",
+        ),
         (
             "rust_ascii_alphanumeric",
             "priv fn rust_ascii_alphanumeric(c: u32) -> bool { (c >= 48 && c <= 57) || (c >= 65 && c <= 90) || (c >= 97 && c <= 122) }",

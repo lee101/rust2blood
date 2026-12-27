@@ -43,6 +43,7 @@ struct Scope {
     types: BTreeSet<String>,
     arrays: BTreeMap<String, Vec<String>>,
     constants: BTreeMap<String, String>,
+    local_types: BTreeMap<String, String>,
     locals: BTreeSet<String>,
     borrowed_strings: BTreeSet<String>,
 }
@@ -141,7 +142,12 @@ impl Scope {
                 let method = m.method.to_string();
                 match (method.as_str(), m.args.len()) {
                     ("saturating_mul" | "saturating_add" | "saturating_sub", 1) => {
-                        Ok(format!("std.u64.{method}({a}, {})", rec(&m.args[0])?))
+                        let kind = self.infer(&m.receiver).unwrap_or("u64");
+                        let b = rec(&m.args[0])?;
+                        if kind == "u16" && method == "saturating_sub" {
+                            return Ok(format!("rust_sat_sub16({a}, {b})"));
+                        }
+                        Ok(format!("std.{kind}.{method}({a}, {b})"))
                     }
                     ("len", 0) => Ok(format!(
                         "{}.len()",
