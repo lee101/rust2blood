@@ -3,6 +3,12 @@ use std::{fs, process::Command};
 #[test]
 fn strips_unicode_affixes_and_respects_lazy_fallback() {
     let src = r#"
+        fn decorate(s:&str)->String {
+            let mut out = String::from(s);
+            out.push_str(" 猫");
+            out
+        }
+        fn literal()->String { String::from("山海") }
         fn word_byte(b:u8)->bool { b.is_ascii_alphanumeric() || b == b'_' }
         fn allowed(name:&str)->bool {
             name.bytes().all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b".-".contains(&b))
@@ -48,6 +54,10 @@ fn strips_unicode_affixes_and_respects_lazy_fallback() {
         d.join("test.blood"),
         r#"namespace fixture
 test "stripping is optional and preserves Unicode boundaries" {
+    let source = "start"
+    assert decorate(source) == "start 猫"
+    assert source == "start"
+    assert literal() == "山海"
     assert word_byte(65)
     assert !word_byte(255)
     assert allowed("demo-1.test")
@@ -85,4 +95,18 @@ test "stripping is optional and preserves Unicode boundaries" {
         );
     }
     fs::remove_dir_all(d).unwrap();
+}
+
+#[test]
+fn rejects_nontext_string_conversions() {
+    for value in ["123", "b'X'", "n", "true", "s, s", ""] {
+        let parsed = syn::parse_file(&format!(
+            "fn bad(n:usize,s:&str)->String{{String::from({value})}}"
+        ))
+        .unwrap();
+        assert!(
+            rust2blood::translate_module(&parsed, "fixture").is_err(),
+            "{value}"
+        );
+    }
 }

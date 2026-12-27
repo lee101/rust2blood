@@ -177,7 +177,7 @@ impl Scope {
                 .get(&p.path.get_ident()?.to_string())
                 .map(String::as_str),
             Expr::Call(c) if let Some(place) = Self::take_place(c) => self.infer(place),
-            Expr::Call(c) if matches!(&*c.func,Expr::Path(p) if p.path.segments.len()==2 && p.path.segments[0].ident=="String" && p.path.segments[1].ident=="new") => {
+            Expr::Call(c) if matches!(&*c.func,Expr::Path(p) if p.path.segments.len()==2 && p.path.segments[0].ident=="String" && matches!(p.path.segments[1].ident.to_string().as_str(), "new" | "from" | "with_capacity")) => {
                 Some("str")
             }
             Expr::Call(c)
@@ -1420,6 +1420,22 @@ impl Scope {
                         return Ok("Map.new<str, bool>()".into());
                     }
                     "BTreeMap::new" if c.args.is_empty() => return Ok("Map.new<str, str>()".into()),
+                    "String::from"
+                        if c.args.len() == 1
+                            && p.qself.is_none()
+                            && p.path.leading_colon.is_none()
+                            && p.path.segments.iter().all(|part| part.arguments.is_empty())
+                            && !self.types.contains("String") =>
+                    {
+                        let value = &c.args[0];
+                        if matches!(value, Expr::Lit(l) if matches!(l.lit, Lit::Str(_))) {
+                            return self.expr(value);
+                        }
+                        if self.infer(value) == Some("str") {
+                            return Ok(format!("({}).clone()", self.expr(value)?));
+                        }
+                        return Err("String::from requires known text".into());
+                    }
                     "String::new" if c.args.is_empty() => return Ok("\"\"".into()),
                     "Vec::new" if c.args.is_empty() => return Ok("[]".into()),
                     "String::with_capacity" if c.args.len() == 1 => "std.text.with_capacity",

@@ -56,6 +56,11 @@ For a broader scan, `rust2blood functions ROOT` isolates each file-level free fu
 
 `rust2blood probes ROOT` emits Rust source for the same function selections. Compiling and running this program on **trusted inputs only** produces Blood tests with Rust reference outputs. The companion `make differential` command verifies that the two namespace sets agree before running them. This samples a small set of arguments per signature. Results do not establish general equivalence, production reachability or coverage of a containing crate.
 
+The module compiler accepts `String::from` for string literals and expressions
+it recognizes as text, including borrowed `&str` parameters. It clones
+borrowed text so later changes leave the source intact. It rejects unknown
+conversions, including numeric inputs and byte literals.
+
 ### JSON field projections
 
 `rust2blood projection FILE NAMESPACE TYPE FIELD...` emits a Blood decoder for named scalar fields, including selected Option fields, Serde rename and scalar defaults. For a named enum payload, use `Enum::Variant` as TYPE. The caller must check the wire discriminator before decoding a variant. Only selected fields are decoded. This does not reproduce a complete Serde implementation.
