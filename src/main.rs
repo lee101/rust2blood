@@ -20,6 +20,7 @@ mod modules;
 mod newtype;
 mod openssl;
 mod ordered;
+mod path_utils;
 mod paths;
 mod pattern;
 mod probes;

@@ -1,0 +1,181 @@
+@derive(Copy, std.Eq)
+pub enum RegularFileMode { Read, ReadNoFollow, Replace }
+
+pub fn validate_regular_file(fd: std.os.Fd, path: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let metadata = std.sys.Fs.stat_fd(fd)?
+    if !(metadata.kind is .File) { fail std.sys.io(.Invalid, path) }
+}
+priv fn discard_fd(move fd: std.os.Fd) needs { std.sys.Fs } {
+    std.sys.Fs.close(move fd) catch { _ => {} }
+}
+priv fn read_handle(path: str, no_follow: bool) -> std.os.Fd needs { std.sys.Fs } fails { std.sys.IoError } {
+    let how: std.sys.OpenHow = if no_follow { .ReadNonBlockNoFollow } else { .ReadNonBlock }
+    let fd = std.sys.Fs.open(path, how)?
+    errdefer discard_fd(move fd)
+    validate_regular_file(fd, path)?
+    move fd
+}
+pub fn open_regular_file(path: str, mode: RegularFileMode) -> std.os.Fd needs { std.sys.Fs, std.os.Libc } fails { std.sys.IoError } {
+    if mode != .Replace { return read_handle(path, mode == .ReadNoFollow)? }
+    // Opening with O_TRUNC would mutate the target before fstat.
+    let flags = std.os.O_WRONLY | std.os.O_CREAT | std.os.O_NONBLOCK
+    let fd = std.os.open(path, flags, 438) catch { err => { fail std.sys.io(.Other { code: err.code }, path) } }
+    errdefer discard_fd(move fd)
+    validate_regular_file(fd, path)?
+    std.sys.Fs.truncate(fd, 0)?
+    move fd
+}
+pub fn read_bounded_nofollow(path: str, limit: u64) -> std.bytes.Bytes needs { std.sys.Fs } fails { std.sys.IoError } {
+    // The bounded reader validates the opened descriptor before allocating.
+    let fd = std.sys.Fs.open(path, .ReadNonBlockNoFollow)?
+    defer discard_fd(move fd)
+    std.sys.Fs.read_regular_bounded_fd(fd, limit)?
+}
+pub fn symlink_metadata_if_exists(path: str) -> Option<std.sys.Stat> needs { std.sys.Fs } fails { std.sys.IoError } {
+    let info = std.sys.Fs.lstat(path) catch {
+        err => { if err.kind is .NotFound { return .None }; fail err }
+    }
+    .Some(info)
+}
+pub fn write_atomically(path: str, contents: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let parent = std.path.parent(path) catch { _ => { fail std.sys.io(.Invalid, path) } }
+    if !parent.is_empty() { std.sys.Fs.make_dir_all(parent)? }
+    write_atomic_existing_parent(path, contents)?
+}
+pub fn write_atomic_existing_parent(path: str, contents: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let file = std.sys.AtomicFile.create(path, 384)?
+    file.write_all(contents) catch {
+        err => { std.sys.AtomicFile.abort(move file); fail err }
+    }
+    std.sys.AtomicFile.commit(move file)?
+}
+
+pub struct SymlinkWritePaths { pub read_path: Option<str>, pub write_path: str }
+priv fn unreadable(root: str) -> SymlinkWritePaths {
+    SymlinkWritePaths { read_path: .None, write_path: root.clone() }
+}
+pub fn resolve_symlink_write_paths(path: str) -> SymlinkWritePaths needs { std.sys.Env, std.sys.Fs } {
+    let root = path.clone()
+    if try_absolute(path) is .Some(resolved) { root = move resolved }
+    let current = root.clone()
+    let visited = Map.new<str, bool>()
+    loop {
+        let metadata = symlink_metadata_if_exists(current) catch { _ => { return unreadable(root) } }
+        if metadata is .Some(info) {
+            if info.kind is .Symlink {
+                if visited.contains(current) { return unreadable(root) }
+                visited.insert(current.clone(), true)
+                let link = std.sys.Fs.read_link(current) catch { _ => { return unreadable(root) } }
+                if std.path.is_abs(link) {
+                    let .Some(next) = try_absolute(link) else { return unreadable(root) }
+                    current = move next
+                } else {
+                    let base = std.path.parent(current) catch { _ => { return unreadable(root) } }
+                    let next = @ABS@.AbsolutePathBuf.resolve_path_against_base(link, base)
+                    current = @ABS@.AbsolutePathBuf.into_path_buf(move next)
+                }
+                continue
+            }
+        }
+        return SymlinkWritePaths { read_path: .Some(current.clone()), write_path: move current }
+    }
+}
+priv fn try_absolute(path: str) -> Option<str> needs { std.sys.Env, std.sys.Fs } {
+    let p = @ABS@.AbsolutePathBuf.from_absolute_path(path) catch { _ => { return .None } }
+    .Some(@ABS@.AbsolutePathBuf.into_path_buf(move p))
+}
+
+// Rust Path equality skips repeated separators and interior dots. A
+// leading relative dot and every parent component remain significant.
+priv fn path_key(path: str) -> str {
+    let key = if path.starts_with("/") { "/" } else { "" }
+    for part in path.split("/") {
+        if part.is_empty() || (part == "." && !key.is_empty()) { continue }
+        if !key.is_empty() && key != "/" { key.push("/") }
+        key.push(part)
+    }
+    move key
+}
+pub fn replace_path_and_deduplicate(paths: Vec<str>, old: str, replacement: str) -> Vec<str> {
+    let result = Vec.new<str>()
+    let seen = Map.new<str, bool>()
+    let key = path_key(old)
+    for path in paths {
+        let value = if path_key(path) == key { replacement.clone() } else { path.clone() }
+        let id = path_key(value)
+        if !seen.contains(id) {
+            seen.insert(move id, true)
+            result.push(move value)
+        }
+    }
+    move result
+}
+pub fn normalize_for_native_workdir(path: str) -> str { path.clone() }
+pub fn is_wsl() -> bool needs { std.sys.Env, std.sys.Fs } {
+    if !(std.os.target() is .Linux) { return false }
+    if std.sys.Env.var_bytes("WSL_DISTRO_NAME") is .Some(_) { return true }
+    let version = std.sys.Fs.read("/proc/version") catch { _ => { return false } }
+    std.text.ascii_lower_str(std.bytes.to_str(version) ?? "").contains("microsoft")
+}
+priv fn canonical(path: str) -> str needs { std.sys.Fs } fails { std.sys.IoError } {
+    @ABS@.canonicalize_existing(path)?
+}
+pub fn normalize_for_path_comparison(path: str) -> str needs { std.sys.Fs, std.sys.Env } fails { std.sys.IoError } {
+    let resolved = canonical(path)?
+    if is_wsl() && resolved.len() >= 6 && std.text.ascii_lower_str(resolved).starts_with("/mnt/")
+        && std.text.is_ascii_alpha(resolved.byte(5)) && (resolved.len() == 6 || resolved.byte(6) == 47) {
+        return std.text.ascii_lower_str(resolved)
+    }
+    move resolved
+}
+pub fn paths_match_after_normalization(a: str, b: str) -> bool needs { std.sys.Fs, std.sys.Env } {
+    if a == b { return true }
+    let left = normalize_for_path_comparison(a) catch { _ => { return path_key(a) == path_key(b) } }
+    let right = normalize_for_path_comparison(b) catch { _ => { return path_key(a) == path_key(b) } }
+    left == right
+}
+priv fn installed(path: str, roots: Vec<str>) -> bool {
+    for root in roots {
+        if path == root || (path.starts_with(root) && path.len() > root.len() && path.byte(root.len()) == 47) { return true }
+    }
+    false
+}
+priv fn system_directories(linux_only: bool) -> Vec<str> needs { std.sys.Fs, std.sys.Env } {
+    let candidates = executable_dirs()
+    if !linux_only && is_wsl() { candidates.append_cloned(windows_dirs()) }
+    let roots = installation_roots()
+    let dirs = Vec.new<str>()
+    for candidate in candidates {
+        let dir = canonical(candidate) catch { _ => { continue } }
+        if installed(dir, roots) { dirs.push(move dir) }
+    }
+    move dirs
+}
+priv fn find_installed(name: str, dirs: Vec<str>) -> Option<str> needs { std.sys.Fs } {
+    if name.is_empty() || name == "." || name == ".." || name.contains("/") { return .None }
+    let roots = installation_roots()
+    for dir in dirs {
+        let path = canonical(std.path.join(dir, name)) catch { _ => { continue } }
+        if !installed(path, dirs) && !installed(path, roots) { continue }
+        let meta = std.sys.Fs.stat_follow_os(std.path.OsPath.from_str(path)) catch { _ => { continue } }
+        if meta.kind is .File && (meta.mode & 73) != 0 { return .Some(move path) }
+    }
+    .None
+}
+pub fn system_executable(name: str) -> Option<str> needs { std.sys.Fs, std.sys.Env } {
+    find_installed(name, system_directories(false))
+}
+pub fn linux_system_executable(name: str) -> Option<str> needs { std.sys.Fs, std.sys.Env } {
+    find_installed(name, system_directories(true))
+}
+pub fn system_path() -> str needs { std.sys.Fs, std.sys.Env } fails { std.sys.IoError } {
+    let dirs = system_directories(false)
+    if dirs.is_empty() { fail std.sys.io(.Invalid, "") }
+    let result = ""
+    for dir in dirs {
+        if dir.contains(":") { fail std.sys.io(.Invalid, dir) }
+        if !result.is_empty() { result.push(":") }
+        result.push(dir)
+    }
+    move result
+}

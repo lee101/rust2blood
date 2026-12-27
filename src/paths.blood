@@ -163,7 +163,7 @@ R2B_PREFIXES    .None
 }
 
 // Fs.resolve permits missing leaves. Rust canonicalize requires an existing target.
-priv fn r2b_existing(path: str) -> str needs { std.sys.Fs } fails { std.sys.IoError } {
+pub fn canonicalize_existing(path: str) -> str needs { std.sys.Fs } fails { std.sys.IoError } {
     let _ = std.sys.Fs.stat_follow_os(std.path.OsPath.from_str(path)) catch {
         err => {
             if std.os.target() is .MacOs && err.kind is .NotDir {
@@ -189,7 +189,7 @@ priv fn r2b_existing(path: str) -> str needs { std.sys.Fs } fails { std.sys.IoEr
 }
 
 pub fn AbsolutePathBuf.canonicalize(p: AbsolutePathBuf) -> AbsolutePathBuf needs { std.sys.Fs } fails { std.sys.IoError } {
-    AbsolutePathBuf { value: r2b_existing(p.value)? }
+    AbsolutePathBuf { value: canonicalize_existing(p.value)? }
 }
 
 priv fn r2b_preserve(logical: AbsolutePathBuf) -> bool needs { std.sys.Fs } {
@@ -206,12 +206,12 @@ priv fn r2b_preserve(logical: AbsolutePathBuf) -> bool needs { std.sys.Fs } {
 pub fn canonicalize_preserving_symlinks(path: str) -> str needs { std.sys.Env, std.sys.Fs } fails { std.sys.IoError } {
     let logical = AbsolutePathBuf.from_absolute_path(path)?
     if r2b_preserve(logical) { return logical.to_path_buf() }
-    r2b_existing(path) catch { std.sys.IoError { .. } => logical.to_path_buf() }
+    canonicalize_existing(path) catch { std.sys.IoError { .. } => logical.to_path_buf() }
 }
 
 pub fn canonicalize_existing_preserving_symlinks(path: str) -> str needs { std.sys.Env, std.sys.Fs } fails { std.sys.IoError } {
     let logical = AbsolutePathBuf.from_absolute_path(path)?
-    let resolved = r2b_existing(path)?
+    let resolved = canonicalize_existing(path)?
     if r2b_preserve(logical) { return logical.to_path_buf() }
     move resolved
 }
@@ -227,7 +227,7 @@ pub fn AbsolutePathBuf.normalize_system_aliases(p: AbsolutePathBuf) -> AbsoluteP
         }
     }
     if !(info.kind is .Symlink) { return p.clone() }
-    let top = r2b_existing(first)?
+    let top = canonicalize_existing(first)?
     if split == p.value.len() { return AbsolutePathBuf { value: move top } }
     r2b_path(p.value[split+1..p.value.len()].clone(), top)
 }

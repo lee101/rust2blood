@@ -85,6 +85,23 @@ fn translate(
     let paths = !program
         && deps == BTreeSet::from(["dirs", "dunce", "schemars", "serde", "ts-rs"])
         && crate::paths::accepts(array(pkg, "dependencies")?);
+    let path_utils = if !program
+        && deps == BTreeSet::from(["codex-utils-absolute-path", "dunce", "libc", "tempfile"])
+    {
+        let entries = array(pkg, "dependencies")?;
+        entries
+            .iter()
+            .find(|d| d["name"] == "codex-utils-absolute-path")
+            .and_then(|d| d["path"].as_str())
+            .and_then(|path| libs.get(path))
+            .filter(|lib| {
+                lib.backend == links::Backend::AbsolutePaths
+                    && lib.name == "codex_utils_absolute_path"
+                    && crate::path_utils::accepts(entries)
+            })
+    } else {
+        None
+    };
     let home = if !program && deps == BTreeSet::from(["dirs", "codex-utils-absolute-path"]) {
         let deps = array(pkg, "dependencies")?;
         let path = deps
@@ -139,6 +156,7 @@ fn translate(
         && !serde_only
         && !schema_wrappers
         && !json_toml
+        && path_utils.is_none()
         && home.is_none()
         && install.is_none()
         && info.is_none()
@@ -189,6 +207,15 @@ fn translate(
     }
     if let Some(install) = info {
         return build_info::translate(file, namespace, install, target_env);
+    }
+    if let Some(dependency) = path_utils {
+        return crate::path_utils::translate(
+            &source,
+            dir,
+            target,
+            namespace,
+            &dependency.namespace,
+        );
     }
     if let Some(dependency) = home {
         *backend = links::Backend::Home;

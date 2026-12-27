@@ -789,3 +789,20 @@ unlocking the tool gate, and end each blocking interval even on cancellation.
 A stale guard cannot complete a later invocation with the same call ID.
 See the companion CIB repository's `make tool-timing-parity` for scheduled
 Rust and Blood executions using the same clock readings.
+
+### POSIX path utilities
+
+`rust2blood libraries ROOT codex-utils-path` links the absolute-path package
+and checks the regular-file, environment, system-command and path operations
+for macOS and Linux. The extractor turns Rust installation and search lists
+into Blood constants. The active host must match the checked target policy.
+The Blood implementation uses UTF-8 paths, validates the opened descriptor
+before truncation, and follows final symlink chains with a visited set.
+System helpers are resolved only under the source installation roots.
+
+The write-only replacement mode needs `std.os.Libc` for nonblocking
+`open` without truncation. The caller supplies the host filesystem service
+and declares the `open` symbol when using that operation. Bounded reads and
+atomic writes need only `std.sys.Fs`. The CIB repository exercises the library
+against the source crate with `make path-utils-parity`. Windows-specific
+private-file APIs and non-UTF-8 paths are outside this binding.
