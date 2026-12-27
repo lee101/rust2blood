@@ -894,3 +894,25 @@ contracts. Compilation does not execute Rust macros from the input.
 To verify the derive output and serialized values, run
 `make extension-parity` in codex-infinity-blood. Its offline Rust oracle
 prints the contracts as its first JSON line, followed by replay results.
+
+### HTTP network policy
+
+`rust2blood network-policy CODEX_RS NS` checks the HTTP policy module, the
+TUI's destination projection and the two app-server protocol declarations.
+It reads the secure scheme matcher and error strings from Rust. Changes to
+account binding, endpoint intersection, revocation, or publication control
+flow stop generation. The output is a specialized module of the HTTP client.
+
+Blood uses shared mutex state for the controller, linear handles for permits
+and cancellable wait flags for subscribers. Use `share()` for independent
+lifetimes and `close(move handle)` on each handle. A shared permit unregisters
+once, on the last close. A policy reload failure revokes current permits but
+keeps the account generation. Invalidation advances it and rejects stale
+publications. The change subscriber returns false on cancellation or closure
+after the last pending update. `NetworkPermit.run` uses scoped tasks and
+requires operations to cooperate with cancellation. An arbitrary blocking
+foreign call cannot be interrupted by this adapter.
+
+Run `make network-parity` in codex-infinity-blood to compare mixed sequences
+of publications, endpoint decisions, stale loads and revocations against
+the original Rust implementation without opening network sockets.

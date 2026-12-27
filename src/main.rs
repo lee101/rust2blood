@@ -19,6 +19,7 @@ mod keyed_max;
 mod methods;
 mod model_id;
 mod modules;
+mod network_policy;
 mod newtype;
 mod openapi;
 mod openssl;
@@ -66,6 +67,7 @@ const HELP: &str = "rust2blood 0.1.0
   rust2blood emit FILE.rs [FUNCTION ...]     Lower functions into a Blood fragment
   rust2blood audit DIRECTORY                 Report top-level function coverage as TSV
   rust2blood provider FILE NS                 Bind a rustls provider initializer
+  rust2blood network-policy ROOT NS  Translate HTTP permits and server restrictions
   rust2blood redirect FILE NS      Translate route-aware HTTP redirect policy
   rust2blood response-limit FILE NS  Translate bounded HTTP stream and body readers
   rust2blood retry-after FILE NS  Translate monotonic HTTP retry advice
@@ -222,6 +224,9 @@ fn run() -> Result<(), String> {
                 binding,
                 release,
             )?
+        }
+        [cmd, path, ns] if cmd == "network-policy" && ns.split('.').all(ident) => {
+            print!("{}", network_policy::translate(Path::new(path), ns)?);
         }
         [cmd, path, ns] if cmd == "redirect" && ns.split('.').all(ident) => {
             let src = fs::read_to_string(path).map_err(|e| e.to_string())?;

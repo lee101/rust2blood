@@ -1,0 +1,43 @@
+impl NetworkPolicy {
+    fn destinations(&self, response: serde_json::Value) -> Option<DestinationPolicy> {
+        let mut value = &response;
+        for key in ["requirements", "application", "network"] {
+            value = value.get(key)?;
+            if value.is_null() {
+                return Some(self.local.clone());
+            }
+        }
+        let mut server: ApplicationNetworkRequirements =
+            serde_json::from_value(value.clone()).ok()?;
+        if !server.enabled {
+            return Some(self.local.clone());
+        }
+        if let DestinationPolicy::Restricted { allowed_hosts } = &self.local {
+            server
+                .domains
+                .retain(|host, _| allowed_hosts.contains(host));
+        }
+        Some(DestinationPolicy::Restricted {
+            allowed_hosts: server
+                .domains
+                .into_iter()
+                .filter(|(_, permission)| *permission == NetworkDomainPermission::Allow)
+                .map(|(host, _)| host)
+                .collect(),
+        })
+    }
+}
+#[derive(Serialize, Deserialize, Debug, Clone, PartialEq, Eq, JsonSchema, TS)]
+#[serde(rename_all = "camelCase")]
+#[ts(export_to = "v2/")]
+pub struct ApplicationNetworkRequirements {
+    pub enabled: bool,
+    pub domains: BTreeMap<String, NetworkDomainPermission>,
+}
+#[derive(Serialize, Deserialize, Debug, Clone, Copy, PartialEq, Eq, JsonSchema, TS)]
+#[serde(rename_all = "lowercase")]
+#[ts(export_to = "v2/")]
+pub enum NetworkDomainPermission {
+    Allow,
+    Deny,
+}

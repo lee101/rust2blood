@@ -1,0 +1,371 @@
+
+@derive(std.Eq)
+pub enum DestinationPolicy { Unrestricted, Restricted { allowed_hosts: Vec<str> } }
+
+@derive(Copy, std.Eq)
+pub enum NetworkPolicyDenied { Unavailable, Destination, Revoked, UnsupportedTransport }
+impl std.Show for NetworkPolicyDenied {
+    fn show(e: Self, mut out: str) {
+        match e {
+            .Unavailable => out.push("@UNAVAILABLE@"),
+            .Destination => out.push("@DESTINATION@"),
+            .Revoked => out.push("@REVOKED@"),
+            .UnsupportedTransport => out.push("@UNSUPPORTED@"),
+        }
+    }
+}
+@derive(Copy, std.Eq)
+pub struct NetworkPolicyRevision { value: u64 }
+
+priv fn contains(items: Vec<str>, name: str) -> bool {
+    for item in items { if item == name { return true } }
+    false
+}
+priv fn sorted_set(names: Vec<str>) -> Vec<str> {
+    let sorted = names.clone()
+    sorted.sort()
+    let unique = Vec.new<str>()
+    for name in sorted {
+        if unique.is_empty() || unique[unique.len()-1] != name { unique.push(name.clone()) }
+    }
+    move unique
+}
+priv fn normalize(p: DestinationPolicy) -> DestinationPolicy {
+    match p {
+        .Unrestricted => .Unrestricted,
+        .Restricted { allowed_hosts: items } => .Restricted { allowed_hosts: sorted_set(items) },
+    }
+}
+pub fn DestinationPolicy.allows(p: DestinationPolicy, url: std.url.Url) -> bool {
+    if p is .Unrestricted { return true }
+    if !(@SCHEMES@) || url.host.is_empty() { return false }
+    let .Restricted { allowed_hosts: hosts } = p else { return false }
+    if url.host.ends_with(".") { return contains(hosts, url.host[0..url.host.len()-1]) }
+    contains(hosts,url.host)
+}
+priv enum Destination { Url(std.url.Url), Sdk }
+priv fn allowed(d: Destination, p: DestinationPolicy) -> bool {
+    match d { .Url(url) => p.allows(url), .Sdk => p is .Unrestricted }
+}
+// WaitFlag.wait_cancel also wakes when the surrounding task is cancelled.
+// A completed operation can therefore join its watcher without revoking
+// the shared permit or leaving a sleeping worker behind.
+priv struct Signal { inner: std.sync.Shared<std.sync.WaitFlag> }
+priv fn Signal.new() -> Signal { Signal { inner: std.sync.Shared.new(std.sync.WaitFlag.new()) } }
+priv fn Signal.share(s: Signal) -> Signal { Signal { inner: s.inner.share() } }
+priv fn Signal.cancel(s: Signal) { s.inner.with { flag => flag.notify_all() } }
+priv fn Signal.is_cancelled(s: Signal) -> bool { s.inner.with { flag => flag.is_set() } }
+priv fn Signal.wait(s: Signal) { s.inner.with { flag => flag.wait_cancel(.None) }; () }
+priv fn Signal.close(move s: Signal) {
+    std.sync.Shared.release_with(move s.inner) { move flag => std.sync.WaitFlag.close(move flag) }
+}
+priv struct Slot { id: u64, target: Destination, signal: Signal }
+priv struct State {
+    policy: Option<DestinationPolicy>
+    revision: u64
+    account: u64
+    permits: Vec<Slot>
+    publishers: u64
+    generation: u64
+    changes: Signal
+}
+pub struct NetworkPolicyController {
+    owner: u64
+    state: std.sync.Shared<std.sync.Mutex<State>>
+}
+pub struct NetworkPolicy {
+    owner: u64
+    state: Option<std.sync.Shared<std.sync.Mutex<State>>>
+    endpoints: Option<Vec<str>>
+    account: Option<u64>
+}
+priv fn release_state(move shared: std.sync.Shared<std.sync.Mutex<State>>) {
+    std.sync.Shared.release_mutex_with(move shared) { move state =>
+        let slots = move state.permits
+        Signal.close(move state.changes)
+        Vec.drain_with(move slots) { move slot => Signal.close(move slot.signal) }
+    }
+}
+// Listeners and permits retain storage, but only controllers and policy
+// handles can send changes. Wake waiters when the last sender disappears.
+priv fn add_sender(shared: std.sync.Shared<std.sync.Mutex<State>>) -> std.sync.Shared<std.sync.Mutex<State>> {
+    shared.with_mutex { mut state => state.publishers += 1 }
+    shared.share()
+}
+priv fn drop_sender(move shared: std.sync.Shared<std.sync.Mutex<State>>) {
+    shared.with_mutex { mut state =>
+        state.publishers -= 1
+        if state.publishers == 0 { state.changes.cancel() }
+    }
+    release_state(move shared)
+}
+pub fn NetworkPolicyController.new() -> NetworkPolicyController {
+    let state = State { policy: .None, revision: 0, account: 0, permits: Vec.new_linear<Slot>(), publishers: 1, generation: 0, changes: Signal.new() }
+    NetworkPolicyController { owner: std.sync.next_unique_id(), state: std.sync.Shared.new_mutex(move state) }
+}
+pub fn NetworkPolicyController.close(move c: NetworkPolicyController) { drop_sender(move c.state) }
+pub fn NetworkPolicyController.policy(c: NetworkPolicyController) -> NetworkPolicy {
+    NetworkPolicy { owner: c.owner, state: .Some(add_sender(c.state)), endpoints: .None, account: .None }
+}
+pub fn NetworkPolicy.unmanaged() -> NetworkPolicy {
+    NetworkPolicy { owner: 0, state: .None, endpoints: .None, account: .None }
+}
+pub fn NetworkPolicy.close(move p: NetworkPolicy) {
+    if move p.state is .Some(shared) { drop_sender(move shared) }
+}
+pub fn NetworkPolicy.is_managed(p: NetworkPolicy) -> bool { p.state is .Some(_) }
+pub fn NetworkPolicy.revision(p: NetworkPolicy) -> NetworkPolicyRevision {
+    let .Some(shared) = p.state else { return NetworkPolicyRevision { value: 0 } }
+    shared.with_mutex { mut state => NetworkPolicyRevision { value: state.revision } }
+}
+priv fn notify(mut state: State) {
+    state.generation += 1
+    state.changes.cancel()
+    Signal.close(move state.changes)
+    state.changes = Signal.new()
+}
+priv fn clear(mut state: State) {
+    while !state.permits.is_empty() {
+        let slot = state.permits.pop_linear() catch { _ => { break } }
+        slot.signal.cancel()
+        Signal.close(move slot.signal)
+    }
+}
+pub fn NetworkPolicyController.publish(c: NetworkPolicyController, revision: NetworkPolicyRevision, policy: DestinationPolicy) -> bool {
+    let next = normalize(policy)
+    c.state.with_mutex { mut state =>
+        if state.revision != revision.value { false }
+        else {
+            for slot in state.permits {
+                if !allowed(slot.target,next) { slot.signal.cancel() }
+            }
+            if state.policy != .Some(next.clone()) {
+                state.policy = .Some(next.clone())
+                notify(mut state)
+            }
+            true
+        }
+    }
+}
+pub fn NetworkPolicyController.unavailable(c: NetworkPolicyController, revision: NetworkPolicyRevision) {
+    c.state.with_mutex { mut state =>
+        if state.revision == revision.value {
+            if state.policy is .Some(_) { state.policy = .None; notify(mut state) }
+            clear(mut state)
+        }
+    }
+}
+pub fn NetworkPolicy.invalidate(p: NetworkPolicy) {
+    if p.state is .Some(shared) {
+        shared.with_mutex { mut state =>
+            state.revision += 1
+            state.account += 1
+            state.policy = .None
+            notify(mut state)
+            clear(mut state)
+        }
+    }
+}
+
+priv fn copy_scope(p: NetworkPolicy) -> NetworkPolicy {
+    if p.state is .Some(shared) {
+        return NetworkPolicy { owner: p.owner, state: .Some(add_sender(shared)), endpoints: p.endpoints.clone(), account: p.account }
+    }
+    NetworkPolicy { owner: p.owner, state: .None, endpoints: p.endpoints.clone(), account: p.account }
+}
+impl std.Eq for NetworkPolicy {
+    fn eq(a: Self, b: Self) -> bool {
+        a.owner == b.owner && a.endpoints == b.endpoints && a.account == b.account
+    }
+}
+priv fn intersection(existing: Option<Vec<str>>, names: Vec<str>) -> Vec<str> {
+    let .Some(prior) = existing else { return sorted_set(names) }
+    let result = Vec.new<str>()
+    for url in prior { if contains(names,url) { result.push(url.clone()) } }
+    move result
+}
+pub fn NetworkPolicy.restrict_to_endpoints(p: NetworkPolicy, urls: Vec<std.url.Url>) -> NetworkPolicy {
+    let names = Vec.new<str>()
+    for url in urls { names.push(url.text.clone()) }
+    let policy = copy_scope(p)
+    policy.endpoints = .Some(intersection(p.endpoints,names))
+    move policy
+}
+pub fn NetworkPolicy.for_current_account(p: NetworkPolicy) -> NetworkPolicy {
+    let policy = copy_scope(p)
+    if p.state is .Some(shared) {
+        let account = shared.with_mutex { mut state => state.account }
+        policy.account = .Some(account)
+    }
+    move policy
+}
+pub fn NetworkPolicy.with_account_binding(p: NetworkPolicy, credentials: NetworkPolicy) -> Option<NetworkPolicy> {
+    if p.is_managed() && credentials.is_managed() && p.owner != credentials.owner { return .None }
+    if p.account is .Some(_) && credentials.account is .Some(_) && p.account != credentials.account { return .None }
+    if !p.is_managed() && credentials.is_managed() {
+        let result = copy_scope(credentials)
+        if p.endpoints is .Some(names) { result.endpoints = .Some(intersection(credentials.endpoints,names)) }
+        return .Some(move result)
+    }
+    let result = copy_scope(p)
+    if p.account is .None { result.account = credentials.account }
+    if credentials.endpoints is .Some(names) { result.endpoints = .Some(intersection(p.endpoints,names)) }
+    .Some(move result)
+}
+
+// One registration per acquisition. The final shared permit unregisters it
+// under the same lock that publishes policy changes and account invalidations.
+priv struct Lease {
+    id: u64
+    state: std.sync.Shared<std.sync.Mutex<State>>
+    signal: Signal
+}
+pub struct NetworkPermit { inner: Option<std.sync.Shared<Lease>> }
+pub fn NetworkPermit.share(p: NetworkPermit) -> NetworkPermit {
+    let .Some(lease) = p.inner else { return NetworkPermit { inner: .None } }
+    NetworkPermit { inner: .Some(lease.share()) }
+}
+pub fn NetworkPermit.close(move permit: NetworkPermit) {
+    if move permit.inner is .Some(handle) {
+        std.sync.Shared.release_with(move handle) { move lease =>
+            let id = lease.id
+            lease.state.with_mutex { mut state =>
+                for i in 0..state.permits.len() {
+                    if state.permits[i].id == id {
+                        let slot = state.permits.swap_remove(i) catch { _ => { break } }
+                        Signal.close(move slot.signal)
+                        break
+                    }
+                }
+            }
+            Signal.close(move lease.signal)
+            release_state(move lease.state)
+        }
+    }
+}
+priv fn acquire_destination(p: NetworkPolicy, target: Destination) -> NetworkPermit fails { NetworkPolicyDenied } {
+    let .Some(shared) = p.state else { return NetworkPermit { inner: .None } }
+    let account = p.account
+    let id = std.sync.next_unique_id()
+    let signal = shared.with_mutex { (mut state: State) -> Result<Signal,NetworkPolicyDenied> =>
+        if account is .Some(bound) && bound != state.account { return .Err(.Revoked) }
+        let .Some(current) = state.policy else { return .Err(.Unavailable) }
+        if !allowed(target,current) {
+            if target is .Sdk { return .Err(.UnsupportedTransport) }
+            return .Err(.Destination)
+        }
+        let source = Signal.new()
+        state.permits.push_linear(Slot { id, target: target.clone(), signal: source.share() })
+        .Ok(move source)
+    }
+    let active = (move signal)?
+    let lease = Lease { id, state: shared.share(), signal: move active }
+    NetworkPermit { inner: .Some(std.sync.Shared.new(move lease)) }
+}
+pub fn NetworkPolicy.acquire(p: NetworkPolicy, url: std.url.Url) -> NetworkPermit fails { NetworkPolicyDenied } {
+    if p.endpoints is .Some(names) && !contains(names,url.text) { fail .Destination }
+    acquire_destination(p,.Url(url.clone()))?
+}
+pub fn NetworkPolicy.acquire_for_unsupported_sdk(p: NetworkPolicy) -> NetworkPermit fails { NetworkPolicyDenied } {
+    if p.endpoints is .Some(_) { fail .UnsupportedTransport }
+    acquire_destination(p,.Sdk)?
+}
+pub fn NetworkPermit.check(p: NetworkPermit) fails { NetworkPolicyDenied } {
+    if p.inner is .Some(handle) {
+        let revoked = handle.with { lease => lease.signal.is_cancelled() }
+        if revoked { fail .Revoked }
+    }
+}
+
+pub fn NetworkPolicy.share(p: NetworkPolicy) -> NetworkPolicy { copy_scope(p) }
+pub fn NetworkPolicyController.share(c: NetworkPolicyController) -> NetworkPolicyController {
+    NetworkPolicyController { owner: c.owner, state: add_sender(c.state) }
+}
+priv struct Watch { generation: u64, signal: Signal }
+priv fn observe(shared: std.sync.Shared<std.sync.Mutex<State>>) -> Watch {
+    shared.with_mutex { mut state =>
+        Watch { generation: state.generation, signal: state.changes.share() }
+    }
+}
+pub struct PolicyChanges {
+    state: std.sync.Shared<std.sync.Mutex<State>>
+    watch: Watch
+}
+pub fn NetworkPolicy.changes(p: NetworkPolicy) -> Option<PolicyChanges> {
+    let .Some(shared) = p.state else { return .None }
+    .Some(PolicyChanges { state: shared.share(), watch: observe(shared) })
+}
+pub fn PolicyChanges.has_changed(w: PolicyChanges) -> bool {
+    let generation = w.watch.generation
+    w.state.with_mutex { mut state => generation != state.generation }
+}
+pub fn PolicyChanges.changed(mut w: PolicyChanges) -> bool needs { std.tasks.Tasks } {
+    w.watch.signal.wait()
+    if !w.has_changed() { return false }
+    let next = observe(w.state)
+    let old = std.mem.replace(mut w.watch, move next)
+    Signal.close(move old.signal)
+    true
+}
+pub fn PolicyChanges.close(move w: PolicyChanges) {
+    Signal.close(move w.watch.signal)
+    release_state(move w.state)
+}
+pub fn NetworkPermit.revoked(p: NetworkPermit) needs { std.tasks.Tasks } {
+    if p.inner is .Some(handle) {
+        let source = handle.with { lease => lease.signal.share() }
+        defer Signal.close(move source)
+        source.wait()
+    } else { scope { std.tasks.scope_token().wait() } }
+}
+pub fn NetworkPermit.run<T: std.Portable>(p: NetworkPermit, operation: () -> T from {}) -> T needs { std.tasks.Tasks } fails { NetworkPolicyDenied } {
+    p.check()?
+    if p.inner is .None { return operation() }
+    let outcome: Option<T> = .None
+    scope {
+        let stop = std.tasks.scope_token()
+        scope {
+            let watcher = fork {
+                p.revoked()
+                if (try p.check()) is .Err(_) { stop.cancel() }
+            }
+            outcome = .Some(operation())
+            std.tasks.Task.cancel(move watcher)
+        }
+    }
+    p.check()?
+    let .Some(result) = move outcome else { fail .Revoked }
+    move result
+}
+
+// Missing protocol fields are a load failure. Explicit null leaves the
+// current local policy in place, even at an intermediate level.
+@derive(std.Json)
+priv enum Permission {
+    @std.Json(rename: "allow") Allow,
+    @std.Json(rename: "deny") Deny,
+}
+@derive(std.Json)
+priv struct ServerRules { enabled: bool, domains: Map<str,Permission> }
+@derive(std.Json)
+priv struct Application { network: std.FieldPatch<ServerRules> }
+@derive(std.Json)
+priv struct Requirements { application: std.FieldPatch<Application> }
+@derive(std.Json)
+priv struct Envelope { requirements: std.FieldPatch<Requirements> }
+pub fn destinations(local: DestinationPolicy, response: str) -> Option<DestinationPolicy> {
+    let envelope = std.json.decode<Envelope>(response) catch { _ => { return .None } }
+    let .Some(req) = std.FieldPatch.into_option(move envelope.requirements) else { return .None }
+    let .Some(requirements) = move req else { return .Some(local.clone()) }
+    let .Some(app) = std.FieldPatch.into_option(move requirements.application) else { return .None }
+    let .Some(application) = move app else { return .Some(local.clone()) }
+    let .Some(net) = std.FieldPatch.into_option(move application.network) else { return .None }
+    let .Some(server) = move net else { return .Some(local.clone()) }
+    if !server.enabled { return .Some(local.clone()) }
+    let hosts = Vec.new<str>()
+    for host in server.domains.keys_view() {
+        if local is .Restricted { allowed_hosts: permitted } && !contains(permitted,host) { continue }
+        if server.domains.get_view(host) is .Some(.Allow) { hosts.push(host.clone()) }
+    }
+    .Some(.Restricted { allowed_hosts: sorted_set(hosts) })
+}
