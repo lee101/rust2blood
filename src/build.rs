@@ -1,0 +1,58 @@
+//! Build in a fresh sibling directory. Only publish the executable after Blood
+//! succeeds, without replacing a destination created by a concurrent build.
+use std::{
+    fs, io,
+    path::{Path, PathBuf},
+    process::Command,
+};
+
+struct Stage(PathBuf);
+impl Drop for Stage {
+    fn drop(&mut self) {
+        let _ = fs::remove_dir_all(&self.0);
+    }
+}
+fn stage(parent: &Path) -> io::Result<Stage> {
+    let mut builder = fs::DirBuilder::new();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::DirBuilderExt;
+        builder.mode(0o700);
+    }
+    for n in 0..128 {
+        let dir = parent.join(format!(".rust2blood-{}-{n}", std::process::id()));
+        match builder.create(&dir) {
+            Ok(()) => return Ok(Stage(dir)),
+            Err(e) if e.kind() == io::ErrorKind::AlreadyExists => continue,
+            Err(e) => return Err(e),
+        }
+    }
+    Err(io::Error::new(
+        io::ErrorKind::AlreadyExists,
+        "could not allocate clean build directory",
+    ))
+}
+
+fn compile(source: &str, destination: &Path) -> io::Result<()> {
+    let parent = destination
+        .parent()
+        .ok_or_else(|| io::Error::other("expected output file"))?;
+    let stage = stage(parent)?;
+    fs::write(
+        stage.0.join("package.blood"),
+        "Package { name: \"program\", version: \"0.1.0\", entry: \"program.main\" }\n",
+    )?;
+    fs::write(stage.0.join("main.blood"), source)?;
+    let status = Command::new("blood")
+        .args(["build", "-o", "executable"])
+        .current_dir(&stage.0)
+        .status()?;
+    if !status.success() {
+        return Err(io::Error::other(format!("blood build failed ({status})")));
+    }
+    fs::hard_link(stage.0.join("executable"), destination)
+}
+pub fn run(root: &Path, name: &str, destination: &Path) -> Result<(), String> {
+    let code = super::cargo::program(root, name)?;
+    compile(&code, destination).map_err(|e| format!("cannot build {}: {e}", destination.display()))
+}

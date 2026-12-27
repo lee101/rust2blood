@@ -161,6 +161,82 @@ fn transitive_path_calls_follow_cargo_aliases_and_fail_closed() {
                 .success()
         );
     }
+    fs::rename(
+        root.join("client/src/lib.rs"),
+        root.join("client/src/main.rs"),
+    )
+    .unwrap();
+    fs::write(
+        root.join("client/src/main.rs"),
+        r#"
+        use renamed::check as run_check;
+        fn main(){
+            let answer=run_check(true);
+            print!("猫: ");
+            println!("ready={answer}");
+            eprintln!("diagnostic");
+        }
+    "#,
+    )
+    .unwrap();
+    let out = run();
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    if std::env::var_os("R2B_BLOOD_TEST").is_some() {
+        fs::write(
+            root.join("package.blood"),
+            r#"Package { name: "demo", version: "0.1.0", entry: "demo.main" }"#,
+        )
+        .unwrap();
+        fs::write(root.join("lib.blood"), out.stdout).unwrap();
+        let original = Command::new("cargo")
+            .args([
+                "run",
+                "--offline",
+                "--quiet",
+                "--locked",
+                "-p",
+                "client",
+                "--target-dir",
+                "target",
+            ])
+            .current_dir(&root)
+            .output()
+            .unwrap();
+        assert!(
+            original.status.success(),
+            "{}",
+            String::from_utf8_lossy(&original.stderr)
+        );
+        let compile = || {
+            Command::new(env!("CARGO_BIN_EXE_rust2blood"))
+                .args(["build", ".", "client", "translated"])
+                .current_dir(&root)
+                .output()
+                .unwrap()
+        };
+        let build = compile();
+        assert!(
+            build.status.success(),
+            "{}",
+            String::from_utf8_lossy(&build.stderr)
+        );
+        assert!(!compile().status.success());
+        assert!(!fs::read_dir(&root).unwrap().any(|entry| {
+            entry
+                .unwrap()
+                .file_name()
+                .to_string_lossy()
+                .starts_with(".rust2blood-")
+        }));
+        let actual = Command::new(root.join("translated")).output().unwrap();
+        assert_eq!(actual.status.code(), original.status.code());
+        assert_eq!(actual.stdout, original.stdout);
+        assert_eq!(actual.stderr, original.stderr);
+    }
     for bad in [
         "fn enabled(x:bool)->bool{x}",
         "pub fn enabled()->bool{true}",

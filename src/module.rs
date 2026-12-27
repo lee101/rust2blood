@@ -199,10 +199,44 @@ impl Scope {
             _ => Err("unsupported local pattern".into()),
         }
     }
+    fn print(&self, m: &syn::Macro) -> Result<String> {
+        let Some(id) = m.path.get_ident() else {
+            return Err("qualified output macro".into());
+        };
+        if id != "print" && id != "println" && id != "eprintln" {
+            return Err("unsupported entry macro".into());
+        }
+        let mut fmt = m.clone();
+        fmt.path = syn::parse_quote!(format);
+        let text = if fmt.tokens.is_empty() {
+            "\"\"".to_owned()
+        } else {
+            self.expr(&Expr::Macro(syn::ExprMacro {
+                attrs: vec![],
+                mac: fmt,
+            }))?
+        };
+        if id == "eprintln" {
+            return Ok(format!("std.sys.Stdio.eprintln({text})"));
+        }
+        let text = if id == "println" {
+            let prefix = text.strip_suffix('"').ok_or("expected formatted output")?;
+            format!("{prefix}\\n\"")
+        } else {
+            text
+        };
+        Ok(format!("std.sys.Stdio.write_out({text})?"))
+    }
     pub(super) fn statements(&mut self, b: &Block) -> Result<String> {
         let mut lines = vec![];
         for s in &b.stmts {
             match s {
+                Stmt::Macro(m) if self.entry && m.attrs.is_empty() => {
+                    lines.push(self.print(&m.mac)?)
+                }
+                Stmt::Expr(Expr::Macro(m), _) if self.entry && m.attrs.is_empty() => {
+                    lines.push(self.print(&m.mac)?)
+                }
                 Stmt::Item(Item::Fn(f)) if self.functions.contains(&f.sig.ident.to_string()) => {}
                 Stmt::Item(Item::Const(c))
                     if let Expr::Reference(r) = &*c.expr
@@ -1371,6 +1405,33 @@ pub fn translate_linked(
     binding: Option<&str>,
     imports: &BTreeMap<String, (String, usize)>,
 ) -> Result<String> {
+    translate_unit(file, ns, binding, imports, false)
+}
+
+pub fn translate_program(
+    file: &syn::File,
+    ns: &str,
+    imports: &BTreeMap<String, (String, usize)>,
+) -> Result<String> {
+    if file
+        .items
+        .iter()
+        .filter(|i| matches!(i,Item::Fn(f) if f.sig.ident=="main"))
+        .count()
+        != 1
+    {
+        return Err("expected a main function".into());
+    }
+    translate_unit(file, ns, None, imports, true)
+}
+
+fn translate_unit(
+    file: &syn::File,
+    ns: &str,
+    binding: Option<&str>,
+    imports: &BTreeMap<String, (String, usize)>,
+    program: bool,
+) -> Result<String> {
     if let Some(name) = binding {
         let matches=file.items.iter().filter(|item| {
             let Item::Fn(f)=item else {return false};
@@ -1509,7 +1570,9 @@ pub fn translate_linked(
                 if imports.contains_key(&f.sig.ident.to_string()) {
                     return Err("import shadows definition".into());
                 }
-                sc.functions.insert(f.sig.ident.to_string());
+                if !program || f.sig.ident != "main" {
+                    sc.functions.insert(f.sig.ident.to_string());
+                }
                 if let ReturnType::Type(_, t) = &f.sig.output
                     && ty(t).as_deref() == Ok("u64")
                 {
@@ -1588,6 +1651,36 @@ pub fn translate_linked(
                     s.ident,
                     fields.join(", ")
                 ))
+            }
+            Item::Fn(f) if program && f.sig.ident == "main" => {
+                let sig = &f.sig;
+                if sig.asyncness.is_some()
+                    || sig.abi.is_some()
+                    || sig.unsafety.is_some()
+                    || sig.constness.is_some()
+                    || sig.variadic.is_some()
+                    || !sig.inputs.is_empty()
+                    || !sig.generics.params.is_empty()
+                    || sig.generics.where_clause.is_some()
+                    || !matches!(sig.output, ReturnType::Default)
+                {
+                    return Err("unsupported main signature".into());
+                }
+                let mut body = (*f.block).clone();
+                if body.stmts.iter().any(|s| {
+                    !matches!(
+                        s,
+                        Stmt::Local(_) | Stmt::Macro(_) | Stmt::Expr(Expr::Macro(_), _)
+                    )
+                }) {
+                    return Err("unsupported entry statement".into());
+                }
+                body.stmts.push(Stmt::Expr(syn::parse_quote!(0), None));
+                let mut entry = sc.clone();
+                entry.entry = true;
+                entry.functions.remove("main");
+                let body = entry.statements(&body)?;
+                defs.push(format!("pub fn main() -> u8 needs {{ std.sys.Stdio }} fails {{ std.sys.IoError }} {body}"));
             }
             Item::Fn(f) if binding.is_some_and(|n| f.sig.ident == n) => {}
             Item::Fn(f) => {

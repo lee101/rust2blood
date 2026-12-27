@@ -37,17 +37,21 @@ fn translate(
     let dir = manifest.parent().ok_or("missing package directory")?;
     let targets = array(pkg, "targets")?;
     let mut lib_targets = vec![];
+    let mut bins = vec![];
     for target in targets {
         for kind in array(target, "kind")? {
             match kind.as_str().ok_or("target kind")? {
                 "test" | "example" | "bench" => {}
                 "lib" => lib_targets.push(target),
+                "bin" => bins.push(target),
                 other => return Err(format!("unsupported target {other}")),
             }
         }
     }
-    let [lib] = lib_targets.as_slice() else {
-        return Err("expected one library target".into());
+    let (lib, program) = match (lib_targets.as_slice(), bins.as_slice()) {
+        ([lib], []) => (lib, false),
+        ([], [bin]) => (bin, true),
+        _ => return Err("expected one library or binary target".into()),
     };
     let deps = array(pkg, "dependencies")?
         .iter()
@@ -64,7 +68,10 @@ fn translate(
     }
     let linked =
         !deps.is_empty() && !serde_only && !schema_wrappers && !json_toml && binding.is_none();
-    let mut imports = if linked {
+    if program && binding.is_some() {
+        return Err("character binding requires library".into());
+    }
+    let mut imports = if linked || program {
         links::resolve(pkg, libs)?
     } else {
         BTreeMap::new()
@@ -72,10 +79,11 @@ fn translate(
     let source = inside(dir, string(lib, "src_path")?)?;
     let mut file = syn::parse_file(&fs::read_to_string(&source).map_err(|e| e.to_string())?)
         .map_err(|e| e.to_string())?;
-    if file
-        .items
-        .iter()
-        .all(|item| matches!(item, syn::Item::Const(_)))
+    if !program
+        && file
+            .items
+            .iter()
+            .all(|item| matches!(item, syn::Item::Const(_)))
     {
         return crate::resources::translate(dir, &source, namespace);
     }
@@ -97,6 +105,11 @@ fn translate(
         |item| matches!(item,syn::Item::Const(c) if !matches!(c.vis,syn::Visibility::Inherited)),
     ) {
         return Err("exported constant needs binding".into());
+    }
+    if program {
+        exports.clear();
+        links::bind(&mut file, &mut imports)?;
+        return rust2blood::translate_program(&file, namespace, &imports);
     }
     if linked {
         links::bind(&mut file, &mut imports)?;
@@ -140,6 +153,17 @@ pub fn run(
     root: &Path,
     selected: Option<(&str, &str)>,
     binding: Option<crate::chartable::Binding>,
+) -> Result<String, String> {
+    run_inner(root, selected, binding, false)
+}
+pub fn program(root: &Path, name: &str) -> Result<String, String> {
+    run_inner(root, Some((name, "program")), None, true)
+}
+fn run_inner(
+    root: &Path,
+    selected: Option<(&str, &str)>,
+    binding: Option<crate::chartable::Binding>,
+    executable: bool,
 ) -> Result<String, String> {
     let root = root.canonicalize().map_err(|e| e.to_string())?;
     let config = Command::new("rustc")
@@ -195,6 +219,12 @@ pub fn run(
     let mut libs = BTreeMap::new();
     for pkg in links::order(&packages, selected.map(|s| s.0))? {
         let name = string(pkg, "name")?;
+        if executable
+            && selected.is_some_and(|(target, _)| target == name)
+            && !array(pkg, "targets")?.iter().any(|t| t["kind"][0] == "bin")
+        {
+            return Err("build requires a binary package".into());
+        }
         let active = binding.as_ref().filter(|b| b.package == name);
         let ns = match selected {
             Some((selector, ns)) if name == selector => ns.to_owned(),

@@ -1,3 +1,4 @@
+mod build;
 mod bytebuf;
 mod cargo;
 mod chartable;
@@ -22,7 +23,8 @@ mod wire;
 use std::{collections::BTreeMap, env, fs, path::Path, process::ExitCode};
 const HELP: &str = "rust2blood 0.1.0
   rust2blood workspace ROOT                   Audit complete production packages
-  rust2blood package ROOT NAME NS             Translate one complete Cargo library
+  rust2blood build ROOT NAME OUTPUT           Build a translated executable with Blood
+  rust2blood package ROOT NAME NS             Translate one complete Cargo package
   rust2blood package ROOT NAME NS --char-map DEP FN TABLE
   rust2blood workspace ROOT --char-map NAME DEP FN TABLE
   rust2blood target-module FILE NS CFG        Resolve production cfg before translation
@@ -138,6 +140,9 @@ fn port(root: &Path, manifest: &str, namespace: &str) -> Result<String, String> 
 fn run() -> Result<(), String> {
     let a = env::args().skip(1).collect::<Vec<_>>();
     match a.as_slice() {
+        [cmd, root, name, output] if cmd == "build" => {
+            build::run(Path::new(root), name, Path::new(output))?
+        }
         [cmd] if cmd == "--help" || cmd == "-h" => println!("{HELP}"),
         [cmd, path, ns, names @ ..] if cmd == "async" && ns.split('.').all(ident) => {
             let file = syn::parse_file(&fs::read_to_string(path).map_err(|e| e.to_string())?)
