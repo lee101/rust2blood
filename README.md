@@ -283,3 +283,19 @@ Cargo path linking applies Rust cfg expressions and literal target triples
 before traversing dependencies, using the host reported by rustc. Inactive
 target edges are excluded. An unknown predicate stops translation. This pass
 does not infer Cargo feature activation or execute arbitrary build scripts.
+
+### Optional rustls adapter
+
+`rust2blood provider FILE NS` lowers the supported Once-based AWS-LC
+provider initializer. The emitted Blood code checks whether a default is
+present and whether it supports the required signature scheme. It raises
+typed errors in place of Rust panics. The native adapter caches installation
+ownership, leaving an existing host provider in place. Its query reads the
+process default again on subsequent calls. The ABI must be shared with
+any future HTTP consumer in the same final link.
+
+Run `python3 runtime/rustls/check.py SOURCE target/release/rust2blood` with
+the path to utils/rustls-provider/src/lib.rs. The probe links the pinned
+external rustls library with an isolated Blood executable and checks
+repeated initialization, provider preservation and rejected source changes.
+This opt-in adapter is separate from the ordinary package pass.
