@@ -98,7 +98,14 @@ impl Scope {
         }
         let mut name = path.segments[0].ident.to_string();
         if name == "Self" {
-            name = self.owner.clone().ok_or("Self outside impl")?;
+            name = self
+                .owner
+                .as_deref()
+                .ok_or("Self outside impl")?
+                .split('<')
+                .next()
+                .unwrap()
+                .to_owned();
         }
         let variant = path.segments[1].ident.to_string();
         if !self
@@ -667,7 +674,13 @@ impl Scope {
                 Ok(format!(
                     "{} {{ {} }}",
                     if s.path.is_ident("Self") {
-                        self.owner.clone().ok_or("Self outside impl")?
+                        self.owner
+                            .as_deref()
+                            .ok_or("Self outside impl")?
+                            .split('<')
+                            .next()
+                            .unwrap()
+                            .to_owned()
                     } else {
                         s.path.get_ident().unwrap().to_string()
                     },
@@ -713,6 +726,7 @@ impl Scope {
                     {
                         "rust_command"
                     }
+                    "String::new" if c.args.is_empty() => return Ok("\"\"".into()),
                     "Vec::new" if c.args.is_empty() => return Ok("[]".into()),
                     "String::with_capacity" if c.args.len() == 1 => "std.text.with_capacity",
                     n if self.functions.contains(n) => n,
@@ -1062,7 +1076,12 @@ impl Scope {
             _ => Err("unsupported module expression".into()),
         }
     }
-    fn definition(mut self, s: &syn::Signature, b: &Block, owner: Option<&str>) -> Result<String> {
+    pub(super) fn definition(
+        mut self,
+        s: &syn::Signature,
+        b: &Block,
+        owner: Option<&str>,
+    ) -> Result<String> {
         if s.asyncness.is_some()
             || s.unsafety.is_some()
             || s.variadic.is_some()
@@ -1107,9 +1126,15 @@ impl Scope {
             _ => String::new(),
         };
         self.result_return = result.starts_with(" -> Result<");
-        let prefix = owner.map(|o| format!("{o}.")).unwrap_or_default();
+        let (prefix, params) = match owner {
+            Some(full) if let Some((name, args)) = full.split_once('<') => {
+                (format!("{name}."), format!("<{args}"))
+            }
+            Some(name) => (format!("{name}."), String::new()),
+            None => (String::new(), String::new()),
+        };
         Ok(format!(
-            "pub fn {prefix}{}({}){result} {}",
+            "pub fn {prefix}{}{params}({}){result} {}",
             s.ident,
             args.join(", "),
             self.statements(b)?
@@ -1118,6 +1143,13 @@ impl Scope {
 }
 
 pub fn translate_module(file: &syn::File, ns: &str) -> Result<String> {
+    if file
+        .items
+        .iter()
+        .any(|item| matches!(item,Item::Struct(s) if !s.generics.params.is_empty()))
+    {
+        return crate::generic::translate(file, ns);
+    }
     translate_with_char_binding(file, ns, None)
 }
 pub fn translate_with_char_binding(

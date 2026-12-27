@@ -138,3 +138,9 @@ signature, dependency name, scalar ranges and ordering, and compresses
 contiguous runs. Validate the table against the trusted original for
 each source revision. The compiler cannot infer purity or verify that
 the supplied table represents that revision.
+
+Generic record modules can contain unbounded type parameters, simple
+inherent methods, Default constructors and trait signatures with associated
+output types. The compiler maps associated outputs to explicit Blood trait
+parameters. Bounds, async trait methods and general trait implementations
+remain unsupported.

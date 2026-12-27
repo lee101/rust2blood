@@ -1,4 +1,5 @@
 //! Small, strict source-to-source frontend for 64-bit Blood targets.
+mod generic;
 mod iterators;
 mod module;
 mod variants;
