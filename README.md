@@ -73,3 +73,9 @@ The shapes pass follows conventional library module paths and explicit imports a
 `rust2blood wire FILE NS TYPE` generates a Blood JSON codec for a selected standalone record, transparent scalar wrapper or unit-variant enum deriving both Serialize and Deserialize. It supports a subset of serde attributes including explicit names, case conversion, aliases, scalar defaults and rejection of unknown fields. Other data types, custom codecs and unmodeled attributes still need work.
 
 `wire-types ROOT` emits supported file-level declarations in isolated namespaces. `wire-probes ROOT` emits reference Rust that retains the data declarations and serde attributes and samples nonempty and empty fields and every supported enum variant. Use the companion project's `make wire-parity` on trusted input.
+
+`rust2blood dispatch FILE NS MACRO` reads a single Rust method table with
+`Variant => "method" { ... }` entries. The generated Blood enum and lookup
+preserve method identities. This pass treats payloads as opaque and leaves
+implementation and capability checks to the server. Duplicate entries,
+conditional compilation and unknown outer attributes fail generation.
