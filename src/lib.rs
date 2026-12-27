@@ -52,6 +52,7 @@ struct Scope {
     constants: BTreeMap<String, String>,
     renamed: BTreeMap<String, String>,
     char_binding: Option<String>,
+    field_types: BTreeMap<(String, String), String>,
     local_types: BTreeMap<String, String>,
     locals: BTreeSet<String>,
     borrowed_strings: BTreeSet<String>,
@@ -285,6 +286,16 @@ impl Scope {
 fn scope(file: &syn::File) -> Scope {
     let mut sc = Scope::default();
     for item in &file.items {
+        if let Item::Struct(record) = item {
+            for field in &record.fields {
+                if let Some(key) = &field.ident
+                    && let Ok(ty) = module::module_type(&field.ty, &BTreeSet::new(), None)
+                {
+                    sc.field_types
+                        .insert((record.ident.to_string(), key.to_string()), ty);
+                }
+            }
+        }
         if let Item::Const(c) = item
             && c.attrs.iter().all(|a| a.path().is_ident("doc"))
             && ty(&c.ty).is_ok()

@@ -182,7 +182,7 @@ fn contract(item: &syn::ItemTrait, records: &BTreeMap<String, usize>) -> Result<
             args.push(t.ident.to_string());
         }
     }
-    let types = args.iter().cloned().collect();
+    let types = args.iter().chain(records.keys()).cloned().collect();
     let mut out = format!("pub trait {} {{\n", apply(&item.ident.to_string(), &args));
     for part in &item.items {
         if matches!(part, TraitItem::Type(_)) {
@@ -234,6 +234,160 @@ fn contract(item: &syn::ItemTrait, records: &BTreeMap<String, usize>) -> Result<
     }
     Ok(format!("{out}}}"))
 }
+/// Bind associated outputs in trait declaration order and reuse the expression
+/// lowerer for method bodies. Require a locally declared, complete contract.
+fn implementation(
+    file: &syn::File,
+    block: &syn::ItemImpl,
+    scope: &Scope,
+    records: &BTreeMap<String, usize>,
+    full: &str,
+) -> Result<String> {
+    use syn::fold::Fold;
+    let Some((None, path, _)) = &block.trait_ else {
+        return Err("expected positive implementation".into());
+    };
+    let name = path.get_ident().ok_or("expected local trait")?;
+    let mut declarations = file.items.iter().filter_map(|i| match i {
+        Item::Trait(t) if t.ident == *name => Some(t),
+        _ => None,
+    });
+    let decl = declarations.next().ok_or("unknown local trait")?;
+    if declarations.next().is_some() || block.defaultness.is_some() {
+        return Err("ambiguous trait".into());
+    }
+    let (params, bounds) = record_parameters(&block.generics)?;
+    let mut types = scope.types.clone();
+    types.extend(params);
+    let mut methods = BTreeMap::new();
+    struct Bind(BTreeMap<String, Type>);
+    impl Fold for Bind {
+        fn fold_type(&mut self, t: Type) -> Type {
+            if let Type::Path(p) = &t
+                && p.qself.is_none()
+                && p.path.segments.len() == 2
+                && p.path.segments[0].ident == "Self"
+                && p.path.segments.iter().all(|s| s.arguments.is_none())
+                && let Some(bound) = self.0.get(&p.path.segments[1].ident.to_string())
+            {
+                return bound.clone();
+            }
+            syn::fold::fold_type(self, t)
+        }
+    }
+    let mut bind = Bind(BTreeMap::new());
+    for part in &block.items {
+        match part {
+            syn::ImplItem::Type(t)
+                if t.defaultness.is_none() && parameters(&t.generics)?.is_empty() =>
+            {
+                checked(&t.attrs, false)?;
+                if bind.0.insert(t.ident.to_string(), t.ty.clone()).is_some() {
+                    return Err("duplicate associated type".into());
+                }
+            }
+            syn::ImplItem::Fn(f) if f.defaultness.is_none() => {
+                checked(&f.attrs, false)?;
+                if methods.insert(f.sig.ident.to_string(), f).is_some() {
+                    return Err("duplicate method".into());
+                }
+            }
+            _ => return Err("unsupported trait implementation item".into()),
+        }
+    }
+    let mut args = vec![];
+    let mut body = String::new();
+    for member in &decl.items {
+        match member {
+            TraitItem::Type(t) => {
+                let ty = bind
+                    .0
+                    .get(&t.ident.to_string())
+                    .ok_or("missing associated type")?;
+                args.push(resolve(ty, &types, &[], records)?)
+            }
+            TraitItem::Fn(f) => {
+                let method = methods
+                    .remove(&f.sig.ident.to_string())
+                    .ok_or("missing trait method")?;
+                let sig = bind.fold_signature(method.sig.clone());
+                let expected = bind.fold_signature(f.sig.clone());
+                if sig.asyncness.is_some()
+                    || sig.abi.is_some()
+                    || sig.unsafety.is_some()
+                    || sig.variadic.is_some()
+                    || sig.constness.is_some()
+                    || !parameters(&sig.generics)?.is_empty()
+                    || sig.inputs.len() != expected.inputs.len()
+                {
+                    return Err("invalid method signature".into());
+                }
+                let mut local = scope.clone();
+                local.types.clone_from(&types);
+                local.owner = Some(full.into());
+                let mut inputs = vec![];
+                for (arg, want) in sig.inputs.iter().zip(&expected.inputs) {
+                    match (arg, want) {
+                        (FnArg::Receiver(r), FnArg::Receiver(e))
+                            if r.reference.is_some()
+                                && r.colon_token.is_none()
+                                && r.mutability.is_some() == e.mutability.is_some() =>
+                        {
+                            local.locals.insert("self".into());
+                            inputs.push(if r.mutability.is_some() {
+                                "mut v_self: Self".into()
+                            } else {
+                                "v_self: Self".into()
+                            })
+                        }
+                        (FnArg::Typed(a), FnArg::Typed(e)) => {
+                            let key = super::name(&a.pat)?;
+                            let ty = resolve(&a.ty, &types, &[], records)?;
+                            if ty != resolve(&e.ty, &types, &[], records)? {
+                                return Err("trait argument mismatch".into());
+                            }
+                            if ty == "str" {
+                                local.borrowed_strings.insert(key.clone());
+                            }
+                            local.locals.insert(key.clone());
+                            local.local_types.insert(key.clone(), ty.clone());
+                            inputs.push(format!("v_{key}: {ty}"))
+                        }
+                        _ => return Err("trait receiver mismatch".into()),
+                    }
+                }
+                let ret = |r: &ReturnType| -> Result<String> {
+                    match r {
+                        ReturnType::Default => Ok(String::new()),
+                        ReturnType::Type(_, t) => {
+                            Ok(format!(" -> {}", resolve(t, &types, &[], records)?))
+                        }
+                    }
+                };
+                let output = ret(&sig.output)?;
+                if output != ret(&expected.output)? {
+                    return Err("trait return mismatch".into());
+                }
+                local.result_return = output.starts_with(" -> Result<");
+                let code = local.statements(&method.block)?;
+                body += &format!(
+                    "    fn {}({}){output} {code}\n",
+                    sig.ident,
+                    inputs.join(", ")
+                );
+            }
+            _ => return Err("unsupported trait item".into()),
+        }
+    }
+    if !methods.is_empty() || args.len() != bind.0.len() {
+        return Err("extra trait implementation item".into());
+    }
+    Ok(format!(
+        "{} {} for {full} {{\n{body}}}",
+        apply("impl", &bounds),
+        apply(&name.to_string(), &args)
+    ))
+}
 pub fn translate(file: &syn::File, ns: &str) -> Result<String> {
     struct Attributes(bool);
     impl<'ast> syn::visit::Visit<'ast> for Attributes {
@@ -259,6 +413,7 @@ pub fn translate(file: &syn::File, ns: &str) -> Result<String> {
             records.insert(s.ident.to_string(), params.len());
         }
     }
+    sc.types.extend(records.keys().cloned());
     for item in &file.items {
         match item {
             Item::Struct(s) if matches!(s.fields, syn::Fields::Named(_)) => {
@@ -287,7 +442,7 @@ pub fn translate(file: &syn::File, ns: &str) -> Result<String> {
             Item::Trait(t) => defs.push(contract(t, &records)?),
             Item::Impl(block) if block.unsafety.is_none() => {
                 checked(&block.attrs, false)?;
-                let params = parameters(&block.generics)?;
+                let (params, bounds) = record_parameters(&block.generics)?;
                 let Type::Path(p) = &*block.self_ty else {
                     return Err("expected generic owner".into());
                 };
@@ -300,7 +455,11 @@ pub fn translate(file: &syn::File, ns: &str) -> Result<String> {
                 }
                 let full = resolve(
                     &block.self_ty,
-                    &params.iter().cloned().collect(),
+                    &params
+                        .iter()
+                        .cloned()
+                        .chain(records.keys().cloned())
+                        .collect(),
                     &params,
                     &records,
                 )?;
@@ -310,7 +469,10 @@ pub fn translate(file: &syn::File, ns: &str) -> Result<String> {
                 let default = match &block.trait_ {
                     None => false,
                     Some((None, path, _)) if path.is_ident("Default") => true,
-                    _ => return Err("unsupported generic trait impl".into()),
+                    _ => {
+                        defs.push(implementation(file, block, &sc, &records, &full)?);
+                        continue;
+                    }
                 };
                 for member in &block.items {
                     let syn::ImplItem::Fn(f) = member else {
@@ -322,13 +484,22 @@ pub fn translate(file: &syn::File, ns: &str) -> Result<String> {
                     }
                     let mut local = sc.clone();
                     local.types.extend(params.iter().cloned());
-                    defs.push(local.definition(&f.sig, &f.block, Some(&full))?);
+                    let code = local.definition(&f.sig, &f.block, Some(&full))?;
+                    defs.push(if params == bounds {
+                        code
+                    } else {
+                        code.replacen(
+                            &apply(&f.sig.ident.to_string(), &params),
+                            &apply(&f.sig.ident.to_string(), &bounds),
+                            1,
+                        )
+                    });
                 }
             }
             _ => return Err("unsupported generic module item".into()),
         }
     }
-    Ok(format!("namespace {ns}\n\n{}\n", defs.join("\n\n")))
+    Ok(module::assemble(ns, &defs))
 }
 
 #[cfg(test)]
@@ -374,4 +545,33 @@ fn record_bound_preservation() {
     assert!(code.contains("State<T: std.Clone + std.Eq>"));
     assert!(code.contains("Wrap<A: std.Clone + std.Eq>"));
     assert!(code.contains("inner: State<A>"));
+}
+
+#[test]
+fn local_trait_bindings_and_rejections() {
+    let source="pub trait Counter {type Item; fn current(&self)->Self::Item;fn bump(&mut self, delta:Self::Item);}
+pub struct Tally {pub value:usize}
+impl Counter for Tally {
+    type Item=usize;
+    fn current(&self)->Self::Item{self.value}
+    fn bump(&mut self, delta:Self::Item){self.value=self.value.saturating_add(delta);}
+}";
+    let run = |src: &str| crate::translate_module(&syn::parse_file(src).unwrap(), "trial");
+    let code = run(source).unwrap();
+    assert!(code.contains("impl Counter<u64> for Tally"));
+    assert!(code.contains("fn bump(mut v_self: Self, v_delta: u64)"));
+    for (from, to) in [
+        ("type Item=usize;", ""),
+        ("type Item=usize;", "type Item=usize;type Extra=bool;"),
+        ("fn current(&self)->Self::Item{", "fn current(&self)->bool{"),
+        ("fn current(&self)->Self::Item{self.value}", ""),
+        ("delta:Self::Item){", "delta:bool){"),
+        (
+            "fn bump(&mut self, delta:Self::Item){",
+            "fn bump(&self, delta:Self::Item){",
+        ),
+        ("impl Counter", "impl Missing"),
+    ] {
+        assert!(run(&source.replace(from, to)).is_err(), "{to}")
+    }
 }

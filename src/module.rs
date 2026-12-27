@@ -120,6 +120,16 @@ impl Scope {
 
     pub(super) fn infer(&self, e: &Expr) -> Option<&str> {
         match e {
+            Expr::Field(f) if let Member::Named(n) = &f.member => {
+                let record = if matches!(&*f.base,Expr::Path(p) if p.path.is_ident("self")) {
+                    self.owner.as_deref()?.split('<').next()?
+                } else {
+                    self.infer(&f.base)?
+                };
+                self.field_types
+                    .get(&(record.to_owned(), n.to_string()))
+                    .map(String::as_str)
+            }
             Expr::Path(p) => self
                 .local_types
                 .get(&p.path.get_ident()?.to_string())
@@ -669,7 +679,13 @@ impl Scope {
                     let Member::Named(n) = &f.member else {
                         return Err("unnamed field".into());
                     };
-                    fields.push(format!("{n}: {}", self.expr(&f.expr)?))
+                    let mut value = self.expr(&f.expr)?;
+                    if matches!(&f.expr, Expr::Path(_))
+                        && self.infer(&f.expr).is_some_and(|ty| ty.starts_with("Vec<"))
+                    {
+                        value.push_str(".clone()");
+                    }
+                    fields.push(format!("{n}: {value}"))
                 }
                 Ok(format!(
                     "{} {{ {} }}",
@@ -1143,11 +1159,10 @@ impl Scope {
 }
 
 pub fn translate_module(file: &syn::File, ns: &str) -> Result<String> {
-    if file
-        .items
-        .iter()
-        .any(|item| matches!(item,Item::Struct(s) if !s.generics.params.is_empty()))
-    {
+    if file.items.iter().any(|item| {
+        matches!(item, Item::Trait(_))
+            || matches!(item,Item::Struct(s) if !s.generics.params.is_empty())
+    }) {
         return crate::generic::translate(file, ns);
     }
     translate_with_char_binding(file, ns, None)
@@ -1349,6 +1364,9 @@ pub fn translate_with_char_binding(
             _ => return Err("unsupported module item".into()),
         }
     }
+    Ok(assemble(ns, &defs))
+}
+pub(super) fn assemble(ns: &str, defs: &[String]) -> String {
     let mut out = format!("namespace {ns}\n\n{}\n", defs.join("\n\n"));
     for (symbol, definition) in [
         (
@@ -1483,7 +1501,7 @@ pub fn translate_with_char_binding(
             out.push_str(&format!("\n{definition}\n"));
         }
     }
-    Ok(out)
+    out
 }
 
 #[cfg(test)]

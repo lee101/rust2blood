@@ -227,7 +227,15 @@ pub fn inventory(
                         id += 1;
                     }
                     Ok(code) => {
-                        generated.push_str(&code);
+                        // Isolated comparison fixtures need structural equality even when
+                        // the original Rust record has no PartialEq implementation.
+                        for line in code.lines() {
+                            if line.starts_with("pub struct ") {
+                                generated.push_str("@derive(std.Eq)\n")
+                            }
+                            generated.push_str(line);
+                            generated.push('\n');
+                        }
                         generated.push('\n');
                         eprintln!("candidate\t{file}\t{name}\t{ns}.item_{i}");
                     }

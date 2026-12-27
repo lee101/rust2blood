@@ -69,6 +69,7 @@ fn sample(t: &Type, index: usize) -> Option<(String, String)> {
                 Some((format!("Some({s})"), format!(".Some({s})")))
             }
         }
+        "Vec<String>" => Some((format!("vec![{s}.into()]"), format!("[{s}]"))),
         "&[String]" => Some((format!("&[{s}.into()]"), format!("[{s}]"))),
         _ => None,
     }
@@ -101,6 +102,23 @@ pub fn add(
     );
     let mut sizes = std::collections::BTreeMap::new();
     for item in items {
+        if let syn::Item::Struct(s) = item {
+            let ty = &s.ident;
+            if !s.generics.params.is_empty() {
+                return Err("generic record probe".into());
+            }
+            let fields = s
+                .fields
+                .iter()
+                .map(|f| {
+                    let name = f.ident.as_ref().ok_or("unnamed probe field")?;
+                    Ok(format!(r#"format!("{name}: {{}}",self.{name}.blood())"#))
+                })
+                .collect::<Result<Vec<_>, String>>()?
+                .join(",");
+            code.push_str(&format!(r#"impl Expected for {ty} {{fn blood(&self)->String {{format!("{ty} {{{{ {{}} }}}}",[{fields}].join(", "))}}}}
+"#));
+        }
         if let syn::Item::Enum(e) = item {
             let ty = &e.ident;
             let labels = e

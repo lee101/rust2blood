@@ -142,8 +142,11 @@ the supplied table represents that revision.
 Generic record modules can contain unbounded type parameters, simple
 inherent methods, Default constructors and trait signatures with associated
 output types. The compiler maps associated outputs to explicit Blood trait
-parameters. Bounds, async trait methods and general trait implementations
-remain unsupported.
+parameters. Local implementations support mutable and shared receivers,
+named associated types, and Clone and Eq bounds. Each implementation must
+supply every required method with matching parameter and result types.
+Async methods, default methods, external traits and blanket implementations
+remain unsupported. Use type-checked Rust as input.
 
 ### Polling asynchronous decisions
 
