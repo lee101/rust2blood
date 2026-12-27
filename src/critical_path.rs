@@ -21,6 +21,7 @@ fn model(source: &str) -> Result<syn::File> {
         Path::new("."),
         &Default::default(),
         "2024",
+        &Default::default(),
     )
 }
 

@@ -12,6 +12,8 @@ type Key = Vec<String>;
 struct Graph<'a> {
     root: &'a Path,
     local_children: bool,
+    external: &'a BTreeMap<String, String>,
+    imported_types: BTreeMap<Key, String>,
     target: &'a Target,
     files: BTreeSet<PathBuf>,
     modules: BTreeSet<Key>,
@@ -110,6 +112,20 @@ impl Graph<'_> {
                     use_path(&u.tree, &mut path)?;
                     let mut local = scope.clone();
                     local.push(path.last().unwrap().clone());
+                    if !children.contains(&path[0])
+                        && let Some(qualified) = self.external.get(&path.join("::"))
+                    {
+                        if self
+                            .imported_types
+                            .insert(local, qualified.clone())
+                            .is_some()
+                        {
+                            return Err("duplicate imported type".into());
+                        }
+                        // Retain the import for the backend to check visibility and bind the type.
+                        self.items.push(item);
+                        continue;
+                    }
                     let mut dest = match path[0].as_str() {
                         "crate" => {
                             path.remove(0);
@@ -156,11 +172,13 @@ impl Graph<'_> {
         Ok(())
     }
     fn validate(&self) -> Result<(), String> {
+        for local in self.imported_types.keys() {
+            if self.imports.contains_key(local) || self.symbols.contains_key(local.last().unwrap())
+            {
+                return Err("conflicting imported type".into());
+            }
+        }
         for local in self.imports.keys() {
-            let declaration = self
-                .symbols
-                .get(local.last().unwrap())
-                .ok_or_else(|| format!("unknown imported name {}", local.join("::")))?;
             let mut seen = BTreeSet::new();
             let mut next = local;
             while let Some(dest) = self.imports.get(next) {
@@ -169,6 +187,13 @@ impl Graph<'_> {
                 }
                 next = dest
             }
+            if self.imported_types.contains_key(next) {
+                continue;
+            }
+            let declaration = self
+                .symbols
+                .get(local.last().unwrap())
+                .ok_or_else(|| format!("unknown imported name {}", local.join("::")))?;
             if next != declaration {
                 return Err(format!("unresolved import {}", next.join("::")));
             }
@@ -183,8 +208,11 @@ pub fn join(
     root: &Path,
     target: &Target,
     edition: &str,
+    external: &BTreeMap<String, String>,
 ) -> Result<syn::File, String> {
     let mut graph = Graph {
+        external,
+        imported_types: BTreeMap::new(),
         local_children: matches!(edition, "2018" | "2021" | "2024"),
         root,
         target,

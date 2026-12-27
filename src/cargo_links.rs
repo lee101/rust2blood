@@ -22,7 +22,13 @@ pub struct Library {
     pub name: String,
     pub namespace: String,
     pub exports: BTreeMap<String, usize>,
+    pub types: BTreeMap<String, String>,
     pub backend: Backend,
+}
+#[derive(Default)]
+pub struct Resolved {
+    pub functions: Imports,
+    pub types: BTreeMap<String, String>,
 }
 pub type Imports = BTreeMap<String, (String, usize)>;
 
@@ -71,8 +77,8 @@ pub fn resolve(
     pkg: &Value,
     libs: &BTreeMap<String, Library>,
     own: Option<&Library>,
-) -> Result<Imports, String> {
-    let mut imports = Imports::new();
+) -> Result<Resolved, String> {
+    let mut imports = Resolved::default();
     let mut missing = BTreeSet::new();
     let mut aliases = BTreeSet::new();
     let mut bind = |name: &str, lib: &Library| -> Result<(), String> {
@@ -80,8 +86,13 @@ pub fn resolve(
         if !crate::ident(&alias) || !aliases.insert(alias.clone()) {
             return Err("invalid dependency alias".into());
         }
+        for (name, blood_type) in &lib.types {
+            imports
+                .types
+                .insert(format!("{alias}::{name}"), blood_type.clone());
+        }
         for (f, arity) in &lib.exports {
-            imports.insert(
+            imports.functions.insert(
                 format!("{alias}::{f}"),
                 (format!("{}.{f}", lib.namespace), *arity),
             );
@@ -147,4 +158,94 @@ pub fn bind(file: &mut syn::File, imports: &mut Imports) -> Result<(), String> {
     }
     file.items = kept;
     Ok(())
+}
+
+// Keep the root API before flattening. A pub type in a private child module
+// must not become importable from the crate root just because it was joined.
+pub fn public_names(file: &syn::File) -> BTreeSet<String> {
+    file.items
+        .iter()
+        .filter_map(|item| match item {
+            Item::Struct(s) if matches!(s.vis, Visibility::Public(_)) => Some(s.ident.to_string()),
+            Item::Enum(e) if matches!(e.vis, Visibility::Public(_)) => Some(e.ident.to_string()),
+            Item::Use(u) if matches!(u.vis, Visibility::Public(_)) => {
+                let mut tree = &u.tree;
+                while let UseTree::Path(path) = tree {
+                    tree = &path.tree
+                }
+                if let UseTree::Name(name) = tree {
+                    Some(name.ident.to_string())
+                } else {
+                    None
+                }
+            }
+            _ => None,
+        })
+        .collect()
+}
+
+// Only called by backends preserving record names. A reexport retains
+// the declaring package's type, including through a renamed dependency.
+pub fn export_types(
+    file: &syn::File,
+    namespace: &str,
+    public: &BTreeSet<String>,
+    imports: &BTreeMap<String, String>,
+    out: &mut BTreeMap<String, String>,
+) {
+    for item in &file.items {
+        let name = match item {
+            Item::Struct(s) if matches!(s.vis, Visibility::Public(_)) => &s.ident,
+            Item::Enum(e) if matches!(e.vis, Visibility::Public(_)) => &e.ident,
+            Item::Use(u) if matches!(u.vis, Visibility::Public(_)) => {
+                if let UseTree::Path(p) = &u.tree
+                    && let UseTree::Name(n) = &*p.tree
+                    && public.contains(&n.ident.to_string())
+                    && let Some(origin) = imports.get(&format!("{}::{}", p.ident, n.ident))
+                {
+                    out.insert(n.ident.to_string(), origin.clone());
+                }
+                continue;
+            }
+            _ => continue,
+        };
+        if public.contains(&name.to_string()) {
+            out.insert(name.to_string(), format!("{namespace}.{name}"));
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn root_type_exports_preserve_identity_and_visibility() {
+        let root = syn::parse_quote! {mod hidden; pub use hidden::Visible; pub use alias::Observer; use alias::Internal;};
+        let flat = syn::parse_quote! {pub struct Visible; pub struct Nested; pub use alias::Observer; use alias::Internal;};
+        let mut lib = Library {
+            name: "timing".into(),
+            namespace: "app.times".into(),
+            ..Default::default()
+        };
+        let imports = BTreeMap::from([
+            ("alias::Observer".into(), "app.paths.Observer".into()),
+            ("alias::Internal".into(), "app.paths.Internal".into()),
+        ]);
+        export_types(
+            &flat,
+            "app.times",
+            &public_names(&root),
+            &imports,
+            &mut lib.types,
+        );
+        let pkg = serde_json::json!({"dependencies":[{"path":"/timing","rename":"renamed","name":"timing","optional":false,"features":[]}]});
+        let got = resolve(&pkg, &BTreeMap::from([("/timing".into(), lib)]), None).unwrap();
+        assert_eq!(
+            got.types,
+            BTreeMap::from([
+                ("renamed::Visible".into(), "app.times.Visible".into()),
+                ("renamed::Observer".into(), "app.paths.Observer".into())
+            ])
+        );
+    }
 }

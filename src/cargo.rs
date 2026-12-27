@@ -38,6 +38,7 @@ struct Context<'a> {
     effects: &'a mut BTreeSet<String>,
     unit: &'a Value,
     backend: &'a mut links::Backend,
+    types: &'a mut BTreeMap<String, String>,
     own: Option<&'a links::Library>,
 }
 fn translate(
@@ -56,6 +57,7 @@ fn translate(
         effects,
         unit: lib,
         backend,
+        types,
         own,
     } = context;
     if let Some(backend) = provider
@@ -147,11 +149,12 @@ fn translate(
     if program && binding.is_some() {
         return Err("character binding requires library".into());
     }
-    let mut imports = if linked || program {
+    let resolved = if linked || program {
         links::resolve(pkg, libs, own)?
     } else {
-        BTreeMap::new()
+        links::Resolved::default()
     };
+    let mut imports = resolved.functions;
     let source = inside(dir, string(lib, "src_path")?)?;
     let mut file = syn::parse_file(&fs::read_to_string(&source).map_err(|e| e.to_string())?)
         .map_err(|e| e.to_string())?;
@@ -198,8 +201,16 @@ fn translate(
     if text_utils {
         return crate::text_utils::translate(file, &source, dir, target, namespace, exports);
     }
+    let public = links::public_names(&file);
     if file.items.iter().any(|i| matches!(i, syn::Item::Mod(_))) {
-        file = crate::modules::join(file, &source, dir, target, string(lib, "edition")?)?;
+        file = crate::modules::join(
+            file,
+            &source,
+            dir,
+            target,
+            string(lib, "edition")?,
+            &resolved.types,
+        )?;
     }
     if !program
         && deps.is_empty()
@@ -213,7 +224,20 @@ fn translate(
             .iter()
             .any(|item| matches!(item, syn::Item::Struct(s) if s.ident == "ReviewExecution"))
     {
+        links::export_types(&file, namespace, &public, &resolved.types, types);
         return crate::critical_path::translate(file, namespace);
+    }
+    if !program
+        && linked
+        && deps.len() == 1
+        && !resolved.types.is_empty()
+        && file
+            .items
+            .iter()
+            .any(|item| matches!(item, syn::Item::Struct(s) if s.ident == "DirectToolTimings"))
+    {
+        links::export_types(&file, namespace, &public, &resolved.types, types);
+        return crate::tool_timing::translate(file, namespace, &resolved.types);
     }
     if let Some(env) = target_env {
         env.expand(&mut file);
@@ -344,6 +368,7 @@ impl Package<'_> {
                 ns
             };
             let mut exports = BTreeMap::new();
+            let mut types = BTreeMap::new();
             let mut backend = links::Backend::Generic;
             code = translate(
                 self.root,
@@ -359,6 +384,7 @@ impl Package<'_> {
                     unit,
                     own: None,
                     backend: &mut backend,
+                    types: &mut types,
                 },
                 &mut exports,
             )
@@ -373,6 +399,7 @@ impl Package<'_> {
                 name: string(unit, "name")?.into(),
                 namespace: library_ns.into(),
                 exports,
+                types,
                 backend,
             });
         }
@@ -408,6 +435,7 @@ impl Package<'_> {
                     unit,
                     own: own.as_ref(),
                     backend: &mut links::Backend::Generic,
+                    types: &mut BTreeMap::new(),
                 },
                 &mut BTreeMap::new(),
             )

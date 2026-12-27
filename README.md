@@ -769,3 +769,23 @@ For concurrent callbacks, guard the timeline with `std.sync.Mutex`.
 Every linear attempt must be consumed by `finish` or `cancel`, including
 on error. The companion CIB package tests concurrent observations and
 compares duration fields against Rust with `make critical-path-parity`.
+
+### Tool timing and imported types
+
+`rust2blood libraries ROOT codex-direct-tool-timing` resolves the critical
+path dependency first. The timing backends publish their public root types
+to the Cargo linker alongside exported functions. The module resolver checks
+nested imports against that table. Reexported review observers keep their
+original Blood type. The direct-tool backend compiles blocking precedence
+from `path_at` and validates the remaining production structure against
+`src/tool_timing.rs.in` before emitting the recorder. Other backends still
+need their own type lowering before they can consume these records.
+
+Supply timestamps from one monotonic nanosecond clock to each recorder.
+Use one recorder per turn and serialize mutations, including through a mutex
+for concurrent callbacks. The invocation owner is linear. Pass its guard
+to lookups and close the owner on every exit. Release an admission before
+unlocking the tool gate, and end each blocking interval even on cancellation.
+A stale guard cannot complete a later invocation with the same call ID.
+See the companion CIB repository's `make tool-timing-parity` for scheduled
+Rust and Blood executions using the same clock readings.

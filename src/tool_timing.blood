@@ -1,0 +1,199 @@
+priv fn category(waits: u64, has_reviews: bool) -> @PATH@.WorkKind {
+    @PHASE@
+}
+@derive(Copy, std.Eq)
+pub struct CompletedWork { pub ended_at: u64, pub path: Option<@PATH@.CriticalPath> }
+
+@derive(Copy, std.Eq)
+pub struct ToolBatchTiming { index: u64 }
+@derive(Copy, std.Eq)
+pub struct ToolTimingGuard { id: u64 }
+// A copyable lookup handle cannot keep an invocation alive. The owner must
+// close it once even on cancellation. Explicit finish remains idempotent.
+pub linear struct InvocationOwner { pub guard: ToolTimingGuard }
+pub fn DirectToolTimings.close(mut t: DirectToolTimings, move owner: InvocationOwner, now: u64) -> Option<CompletedWork> {
+    let InvocationOwner { guard } = move owner
+    t.finish(guard, now)
+}
+@derive(Copy, std.Eq)
+pub struct ToolGateTiming { index: u64 }
+@derive(Copy, std.Eq)
+pub enum ToolAdmission { Parallel, Exclusive }
+pub linear struct AdmittedToolTiming { work: ToolTimingGuard, gate: ToolGateTiming, admission: ToolAdmission }
+pub linear struct ToolBlockingTimingGuard { work: ToolTimingGuard, review: Option<@PATH@.ReviewExecution> }
+
+priv struct Batch { pending: u64, latest: Option<CompletedWork> }
+priv struct Gate { latest: Option<CompletedWork>, writer: Option<CompletedWork> }
+priv struct Invocation {
+    call: str, turn: Option<str>, batch: ToolBatchTiming,
+    path: Option<@PATH@.CriticalPath>, start: u64,
+    reviews: Vec<@PATH@.ReviewExecution>, waits: u64,
+}
+
+// One recorder owns all handles for a turn. Callers pass instants from the
+// same clock, including at cleanup, so the lock boundary can remain explicit.
+pub struct DirectToolTimings {
+    pub timeline: @PATH@.Timeline,
+    batches: Vec<Batch>, gates: Vec<Gate>, next: u64,
+    active: Map<u64, Invocation>, calls: Map<str, Vec<u64>>,
+}
+pub fn DirectToolTimings.new(move timeline: @PATH@.Timeline) -> DirectToolTimings {
+    DirectToolTimings { timeline: move timeline, batches: [], gates: [], next: 0,
+        active: Map.new<u64, Invocation>(), calls: Map.new<str, Vec<u64>>() }
+}
+pub fn DirectToolTimings.batch(mut t: DirectToolTimings) -> ToolBatchTiming {
+    let index = t.batches.len()
+    t.batches.push(Batch { pending: 0, latest: .None })
+    ToolBatchTiming { index: index }
+}
+pub fn DirectToolTimings.gate(mut t: DirectToolTimings) -> ToolGateTiming {
+    let index = t.gates.len()
+    t.gates.push(Gate { latest: .None, writer: .None })
+    ToolGateTiming { index: index }
+}
+pub fn DirectToolTimings.completed(t: DirectToolTimings, batch: ToolBatchTiming) -> Option<CompletedWork> {
+    if t.batches[batch.index].pending != 0 { return .None }
+    t.batches[batch.index].latest
+}
+priv fn later(previous: Option<CompletedWork>, candidate: CompletedWork) -> Option<CompletedWork> {
+    if previous is .Some(old) {
+        if old.ended_at >= candidate.ended_at { return previous }
+    }
+    .Some(candidate)
+}
+priv fn project(mut timeline: @PATH@.Timeline, work: Invocation, now: u64) -> Option<@PATH@.CriticalPath> {
+    let .Some(p) = work.path else { return .None }
+    let kind = category(work.waits, !work.reviews.is_empty())
+    if kind is .AutoReview { return .Some(timeline.auto_review(p, work.start, now, work.reviews.clone())) }
+    .Some(timeline.work(p, work.start, now, kind))
+}
+priv fn record_until(mut timeline: @PATH@.Timeline, mut work: Invocation, now: u64) {
+    work.path = project(mut timeline, work, now)
+    work.start = now
+}
+priv fn unique(t: DirectToolTimings, call: str) -> Option<u64> {
+    let .Some(ids) = t.calls.get_view(call) else { return .None }
+    if ids.len() != 1 { return .None }
+    .Some(ids[0])
+}
+priv fn begin(mut t: DirectToolTimings, call: str, move turn: Option<str>, batch: ToolBatchTiming, start: u64, prefix: Option<@PATH@.CriticalPath>) -> InvocationOwner {
+    t.batches[batch.index].pending += 1
+    let path: Option<@PATH@.CriticalPath> = .None
+    if prefix is .Some(p) {
+        let previous = start
+        if t.timeline.end(p) is .Some(end) { previous = end }
+        path = .Some(t.timeline.work(p, previous, start, .Tools))
+    }
+    if t.calls.get_view(call) is .Some(ids) {
+        path = .None
+        for id in ids {
+            if t.active.remove(id) is .Some(w) {
+                w.path = .None
+                t.active.insert(id, move w)
+            }
+        }
+    }
+    let id = t.next
+    t.next += 1
+    t.calls.push_entry(call.clone(), id)
+    t.active.insert(id, Invocation { call: call.clone(), turn: move turn, batch: batch, path: path, start: start, reviews: [], waits: 0 })
+    InvocationOwner { guard: ToolTimingGuard { id: id } }
+}
+pub fn DirectToolTimings.start_direct_call(mut t: DirectToolTimings, call: str, batch: ToolBatchTiming, start: u64, prefix: Option<@PATH@.CriticalPath>) -> InvocationOwner {
+    begin(mut t, call, .None, batch, start, prefix)
+}
+pub fn DirectToolTimings.start_turn_direct_call(mut t: DirectToolTimings, call: str, turn: str, batch: ToolBatchTiming, start: u64, prefix: Option<@PATH@.CriticalPath>) -> InvocationOwner {
+    begin(mut t, call, .Some(turn.clone()), batch, start, prefix)
+}
+pub fn DirectToolTimings.owner_for_turn(t: DirectToolTimings, call: str, turn: str) -> Option<ToolTimingGuard> {
+    let .Some(id) = unique(t, call) else { return .None }
+    let .Some(work) = t.active.get_view(id) else { return .None }
+    let .Some(owner) = work.turn else { return .None }
+    if owner != turn { return .None }
+    .Some(ToolTimingGuard { id: id })
+}
+pub fn DirectToolTimings.snapshot_at(mut t: DirectToolTimings, guard: ToolTimingGuard, cutoff: u64) -> Option<@PATH@.CriticalPath> {
+    let .Some(work) = t.active.get_view(guard.id) else { return .None }
+    if cutoff < work.start { return .None }
+    project(mut t.timeline, work, cutoff)
+}
+pub fn DirectToolTimings.join(mut t: DirectToolTimings, call: str, start: u64, end: u64, dependency: Option<@PATH@.CriticalPath>) {
+    let .Some(id) = unique(t, call) else { return }
+    let .Some(work) = t.active.remove(id) else { return }
+    record_until(mut t.timeline, mut work, start)
+    if work.path is .Some(p) {
+        if dependency is .Some(dep) { work.path = .Some(t.timeline.join(p, start, end, dep)) }
+        else { work.path = .Some(t.timeline.work(p, start, end, .Unknown)) }
+    }
+    work.start = end
+    t.active.insert(id, move work)
+}
+priv fn start_blocking(mut t: DirectToolTimings, guard: ToolTimingGuard, now: u64, human: bool) -> Option<ToolBlockingTimingGuard> {
+    let .Some(work) = t.active.remove(guard.id) else { return .None }
+    record_until(mut t.timeline, mut work, now)
+    let review: Option<@PATH@.ReviewExecution> = .None
+    if human { work.waits += 1 }
+    else {
+        let r = t.timeline.review()
+        work.reviews.push(r)
+        review = .Some(r)
+    }
+    t.active.insert(guard.id, move work)
+    .Some(ToolBlockingTimingGuard { work: guard, review: review })
+}
+pub fn DirectToolTimings.start_review(mut t: DirectToolTimings, guard: ToolTimingGuard, now: u64) -> Option<ToolBlockingTimingGuard> {
+    start_blocking(mut t, guard, now, false)
+}
+pub fn DirectToolTimings.start_user_wait(mut t: DirectToolTimings, guard: ToolTimingGuard, now: u64) -> Option<ToolBlockingTimingGuard> {
+    start_blocking(mut t, guard, now, true)
+}
+pub fn DirectToolTimings.start_review_for_turn(mut t: DirectToolTimings, call: str, turn: str, now: u64) -> Option<ToolBlockingTimingGuard> {
+    let .Some(owner) = t.owner_for_turn(call, turn) else { return .None }
+    t.start_review(owner, now)
+}
+pub fn DirectToolTimings.review_execution(mut t: DirectToolTimings, block: ToolBlockingTimingGuard) -> Option<@PATH@.ReviewExecution> {
+    if block.review is .Some(r) { t.timeline.observe(r) }
+    block.review
+}
+pub fn DirectToolTimings.end_blocking(mut t: DirectToolTimings, move block: ToolBlockingTimingGuard, now: u64) {
+    let ToolBlockingTimingGuard { work, review } = move block
+    if review is .Some(r) { t.timeline.seal(r) }
+    let .Some(invocation) = t.active.remove(work.id) else { return }
+    record_until(mut t.timeline, mut invocation, now)
+    if review is .Some(r) { invocation.reviews.retain { other => other != r } }
+    else if invocation.waits > 0 { invocation.waits -= 1 }
+    t.active.insert(work.id, move invocation)
+}
+pub fn DirectToolTimings.finish(mut t: DirectToolTimings, guard: ToolTimingGuard, now: u64) -> Option<CompletedWork> {
+    let .Some(work) = t.active.remove(guard.id) else { return .None }
+    if t.calls.remove(work.call) is .Some(ids) {
+        ids.retain { id => id != guard.id }
+        if !ids.is_empty() { t.calls.insert(work.call.clone(), move ids) }
+    }
+    let path = project(mut t.timeline, work, now)
+    for r in work.reviews { t.timeline.seal(r) }
+    let result = CompletedWork { ended_at: now, path: path }
+    let i = work.batch.index
+    t.batches[i].pending -= 1
+    t.batches[i].latest = later(t.batches[i].latest, result)
+    .Some(result)
+}
+pub fn DirectToolTimings.admit(mut t: DirectToolTimings, gate: ToolGateTiming, guard: ToolTimingGuard, admission: ToolAdmission, start: u64, now: u64) -> AdmittedToolTiming {
+    let dependency = if admission is .Parallel { t.gates[gate.index].writer } else { t.gates[gate.index].latest }
+    if dependency is .Some(d) {
+        if d.ended_at > start {
+            let call = t.active.get_view(guard.id)
+            if call is .Some(work) {
+                let name = work.call.clone()
+                t.join(name, start, now, d.path)
+            }
+        }
+    }
+    AdmittedToolTiming { work: guard, gate: gate, admission: admission }
+}
+pub fn DirectToolTimings.release(mut t: DirectToolTimings, move admitted: AdmittedToolTiming, now: u64) {
+    let AdmittedToolTiming { work, gate, admission } = move admitted
+    let .Some(result) = t.finish(work, now) else { return }
+    if admission is .Exclusive { t.gates[gate.index].writer = .Some(result) }
+    t.gates[gate.index].latest = later(t.gates[gate.index].latest, result)
+}
