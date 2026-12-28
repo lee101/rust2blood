@@ -1084,8 +1084,9 @@ pool modules. The generated buffered exchange joins per-hop policy
 acquisition, route selection, redirect rewriting and deadline checks.
 It returns the last response with its network permit. The host supplies
 elapsed nanoseconds from a single monotonic origin and an executor that
-honors the per-hop timeout and private body replay flag. Transport-specific
-retry and logging are not automatically supplied by this callback API.
+honors the per-hop timeout and private body replay flag. Use
+`Pool.send_with_fallback` for TLS negotiation recovery. Logging and
+Windows proxy authentication remain the caller's responsibility.
 
 `rust2blood network-policy CODEX_RS NS` checks the HTTP policy module, the
 TUI's destination projection and the two app-server protocol declarations.
@@ -1222,7 +1223,12 @@ proxy route type, backend enum and retry method. It translates the cache
 bound and error markers. Removing a trust veto or broadening the permitted
 negotiation failures stops generation.
 
-Only an explicitly enabled pool should create a `RustlsClientCache<V>`.
+Enable `Policy.fallback` to allow the pool to select a remembered client.
+The `send_with_fallback` classifier must return None for non-request
+errors. Its factory must honor `BuildMode.RustlsResolved` with a verified
+rustls transport for the supplied route. The pool checks the permit and
+remaining deadline before replay and excludes failed or late replies
+from the cache. For standalone retries use `RustlsClientCache<V>`.
 Use cloneable transport handles for V. Call `select` with the HTTPS URL
 and resolved route, and `close` each shared cache handle when done. Cache
 entries include host, effective port, proxy URL and exclusions. At capacity,

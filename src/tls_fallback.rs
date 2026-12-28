@@ -155,6 +155,14 @@ mod tests {
             ("usize = 16", "usize = 0"),
             ("current_url.scheme() != \"https\"", "false"),
             ("proxy_pipe.is_some()", "false"),
+            (
+                "selected_tls_backend == SelectedTlsBackend::RustlsFallback",
+                "false",
+            ),
+            (
+                "set_remaining_timeout(&mut retry_request, timeout_deadline)?;",
+                "",
+            ),
         ] {
             assert!(
                 emit(parse(&PATTERN.replace(a, b)).unwrap(), "probe.tls").is_err(),

@@ -24,7 +24,7 @@ fn policy(text: &str) -> Result<(String, usize), String> {
         Item::Struct(s) => s.ident == "ClientBuildState",
         Item::Impl(i) if i.trait_.is_none() && matches!(&*i.self_ty, Type::Path(t) if t.path.is_ident("RouteAwareClientPool")) => {
             i.items.retain(|m| matches!(m, ImplItem::Fn(f) if matches!(f.sig.ident.to_string().as_str(),
-                "client_for_url_with_resolver" | "follows_redirects_manually" | "client_builder_for_route")));
+                "client_for_url_with_resolver" | "follows_redirects_manually" | "client_builder_for_route" | "rustls_client_for_route")));
             !i.items.is_empty()
         }
         _ => false,
@@ -76,6 +76,8 @@ mod tests {
             ("clients.len() >=", "clients.len() >"),
             ("self.direct_proxy", "false"),
             ("self.rustls_clients.is_some()", "true"),
+            (".with_rustls_tls()", ".with_default_tls()"),
+            ("client_builder = client_builder.without_redirects();", ""),
         ] {
             assert!(run(&MODEL.replace(before, after)).is_err(), "{before}");
         }

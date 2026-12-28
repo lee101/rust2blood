@@ -2,7 +2,7 @@
 @derive(Copy,std.Eq)
 pub enum CustomCaFallback { Disabled, LegacyDirect, LegacyTransportDefault }
 @derive(Copy,std.Eq)
-pub enum BuildMode { Resolved, LegacyDirect, LegacyTransportDefault }
+pub enum BuildMode { Resolved, RustlsResolved, LegacyDirect, LegacyTransportDefault }
 @derive(Copy,std.Eq)
 pub struct SocketIdentity { pub device: u64, pub inode: u64, pub ctime: i64, pub nanos: i64 }
 pub struct Policy {
@@ -76,16 +76,19 @@ pub fn Pool.select<V: std.Portable + std.Storable + std.Clone,E: std.Storable>(
         }
     }
     if p.policy.fallback {
-        if p.tls.select(url,route) is .Some(client) {
-            return .Ok(Selected { route: route.clone(), client: client.clone(), backend: .RustlsFallback })
+        let remembered = p.tls.select(url,route)
+        if move remembered is .Some(client) {
+            return .Ok(Selected { route: move route, client: move client, backend: .RustlsFallback })
         }
     }
-    if cached(p,route) is .Some(client) {
-        return .Ok(Selected { route: route.clone(), client: client.clone(), backend: .TransportDefault })
+    let hit = cached(p,route)
+    if move hit is .Some(client) {
+        return .Ok(Selected { route: move route, client: move client, backend: .TransportDefault })
     }
     p.build.with_mutex { (mut last: Option<SocketIdentity>) -> Result<Selected<V>,E> =>
-        if cached(p,route) is .Some(client) {
-            return .Ok(Selected { route: route.clone(), client: client.clone(), backend: .TransportDefault })
+        let shared = cached(p,route)
+        if move shared is .Some(client) {
+            return .Ok(Selected { route: route.clone(), client: move client, backend: .TransportDefault })
         }
         let redirects = p.policy.redirects && !p.policy.follows_redirects_manually()
         let built = factory(route,mode(p.policy),redirects)
@@ -128,6 +131,21 @@ pub fn Pool.send_authorized<V: std.Portable + std.Storable + std.Clone,
     elapsed_ns: || -> u64 from {},
     execute: |Selected<V>,@PARENT@.request_draft.Built| -> Result<Reply<R>,E> from {}
 ) -> Result<Authorized<R>,SendError<E>> needs { std.tasks.Tasks } {
+    p.send_with_fallback(network,move request,defaults,resolve,stat,factory,elapsed_ns,execute,{ e => .None })
+}
+
+// The classifier exposes only the transport error chain, never the request URL.
+pub fn Pool.send_with_fallback<V: std.Portable + std.Storable + std.Clone,
+    R: std.Portable + std.Storable,E: std.Portable + std.Storable>(
+    p: Pool<V>, network: @PARENT@.network_policy.NetworkPolicy,
+    move request: @PARENT@.request_draft.Built, defaults: Vec<@PARENT@.redirect.Header>,
+    resolve: |std.url.Url| -> Result<@PARENT@.tls_fallback.Route,E> from {},
+    stat: || -> Option<SocketIdentity> from {},
+    factory: |@PARENT@.tls_fallback.Route,BuildMode,bool| -> Result<V,E> from {},
+    elapsed_ns: || -> u64 from {},
+    execute: |Selected<V>,@PARENT@.request_draft.Built| -> Result<Reply<R>,E> from {},
+    classify: |E| -> Option<@PARENT@.tls_fallback.Failure> from {}
+) -> Result<Authorized<R>,SendError<E>> needs { std.tasks.Tasks } {
     if (network.is_managed() && !p.policy.managed) || request.protects_sensitive_headers() != p.policy.protected {
         return .Err(.PolicyMismatch)
     }
@@ -149,12 +167,7 @@ pub fn Pool.send_authorized<V: std.Portable + std.Storable + std.Clone,
                     request.prepare_hop(elapsed_ns(),changed,p.policy.unix_socket) catch { reason => { return .Err(.Hop(reason)) } }
                     previous = .Some(selected.route.clone())
                     permit.check() catch { reason => { return .Err(.Policy(reason)) } }
-                    let sent = execute(selected,request)
-                    request.prepare_hop(elapsed_ns(),false,false) catch { reason => { return .Err(.Hop(reason)) } }
-                    match move sent {
-                        .Ok(reply) => .Ok(move reply),
-                        .Err(e) => .Err(.Transport(move e)),
-                    }
+                    dispatch(p,selected,request,permit,factory,elapsed_ns,execute,classify)
                 },
             }
         } catch { reason => { return .Err(.Policy(reason)) } }
@@ -170,5 +183,52 @@ pub fn Pool.send_authorized<V: std.Portable + std.Storable + std.Clone,
                 return .Ok(Authorized { reply: move reply, permit: permit.share() })
             },
         }
+    }
+}
+
+priv fn dispatch<V: std.Portable + std.Storable + std.Clone,R: std.Storable,E: std.Storable>(
+    p: Pool<V>, selected: Selected<V>, req: @PARENT@.request_draft.Built, permit: @PARENT@.network_policy.NetworkPermit,
+    factory: |@PARENT@.tls_fallback.Route,BuildMode,bool| -> Result<V,E> from {},
+    elapsed_ns: || -> u64 from {},
+    execute: |Selected<V>,@PARENT@.request_draft.Built| -> Result<Reply<R>,E> from {},
+    classify: |E| -> Option<@PARENT@.tls_fallback.Failure> from {}
+) -> Result<Reply<R>,SendError<E>> {
+    let first = execute(selected,req)
+    if req.expired(elapsed_ns()) { return .Err(.Hop(.Timeout)) }
+    match move first {
+        .Ok(reply) => .Ok(move reply),
+        .Err(e) => {
+            if !p.policy.fallback || selected.backend == .RustlsFallback || req.request.url.scheme != "https" {
+                return .Err(.Transport(move e))
+            }
+            let .Some(error) = classify(e) else { return .Err(.Transport(move e)) }
+            permit.check() catch { reason => { return .Err(.Policy(reason)) } }
+            let automatic = p.policy.redirects && !p.policy.follows_redirects_manually()
+            let retry: @PARENT@.tls_fallback.RetryResult<Reply<R>,SendError<E>> = p.tls.retry_buffered(
+                selected.route,selected.backend,req,error,false,
+                { route,pipe =>
+                    let built = factory(route,.RustlsResolved,automatic)
+                    match move built {
+                        .Err(err) => .Err(.Transport(move err)),
+                        .Ok(client) => .Ok(move client),
+                    }
+                },elapsed_ns,
+                { client,replay =>
+                    permit.check() catch { reason => { return .Err(.Policy(reason)) } }
+                    let fallback = Selected { route: selected.route.clone(), client: client.clone(), backend: .RustlsFallback }
+                    let sent = execute(fallback,replay)
+                    permit.check() catch { reason => { return .Err(.Policy(reason)) } }
+                    match move sent {
+                        .Err(err) => .Err(.Transport(move err)),
+                        .Ok(reply) => .Ok(move reply),
+                    }
+                })
+            match move retry {
+                .OriginalError => .Err(.Transport(move e)),
+                .TimedOut => .Err(.Hop(.Timeout)),
+                .Failed(err) => .Err(move err),
+                .Response(reply) => .Ok(move reply),
+            }
+        },
     }
 }

@@ -107,6 +107,16 @@ pub fn RustlsClientCache.retry<V: std.Portable + std.Storable + std.Clone,R: std
     execute: |V,@PARENT@.request_draft.Built| -> Result<R,E> from {}
 ) -> RetryResult<R,E> {
     let .Some(original) = replay else { return .OriginalError }
+    cache.retry_buffered(route,selected,original,error,proxy_pipe,factory,elapsed_ns,execute)
+}
+
+// Borrow the original until a retry is eligible and has a usable client.
+pub fn RustlsClientCache.retry_buffered<V: std.Portable + std.Storable + std.Clone,R: std.Storable,E: std.Storable>(
+    cache: RustlsClientCache<V>, route: Route, selected: Backend,
+    original: @PARENT@.request_draft.Built, error: Failure, proxy_pipe: bool,
+    factory: |Route,bool| -> Result<V,E> from {}, elapsed_ns: || -> u64,
+    execute: |V,@PARENT@.request_draft.Built| -> Result<R,E> from {}
+) -> RetryResult<R,E> {
     if original.request.url.scheme != "https" || selected == .RustlsFallback || !should_retry_with_rustls(error) {
         return .OriginalError
     }
@@ -119,10 +129,13 @@ pub fn RustlsClientCache.retry<V: std.Portable + std.Storable + std.Clone,R: std
             .Err(err) => return .Failed(move err),
         }
     }
-    let .Some(client) = candidate else { return .OriginalError }
+    let .Some(client) = move candidate else { return .OriginalError }
+    let elapsed = elapsed_ns()
+    if original.expired(elapsed) { return .TimedOut }
     let request = original.clone()
-    request.prepare_hop(elapsed_ns(),false,false) catch { _ => { return .TimedOut } }
+    request.prepare_hop(elapsed,false,false) catch { _ => { return .TimedOut } }
     let result = execute(client,request)
+    if original.expired(elapsed_ns()) { return .TimedOut }
     match move result {
         .Err(err) => .Failed(move err),
         .Ok(response) => {
