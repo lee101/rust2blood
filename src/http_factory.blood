@@ -3,6 +3,14 @@ namespace @HTTP@.factory
 @derive(Copy,std.Eq)
 pub enum OutboundProxyPolicy { @POLICY@ }
 
+pub service Resolver {
+    fn blocking() -> bool
+    fn cached(normalized: str) -> Option<@HTTP@.proxy.Decision>
+    fn resolve(normalized: str) -> Option<@HTTP@.proxy.Decision>
+}
+
+pub struct ResolutionCancelled {}
+
 priv struct CookieStore {
     configured: Vec<str>
     jar: @HTTP@.cookies.Infrastructure
@@ -59,17 +67,40 @@ pub fn HttpClientFactory.allows_system_proxy_fallback(f: HttpClientFactory) -> b
     f.fallback && f.policy == .ReqwestDefault
 }
 
+priv fn invalid_origin(url: std.url.Url) -> bool {
+    url.host.is_empty() || (url.port is .None && url.scheme != "http" && url.scheme != "https"
+        && url.scheme != "ws" && url.scheme != "wss")
+}
+
 // The driver supplies the system resolver and its platform cache. Keep the
 // original scheme for environment fallback after translating a WebSocket URL.
 pub fn HttpClientFactory.resolve_proxy_route(f: HttpClientFactory, url: std.url.Url, env: Map<str,str>,
     resolve: |str| -> @HTTP@.proxy.Decision from {}) -> @HTTP@.tls_fallback.Route {
     if f.policy == .ReqwestDefault { return .TransportDefault }
-    if url.host.is_empty() || (url.port is .None && url.scheme != "http" && url.scheme != "https"
-        && url.scheme != "ws" && url.scheme != "wss") { return .Direct }
+    if invalid_origin(url) { return .Direct }
     let decision = if url.scheme == "ws" || url.scheme == "wss" {
         resolve(@HTTP@.proxy.resolution_url(url.text))
     } else { resolve(url.text) }
     @HTTP@.proxy.route(env,url.scheme,decision)
+}
+
+pub fn HttpClientFactory.resolve_proxy_route_async(f: HttpClientFactory, url: std.url.Url, env: Map<str,str>)
+    -> @HTTP@.tls_fallback.Route needs { Resolver, std.tasks.Tasks } fails { ResolutionCancelled } {
+    if f.policy == .ReqwestDefault { return .TransportDefault }
+    if invalid_origin(url) { return .Direct }
+    let target = @HTTP@.proxy.resolution_url(url.text)
+    if Resolver.cached(target) is .Some(hit) { return @HTTP@.proxy.route(env,url.scheme,hit) }
+    if std.tasks.scope_cancelled() { fail ResolutionCancelled {} }
+    if !Resolver.blocking() {
+        let .Some(d) = Resolver.resolve(target) else { fail ResolutionCancelled {} }
+        return @HTTP@.proxy.route(env,url.scheme,d)
+    }
+    scope {
+        let task = fork { Resolver.resolve(target) }
+        let .Some(decision) = std.tasks.Task.join_ok(move task) else { fail ResolutionCancelled {} }
+        if std.tasks.scope_cancelled() { fail ResolutionCancelled {} }
+        return @HTTP@.proxy.route(env,url.scheme,decision)
+    }
 }
 pub fn HttpClientFactory.pool_policy(f: HttpClientFactory, options: @HTTP@.client_builder.TransportOptions) -> @HTTP@.route_pool.Policy {
     @HTTP@.route_pool.Policy { direct:false, system_proxy:f.policy == .RespectSystemProxy,

@@ -65,35 +65,48 @@ pub fn Cache.new() -> Cache {
 }
 pub fn close(move cache: Cache) { let _ = std.sync.Mutex.into_inner(move cache.entries) }
 
-priv fn Cache.cached(cache: Cache, key: [u8; 32], now_ns: || -> u64) -> Option<Decision> {
-    cache.entries.with { (mut rows: Vec<Entry>) -> Option<Decision> =>
-        let now = now_ns()
-        for row in rows {
-            if row.key == key && row.expires > now { return .Some(row.decision.clone()) }
-        }
-        .None
+priv fn find_decision(rows: Vec<Entry>, key: [u8; 32], now: u64) -> Option<Decision> {
+    for row in rows {
+        if row.key == key && row.expires > now { return .Some(row.decision.clone()) }
     }
+    .None
+}
+pub fn Cache.try_cached(cache: Cache, normalized: str, now_ns: || -> u64) -> Option<Decision> {
+    let key = cache_key(normalized)
+    let hit = cache.entries.try_with { mut rows => find_decision(rows,key,now_ns()) }
+    hit ?? .None
 }
 
 // Only misses queue behind PAC/WinHTTP. Recheck after waiting for another resolver.
 pub fn Cache.resolve(cache: Cache, url: str, now_ns: || -> u64, lookup: |str| -> Decision from {}) -> Decision {
     let normalized = resolution_url(url)
     let key = cache_key(normalized)
-    if cache.cached(key,now_ns) is .Some(hit) { return hit.clone() }
-    cache.discovery.with_permit(1) { () -> Decision =>
-        if cache.cached(key,now_ns) is .Some(hit) { return hit.clone() }
+    let first = cache.entries.with { mut rows => find_decision(rows,key,now_ns()) }
+    if move first is .Some(hit) { return move hit }
+    cache.discover(normalized,key,now_ns,lookup,{ => false }) ?? .Unavailable
+}
+
+pub fn Cache.resolve_miss(cache: Cache, normalized: str, now_ns: || -> u64, lookup: |str| -> Decision from {}) -> Option<Decision> {
+    cache.discover(normalized,cache_key(normalized),now_ns,lookup,{ => std.tasks.scope_cancelled() })
+}
+
+priv fn Cache.discover(cache: Cache, normalized: str, key: [u8; 32], now_ns: || -> u64, lookup: |str| -> Decision from {}, cancelled: || -> bool) -> Option<Decision> {
+    cache.discovery.with_permit(1) { () -> Option<Decision> =>
+        if cancelled() { return .None }
+        let next = cache.entries.with { mut rows => find_decision(rows,key,now_ns()) }
+        if next is .Some(_) { return move next }
         let d = lookup(normalized)
         let end = now_ns()
-        cache.entries.with { (mut rows: Vec<Entry>) -> Decision =>
+        cache.entries.with { mut rows =>
             let ttl = if d is .Unavailable { @N1@u64 } else { @N0@u64 }
             rows.retain { row => row.expires > end }
             if rows.len() >= capacity() {
                 let oldest: u64 = 0
                 for i in 1..rows.len() { if rows[i].expires < rows[oldest].expires { oldest = i } }
-                let _ = rows.remove(oldest) catch { _ => { return d.clone() } }
+                let _ = rows.remove(oldest) catch { _ => { return } }
             }
             rows.push(Entry { key, decision: d.clone(), expires: end + ttl*1000000000 })
-            move d
         }
+        .Some(move d)
     }
 }

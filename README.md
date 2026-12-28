@@ -1139,13 +1139,17 @@ from 21 module names to Blood source. Each module uses a subnamespace of
 the supplied package identifier. The compiler checks all inputs before
 writing the map, so a failed translation cannot publish a subset. This
 includes the provider header and request body policies from related crates.
-The `factory` binding checks the synchronous factory operations in
+The `factory` binding checks synchronous and asynchronous route selection in
 `outbound_proxy.rs`, the origin rules and `RouteAwareClientPool::with_builder`.
 It emits the proxy policy variants and uses the existing proxy fallback,
 network policy and cookie implementations. Blood accepts a parsed URL and
-an injected system resolver. The host still owns blocking dispatch, system
-proxy discovery and the cache. This does not lower Tokio's asynchronous
-resolver or the platform-specific reuse-key constructor.
+an injected system resolver. `resolve_proxy_route_async` uses a nonblocking
+cache probe before dispatching platform misses through Blood scoped tasks.
+The host provides a `Resolver` layer and shares a `proxy.Cache` across its
+requests. The discovery permit stays with the worker until lookup finishes.
+This is a structured join, not a detached Tokio task: cancellation can wait
+for an outstanding native operation. The platform-specific reuse-key
+constructor remains separate from the translated pool eligibility rules.
 
 The `client_builder` projection checks the Rust default constructor, selected
 methods and parts extraction, then emits consuming setters from assignments.

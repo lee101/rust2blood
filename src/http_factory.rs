@@ -1,4 +1,4 @@
-//! Resolve the synchronous factory against the checked proxy, policy and cookie bindings.
+//! Resolve factory methods against the checked proxy, policy and cookie bindings.
 use quote::ToTokens;
 use syn::{ImplItem, Item, Type, visit_mut::VisitMut};
 
@@ -17,7 +17,16 @@ fn project(src: &str, pool: bool) -> Result<Vec<Item>, String> {
     f.items.retain_mut(|item| match item {
         Item::Enum(e) => !pool && e.ident == "OutboundProxyPolicy",
         Item::Struct(s) => !pool && (s.ident == "HttpClientFactory" || s.ident == "RequestOrigin"),
-        Item::Fn(f) => !pool && f.sig.ident == "resolve_proxy_route",
+        Item::Static(s) => {
+            !pool
+                && (s.ident == "ASYNC_SYSTEM_PROXY_RESOLUTION_PERMIT"
+                    || s.ident == "SYSTEM_PROXY_CACHE")
+        }
+        Item::Fn(f) => {
+            !pool
+                && (f.sig.ident == "resolve_proxy_route"
+                    || f.sig.ident == "cached_system_proxy_decision")
+        }
         Item::Impl(i) if i.trait_.is_none() => {
             let Type::Path(t) = &*i.self_ty else {
                 return false;
@@ -53,6 +62,8 @@ fn project(src: &str, pool: bool) -> Result<Vec<Item>, String> {
                         | "chatgpt_cookie_store"
                         | "outbound_proxy_policy"
                         | "resolve_proxy_route"
+                        | "resolve_proxy_route_async"
+                        | "cached_proxy_route"
                 )
             });
             !i.items.is_empty()
@@ -74,7 +85,7 @@ pub fn emit(src: &str, pool: &str, package: &str) -> Result<String, String> {
     {
         return Err("unsupported HTTP factory, origin, or initial pool policy".into());
     }
-    let Item::Enum(policy) = &items[0] else {
+    let Item::Enum(policy) = &items[1] else {
         return Err("missing proxy policy".into());
     };
     let variants = policy
@@ -96,7 +107,13 @@ mod tests {
         let code = emit(MODEL, MODEL, "demo").unwrap();
         assert!(code.contains("ReqwestDefault, RespectSystemProxy"));
         assert!(code.contains("demo.proxy.route("));
+        assert!(code.contains("fork {"));
         for (old, new) in [
+            ("Semaphore::const_new(1)", "Semaphore::const_new(2)"),
+            ("cache.try_lock()", "cache.lock()"),
+            ("let _permit = permit;", "drop(permit);"),
+            ("self.cached_proxy_route(&request_url)", "None"),
+            ("tokio::task::spawn_blocking", "tokio::task::spawn"),
             (
                 "system_proxy_fallback: false",
                 "system_proxy_fallback: true",
