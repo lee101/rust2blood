@@ -30,6 +30,7 @@ mod methods;
 mod model_id;
 mod model_instructions;
 mod modules;
+mod native_roots;
 mod network_policy;
 mod newtype;
 mod openapi;

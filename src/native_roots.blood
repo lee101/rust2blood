@@ -1,0 +1,91 @@
+namespace @NS@
+
+pub struct NativeRootsLoader<T> { priv pending: std.sync.SingleFlight<u64,T,u8> }
+pub fn NativeRootsLoader.new<T: std.Portable + std.Shareable>() -> NativeRootsLoader<T> {
+    NativeRootsLoader { pending: std.sync.SingleFlight.new<u64,T,u8>() }
+}
+pub fn NativeRootsLoader.close<T>(move loader: NativeRootsLoader<T>) {
+    std.sync.SingleFlight.release(move loader.pending)
+}
+pub fn NativeRootsLoader.read_with<T: std.Portable + std.Shareable>(loader: NativeRootsLoader<T>, overrides: bool, read: || -> T from {}) -> std.sync.Shared<T> fails { std.tasks.Cancelled } {
+    if overrides { return std.sync.Shared.new(read()) }
+    let result = loader.pending.run_shared(0) { .Ok(read()) }?
+    match move result {
+        .Ok(roots) => move roots,
+        .Err(err) => { std.sync.Shared.release(move err); fail std.tasks.Cancelled {} }
+    }
+}
+
+// Keep one loader per process. The provider imports parsable certificates
+// and reports partial import failures. Only overlapping reads share a store.
+pub fn NativeRootsLoader.load<T: std.Portable + std.Shareable>(loader: NativeRootsLoader<T>, read: || -> T from {}) -> std.sync.Shared<T> needs { std.sys.Env } fails { std.tasks.Cancelled } {
+    let overrides = @OVERRIDES@
+    loader.read_with(overrides,read)?
+}
+
+// Diagnostics contain counts only. No paths or certificate bytes are logged.
+pub struct RootStore { pub anchors: tls.TrustStore, pub errors: u64 }
+priv struct Inputs { certs: Vec<Vec<u8>>, errors: u64 }
+
+priv fn pem_file(mut inputs: Inputs, path: str) needs { std.sys.Fs } {
+    let raw = std.sys.Fs.read_regular_bounded(path,16777216) catch { _ => { inputs.errors += 1; return } }
+    let text = std.text.from_utf8_lossy(raw)
+    let active = false
+    let body = std.bytes.Bytes.new()
+    let start: u64 = 0
+    while start < text.len() {
+        let stop = std.text.find_byte_from(text,start,|b: u8| { b == 10 || b == 13 }) ?? text.len()
+        let line = text[start..stop]
+        start = stop + 1
+        if line.trim() == "-----BEGIN CERTIFICATE-----" && line.starts_with("-----") {
+            if active { inputs.errors += 1 }
+            active = true
+            body.clear()
+        } else if active && line.starts_with("-----END CERTIFICATE-----") {
+            let der = std.enc.base64_decode_vec_with(body,.Standard,.Lenient) catch {
+                _ => { inputs.errors += 1; active = false; continue }
+            }
+            inputs.certs.push(move der)
+            active = false
+        } else if active {
+            body.push_str(line.trim())
+        }
+    }
+    if active { inputs.errors += 1 }
+}
+
+priv fn read_overrides() -> RootStore needs { std.sys.Env, std.sys.Fs } {
+    let inputs = Inputs { certs: [], errors: 0 }
+    if std.sys.Env.var("SSL_CERT_FILE") is .Some(path) { pem_file(mut inputs,path) }
+    if std.sys.Env.var("SSL_CERT_DIR") is .Some(paths) {
+        for dir in std.path.split_paths(paths) {
+            let entries = std.sys.Fs.list(dir) catch { _ => { inputs.errors += 1; continue } }
+            for entry in entries {
+                if entry.kind is .File | .Symlink {
+                    pem_file(mut inputs,std.path.join(dir,entry.name))
+                }
+            }
+        }
+    }
+    std.Vec.sort_by<Vec<u8>>(mut inputs.certs, |a: Vec<u8>, b: Vec<u8>| -> std.Ordering {
+        std.bytes.cmp(a.view_of(),b.view_of())
+    })
+    let anchors = tls.TrustStore.new()
+    let errors = inputs.errors
+    for i in 0..inputs.certs.len() {
+        if i > 0 && inputs.certs[i] == inputs.certs[i-1] { continue }
+        anchors.insert_der(inputs.certs[i]) catch { _ => { errors += 1 } }
+    }
+    RootStore { anchors: move anchors, errors }
+}
+
+pub fn system(loader: NativeRootsLoader<RootStore>) -> std.sync.Shared<RootStore> needs { std.sys.Env, std.sys.Fs, std.sys.TlsRoots } fails { std.tasks.Cancelled } {
+    if @OVERRIDES@ { return std.sync.Shared.new(read_overrides()) }
+    loader.read_with(false,{ =>
+        let roots = try tls.TrustStore.system()
+        match move roots {
+            .Ok(anchors) => { let errors = anchors.skipped(); RootStore { anchors: move anchors, errors } },
+            .Err(_) => RootStore { anchors: tls.TrustStore.new(), errors: 1 }
+        }
+    })?
+}

@@ -81,5 +81,9 @@ pub fn translate(root: &Path, package: &str) -> Result<BTreeMap<&'static str, St
             &ns("network_policy"),
         )?,
     );
+    units.insert(
+        "native_roots",
+        crate::native_roots::translate(&read(&dir.join("native_roots.rs"))?, &ns("native_roots"))?,
+    );
     Ok(units)
 }

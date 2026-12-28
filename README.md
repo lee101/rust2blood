@@ -1058,11 +1058,13 @@ prints the contracts as its first JSON line, followed by replay results.
 ### HTTP network policy
 
 `rust2blood http-library CODEX_RS PACKAGE` emits a deterministic JSON map
-from 15 module names to Blood source. Each module uses a subnamespace of
+from 16 module names to Blood source. Each module uses a subnamespace of
 the supplied package identifier. The compiler checks all inputs before
 writing the map, so a failed translation cannot publish a subset. This
 includes the provider header and request body policies from related crates.
-Consumers supply the Blood `http` dependency for cookie storage. The response reader accepts a process stream and network permit.
+Consumers supply the Blood `http` and `tls` dependencies for cookie storage
+and trust anchor import. The response reader accepts a process stream and
+network permit.
 Use `response-limit FILE NS RESPONSE POLICY_NS --transport DRIVER --budget PACKAGE.response_limit`
 to share the same budget with a custom driver generated from the same
 Rust inputs. Native drivers and the complete Cargo package remain outside
@@ -1241,8 +1243,14 @@ read status mapping and the three-domain snapshot shape. It emits the
 source domain IDs in user, admin and system order. Call `pool_route` with
 the default policy flag, custom trust flag, platform flags and a lazy
 manual-proxy lookup. A missing route prevents sharing. A macOS host must
-also read and compare all three trust domains before reuse. Native root
-store loading and coalescing overlapping loads remain separate work.
+also read and compare all three trust domains before reuse. The `native_roots` module in `http-library` uses
+`std.sync.SingleFlight` to share a platform read only while it is running.
+Keep one `NativeRootsLoader<RootStore>` for the process and release each
+shared result. File and directory overrides bypass sharing, even when the
+variable is present but empty. The native adapter reads regular PEM files
+up to 16 MiB each, deduplicates DER certificates, and returns import
+diagnostics as a count. Blood TLS and rustls can differ in certificate
+acceptance. The generated loader does not replace libcurl verification.
 
 Supply a parsed URI scheme to `route`. The caller owns platform discovery
 and passes a monotonic nanosecond clock and lookup callback to
