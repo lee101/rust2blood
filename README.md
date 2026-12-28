@@ -96,8 +96,27 @@ The shapes pass follows conventional library module paths and explicit imports a
 `rust2blood dispatch FILE NS MACRO` reads a single Rust method table with
 `Variant => "method" { ... }` entries. The generated Blood enum and lookup
 preserve method identities. This pass treats payloads as opaque and leaves
-implementation and capability checks to the server. Duplicate entries,
-conditional compilation and unknown outer attributes fail generation.
+implementation and capability checks to the server. Add
+`--experimental MACRO_NAMESPACE` to emit a Blood ExperimentalApi derive
+and preserve the explicit reason on each gated variant. Duplicate entries,
+conditional compilation and malformed method annotations fail generation.
+
+`rust2blood libraries ROOT codex-experimental-api-macros` checks the
+Rust proc macro and dependencies, then emits a native Blood deriver.
+Use `@derive(ExperimentalApi)` on the type and
+`@ExperimentalApi(reason: "method.field")` on a variant or field.
+`@ExperimentalApi(nested: true)` delegates to the field, including through
+options, vectors and maps. In declaration order, the first active reason
+wins. An option containing an empty collection is still present.
+`Type.experimental_fields()` returns direct registrations; named fields
+use ASCII camel casing and translated tuple slots use `field_name: "0"`,
+`field_name: "1"`, etc.
+
+`rust2blood experimental-inventory NS MACRO_NAMESPACE FILE...` emits
+a deterministic aggregate of top-level derived struct fields from the
+selected Rust declaration files. Supply active modules only: this pass
+does not expand macros, walk inline modules or evaluate cfg attributes.
+The CIB parity probe compares the aggregate with Rust's linker inventory.
 
 `method FILE NS TYPE NAME` selects one inherent query taking only a
 unit-enum or named-field record receiver. `methods ROOT` and `method-probes ROOT` emit isolated

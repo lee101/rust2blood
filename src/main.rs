@@ -636,10 +636,27 @@ fn run() -> Result<(), String> {
             let file = syn::parse_file(&src).map_err(|e| e.to_string())?;
             println!("{}", commands::generate(&file, ns, name)?);
         }
-        [cmd, path, ns, name] if cmd == "dispatch" && ns.split('.').all(ident) && ident(name) => {
+        [cmd, path, ns, name, options @ ..]
+            if cmd == "dispatch" && ns.split('.').all(ident) && ident(name) =>
+        {
+            let macros = match options {
+                [] => None,
+                [flag, m] if flag == "--experimental" && m.split('.').all(ident) => {
+                    Some(m.as_str())
+                }
+                _ => return Err("expected --experimental MACRO_NAMESPACE".into()),
+            };
             let src = fs::read_to_string(path).map_err(|e| e.to_string())?;
             let file = syn::parse_file(&src).map_err(|e| e.to_string())?;
-            println!("{}", dispatch::generate(&file, ns, name)?);
+            println!("{}", dispatch::generate(&file, ns, name, macros)?);
+        }
+        [cmd, ns, macros, paths @ ..]
+            if cmd == "experimental-inventory"
+                && !paths.is_empty()
+                && ns.split('.').all(ident)
+                && macros.split('.').all(ident) =>
+        {
+            print!("{}", cargo::experimental::inventory(ns, macros, paths)?);
         }
         [cmd, path, ns, name, flag, source, macros]
             if cmd == "wire-read"

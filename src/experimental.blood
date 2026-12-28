@@ -1,0 +1,130 @@
+
+pub struct ExperimentalField { pub type_name: str, pub field_name: str, pub reason: str }
+pub struct Mark { pub reason: str = "", pub nested: bool = false, pub field_name: str = "" }
+
+pub fn just(reason: str) -> Option<str> { .Some(reason.clone()) }
+pub fn stable() -> Option<str> { .None }
+pub fn registration(t: str, k: str, r: str) -> ExperimentalField {
+    ExperimentalField { type_name:t.clone(), field_name:k.clone(), reason:r.clone() }
+}
+pub fn some<T>(v: Option<T>) -> bool { v is .Some(_) }
+pub fn many<T>(v: Vec<T>) -> bool { !v.is_empty() }
+pub fn mapped<K,V>(v: Map<K,V>) -> bool { !v.is_empty() }
+pub fn ordered<K,V>(v: std.BTreeMap<K,V>) -> bool { !v.is_empty() }
+
+@deriver(derive_experimental_api, attrs: Mark, uses: [just,stable,registration,some,many,mapped,ordered])
+pub trait ExperimentalApi {
+    fn experimental_reason(value: Self) -> Option<str>
+    fn experimental_fields() -> Vec<ExperimentalField>
+}
+
+impl<T: ExperimentalApi> ExperimentalApi for Option<T> {
+    fn experimental_reason(value: Self) -> Option<str> {
+        let .Some(v) = value else { return .None }
+        v.experimental_reason()
+    }
+    fn experimental_fields() -> Vec<ExperimentalField> { [] }
+}
+impl<T: ExperimentalApi> ExperimentalApi for Vec<T> {
+    fn experimental_reason(value: Self) -> Option<str> {
+        for v in value { if v.experimental_reason() is .Some(r) { return .Some(move r) } }
+        .None
+    }
+    fn experimental_fields() -> Vec<ExperimentalField> { [] }
+}
+impl<K,V: ExperimentalApi> ExperimentalApi for Map<K,V> {
+    fn experimental_reason(value: Self) -> Option<str> {
+        for v in value.values_view() { if v.experimental_reason() is .Some(r) { return .Some(move r) } }
+        .None
+    }
+    fn experimental_fields() -> Vec<ExperimentalField> { [] }
+}
+impl<K,V: ExperimentalApi> ExperimentalApi for std.BTreeMap<K,V> {
+    fn experimental_reason(value: Self) -> Option<str> {
+        let result: Option<str> = .None
+        value.for_each { k,v => if result is .None { result = v.experimental_reason() } }
+        move result
+    }
+    fn experimental_fields() -> Vec<ExperimentalField> { [] }
+}
+
+priv fn camel(key: str) -> str {
+    let out = ""
+    let upper = false
+    for c in key.chars() {
+        if c == 95 { upper = true; continue }
+        std.text.push_scalar(mut out,if upper && c >= 97 && c <= 122 { c-32 } else { c })
+        upper = false
+    }
+    move out
+}
+
+priv fn present(mut b: std.meta.Builder, s: std.meta.Schema, ty: std.meta.Ty, access: std.meta.Expr) -> std.meta.Expr {
+    let node = std.meta.ty_node(s,ty)
+    if node is .Bool || node is .Scalar { kind:.Bool } { return access }
+    let .Named { def,args } = node else { return std.meta.bool_lit(mut b,true) }
+    let path = std.meta.def_info(s,def).path
+    let index: u64 = match path {
+        "std.Option" => 3, "std.Vec" => 4, "std.Map" => 5, "std.BTreeMap" => 6,
+        _ => return std.meta.bool_lit(mut b,true),
+    }
+    std.meta.push_expr(mut b,.Call { callee:s.uses[index],type_args:args.clone(),has_member:false,member:"",args:[std.meta.read_arg(access)] })
+}
+
+priv fn expand(s: std.meta.Schema) -> std.meta.DerivePlan fails { std.meta.Refused } {
+    let b = std.meta.builder(s)
+    let value = std.meta.param(mut b,0)
+    let none = std.meta.fn_call(mut b,s.uses[1],[])
+    let body = none
+    let items: Vec<std.meta.ListItem> = []
+    let info = std.meta.def_info(s,s.target)
+    if info.shape is .Enum { .. } {
+        let arms: Vec<std.meta.MatchArm> = []
+        for v in s.variants() {
+            let pat = std.meta.variant_bind_pat(mut b,s.target,v.name,"v",v.fields)
+            let branch = none
+            if std.meta.attr(v.attrs,"reason")? is .Some(.Str { value:reason }) {
+                let text = std.meta.str_lit(mut b,reason)
+                branch = std.meta.fn_call(mut b,s.uses[0],[std.meta.read_arg(text)])
+            }
+            arms.push(std.meta.arm(mut b,pat,branch))
+        }
+        body = std.meta.match_expr(mut b,value,arms)
+    } else {
+        let fields = s.fields()
+        let i = fields.len()
+        while i > 0 {
+            i -= 1
+            let f = fields[i]
+            let access = std.meta.field_expr(mut b,value,f.name)
+            if std.meta.attr(f.attrs,"reason")? is .Some(.Str { value:reason }) {
+                let text = std.meta.str_lit(mut b,reason)
+                let yes = std.meta.fn_call(mut b,s.uses[0],[std.meta.read_arg(text)])
+                let cond = present(mut b,s,f.ty,access)
+                body = std.meta.if_expr(mut b,cond,yes,body)
+                let key = std.meta.attr_str(f.attrs,"field_name",camel(f.name))?
+                let t = std.meta.str_lit(mut b,info.name)
+                let k = std.meta.str_lit(mut b,key)
+                let row = std.meta.fn_call(mut b,s.uses[2],[std.meta.read_arg(t),std.meta.read_arg(k),std.meta.read_arg(text)])
+                items.push(.Value { expr:row })
+            } else if std.meta.attr_bool(f.attrs,"nested")? {
+                let nested = std.meta.trait_call(mut b,s.trait_def,"experimental_reason",[std.meta.read_arg(access)])
+                let name = std.meta.numbered("reason",i)
+                let local = std.meta.local(mut b,name)
+                let ty = std.meta.trait_fns(s)?[0].return_type
+                let .Named { def,args } = std.meta.ty_node(s,ty) else { fail std.meta.Refused { field:f.name.clone(),reason:"expected Option" } }
+                let cond = std.meta.push_expr(mut b,.Call { callee:s.uses[3],type_args:args.clone(),has_member:false,member:"",args:[std.meta.read_arg(local)] })
+                let select = std.meta.if_expr(mut b,cond,local,body)
+                body = std.meta.let_expr(mut b,name,ty,nested,select)
+            }
+        }
+    }
+    items.reverse()
+    let rows = std.meta.push_expr(mut b,.List {items:move items,clause:.None})
+    std.meta.emit(b,[std.meta.ImplFn { name:"experimental_reason",overflow:.Default,body },
+        std.meta.ImplFn { name:"experimental_fields",overflow:.Default,body:rows }])
+}
+
+pub fn derive_experimental_api(s: std.meta.Schema) -> std.meta.DerivePlan {
+    expand(s) catch { std.meta.Refused { field,reason } => { .Refuse { field:move field,reason:move reason } } }
+}

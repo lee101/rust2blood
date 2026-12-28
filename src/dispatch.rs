@@ -1,19 +1,27 @@
-//! Extract method identities only. Payload blocks stay opaque to this pass.
+//! Extract method identities and explicit method gates. Payload blocks stay opaque.
 use std::collections::BTreeSet;
 use syn::{
     Attribute, Ident, LitStr, Token, braced,
     parse::{Parse, ParseStream},
 };
 
-struct Table(Vec<(Ident, String)>);
+struct Table(Vec<(Ident, String, Option<String>)>);
 impl Parse for Table {
     fn parse(input: ParseStream<'_>) -> syn::Result<Self> {
         let mut entries = vec![];
         let mut variants = BTreeSet::new();
         let mut methods = BTreeSet::new();
         while !input.is_empty() {
+            let mut reason = None;
             for attr in input.call(Attribute::parse_outer)? {
-                if !attr.path().is_ident("experimental") && !attr.path().is_ident("doc") {
+                if attr.path().is_ident("experimental") {
+                    if reason
+                        .replace(attr.parse_args::<LitStr>()?.value())
+                        .is_some()
+                    {
+                        return Err(input.error("duplicate experimental annotation"));
+                    }
+                } else if !attr.path().is_ident("doc") {
                     return Err(syn::Error::new_spanned(
                         attr,
                         "unsupported method attribute",
@@ -40,7 +48,7 @@ impl Parse for Table {
             let body;
             braced!(body in input);
             body.parse::<proc_macro2::TokenStream>()?;
-            entries.push((variant, method));
+            entries.push((variant, method, reason));
             if !input.is_empty() {
                 input.parse::<Token![,]>()?;
             }
@@ -51,7 +59,12 @@ impl Parse for Table {
         Ok(Self(entries))
     }
 }
-pub fn generate(file: &syn::File, ns: &str, name: &str) -> Result<String, String> {
+pub fn generate(
+    file: &syn::File,
+    ns: &str,
+    name: &str,
+    macros: Option<&str>,
+) -> Result<String, String> {
     let matches: Vec<_> = file
         .items
         .iter()
@@ -71,12 +84,22 @@ pub fn generate(file: &syn::File, ns: &str, name: &str) -> Result<String, String
         .parse_body::<Table>()
         .map_err(|e| e.to_string())?
         .0;
-    let mut out = format!("namespace {ns}\n\npub enum Method {{\n");
-    for (v, _) in &entries {
+    let mut out = format!("namespace {ns}\n\n");
+    if let Some(m) = macros {
+        out += &format!("@derive({m}.ExperimentalApi)\n");
+    }
+    out += "pub enum Method {\n";
+    for (v, _, reason) in &entries {
+        if let (Some(m), Some(r)) = (macros, reason) {
+            out += &format!(
+                "    @{m}.ExperimentalApi(reason: {:?})\n",
+                r.replace('$', "$$")
+            );
+        }
         out += &format!("    V{v},\n");
     }
     out += "}\n\npub fn lookup(method: str) -> Option<Method> {\n    match method {\n";
-    for (v, s) in entries {
+    for (v, s, _) in entries {
         out += &format!("        \"{s}\" => .Some(Method.V{v}),\n");
     }
     out += "        _ => .None,\n    }\n}";
@@ -89,14 +112,17 @@ fn validates_dispatch() {
             &syn::parse_file(&format!("table!{{{s}}}")).unwrap(),
             "a",
             "table",
+            Some("gates"),
         )
     };
     assert!(
         parse(r#"#[experimental("test")] A => "foo/read" { params: Vec<(i32,i32)>, },"#)
             .unwrap()
-            .contains("Some(Method.VA)")
+            .contains("@gates.ExperimentalApi(reason: \"test\")\n    VA,")
     );
     for invalid in [
+        r#"#[experimental(nested)] A=>"a"{}"#,
+        r#"#[experimental("x")] #[experimental("y")] A=>"a"{}"#,
         r#"A=>"a"{},A=>"b"{}"#,
         r#"A=>"a"{},B=>"a"{}"#,
         r#"#[cfg(test)] A=>"a"{}"#,

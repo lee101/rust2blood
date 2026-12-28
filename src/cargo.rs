@@ -13,6 +13,8 @@ mod cargo_bin;
 mod content_support;
 #[path = "context_ids.rs"]
 mod context_ids;
+#[path = "experimental.rs"]
+pub mod experimental;
 #[path = "fragments.rs"]
 mod fragments;
 #[path = "install.rs"]
@@ -193,6 +195,18 @@ fn translate(
         None
     };
     let entries = array(pkg, "dependencies")?;
+    if !program && pkg["name"] == experimental::PACKAGE {
+        if lib["kind"][0] != "proc-macro" || binding.is_some() {
+            return Err("expected ExperimentalApi proc macro".into());
+        }
+        let source = inside(dir, string(lib, "src_path")?)?;
+        let code = experimental::translate(&source, namespace, entries)?;
+        for name in ["ExperimentalApi", "ExperimentalField", "Mark"] {
+            types.insert(name.into(), format!("{namespace}.{name}"));
+        }
+        exports.insert("derive_experimental_api".into(), 1);
+        return Ok(code);
+    }
     if !program && pkg["name"] == plugins::PACKAGE {
         let source = inside(dir, string(lib, "src_path")?)?;
         let code = plugins::translate(root, pkg, &source, namespace, entries, libs)?;
