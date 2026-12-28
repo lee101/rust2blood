@@ -1032,6 +1032,20 @@ crate. It links the translated absolute-path package. Slice constants become
 vector functions; use `PluginIndex.ordered_ids()` for BTreeMap key order.
 Discovery uses Blood's filesystem capability on UTF-8 paths.
 
+`rust2blood libraries ROOT codex-execpolicy-rules` translates the in-memory
+Unix policy evaluator and links the generated absolute-path library. The
+compiler checks all six Rust modules, lowers literal decision and protocol
+matches, and generates Unicode tables from caseless 0.2.2 and
+unicode-normalization 0.1.25. Blood applies NFD, full case folding and
+NFD, with a separate ASCII fast path. The fuzzy-search fold is not used.
+
+The Blood map holds the workspace's concrete `PrefixRule` values rather
+than Rust `Arc<dyn Rule>` objects. External custom rule implementations
+are not translated. Use `matches_for_command_with_options` for raw matches
+or `check_with_options` to supply a fallback. Executable paths are UTF-8.
+This package excludes Starlark loading (`codex-execpolicy`), Windows
+executable suffix handling and live command execution.
+
 `rust2blood libraries ROOT codex-http-headers-helper` checks the Rust
 helper, its active dependencies and the Unix process-group operations
 it calls. The generated library depends on the translated

@@ -1,0 +1,64 @@
+priv fn number(table: str, start: u64, width: u64) -> u32 {
+    let n: u32 = 0
+    for i in start..start+width {
+        let b = table.byte(i).to_u32()
+        n = n*16 + (if b <= 57 { b-48 } else { b-87 })
+    }
+    n
+}
+priv fn lookup(table: str, width: u64, cp: u32) -> Option<u64> {
+    let lo: u64 = 0
+    let hi = table.len()/width
+    while lo < hi {
+        let mid = lo+(hi-lo)/2
+        let key = number(table,mid*width,6)
+        if key == cp { return .Some(mid*width+6) }
+        if key < cp { lo = mid+1 } else { hi = mid }
+    }
+    .None
+}
+
+priv struct Mark { cp: u32, rank: u32 }
+priv struct Normalizer { result: str, marks: Vec<Mark> }
+priv fn Normalizer.flush(mut n: Normalizer) {
+    if n.marks.len() > 1 { n.marks.sort_by { a,b => a.rank.cmp(b.rank) } }
+    for m in n.marks { std.text.push_scalar(mut n.result,m.cp) }
+    n.marks.clear()
+}
+priv fn Normalizer.add(mut n: Normalizer, cp: u32) {
+    if cp >= 768 {
+        if lookup(CLASS,8,cp) is .Some(pos) {
+            n.marks.push(Mark { cp,rank:number(CLASS,pos,2) })
+            return
+        }
+    }
+    if !n.marks.is_empty() { n.flush() }
+    std.text.push_scalar(mut n.result,cp)
+}
+priv fn normalize(s: str, folding: bool) -> str {
+    let n = Normalizer { result:"", marks:[] }
+    for cp in s.chars() {
+        if cp < 128 {
+            if folding && cp >= 65 && cp <= 90 { n.add(cp+32) } else { n.add(cp) }
+            continue
+        }
+        if !folding && cp >= 44032 && cp <= 55203 {
+            let index = cp-44032
+            n.add(4352 + index/588)
+            n.add(4449 + (index%588)/28)
+            if index%28 != 0 { n.add(4519 + index%28) }
+            continue
+        }
+        let pos = if folding { lookup(FOLD,11,cp) } else { lookup(NFD,11,cp) }
+        let .Some(at) = pos else { n.add(cp); continue }
+        let off = number(if folding { FOLD } else { NFD },at,4).to_u64()
+        let size = number(if folding { FOLD } else { NFD },at+4,1).to_u64()
+        for j in off..off+size { n.add(number(SCALARS,j*6,6)) }
+    }
+    n.flush()
+    move n.result
+}
+pub fn canonical_key(s: str) -> str {
+    if std.text.is_ascii(s) { return std.text.ascii_lower_str(s) }
+    normalize(normalize(s,false),true)
+}

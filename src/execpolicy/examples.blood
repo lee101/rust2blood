@@ -1,0 +1,143 @@
+priv fn debug_escape(cp: u32) -> bool {
+    let lo: u64 = 0
+    let hi = ESCAPES.len()/6
+    while lo < hi {
+        let mid = lo + (hi-lo)/2
+        if number(ESCAPES,mid*6,6) <= cp { lo = mid+1 } else { hi = mid }
+    }
+    lo%2 == 1
+}
+priv fn quoted(text: str) -> str {
+    let out = "\""
+    for c in text.chars() {
+        match c {
+            0 => out.push("\\0"),
+            9 => out.push("\\t"),
+            10 => out.push("\\n"),
+            13 => out.push("\\r"),
+            34 => out.push("\\\""),
+            92 => out.push("\\\\"),
+            _ => {
+                if debug_escape(c) {
+                    out.push("\\u{")
+                    std.text.push_hex_u64(mut out,c.to_u64(),1)
+                    out.push("}")
+                } else { std.text.push_scalar(mut out,c) }
+            },
+        }
+    }
+    out.push("\"")
+    move out
+}
+priv fn debug_list(values: Vec<str>) -> str {
+    let parts: Vec<str> = []
+    for v in values { parts.push(quoted(v)) }
+    let joined = std.text.join(parts,", ")
+    "[$joined]"
+}
+priv fn debug_option(value: Option<str>) -> str {
+    if value is .Some(s) { return "Some(${quoted(s)})" }
+    "None"
+}
+priv fn decision_name(d: Decision) -> str {
+    match d { .Allow => "Allow", .Prompt => "Prompt", .PromptUser => "PromptUser", .Forbidden => "Forbidden" }
+}
+priv fn debug_rule(r: PrefixRule) -> str {
+    let rest: Vec<str> = []
+    for t in r.pattern.rest {
+        match t {
+            .Single(v) => rest.push("Single(${quoted(v)})"),
+            .Alts(values) => rest.push("Alts(${debug_list(values)})"),
+        }
+    }
+    let args = std.text.join(rest,", ")
+    "PrefixRule { pattern: PrefixPattern { canonical_matching: ${r.pattern.canonical_matching}, first: ${quoted(r.pattern.first)}, rest: [$args] }, decision: ${decision_name(r.decision)}, justification: ${debug_option(r.justification)} }"
+}
+priv fn debug_hit(m: RuleMatch) -> str {
+    match m {
+        .HeuristicsRuleMatch { command,decision } =>
+            "HeuristicsRuleMatch { command: ${debug_list(command)}, decision: ${decision_name(decision)} }",
+        .PrefixRuleMatch { matched_prefix,decision,resolved_program,justification } => {
+            let program = "None"
+            if resolved_program is .Some(path) { program = "Some(AbsolutePathBuf(${quoted(path.as_path())}))" }
+            "PrefixRuleMatch { matched_prefix: ${debug_list(matched_prefix)}, decision: ${decision_name(decision)}, resolved_program: $program, justification: ${debug_option(justification)} }"
+        },
+    }
+}
+
+impl std.Show for Error {
+    fn show(e: Self, mut out: str) {
+        match e {
+            .InvalidDecision(s) => out.push("invalid decision: $s"),
+            .InvalidPattern(s) => out.push("invalid pattern element: $s"),
+            .InvalidExample(s) => out.push("invalid example: $s"),
+            .InvalidRule(s) => out.push("invalid rule: $s"),
+            .ExampleDidNotMatch { rules,examples,.. } =>
+                out.push("expected every example to match at least one rule. rules: ${debug_list(rules)}; unmatched examples: ${debug_list(examples)}"),
+            .ExampleDidMatch { rule,example,.. } =>
+                out.push("expected example to not match rule `$rule`: $example"),
+        }
+    }
+}
+
+// Match shlex 1.3's chunk selection for diagnostics only. Never run these strings.
+priv fn render_example(cmd: Vec<str>) -> str {
+    let out = ""
+    for arg in cmd {
+        if !out.is_empty() { out.push(" ") }
+        if arg.is_empty() { out.push("''"); continue }
+        let start: u64 = 0
+        while start < arg.len() {
+            let i = start
+            let plain = true
+            let single = true
+            let double = true
+            if arg.byte(i) == 94 { plain = false; double = false; i += 1 }
+            while i < arg.len() {
+                let b = arg.byte(i)
+                if b == 0 { return "unable to render example" }
+                let bare = plain && (std.text.is_ascii_alnum(b) || b == 43 || b == 45 || b == 46 || b == 47 || b == 58 || b == 64 || b == 93 || b == 95)
+                let sq = single && b != 39 && b != 94 && b != 92
+                let dq = double && b != 96 && b != 36 && b != 33 && b != 94
+                if !bare && !sq && !dq { break }
+                plain = bare
+                single = sq
+                double = dq
+                i += 1
+            }
+            let chunk = arg[start..i]
+            if plain { out.push(chunk) }
+            else if single { out.push("'$chunk'") }
+            else {
+                out.push("\"")
+                for c in chunk.chars() {
+                    if c == 34 || c == 92 { out.push("\\") }
+                    std.text.push_scalar(mut out,c)
+                }
+                out.push("\"")
+            }
+            start = i
+        }
+    }
+    move out
+}
+pub fn validate_match_examples(p: Policy, rules: Vec<PrefixRule>, examples: Vec<Vec<str>>)
+    needs { std.sys.Fs,std.sys.Env } fails { Error } {
+    let missing: Vec<str> = []
+    for cmd in examples {
+        if p.matches_for_command_with_options(cmd,MatchOptions { resolve_host_executables:true }).is_empty() {
+            missing.push(render_example(cmd))
+        }
+    }
+    if missing.is_empty() { return }
+    let labels: Vec<str> = []
+    for r in rules { labels.push(debug_rule(r)) }
+    fail Error.ExampleDidNotMatch { rules:move labels,examples:move missing,location:.None }
+}
+pub fn validate_not_match_examples(p: Policy, rules: Vec<PrefixRule>, examples: Vec<Vec<str>>)
+    needs { std.sys.Fs,std.sys.Env } fails { Error } {
+    for cmd in examples {
+        let hits = p.matches_for_command_with_options(cmd,MatchOptions { resolve_host_executables:true })
+        if !hits.is_empty() { fail Error.ExampleDidMatch { rule:debug_hit(hits[0]),example:render_example(cmd),location:.None } }
+    }
+}

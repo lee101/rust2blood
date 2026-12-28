@@ -13,6 +13,8 @@ mod cargo_bin;
 mod content_support;
 #[path = "context_ids.rs"]
 mod context_ids;
+#[path = "execpolicy/mod.rs"]
+mod execpolicy;
 #[path = "experimental.rs"]
 pub mod experimental;
 #[path = "fragments.rs"]
@@ -197,6 +199,38 @@ fn translate(
         None
     };
     let entries = array(pkg, "dependencies")?;
+    if !program && pkg["name"] == execpolicy::PACKAGE {
+        let source = inside(dir, string(lib, "src_path")?)?;
+        let code = execpolicy::translate(&source, namespace, target, entries, libs)?;
+        for name in [
+            "Decision",
+            "Error",
+            "TextPosition",
+            "TextRange",
+            "ErrorLocation",
+            "Evaluation",
+            "MatchOptions",
+            "Policy",
+            "RequirementsExecPolicy",
+            "NetworkRuleProtocol",
+            "NetworkRule",
+            "PatternToken",
+            "PrefixPattern",
+            "PrefixRule",
+            "Rule",
+            "RuleMatch",
+        ] {
+            types.insert(name.into(), format!("{namespace}.{name}"));
+        }
+        for name in [
+            "executable_lookup_key",
+            "executable_path_lookup_key",
+            "normalize_network_rule_host",
+        ] {
+            exports.insert(name.into(), 1);
+        }
+        return Ok(code);
+    }
     if !program && pkg["name"] == headers_helper::PACKAGE {
         let source = inside(dir, string(lib, "src_path")?)?;
         let code = headers_helper::translate(root, &source, namespace, target, entries, libs)?;

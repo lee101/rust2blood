@@ -1,0 +1,185 @@
+@derive(Copy,std.Eq)
+pub struct MatchOptions { pub resolve_host_executables: bool = false }
+@derive(std.Eq,std.Json)
+pub struct Evaluation {
+    pub decision: Decision,
+    @std.Json(rename:"matchedRules") pub matched_rules: Vec<RuleMatch>
+}
+pub fn Evaluation.is_match(e: Evaluation) -> bool {
+    for rule in e.matched_rules { if rule is .PrefixRuleMatch { .. } { return true } }
+    false
+}
+priv fn evaluate(move hits: Vec<RuleMatch>) -> Evaluation {
+    assert !hits.is_empty()
+    let decision = Decision.Allow
+    for hit in hits { if hit.decision() > decision { decision = hit.decision() } }
+    Evaluation { decision,matched_rules:move hits }
+}
+
+priv struct RuleIndex { program: str, index: u64 }
+pub struct Policy {
+    priv by_program: Map<str,Vec<PrefixRule>>,
+    priv folded: Map<str,Vec<RuleIndex>>,
+    priv network: Vec<NetworkRule>,
+    priv hosts: Map<str,Vec<@PATH@.AbsolutePathBuf>>
+}
+pub fn Policy.from_parts(move rules: Map<str,Vec<PrefixRule>>, move network: Vec<NetworkRule>,
+    move hosts: Map<str,Vec<@PATH@.AbsolutePathBuf>>) -> Policy {
+    let folded = Map.new<str,Vec<RuleIndex>>()
+    for key in rules.keys_view() {
+        let .Some(bucket) = rules.get_view(key) else { continue }
+        for i in 0..bucket.len() {
+            if !bucket[i].pattern.canonical_matching { continue }
+            let name = canonical_key(key)
+            let group = folded.take_or(name,[])
+            group.push(RuleIndex { program:key.clone(),index:i })
+            folded.insert(move name,move group)
+        }
+    }
+    Policy { by_program:move rules,folded:move folded,network:move network,hosts:move hosts }
+}
+pub fn Policy.new(move rules: Map<str,Vec<PrefixRule>>) -> Policy {
+    Policy.from_parts(move rules,[],Map.new<str,Vec<@PATH@.AbsolutePathBuf>>())
+}
+pub fn Policy.empty() -> Policy { Policy.new(Map.new<str,Vec<PrefixRule>>()) }
+pub fn Policy.rules(p: Policy) -> view Map<str,Vec<PrefixRule>> { p.by_program }
+pub fn Policy.network_rules(p: Policy) -> view Vec<NetworkRule> { p.network }
+pub fn Policy.host_executables(p: Policy) -> view Map<str,Vec<@PATH@.AbsolutePathBuf>> { p.hosts }
+pub fn Policy.get_allowed_prefixes(p: Policy) -> Vec<Vec<str>> {
+    let out: Vec<Vec<str>> = []
+    for group in p.by_program.values_view() {
+        for r in group {
+            if r.decision != .Allow { continue }
+            let prefix: Vec<str> = [r.pattern.first.clone()]
+            for t in r.pattern.rest {
+                match t {
+                    .Single(v) => prefix.push(v.clone()),
+                    .Alts(v) => { let names = std.text.join(v,"|"); prefix.push("[$names]") },
+                }
+            }
+            out.push(move prefix)
+        }
+    }
+    out.sort()
+    out.dedup()
+    move out
+}
+pub fn Policy.add_prefix_rule(mut p: Policy, prefix: Vec<str>, decision: Decision) fails { Error } {
+    if prefix.is_empty() { fail Error.InvalidPattern("prefix cannot be empty") }
+    let rest: Vec<PatternToken> = []
+    for i in 1..prefix.len() { rest.push(.Single(prefix[i].clone())) }
+    let pattern = PrefixPattern { first:prefix[0].clone(),rest:move rest,canonical_matching:false }
+    let group = p.by_program.take_or(prefix[0],[])
+    group.push(PrefixRule { pattern:move pattern,decision,justification:.None })
+    p.by_program.insert(prefix[0].clone(),move group)
+}
+pub fn Policy.add_network_rule(mut p: Policy, raw: str, protocol: NetworkRuleProtocol,
+    decision: Decision, move justification: Option<str>) fails { Error } {
+    let host = normalize_network_rule_host(raw)?
+    if justification is .Some(text) && trimmed(text).is_empty() {
+        fail Error.InvalidRule("justification cannot be empty")
+    }
+    p.network.push(NetworkRule { host:move host,protocol,decision,justification:move justification })
+}
+pub fn Policy.set_host_executable_paths(mut p: Policy, name: str, move paths: Vec<@PATH@.AbsolutePathBuf>) {
+    p.hosts.insert(name.clone(),move paths)
+}
+pub fn Policy.merge_overlay(base: Policy, overlay: Policy) -> Policy {
+    let groups = base.by_program.clone()
+    for key in overlay.by_program.keys_view() {
+        let .Some(more) = overlay.by_program.get_view(key) else { continue }
+        let group = groups.take_or(key,[])
+        group.append_cloned(more)
+        groups.insert(key.clone(),move group)
+    }
+    let network = base.network.clone()
+    network.append_cloned(overlay.network)
+    let hosts = base.hosts.clone()
+    for name in overlay.hosts.keys_view() {
+        if overlay.hosts.get_view(name) is .Some(paths) { hosts.insert(name.clone(),paths.to_owned()) }
+    }
+    Policy.from_parts(move groups,move network,move hosts)
+}
+pub fn Policy.compiled_network_domains(p: Policy) -> (Vec<str>,Vec<str>) {
+    let seen = Map.new<str,bool>()
+    let allow: Vec<str> = []
+    let deny: Vec<str> = []
+    let i = p.network.len()
+    while i > 0 {
+        i -= 1
+        let r = p.network[i]
+        if r.decision != .Allow && r.decision != .Forbidden { continue }
+        if seen.get_view(r.host) is .Some(_) { continue }
+        seen.insert(r.host.clone(),true)
+        if r.decision == .Allow { allow.push(r.host.clone()) } else { deny.push(r.host.clone()) }
+    }
+    allow.reverse()
+    deny.reverse()
+    (move allow,move deny)
+}
+
+priv fn allowed(p: Policy, name: str, path: @PATH@.AbsolutePathBuf) -> bool {
+    let .Some(paths) = p.hosts.get_view(name) else { return true }
+    for item in paths { if item == path { return true } }
+    false
+}
+priv fn candidates(p: Policy, name: str, path: Option<@PATH@.AbsolutePathBuf>,
+    visit: |PrefixRule| -> () from {}) {
+    if path is .Some(full) && !allowed(p,name,full) { return }
+    if p.by_program.get_view(name) is .Some(group) {
+        for r in group {
+            if path is .Some(full) && r.pattern.first != name && !allowed(p,r.pattern.first,full) { continue }
+            visit(r)
+        }
+    }
+    if p.folded.is_empty() { return }
+    let .Some(extra) = p.folded.get_view(canonical_key(name)) else { return }
+    for id in extra {
+        let .Some(group) = p.by_program.get_view(id.program) else { continue }
+        let r = group[id.index]
+        if r.pattern.first == name { continue }
+        if path is .Some(full) && !allowed(p,r.pattern.first,full) { continue }
+        visit(r)
+    }
+}
+pub fn Policy.matches_for_command_with_options(p: Policy, cmd: Vec<str>, options: MatchOptions)
+    -> Vec<RuleMatch> needs { std.sys.Fs,std.sys.Env } {
+    let hits: Vec<RuleMatch> = []
+    if cmd.is_empty() { return move hits }
+    candidates(p,cmd[0],.None,{ r => if r.matches(cmd) is .Some(hit) { hits.push(move hit) } })
+    if !hits.is_empty() || !options.resolve_host_executables { return move hits }
+    let path = @PATH@.AbsolutePathBuf.try_from(cmd[0]) catch { _ => { return move hits } }
+    let .Some(name) = executable_path_lookup_key(path.as_path()) else { return move hits }
+    let basename = cmd.clone()
+    basename[0] = name.clone()
+    candidates(p,name,.Some(path.clone()),{ r =>
+        if r.matches(basename) is .Some(hit) { hits.push(RuleMatch.with_resolved_program(move hit,path)) }
+    })
+    move hits
+}
+pub fn Policy.matches_for_command(p: Policy, cmd: Vec<str>) -> Vec<RuleMatch> needs { std.sys.Fs,std.sys.Env } {
+    p.matches_for_command_with_options(cmd,MatchOptions {})
+}
+pub fn Policy.check_with_options(p: Policy, cmd: Vec<str>, fallback: |Vec<str>| -> Decision from {}, options: MatchOptions)
+    -> Evaluation needs { std.sys.Fs,std.sys.Env } {
+    let hits = p.matches_for_command_with_options(cmd,options)
+    if hits.is_empty() { hits.push(.HeuristicsRuleMatch { command:cmd.clone(),decision:fallback(cmd) }) }
+    evaluate(move hits)
+}
+pub fn Policy.check(p: Policy, cmd: Vec<str>, fallback: |Vec<str>| -> Decision from {})
+    -> Evaluation needs { std.sys.Fs,std.sys.Env } {
+    p.check_with_options(cmd,fallback,MatchOptions {})
+}
+pub fn Policy.check_multiple_with_options(p: Policy, commands: Vec<Vec<str>>, fallback: |Vec<str>| -> Decision from {}, options: MatchOptions)
+    -> Evaluation needs { std.sys.Fs,std.sys.Env } requires !commands.is_empty() {
+    let hits: Vec<RuleMatch> = []
+    for cmd in commands {
+        let evaluation = p.check_with_options(cmd,fallback,options)
+        hits.append_move(move evaluation.matched_rules)
+    }
+    evaluate(move hits)
+}
+pub fn Policy.check_multiple(p: Policy, commands: Vec<Vec<str>>, fallback: |Vec<str>| -> Decision from {})
+    -> Evaluation needs { std.sys.Fs,std.sys.Env } requires !commands.is_empty() {
+    p.check_multiple_with_options(commands,fallback,MatchOptions {})
+}

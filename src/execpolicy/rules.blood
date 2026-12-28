@@ -1,0 +1,185 @@
+@derive(Copy,std.Eq,std.Ord,std.Json,Show)
+pub enum Decision {
+    @std.Json(rename:"allow") Allow,
+    @std.Json(rename:"prompt") Prompt,
+    @std.Json(rename:"prompt-user") PromptUser,
+    @std.Json(rename:"forbidden") Forbidden,
+}
+@derive(Copy,std.Eq)
+pub struct TextPosition { pub line: u64, pub column: u64 }
+@derive(Copy,std.Eq)
+pub struct TextRange { pub start: TextPosition, pub end: TextPosition }
+@derive(std.Eq)
+pub struct ErrorLocation { pub path: str, pub range: TextRange }
+pub enum Error {
+    InvalidDecision(str), InvalidPattern(str), InvalidExample(str), InvalidRule(str),
+    ExampleDidNotMatch { rules: Vec<str>, examples: Vec<str>, location: Option<ErrorLocation> },
+    ExampleDidMatch { rule: str, example: str, location: Option<ErrorLocation> },
+}
+pub fn Error.location(e: Error) -> Option<ErrorLocation> {
+    match e {
+        .ExampleDidNotMatch { location, .. } => location.clone(),
+        .ExampleDidMatch { location, .. } => location.clone(),
+        _ => .None,
+    }
+}
+pub fn Error.with_location(move e: Error, move where_at: ErrorLocation) -> Error {
+    if e.location() is .Some(_) { return move e }
+    match move e {
+        .ExampleDidNotMatch { rules, examples, .. } => .ExampleDidNotMatch { rules:move rules,examples:move examples,location:.Some(move where_at) },
+        .ExampleDidMatch { rule, example, .. } => .ExampleDidMatch { rule:move rule,example:move example,location:.Some(move where_at) },
+        other => move other,
+    }
+}
+pub fn Decision.parse(raw: str) -> Decision fails { Error } {
+    match raw {
+@DECISIONS@
+        _ => fail Error.InvalidDecision(raw.clone()),
+    }
+}
+pub fn executable_lookup_key(raw: str) -> str { raw.clone() }
+pub fn executable_path_lookup_key(path: str) -> Option<str> {
+    let end = path.len()
+    while end > 0 {
+        if path.byte(end-1) == 47 { end -= 1; continue }
+        if path.byte(end-1) == 46 && (end == 1 || path.byte(end-2) == 47) { end -= 1; continue }
+        break
+    }
+    if end == 0 { return .None }
+    let start = end
+    while start > 0 && path.byte(start-1) != 47 { start -= 1 }
+    let name = path[start..end].clone()
+    if name == ".." { return .None }
+    .Some(move name)
+}
+
+@derive(std.Eq)
+pub enum PatternToken { Single(str), Alts(Vec<str>) }
+pub fn PatternToken.alternatives(t: PatternToken) -> Vec<str> {
+    match t { .Single(value) => [value.clone()], .Alts(values) => values.clone() }
+}
+@derive(std.Eq)
+pub struct PrefixPattern { pub canonical_matching: bool, pub first: str, pub rest: Vec<PatternToken> }
+priv fn same(a: str, b: str, fold: bool) -> bool {
+    if a == b { return true }
+    if !fold { return false }
+    if std.text.is_ascii(a) && std.text.is_ascii(b) { return std.text.eq_ignore_ascii_case(a,b) }
+    canonical_key(a) == canonical_key(b)
+}
+priv fn accepts(t: PatternToken, arg: str, fold: bool) -> bool {
+    match t {
+        .Single(value) => same(value,arg,fold),
+        .Alts(values) => {
+            for v in values { if same(v,arg,fold) { return true } }
+            false
+        },
+    }
+}
+pub fn PrefixPattern.matches_prefix(p: PrefixPattern, cmd: Vec<str>) -> Option<Vec<str>> {
+    if cmd.len() <= p.rest.len() || !same(p.first,cmd[0],p.canonical_matching) { return .None }
+    for i in 0..p.rest.len() {
+        if !accepts(p.rest[i],cmd[i+1],p.canonical_matching) { return .None }
+    }
+    let prefix: Vec<str> = []
+    for i in 0..p.rest.len()+1 { prefix.push(cmd[i].clone()) }
+    .Some(move prefix)
+}
+@derive(std.Eq)
+pub struct PrefixRule { pub pattern: PrefixPattern, pub decision: Decision, pub justification: Option<str> }
+@derive(std.Eq,std.Json)
+pub enum RuleMatch {
+    @std.Json(rename:"prefixRuleMatch") PrefixRuleMatch {
+        @std.Json(rename:"matchedPrefix") matched_prefix: Vec<str>,
+        decision: Decision,
+        @std.Json(rename:"resolvedProgram",omit_empty) resolved_program: Option<@PATH@.AbsolutePathBuf>,
+        @std.Json(omit_empty) justification: Option<str>
+    },
+    @std.Json(rename:"heuristicsRuleMatch") HeuristicsRuleMatch { command: Vec<str>, decision: Decision },
+}
+pub fn RuleMatch.decision(m: RuleMatch) -> Decision {
+    match m {
+        .PrefixRuleMatch { decision,.. } => decision,
+        .HeuristicsRuleMatch { decision,.. } => decision,
+    }
+}
+pub fn RuleMatch.with_resolved_program(move m: RuleMatch, path: @PATH@.AbsolutePathBuf) -> RuleMatch {
+    match move m {
+        .PrefixRuleMatch { matched_prefix,decision,justification,.. } =>
+            .PrefixRuleMatch { matched_prefix:move matched_prefix, decision, resolved_program:.Some(path.clone()), justification:move justification },
+        other => move other,
+    }
+}
+pub trait Rule {
+    fn program(r: Self) -> view str
+    fn matches(r: Self, cmd: Vec<str>) -> Option<RuleMatch>
+}
+impl Rule for PrefixRule {
+    fn program(r: Self) -> view str { r.pattern.first }
+    fn matches(r: Self, cmd: Vec<str>) -> Option<RuleMatch> {
+        let .Some(prefix) = r.pattern.matches_prefix(cmd) else { return .None }
+        .Some(.PrefixRuleMatch { matched_prefix: move prefix, decision:r.decision, resolved_program:.None, justification:r.justification.clone() })
+    }
+}
+
+@derive(Copy,std.Eq)
+pub enum NetworkRuleProtocol { Http, Https, Socks5Tcp, Socks5Udp }
+pub fn NetworkRuleProtocol.parse(raw: str) -> NetworkRuleProtocol fails { Error } {
+    match raw {
+@PROTOCOLS@
+        _ => fail Error.InvalidRule("network_rule protocol must be one of http, https, socks5_tcp, socks5_udp (got $raw)"),
+    }
+}
+pub fn NetworkRuleProtocol.as_policy_string(p: NetworkRuleProtocol) -> str {
+    match p { .Http => "http", .Https => "https", .Socks5Tcp => "socks5_tcp", .Socks5Udp => "socks5_udp" }
+}
+@derive(std.Eq)
+pub struct NetworkRule { pub host: str, pub protocol: NetworkRuleProtocol, pub decision: Decision, pub justification: Option<str> }
+priv fn port(s: str) -> bool {
+    for c in s.chars() { if c < 48 || c > 57 { return false } }
+    !s.is_empty()
+}
+priv fn whitespace(c: u32) -> bool {
+    (c >= 9 && c <= 13) || c == 32 || c == 133 || c == 160 || c == 5760
+        || (c >= 8192 && c <= 8202) || c == 8232 || c == 8233
+        || c == 8239 || c == 8287 || c == 12288
+}
+priv fn trimmed(s: str) -> str {
+    let start = s.len()
+    let end: u64 = 0
+    let i: u64 = 0
+    for c in s.chars() {
+        let next = i+std.text.scalar_len(s.byte(i))
+        if !whitespace(c) {
+            if start == s.len() { start = i }
+            end = next
+        }
+        i = next
+    }
+    if start >= end { return "" }
+    s[start..end].clone()
+}
+pub fn normalize_network_rule_host(raw: str) -> str fails { Error } {
+    let h = trimmed(raw)
+    if h.contains("/") || h.contains("?") || h.contains("#") {
+        fail Error.InvalidRule("network_rule host must be a hostname or IP literal (without scheme or path)")
+    }
+    if h.starts_with("[") {
+        let pair = std.text.split_once(h,"]") catch { _ => { fail Error.InvalidRule("network_rule host has an invalid bracketed IPv6 literal") } }
+        if !pair.after.is_empty() && (!pair.after.starts_with(":") || !port(pair.after[1..pair.after.len()])) {
+            fail Error.InvalidRule("network_rule host contains an unsupported suffix: $raw")
+        }
+        h = pair.before[1..pair.before.len()].clone()
+    } else if h.contains(":") {
+        let pair = std.text.split_once(h,":") catch { _ => { fail Error.InvalidRule("invalid host") } }
+        if !pair.before.is_empty() && port(pair.after) { h = pair.before.clone() }
+    }
+    let end = h.len()
+    while end > 0 && h.byte(end-1) == 46 { end -= 1 }
+    let host = std.text.ascii_lower_str(trimmed(h[0..end]))
+    if host.is_empty() { fail Error.InvalidRule("network_rule host cannot be empty") }
+    if host.contains("*") { fail Error.InvalidRule("network_rule host must be a specific host; wildcards are not allowed") }
+    for c in host.chars() {
+        if whitespace(c) { fail Error.InvalidRule("network_rule host cannot contain whitespace") }
+    }
+    move host
+}

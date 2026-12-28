@@ -1,0 +1,110 @@
+pub struct RequirementsExecPolicy { priv policy: Policy }
+pub fn RequirementsExecPolicy.new(move policy: Policy) -> RequirementsExecPolicy {
+    RequirementsExecPolicy { policy:move policy }
+}
+pub fn RequirementsExecPolicy.as_ref(req: RequirementsExecPolicy) -> view Policy { req.policy }
+pub fn RequirementsExecPolicy.fingerprint(req: RequirementsExecPolicy) -> Vec<str> {
+    let entries: Vec<str> = []
+    for key in req.policy.by_program.keys_view() {
+        let .Some(group) = req.policy.by_program.get_view(key) else { continue }
+        for rule in group { entries.push("$key:${debug_rule(rule)}") }
+    }
+    entries.sort()
+    move entries
+}
+impl std.Eq for RequirementsExecPolicy {
+    fn eq(a: Self,b: Self) -> bool { a.fingerprint() == b.fingerprint() }
+}
+priv fn contains_rule(p: Policy, program: str, rule: PrefixRule) -> bool {
+    let .Some(group) = p.by_program.get_view(program) else { return false }
+    for item in group { if item == rule { return true } }
+    false
+}
+
+priv struct Overlap { spellings: Vec<str>, folded: bool }
+priv fn overlap_at(source: PrefixPattern, filter: PrefixPattern, i: u64) -> Overlap {
+    let values = source.rest[i].alternatives()
+    if i < filter.rest.len() {
+        values.retain { arg => accepts(filter.rest[i],arg,filter.canonical_matching) }
+    }
+    Overlap { spellings:move values,folded:source.canonical_matching }
+}
+priv fn needs_fold(arg: str) -> bool {
+    for c in arg.chars() {
+        if c > 127 || (c >= 65 && c <= 90) || (c >= 97 && c <= 122) { return true }
+    }
+    false
+}
+priv fn covers(pattern: PrefixPattern, overlap: Vec<Overlap>) -> bool {
+    if pattern.rest.len() > overlap.len() { return false }
+    for i in 0..pattern.rest.len() {
+        for arg in overlap[i].spellings {
+            if overlap[i].folded && !pattern.canonical_matching && needs_fold(arg) { return false }
+            if !accepts(pattern.rest[i],arg,pattern.canonical_matching) { return false }
+        }
+    }
+    true
+}
+priv fn can_weaken(exact: PrefixRule, fallback: PrefixRule, paths: Vec<PrefixRule>) -> bool {
+    if exact.decision >= fallback.decision { return false }
+    let overlap: Vec<Overlap> = []
+    let a = exact.pattern
+    let b = fallback.pattern
+    let i: u64 = 0
+    while i < a.rest.len() || i < b.rest.len() {
+        let part = if i >= a.rest.len() || (i < b.rest.len() && a.canonical_matching && !b.canonical_matching) {
+            overlap_at(b,a,i)
+        } else { overlap_at(a,b,i) }
+        if part.spellings.is_empty() { return false }
+        overlap.push(move part)
+        i += 1
+    }
+    for r in paths {
+        if r.decision >= fallback.decision && (!a.canonical_matching || r.pattern.canonical_matching)
+            && covers(r.pattern,overlap) { return false }
+    }
+    true
+}
+priv fn same_hosts(p: Policy, managed: Policy) -> bool {
+    if p.hosts.len() != managed.hosts.len() { return false }
+    for name in p.hosts.keys_view() {
+        let .Some(a) = p.hosts.get_view(name) else { return false }
+        let .Some(b) = managed.hosts.get_view(name) else { return false }
+        if a != b { return false }
+    }
+    true
+}
+pub fn Policy.preserves_managed_requirements(p: Policy, req: RequirementsExecPolicy)
+    -> bool needs { std.sys.Fs,std.sys.Env } {
+    let managed = req.as_ref()
+    if !same_hosts(p,managed) { return false }
+    for key in managed.by_program.keys_view() {
+        let .Some(group) = managed.by_program.get_view(key) else { continue }
+        for r in group { if !contains_rule(p,key,r) { return false } }
+    }
+    for key in p.by_program.keys_view() {
+        let .Some(group) = p.by_program.get_view(key) else { continue }
+        let path = @PATH@.AbsolutePathBuf.try_from(key) catch { _ => { continue } }
+        let .Some(name) = executable_path_lookup_key(path.as_path()) else { continue }
+        for r in group {
+            if r.pattern.canonical_matching && !contains_rule(managed,r.pattern.first,r) {
+                for base in managed.by_program.keys_view() {
+                    if !same(base,name,true) { continue }
+                    let .Some(fallbacks) = managed.by_program.get_view(base) else { continue }
+                    for fallback in fallbacks { if can_weaken(r,fallback,group) { return false } }
+                }
+            }
+            if !contains_rule(managed,key,r) {
+                let weak = false
+                candidates(managed,name,.Some(path.clone()),{ fallback =>
+                    if can_weaken(r,fallback,group) { weak = true }
+                })
+                if weak { return false }
+            }
+        }
+    }
+    let required = managed.compiled_network_domains()
+    let actual = p.compiled_network_domains()
+    for host in required.1 { if !actual.1.contains(host) { return false } }
+    true
+}
