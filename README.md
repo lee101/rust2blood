@@ -1119,10 +1119,17 @@ prints the contracts as its first JSON line, followed by replay results.
 ### HTTP network policy
 
 `rust2blood http-library CODEX_RS PACKAGE` emits a deterministic JSON map
-from 19 module names to Blood source. Each module uses a subnamespace of
+from 20 module names to Blood source. Each module uses a subnamespace of
 the supplied package identifier. The compiler checks all inputs before
 writing the map, so a failed translation cannot publish a subset. This
 includes the provider header and request body policies from related crates.
+The `client_builder` projection checks the Rust default constructor, selected
+methods and parts extraction, then emits consuming setters from assignments.
+`into_parts` moves defaults and logging into a request client and returns
+transport options separately. Durations are unsigned nanoseconds. This
+does not construct a reqwest transport or implement factory-specific stores,
+redirect observers, reuse keys or platform TLS configuration.
+
 Consumers supply the Blood `http` and `tls` dependencies for cookie storage
 and trust anchor import. The response reader accepts a process stream and
 network permit. The separate `response` module accepts framed drivers.

@@ -1,0 +1,117 @@
+#[derive(Clone)]
+pub struct HttpClientBuilder {
+    http2_prior_knowledge: bool,
+    http2_keep_alive: Option<(Duration, Duration)>,
+    disable_pool_idle_timeout: bool,
+    pub(crate) default_headers: Option<HeaderMap>,
+    follow_redirects: bool,
+    pub(crate) redirect_observed: Option<Arc<AtomicBool>>,
+    pub(crate) connect_timeout: Option<Duration>,
+    chatgpt_cloudflare_cookie_store: bool,
+    chatgpt_cookie_store: Option<Arc<ChatGptCookieStore>>,
+    pub(crate) request_logging: RequestLogging,
+    tls_backend: TlsBackend,
+    reuse_key: Option<Arc<HttpClientReuseKey>>,
+    pub(crate) tls: HttpClientTlsConfig,
+    #[cfg(unix)]
+    pub(crate) unix_socket: Option<std::path::PathBuf>,
+    #[cfg(windows)]
+    windows_proxy_pipe_path: Option<std::path::PathBuf>,
+}
+
+#[derive(Clone, Default)]
+enum TlsBackend {
+    #[default]
+    TransportDefault,
+    Rustls,
+    #[cfg(target_os = "macos")]
+    MacosRustls(Arc<rustls::ClientConfig>),
+}
+impl HttpClientBuilder {
+    pub fn http2_prior_knowledge(mut self) -> Self {
+        self.tls_backend = TlsBackend::Rustls;
+        self.http2_prior_knowledge = true;
+        self
+    }
+
+    pub fn without_pool_idle_timeout(mut self) -> Self {
+        self.disable_pool_idle_timeout = true;
+        self
+    }
+
+    pub fn new() -> Self {
+        Self::default()
+    }
+    pub fn default_headers(mut self, headers: HeaderMap) -> Self {
+        self.default_headers = Some(headers);
+        self
+    }
+
+    pub fn without_redirects(mut self) -> Self {
+        self.follow_redirects = false;
+        self
+    }
+    pub(crate) fn follows_redirects(&self) -> bool {
+        self.follow_redirects
+    }
+
+    pub(crate) fn request_logging_enabled(&self) -> bool {
+        self.request_logging == RequestLogging::Enabled
+    }
+
+    pub(crate) fn with_rustls_tls(mut self) -> Self {
+        self.tls_backend = TlsBackend::Rustls;
+        self
+    }
+
+    pub fn http2_keep_alive(mut self, interval: Duration, timeout: Duration) -> Self {
+        self.http2_keep_alive = Some((interval, timeout));
+        self
+    }
+
+    pub fn connect_timeout(mut self, timeout: Duration) -> Self {
+        self.connect_timeout = Some(timeout);
+        self
+    }
+
+    pub fn with_chatgpt_cloudflare_cookie_store(mut self) -> Self {
+        self.chatgpt_cloudflare_cookie_store = true;
+        self
+    }
+    pub fn without_request_logging(mut self) -> Self {
+        self.request_logging = RequestLogging::Disabled;
+        self
+    }
+    fn into_reqwest_parts(mut self) -> (reqwest::ClientBuilder, RequestLogging, HeaderMap) {
+        let request_logging = self.request_logging;
+        let default_headers = self.default_headers.take().unwrap_or_default();
+        (
+            self.base_reqwest_builder(),
+            request_logging,
+            default_headers,
+        )
+    }
+}
+impl Default for HttpClientBuilder {
+    fn default() -> Self {
+        Self {
+            http2_prior_knowledge: false,
+            http2_keep_alive: None,
+            disable_pool_idle_timeout: false,
+            default_headers: None,
+            follow_redirects: true,
+            redirect_observed: None,
+            connect_timeout: None,
+            chatgpt_cloudflare_cookie_store: false,
+            chatgpt_cookie_store: None,
+            request_logging: RequestLogging::Enabled,
+            tls_backend: TlsBackend::TransportDefault,
+            reuse_key: None,
+            tls: HttpClientTlsConfig::default(),
+            #[cfg(unix)]
+            unix_socket: None,
+            #[cfg(windows)]
+            windows_proxy_pipe_path: None,
+        }
+    }
+}

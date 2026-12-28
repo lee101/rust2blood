@@ -1,6 +1,8 @@
 //! Assemble the supported HTTP modules without publishing a partial result on error.
 use std::{collections::BTreeMap, fs, path::Path};
 
+#[path = "client_builder.rs"]
+mod client_builder;
 #[path = "response_frames.rs"]
 mod frames;
 #[path = "transport_response.rs"]
@@ -24,6 +26,10 @@ pub fn translate(root: &Path, package: &str) -> Result<BTreeMap<&'static str, St
         rust2blood::translate_module(&constants, &ns("headers"))?,
     );
     units.insert("hosts", crate::endpoints::from_dir(&dir, &ns("hosts"))?);
+    units.insert(
+        "client_builder",
+        client_builder::emit(&read(&dir.join("client_builder.rs"))?, package)?,
+    );
     for (name, translate) in [
         (
             "cookies",
