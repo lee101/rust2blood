@@ -196,7 +196,12 @@ fn translate(
     let ansi = !program
         && deps == BTreeSet::from(["ansi-to-tui", "ratatui", "tracing"])
         && crate::ansi::accepts(entries);
+    let diagnostics = !program
+        && deps == BTreeSet::from(["libc"])
+        && crate::diagnostics::accepts(entries)
+        && pkg["name"] == "codex-diagnostics";
     let linked = !uri
+        && !diagnostics
         && !ansi
         && !plugins
         && !terminal
@@ -248,6 +253,9 @@ fn translate(
         return Ok(code);
     }
     target.resolve(&mut file)?;
+    if diagnostics {
+        return crate::diagnostics::translate(file, namespace, target);
+    }
     if ansi {
         let code = crate::ansi::translate(file, namespace, exports)?;
         effects

@@ -1,0 +1,77 @@
+// Allocate each static once in the process registry. Handles are registry-local.
+@derive(Copy)
+pub struct Gauge { priv slot: u64 }
+pub linear struct GaugeGuard { priv gauge: Gauge }
+priv struct Entry { name: str, value: u64, registered: bool }
+pub struct Registry { priv entries: std.sync.Mutex<Vec<Entry>> }
+
+@derive(std.Eq, std.Json)
+pub struct GaugeSnapshot { pub name: str, pub value: u64 }
+@derive(Copy, std.Eq, std.Json)
+pub struct ProcessSnapshot {
+    pub id: u32,
+    pub resident_memory_bytes: Option<u64>,
+    pub physical_footprint_bytes: Option<u64>
+}
+@derive(std.Eq, std.Json)
+pub struct DiagnosticsSnapshot { pub process: ProcessSnapshot, pub gauges: Vec<GaugeSnapshot> }
+
+// The application supplies the platform process query at its FFI boundary.
+pub service ProcessProbe { fn read() -> ProcessSnapshot }
+
+pub fn Registry.new() -> Registry {
+    Registry { entries: std.sync.Mutex.new(Vec.new<Entry>()) }
+}
+
+pub fn close(move registry: Registry) {
+    let _ = std.sync.Mutex.into_inner(move registry.entries)
+}
+
+pub fn Gauge.new(registry: Registry, name: str) -> Gauge {
+    registry.entries.with { mut entries =>
+        let slot = entries.len()
+        entries.push(Entry { name: name.clone(), value: 0, registered: false })
+        Gauge { slot }
+    }
+}
+
+@overflow(wrap)
+pub fn Gauge.increment(g: Gauge, registry: Registry) {
+    registry.entries.with { mut entries =>
+        entries[g.slot].registered = true
+        entries[g.slot].value += 1
+    }
+}
+
+pub fn Gauge.decrement(g: Gauge, registry: Registry) {
+    registry.entries.with { mut entries =>
+        if entries[g.slot].value > 0 { entries[g.slot].value -= 1 }
+    }
+}
+
+pub fn Gauge.track(g: Gauge, registry: Registry) -> GaugeGuard {
+    g.increment(registry)
+    GaugeGuard { gauge: g }
+}
+
+pub fn release(move guard: GaugeGuard, registry: Registry) {
+    let GaugeGuard { gauge } = move guard
+    gauge.decrement(registry)
+}
+
+pub fn gauges(registry: Registry) -> Vec<GaugeSnapshot> {
+    let result = registry.entries.with { mut entries =>
+        let rows = Vec.new<GaugeSnapshot>()
+        for e in entries {
+            if e.registered { rows.push(GaugeSnapshot { name: e.name.clone(), value: e.value }) }
+        }
+        move rows
+    }
+    result.sort_by { a, b => a.name.cmp(b.name) }
+    move result
+}
+
+pub fn snapshot(registry: Registry) -> DiagnosticsSnapshot needs { ProcessProbe } {
+    let rows = gauges(registry)
+    DiagnosticsSnapshot { process: ProcessProbe.read(), gauges: move rows }
+}

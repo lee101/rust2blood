@@ -1198,3 +1198,19 @@ with normal certificate verification and redirect policy. The cache records
 successful transports only, excluding destination-specific Windows proxy
 pipes. Socket creation and transport execution belong to the caller.
 Run `make tls-parity` in Codex Infinity Blood for a loopback exercise.
+
+### Diagnostic gauges and process measurements
+
+The Cargo translator checks the active `codex-diagnostics` syntax against
+`src/diagnostics.rs.in`, including the target-specific process query and
+the exact libc dependency contract. Changed guard and counter semantics
+are rejected. The generated library uses one explicit Blood registry per
+process. Allocate each static gauge once with `Gauge.new(registry, name)`
+and use the handle only with its own registry. The mutex protects registration
+and updates. Snapshot sorting runs after releasing the lock. A linear guard
+requires `defer release(move guard, registry)` for Rust-style scope exit.
+
+The application must provide a `ProcessProbe` service for `snapshot`.
+The [Codex Blood host](https://github.com/lee101/codex-infinity-blood)
+implements the service with a native OS query. This lowering does not yet
+translate arbitrary downstream Rust static declarations or implicit drops.

@@ -13,6 +13,7 @@ mod cookies;
 mod critical_path;
 mod custom_ca;
 mod derives;
+mod diagnostics;
 mod dispatch;
 mod display;
 mod endpoints;
