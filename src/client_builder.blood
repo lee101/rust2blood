@@ -4,6 +4,7 @@ pub enum TlsBackend { TransportDefault, Rustls }
 // Durations are in nanoseconds. The host consumes transport options separately
 // from the request defaults, which must not be applied twice.
 pub struct HttpClientBuilder {
+    priv reuse_key: Option<@HTTP@.proxy.HttpClientReuseKey>
     priv http2_prior_knowledge: bool
     priv http2_keep_alive: Option<(u64,u64)>
     priv disable_pool_idle_timeout: bool
@@ -16,6 +17,7 @@ pub struct HttpClientBuilder {
     priv tls_backend: TlsBackend
 }
 pub struct TransportOptions {
+    priv reuse_key: Option<@HTTP@.proxy.HttpClientReuseKey>
     pub prior_knowledge: bool
     pub keep_alive_ns: Option<(u64,u64)>
     pub disable_pool_idle_timeout: bool
@@ -30,7 +32,7 @@ pub struct Parts {
     pub client: @HTTP@.request_draft.HttpClient
 }
 pub fn HttpClientBuilder.new() -> HttpClientBuilder {
-    HttpClientBuilder { http2_prior_knowledge: false, http2_keep_alive: .None,
+    HttpClientBuilder { reuse_key: .None, http2_prior_knowledge: false, http2_keep_alive: .None,
         disable_pool_idle_timeout: false, default_headers: .None, follow_redirects: true,
         redirect_observed: .None, connect_timeout: .None, chatgpt_cloudflare_cookie_store: false,
         request_logging: true, tls_backend: .TransportDefault }
@@ -38,8 +40,36 @@ pub fn HttpClientBuilder.new() -> HttpClientBuilder {
 priv fn release_observer(move observer: Option<std.sync.Shared<std.sync.Atomic<bool>>>) {
     if move observer is .Some(flag) { std.sync.Shared.release_atomic(move flag) }
 }
-pub fn HttpClientBuilder.close(move b: HttpClientBuilder) { release_observer(move b.redirect_observed) }
-pub fn TransportOptions.close(move o: TransportOptions) { release_observer(move o.redirect_observed) }
+priv fn release_key(move key: Option<@HTTP@.proxy.HttpClientReuseKey>) {
+    if move key is .Some(k) { @HTTP@.proxy.HttpClientReuseKey.close(move k) }
+}
+pub fn HttpClientBuilder.close(move b: HttpClientBuilder) {
+    release_key(move b.reuse_key)
+    release_observer(move b.redirect_observed)
+}
+pub fn TransportOptions.close(move o: TransportOptions) {
+    release_key(move o.reuse_key)
+    release_observer(move o.redirect_observed)
+}
+pub fn TransportOptions.proxy_routing(o: TransportOptions, requested: @HTTP@.proxy.PoolRoute) -> @HTTP@.proxy.PoolRoute {
+    if o.reuse_key is .Some(key) && key.route() == .Direct { return .Direct }
+    requested
+}
+// Legacy construction only. A fallback invalidates every retained copy of the
+// key before attempting system roots, even if that attempt also fails.
+pub fn TransportOptions.build_with_custom_ca_fallback_using<V: std.Storable>(o: TransportOptions,
+    requested: @HTTP@.proxy.PoolRoute,
+    custom: |@HTTP@.proxy.PoolRoute| -> Option<V> from {},
+    system: |@HTTP@.proxy.PoolRoute| -> Option<V> from {},
+    fresh: || -> V from {}) -> V {
+    let route = o.proxy_routing(requested)
+    let first = custom(route)
+    if move first is .Some(client) { return move client }
+    if o.reuse_key is .Some(key) { key.mark_fallback() }
+    let second = system(route)
+    if move second is .Some(client) { return move client }
+    fresh()
+}
 // Called by an automatic transport before invoking its default redirect policy.
 pub fn TransportOptions.observe_redirect(o: TransportOptions) {
     if o.follow_redirects && o.redirect_observed is .Some(flag) {
@@ -53,7 +83,7 @@ pub fn TransportOptions.redirect_observer(o: TransportOptions) -> Option<std.syn
 pub fn HttpClientBuilder.follows_redirects(b: HttpClientBuilder) -> bool { b.follow_redirects }
 pub fn HttpClientBuilder.request_logging_enabled(b: HttpClientBuilder) -> bool { b.request_logging }
 pub fn HttpClientBuilder.into_parts(move b: HttpClientBuilder, backend: @HTTP@.request_draft.Backend) -> Parts {
-    let options = TransportOptions { prior_knowledge: b.http2_prior_knowledge,
+    let options = TransportOptions { reuse_key: move b.reuse_key, prior_knowledge: b.http2_prior_knowledge,
         keep_alive_ns: b.http2_keep_alive, disable_pool_idle_timeout: b.disable_pool_idle_timeout,
         follow_redirects: b.follow_redirects, redirect_observed: move b.redirect_observed, connect_timeout_ns: b.connect_timeout,
         cloudflare_cookies: b.chatgpt_cloudflare_cookie_store, tls_backend: b.tls_backend }

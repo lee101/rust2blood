@@ -1148,8 +1148,10 @@ cache probe before dispatching platform misses through Blood scoped tasks.
 The host provides a `Resolver` layer and shares a `proxy.Cache` across its
 requests. The discovery permit stays with the worker until lookup finishes.
 This is a structured join, not a detached Tokio task: cancellation can wait
-for an outstanding native operation. The platform-specific reuse-key
-constructor remains separate from the translated pool eligibility rules.
+for an outstanding native operation. The factory's `reuse_key(env)` takes a
+snapshot of proxy variables from its caller. On macOS it checks the manual
+proxy switches and reads three trust domains on a scoped worker using
+`proxy.PlatformSettings`. Failed reads prevent sharing.
 
 The `client_builder` projection checks the Rust default constructor, selected
 methods and parts extraction, then emits consuming setters from assignments.
@@ -1161,9 +1163,12 @@ before checking the scheme, redirect count or destination. Automatic
 transports must invoke `TransportOptions.observe_redirect()` at their
 redirect policy hook. Both the builder policy and the manual store are
 checked against the source. Close unused builders and consumed transport
-options to release their observer handles. This projection does not construct
-a reqwest transport or implement factory-specific stores, reuse keys or
-platform TLS configuration.
+options to release their observer and reuse-key handles. A builder retains
+the key passed to `with_reuse_key`; `TransportOptions.proxy_routing` honors
+a verified direct pin. The legacy CA fallback helper takes injected custom,
+system and fresh transport constructors, marking the shared key on the
+first failure. This projection does not instantiate reqwest or configure
+platform TLS itself.
 
 Consumers supply the Blood `http` and `tls` dependencies for cookie storage
 and trust anchor import. The response reader accepts a process stream and
@@ -1412,8 +1417,10 @@ It checks default pool eligibility, the manual proxy switches, the trust
 read status mapping and the three-domain snapshot shape. It emits the
 source domain IDs in user, admin and system order. Call `pool_route` with
 the default policy flag, custom trust flag, platform flags and a lazy
-manual-proxy lookup. A missing route prevents sharing. A macOS host must
-also read and compare all three trust domains before reuse. The `native_roots` module in `http-library` uses
+manual-proxy lookup. A missing route prevents sharing. Use
+`HttpClientReuseKey.matches` to compare the route, each domain's raw bytes
+and fallback state, and close each shared key independently.
+The `native_roots` module in `http-library` uses
 `std.sync.SingleFlight` to share a platform read only while it is running.
 Keep one `NativeRootsLoader<RootStore>` for the process and release each
 shared result. File and directory overrides bypass sharing, even when the

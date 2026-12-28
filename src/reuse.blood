@@ -23,3 +23,60 @@ pub fn pool_route(env: Map<str,str>, default_policy: bool, custom_trust: bool, w
     if mac { return reusable_default_proxy(env,disabled) }
     .Some(.TransportDefault)
 }
+
+// Platform data is deliberately opaque: equality compares the exact bytes in
+// each domain, including an empty domain. A missing domain forbids reuse.
+pub service PlatformSettings {
+    fn manual_proxies_disabled() -> Option<bool>
+    fn trust_settings(domain: u32) -> Option<Vec<u8>>
+}
+priv struct Snapshot {
+    proxy: PoolRoute
+    trust: Vec<Vec<u8>>
+    fallback: std.sync.Atomic<bool>
+}
+pub struct HttpClientReuseKey { priv state: std.sync.Shared<Snapshot> }
+pub fn HttpClientReuseKey.close(move key: HttpClientReuseKey) { std.sync.Shared.release(move key.state) }
+pub fn HttpClientReuseKey.share(key: HttpClientReuseKey) -> HttpClientReuseKey {
+    HttpClientReuseKey { state:key.state.share() }
+}
+pub fn HttpClientReuseKey.route(key: HttpClientReuseKey) -> PoolRoute {
+    key.state.with { s => s.proxy }
+}
+pub fn HttpClientReuseKey.with_trust<R: std.Storable>(key: HttpClientReuseKey, use_snapshot: |Vec<Vec<u8>>| -> R from {}) -> R {
+    key.state.with { s => use_snapshot(s.trust) }
+}
+pub fn HttpClientReuseKey.mark_fallback(key: HttpClientReuseKey) {
+    key.state.with { s => s.fallback.store(true,.Release) }
+}
+pub fn HttpClientReuseKey.matches(key: HttpClientReuseKey, other: HttpClientReuseKey) -> bool {
+    key.state.with { a =>
+        other.state.with { b =>
+            a.proxy == b.proxy && a.trust == b.trust && a.fallback.load(.Acquire) == b.fallback.load(.Acquire)
+        }
+    }
+}
+priv fn snapshot(route: PoolRoute, move trust: Vec<Vec<u8>>) -> HttpClientReuseKey {
+    HttpClientReuseKey { state:std.sync.Shared.new(Snapshot { proxy:route, trust:move trust, fallback:std.sync.Atomic.new(false) }) }
+}
+priv fn mac_settings(env: Map<str,str>) -> Option<HttpClientReuseKey> needs { PlatformSettings } {
+    let .Some(route) = reusable_default_proxy(env,{ => PlatformSettings.manual_proxies_disabled() }) else { return .None }
+    let trust = Vec.new<Vec<u8>>()
+    for domain in trust_domains() {
+        let .Some(data) = PlatformSettings.trust_settings(domain) else { return .None }
+        trust.push(move data)
+    }
+    .Some(snapshot(route,move trust))
+}
+pub fn reuse_key(env: Map<str,str>, default_policy: bool, custom_trust: bool, windows: bool, mac: bool)
+    -> Option<HttpClientReuseKey> needs { PlatformSettings, std.tasks.Tasks } {
+    if !default_policy || custom_trust { return .None }
+    if mac {
+        scope {
+            let task = fork { mac_settings(env) }
+            return std.tasks.Task.join_ok(move task)
+        }
+    }
+    let .Some(route) = pool_route(env,true,false,windows,false,{ => .None }) else { return .None }
+    .Some(snapshot(route,[]))
+}
