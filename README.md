@@ -1078,6 +1078,15 @@ for eviction. The host supplies synchronous route, socket identity and
 transport build callbacks. Async task lifetime and cancellation are not
 translated.
 
+The HTTP bundle also checks `send_authorized` in
+`route_aware_client_pool/execution.rs` before emitting the request and
+pool modules. The generated buffered exchange joins per-hop policy
+acquisition, route selection, redirect rewriting and deadline checks.
+It returns the last response with its network permit. The host supplies
+elapsed nanoseconds from a single monotonic origin and an executor that
+honors the per-hop timeout and private body replay flag. Transport-specific
+retry and logging are not automatically supplied by this callback API.
+
 `rust2blood network-policy CODEX_RS NS` checks the HTTP policy module, the
 TUI's destination projection and the two app-server protocol declarations.
 It reads the secure scheme matcher and error strings from Rust. Changes to

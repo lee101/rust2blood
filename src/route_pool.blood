@@ -103,3 +103,72 @@ pub fn Pool.select<V: std.Portable + std.Storable + std.Clone,E: std.Storable>(
         }
     }
 }
+
+pub struct Reply<R> { pub status: u64, pub location: Option<str>, pub value: R }
+pub struct Authorized<R> { pub reply: Reply<R>, pub permit: @PARENT@.network_policy.NetworkPermit }
+pub fn Authorized.close<R: std.Storable>(move response: Authorized<R>) {
+    @PARENT@.network_policy.NetworkPermit.close(move response.permit)
+}
+pub enum SendError<E> {
+    Policy { reason: @PARENT@.network_policy.NetworkPolicyDenied },
+    Hop { reason: @PARENT@.request_draft.HopError },
+    Transport { error: E },
+    PolicyMismatch,
+}
+
+// send_authorized is checked together with request_draft against execution.rs.
+// The driver must honor timeout_ns and prevent_body_redirects on each call.
+pub fn Pool.send_authorized<V: std.Portable + std.Storable + std.Clone,
+    R: std.Portable + std.Storable,E: std.Portable + std.Storable>(
+    p: Pool<V>, network: @PARENT@.network_policy.NetworkPolicy,
+    move request: @PARENT@.request_draft.Built, defaults: Vec<@PARENT@.redirect.Header>,
+    resolve: |std.url.Url| -> Result<@PARENT@.tls_fallback.Route,E> from {},
+    stat: || -> Option<SocketIdentity> from {},
+    factory: |@PARENT@.tls_fallback.Route,BuildMode,bool| -> Result<V,E> from {},
+    elapsed_ns: || -> u64 from {},
+    execute: |Selected<V>,@PARENT@.request_draft.Built| -> Result<Reply<R>,E> from {}
+) -> Result<Authorized<R>,SendError<E>> needs { std.tasks.Tasks } {
+    if (network.is_managed() && !p.policy.managed) || request.protects_sensitive_headers() != p.policy.protected {
+        return .Err(.PolicyMismatch)
+    }
+    let manual = p.policy.follows_redirects_manually()
+    if !manual && p.policy.redirects && network.has_endpoint_restrictions() { return .Err(.PolicyMismatch) }
+    let previous: Option<@PARENT@.tls_fallback.Route> = .None
+    loop {
+        let permit = network.acquire(request.request.url) catch { reason => { return .Err(.Policy(reason)) } }
+        defer @PARENT@.network_policy.NetworkPermit.close(move permit)
+        let step = permit.run() { () -> Result<Reply<R>,SendError<E>> =>
+            let selection = p.select(request.request.url,resolve,stat,factory)
+            match move selection {
+                .Err(e) => .Err(.Transport(move e)),
+                .Ok(selected) => {
+                    if previous is .None && !defaults.is_empty() {
+                        request.apply_defaults(defaults) catch { reason => { return .Err(.Hop(reason)) } }
+                    }
+                    let changed = previous is .Some(last) && last != selected.route
+                    request.prepare_hop(elapsed_ns(),changed,p.policy.unix_socket) catch { reason => { return .Err(.Hop(reason)) } }
+                    previous = .Some(selected.route.clone())
+                    permit.check() catch { reason => { return .Err(.Policy(reason)) } }
+                    let sent = execute(selected,request)
+                    request.prepare_hop(elapsed_ns(),false,false) catch { reason => { return .Err(.Hop(reason)) } }
+                    match move sent {
+                        .Ok(reply) => .Ok(move reply),
+                        .Err(e) => .Err(.Transport(move e)),
+                    }
+                },
+            }
+        } catch { reason => { return .Err(.Policy(reason)) } }
+        match move step {
+            .Err(e) => return .Err(move e),
+            .Ok(reply) => {
+                if manual && reply.location is .Some(location) {
+                    let redirect = @PARENT@.request_draft.Built.redirect(move request,reply.status,location) catch {
+                        reason => { return .Err(.Hop(reason)) }
+                    }
+                    if move redirect is .Some(next) { request = move next; continue }
+                }
+                return .Ok(Authorized { reply: move reply, permit: permit.share() })
+            },
+        }
+    }
+}

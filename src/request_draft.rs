@@ -191,6 +191,12 @@ mod tests {
             ("!private_body", "true"),
             ("!remaining.is_zero()", "true"),
             ("redirects >= MAX_REDIRECTS", "false"),
+            (".acquire(&current_url)", ".acquire(&original_url)"),
+            ("previous_route != &current_route", "false"),
+            (
+                "HttpResponse::new(response, permit)",
+                "HttpResponse::unmanaged(response)",
+            ),
         ] {
             assert!(check_hops(&execution.replace(a, b), &defaults).is_err());
         }

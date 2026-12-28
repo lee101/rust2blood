@@ -189,6 +189,9 @@ pub fn Draft.build(move d: Draft) -> Result<Built,BuildError> {
 @derive(Copy,std.Eq)
 pub enum HopError { InvalidScheme, TooManyRedirects, DestinationDenied, Timeout, InvalidDefaults }
 
+pub fn Built.protects_sensitive_headers(b: Built) -> bool { b.protected }
+pub fn Built.prevent_body_redirects(b: Built) -> bool { b.private_body && b.redirects == 0 }
+
 // Defaults are a typed HTTP multimap. Supply them once, before the first
 // send. An explicit value suppresses every default under that name.
 pub fn Built.apply_defaults(mut b: Built, values: Vec<@PARENT@.redirect.Header>) fails { HopError } {
@@ -220,7 +223,7 @@ pub fn Built.redirect(move b: Built, status: u64, location: str) -> Option<Built
     if !@PARENT@.redirect.is_redirect(status) { return .None }
     let previous = b.request.url.clone()
     let .Some(url) = @PARENT@.redirect.redirect_url(previous,location) else { return .None }
-    let replay = !b.private_body || b.redirects != 0
+    let replay = !b.prevent_body_redirects()
     let result = @PARENT@.redirect.redirect_request(status,move b.request,replay,url.clone())
     let .Some(next) = move result else { return .None }
     if url.scheme != "http" && url.scheme != "https" { fail .InvalidScheme }
