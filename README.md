@@ -1032,6 +1032,17 @@ crate. It links the translated absolute-path package. Slice constants become
 vector functions; use `PluginIndex.ordered_ids()` for BTreeMap key order.
 Discovery uses Blood's filesystem capability on UTF-8 paths.
 
+`rust2blood libraries ROOT codex-http-headers-helper` checks the Rust
+helper, its active dependencies and the Unix process-group operations
+it calls. The generated library depends on the translated
+`codex-utils-process` and binds group cleanup to Blood's owned child
+process. This does not translate the rest of `codex-utils-pty`. Blood
+uses a single deadline for capture and exit, checks cancellation between
+bounded waits, and rejects duplicate headers in wire order. Failures
+are typed and omit child output. The driver targets macOS and Linux
+with UTF-8 argv and environment entries. It does not implement Windows
+job objects or macOS's per-member retry after a denied group signal.
+
 `rust2blood libraries ROOT codex-utils-cargo-bin` validates the Unix
 fixture helpers and runfiles dependency before emitting Cargo binary
 discovery, Bazel manifest and directory lookups, repository mappings,

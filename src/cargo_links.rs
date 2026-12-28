@@ -67,6 +67,9 @@ pub fn order<'a>(
             return Ok(());
         }
         for d in array(p, "dependencies")? {
+            if super::headers_helper::group_dep(p, d) {
+                continue;
+            }
             if super::context_ids::inline_protocol(p, d) {
                 if p["name"] == super::content_support::PACKAGE
                     && let Some(owner) = dirs

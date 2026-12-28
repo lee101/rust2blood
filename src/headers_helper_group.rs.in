@@ -1,0 +1,34 @@
+// Adapted from OpenAI Codex utils/pty (Apache-2.0).
+#[cfg(unix)]
+fn signal_process_group_id(pgid: libc::pid_t, signal: libc::c_int) -> io::Result<bool> {
+    use std::io::ErrorKind;
+
+    let result = unsafe { libc::killpg(pgid, signal) };
+    if result == -1 {
+        let err = io::Error::last_os_error();
+        if err.kind() == ErrorKind::NotFound || err.raw_os_error() == Some(libc::ESRCH) {
+            return Ok(false);
+        }
+        return Err(err);
+    }
+
+    Ok(true)
+}
+
+#[cfg(all(unix, not(target_os = "macos")))]
+/// Kill a specific process group ID (best-effort).
+pub fn kill_process_group(process_group_id: u32) -> io::Result<()> {
+    signal_process_group_id(process_group_id as libc::pid_t, libc::SIGKILL).map(|_| ())
+}
+
+#[cfg(target_os = "macos")]
+/// Kill a specific process group, retrying denied signals against its members (best-effort).
+pub fn kill_process_group(process_group_id: u32) -> io::Result<()> {
+    signal_process_group_with_member_fallback(
+        process_group_id,
+        libc::SIGKILL,
+        signal_process_group_id,
+        signal_process_id,
+    )
+    .map(|_| ())
+}

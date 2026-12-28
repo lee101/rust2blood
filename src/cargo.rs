@@ -17,6 +17,8 @@ mod context_ids;
 pub mod experimental;
 #[path = "fragments.rs"]
 mod fragments;
+#[path = "headers_helper.rs"]
+mod headers_helper;
 #[path = "install.rs"]
 mod install;
 #[path = "cargo_links.rs"]
@@ -195,6 +197,17 @@ fn translate(
         None
     };
     let entries = array(pkg, "dependencies")?;
+    if !program && pkg["name"] == headers_helper::PACKAGE {
+        let source = inside(dir, string(lib, "src_path")?)?;
+        let code = headers_helper::translate(root, &source, namespace, target, entries, libs)?;
+        for name in ["HeaderMap", "HeaderValue", "HelperError"] {
+            types.insert(name.into(), format!("{namespace}.{name}"));
+        }
+        for name in ["shell_command", "executable_command", "run"] {
+            exports.insert(name.into(), 1);
+        }
+        return Ok(code);
+    }
     if !program && pkg["name"] == experimental::PACKAGE {
         if lib["kind"][0] != "proc-macro" || binding.is_some() {
             return Err("expected ExperimentalApi proc macro".into());
@@ -1121,7 +1134,9 @@ fn run_inner(
                         );
                     }
                     for dep in array(pkg, "dependencies")? {
-                        if context_ids::inline_protocol(pkg, dep) {
+                        if context_ids::inline_protocol(pkg, dep)
+                            || headers_helper::group_dep(pkg, dep)
+                        {
                             continue;
                         }
                         if let Some(path) = dep["path"].as_str() {

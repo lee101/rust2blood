@@ -1,0 +1,124 @@
+
+pub const HELPER_TIMEOUT_NS: u64 = @NS@
+pub const MAX_HELPER_OUTPUT_BYTES: u64 = @LIMIT@
+
+@derive(Copy,std.Eq,Show)
+pub enum HelperError {
+    InvalidCommand, Spawn, Cancelled, TimedOut, Read, ExcessOutput, Wait, Exit,
+    NonUtf8, InvalidJson, InvalidName, InvalidValue, Duplicate
+}
+
+pub struct HeaderValue { priv text: str }
+impl std.Show for HeaderValue { fn show(v: Self, mut s: str) { s.push("<redacted>") } }
+pub fn HeaderValue.is_sensitive(v: HeaderValue) -> bool { true }
+pub fn HeaderValue.expose(v: HeaderValue) -> view str { v.text }
+pub struct HeaderMap { priv values: Map<str,HeaderValue> }
+impl std.Show for HeaderMap { fn show(h: Self, mut s: str) { s.push("<redacted>") } }
+pub fn HeaderMap.len(h: HeaderMap) -> u64 { h.values.len() }
+pub fn HeaderMap.get(h: HeaderMap, name: str) -> Option<view HeaderValue> {
+    h.values.get_view(std.text.ascii_lower_str(name))
+}
+pub fn HeaderMap.names(h: HeaderMap) -> [str] { h.values.keys_view() }
+
+priv fn read_entries(text: str) -> Vec<(str,str)> fails { std.json.Bad } {
+    let json = std.json.Cursor.new(text.trim())
+    let entries: Vec<(str,str)> = []
+    loop {
+        let .Some(field) = json.next_field()? else { break }
+        entries.push((field.key_str()?,field.value.as_str()?))
+    }
+    if !json.at_end() { fail std.json.Bad { at:json.offset(),expected:"end",found:.Other } }
+    move entries
+}
+
+pub fn parse_headers(output: [u8]) -> HeaderMap fails { HelperError } {
+    let text = std.text.from_utf8_slice(output) catch { _ => { fail .NonUtf8 } }
+    let entries = read_entries(text) catch { _ => { fail .InvalidJson } }
+    let values = Map.new<str,HeaderValue>()
+    for pair in entries {
+        let .Some(key) = canonical_name(pair.0) else { fail .InvalidName }
+        if !valid_header_value(pair.1) { fail .InvalidValue }
+        if values.get_view(key) is .Some(_) { fail .Duplicate }
+        values.insert(move key,HeaderValue { text:pair.1.clone() })
+    }
+    HeaderMap { values:move values }
+}
+
+pub fn executable_command(program: [u8]) -> std.sys.RawCommand {
+    @PROCESS@.background_command(program)
+}
+pub fn shell_command(command: str) -> std.sys.RawCommand {
+    let cmd = executable_command("sh")
+    for arg in ["-c",command.clone()] {
+        let bytes = std.bytes.Bytes.new()
+        bytes.push_bytes(arg)
+        cmd.argv.push(move bytes)
+    }
+    move cmd
+}
+
+priv fn decode(raw: std.bytes.Bytes) -> str fails { HelperError } {
+    let v = raw.to_str() catch { _ => { fail .InvalidCommand } }
+    for c in v.chars() { if c == 0 { fail .InvalidCommand } }
+    move v
+}
+
+priv fn prepare(raw: std.sys.RawCommand) -> std.sys.Command fails { HelperError } {
+    if raw.argv.is_empty() || raw.raw_win_args is .Some(_) { fail .InvalidCommand }
+    for c in raw.cwd.chars() { if c == 0 { fail .InvalidCommand } }
+    let argv: Vec<str> = []
+    for arg in raw.argv { argv.push(decode(arg)?) }
+    if argv[0].is_empty() { fail .InvalidCommand }
+    let cmd = std.sys.argv_command(argv)
+    cmd.cwd = raw.cwd.clone()
+    if raw.env is .Some(env) {
+        let entries: Vec<str> = []
+        for pair in env.entries_bytes() {
+            let key = decode(pair.key)?
+            let value = decode(pair.value)?
+            entries.push("$key=$value")
+        }
+        cmd.env = .Some(move entries)
+    }
+    move cmd
+}
+
+priv fn quantum(start: u64) -> u64 needs { std.sys.Clock, std.tasks.Tasks } fails { HelperError } {
+    if std.tasks.scope_cancelled() { fail .Cancelled }
+    let elapsed = std.sys.Clock.now() - start
+    if elapsed >= HELPER_TIMEOUT_NS { fail .TimedOut }
+    let left = HELPER_TIMEOUT_NS - elapsed
+    if left < 50000000 { left } else { 50000000 }
+}
+
+// Use one deadline for both EOF and exit. Keep group ownership even when
+// the leader exits successfully but a grandchild is still running.
+priv fn collect(cmd: std.sys.Command) -> std.bytes.Bytes needs { std.sys.Process, std.sys.Clock, std.tasks.Tasks } fails { HelperError } {
+    if std.tasks.scope_cancelled() { fail .Cancelled }
+    let options = std.sys.SpawnOptions { stdin:.Null,stdout:.Capture,stderr:.Null,own_group:true,reset_sigpipe:true }
+    let child = std.sys.spawn_io(cmd,options) catch { _ => { fail .Spawn } }
+    defer std.sys.IoChild.abort(move child)
+    let start = std.sys.Clock.now()
+    let output = std.bytes.Bytes.new()
+    loop {
+        let tick = quantum(start)?
+        let count = child.read_stdout_within(mut output,tick) catch {
+            e => { if e.kind is .TimedOut { continue }; fail .Read }
+        }
+        if output.len() > MAX_HELPER_OUTPUT_BYTES { fail .ExcessOutput }
+        if count == 0 { break }
+    }
+    loop {
+        let tick = quantum(start)?
+        let status = child.wait_within(tick) catch { _ => { fail .Wait } }
+        let .Some(exit) = status else { continue }
+        if exit is .Code { code:0 } { break }
+        fail .Exit
+    }
+    move output
+}
+
+pub fn run(raw: std.sys.RawCommand) -> HeaderMap needs { std.sys.Process, std.sys.Clock, std.tasks.Tasks } fails { HelperError } {
+    let bytes = collect(prepare(raw)?)?
+    parse_headers(bytes)?
+}
