@@ -1240,3 +1240,14 @@ an empty candidate list as direct. An unsupported list returns unavailable.
 The Blood transport supplies native discovery and PAC execution. The
 selection API merges unavailable reason codes into one fallback decision.
 This remains a partial translation of the HTTP client.
+
+For Windows, the command additionally reads `outbound_proxy/windows.rs`
+and the shared parser in `outbound_proxy.rs`. The compiler extracts the
+directive aliases from Rust match arms and checks that the two-word
+classifier accepts the same set. It verifies the discovery order, automatic
+logon flags and bypass rules. The generated module provides
+`windows_list`, `windows_bypass` and `windows_route`. The host callback
+supplies configured PAC, auto-detection and manual results on demand.
+Only the last stage applies the static bypass list. Unsupported proxy
+schemes and unavailable settings share the fallback decision. WinHTTP
+handles and wide strings remain the host's responsibility.

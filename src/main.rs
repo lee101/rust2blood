@@ -44,6 +44,7 @@ mod probes;
 mod projection;
 mod provider;
 mod proxy;
+mod proxy_windows;
 mod redirect;
 mod request_body;
 mod request_draft;

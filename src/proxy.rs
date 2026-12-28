@@ -196,6 +196,10 @@ pub fn translate(root: &Path, ns: &str) -> Result<String, String> {
     let read = |name: &str| fs::read_to_string(root.join(name)).map_err(|e| format!("{name}: {e}"));
     let mut body = emit(&read("outbound_proxy.rs")?, ns)?;
     body.push_str(&macos(&read("outbound_proxy/macos.rs")?)?);
+    body.push_str(&crate::proxy_windows::emit(
+        &read("outbound_proxy.rs")?,
+        &read("outbound_proxy/windows.rs")?,
+    )?);
     Ok(body)
 }
 

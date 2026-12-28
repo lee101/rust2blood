@@ -1,0 +1,125 @@
+
+// Windows proxy lists accept semicolon groups, scheme assignments and PAC directives.
+priv fn directive(name: str) -> u64 {
+    if @GROUP0@ { return 1 }
+    if @GROUP1@ { return 2 }
+    if @GROUP2@ { return 3 }
+    0
+}
+
+priv fn split_spaces(text: str, bypass: bool) -> str {
+    let out = std.text.with_capacity(text.len())
+    for c in text.chars() {
+        let space = (c >= 9 && c <= 13) || c == 32 || c == 133 || c == 160 || c == 5760
+            || (c >= 8192 && c <= 8202) || c == 8232 || c == 8233 || c == 8239 || c == 8287 || c == 12288
+        if space || (bypass && (c == 44 || c == 59)) { out.push(" ") }
+        else { std.text.push_scalar(mut out,c) }
+    }
+    move out
+}
+
+priv fn win_proxy(scheme: str, host: str) -> Decision {
+    if host.is_empty() { return .Unavailable }
+    if host.contains("://") { return .Proxy { url: host.clone() } }
+    .Proxy { url: "$scheme://$host" }
+}
+priv fn win_token(token: str, scheme: str) -> Decision {
+    if std.text.eq_ignore_ascii_case(token,"DIRECT") { return .Direct }
+    let i = token.find("=") ?? token.len()
+    if i < token.len() {
+        if !std.text.eq_ignore_ascii_case(token[0..i].trim(),scheme) { return .Unavailable }
+        return win_proxy("http",token[i+1..token.len()].trim())
+    }
+    win_proxy("http",token)
+}
+pub fn windows_list(input: str, scheme: str) -> Decision {
+    for segment in split_spaces(input,false).split(";") {
+        let parts = segment.split_whitespace()
+        if parts.len() == 2 {
+            let kind = directive(std.text.ascii_lower_str(parts[0]))
+            if kind != 0 {
+                if segment.contains("=") {
+                    let choice = win_token(segment.trim(),scheme)
+                    if !(choice is .Unavailable) { return move choice }
+                    continue
+                }
+                if kind == 3 { continue }
+                return win_proxy(if kind == 1 { "http" } else { "https" },parts[1])
+            }
+        }
+        for token in parts {
+            let choice = win_token(token,scheme)
+            if !(choice is .Unavailable) { return move choice }
+        }
+    }
+    .Unavailable
+}
+priv fn unbracket(text: str) -> str {
+    let start: u64 = 0
+    let end = text.len()
+    while start < end && (text.byte(start) == 91 || text.byte(start) == 93) { start += 1 }
+    while end > start && (text.byte(end-1) == 91 || text.byte(end-1) == 93) { end -= 1 }
+    std.text.ascii_lower_str(text[start..end].clone())
+}
+priv fn wildcard(pattern: str, host: str) -> bool {
+    let at: u64 = 0
+    for part in pattern.split("*") {
+        if part.is_empty() { continue }
+        let i = host[at..host.len()].find(part) catch { _ => { return false } }
+        if at == 0 && !pattern.starts_with("*") && i != 0 { return false }
+        at += i+part.len()
+    }
+    pattern.ends_with("*") || at == host.len()
+}
+priv fn win_port(raw: str) -> Option<u64> {
+    let start: u64 = if raw.starts_with("+") { 1 } else { 0 }
+    if raw.len() == start { return .None }
+    let n: u64 = 0
+    for i in start..raw.len() {
+        let b = raw.byte(i)
+        if b < 48 || b > 57 { return .None }
+        n = n*10 + (b-48).to_u64()
+        if n > 65535 { return .None }
+    }
+    .Some(n)
+}
+priv fn matches_entry(raw: str, host: str, port: u64) -> bool {
+    if raw == "*" { return true }
+    if std.text.eq_ignore_ascii_case(raw,"<local>") { return !host.contains(".") }
+    let start: u64 = if raw.starts_with("http://") { 7 } else if raw.starts_with("https://") { 8 } else { 0 }
+    let entry = unbracket(raw[start..raw.len()])
+    let i = entry.find(":") ?? entry.len()
+    if i < entry.len() {
+        if win_port(entry[i+1..entry.len()]) is .Some(p) {
+            if p != port { return false }
+            entry = entry[0..i].clone()
+        }
+    }
+    if entry.starts_with(".") { return host == entry[1..entry.len()] || host.ends_with(entry) }
+    if entry.contains("*") { return wildcard(entry,host) }
+    host == entry
+}
+pub fn windows_bypass(input: str, raw_host: str, port: u64) -> bool {
+    let host = unbracket(raw_host)
+    for entry in split_spaces(input,true).split_whitespace() {
+        if matches_entry(entry,host,port) { return true }
+    }
+    false
+}
+
+pub enum WinResult { Direct, Named { servers: str, bypass: str }, Unavailable }
+pub fn windows_route(scheme: str, host: str, port: u64, lookup: |u64| -> WinResult from {}) -> Decision {
+    // Configured PAC, WPAD, then manual configuration. Only static settings use bypass.
+    for stage in 0..3 {
+        match lookup(stage) {
+            .Direct => { return .Direct },
+            .Named { servers, bypass } => {
+                if stage == 2 && windows_bypass(bypass,host,port) { return .Direct }
+                let result = windows_list(servers,scheme)
+                if !(result is .Unavailable) { return move result }
+            },
+            .Unavailable => {}
+        }
+    }
+    .Unavailable
+}

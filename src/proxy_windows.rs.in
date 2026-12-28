@@ -1,0 +1,363 @@
+// Adapted from OpenAI Codex http-client (Apache-2.0).
+#[cfg(any(test, target_os = "windows"))]
+fn no_proxy_matches_origin(no_proxy: &str, origin: &RequestOrigin) -> bool {
+    no_proxy
+        .split(',')
+        .map(str::trim)
+        .filter(|entry| !entry.is_empty())
+        .any(|entry| no_proxy_entry_matches_origin(entry, origin))
+}
+
+#[cfg(any(test, target_os = "windows"))]
+fn no_proxy_entry_matches_origin(entry: &str, origin: &RequestOrigin) -> bool {
+    if entry == "*" {
+        return true;
+    }
+
+    let mut entry = entry
+        .strip_prefix("http://")
+        .or_else(|| entry.strip_prefix("https://"))
+        .unwrap_or(entry)
+        .trim_matches(['[', ']'])
+        .to_ascii_lowercase();
+    let mut port = None;
+    let parsed_host_port = entry.rsplit_once(':').and_then(|(host, candidate_port)| {
+        if host.contains(':') {
+            return None;
+        }
+        candidate_port
+            .parse::<u16>()
+            .ok()
+            .map(|parsed_port| (host.to_string(), parsed_port))
+    });
+    if let Some((host, parsed_port)) = parsed_host_port {
+        entry = host;
+        port = Some(parsed_port);
+    }
+    if port.is_some_and(|port| port != origin.port) {
+        return false;
+    }
+
+    if let Some(suffix) = entry.strip_prefix('.') {
+        return origin.host == suffix || origin.host.ends_with(&format!(".{suffix}"));
+    }
+
+    if entry.contains('*') {
+        return wildcard_host_match(&entry, &origin.host);
+    }
+
+    origin.host == entry
+}
+
+#[cfg(any(test, target_os = "windows"))]
+fn wildcard_host_match(pattern: &str, host: &str) -> bool {
+    let mut remaining = host;
+    let mut first = true;
+    for part in pattern.split('*') {
+        if part.is_empty() {
+            continue;
+        }
+        if first && !pattern.starts_with('*') {
+            let Some(stripped) = remaining.strip_prefix(part) else {
+                return false;
+            };
+            remaining = stripped;
+        } else {
+            let Some(index) = remaining.find(part) else {
+                return false;
+            };
+            remaining = &remaining[index + part.len()..];
+        }
+        first = false;
+    }
+    pattern.ends_with('*') || remaining.is_empty()
+}
+
+#[cfg(any(test, target_os = "windows"))]
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum ParsedProxyListDecision {
+    Direct,
+    Proxy(String),
+    UnsupportedScheme,
+    Unavailable,
+}
+
+#[cfg(any(test, target_os = "windows"))]
+fn parse_proxy_list(input: &str, target_scheme: &str) -> ParsedProxyListDecision {
+    let mut saw_unsupported = false;
+
+    {
+        let mut process_token = |token: &str| {
+            let decision = parse_proxy_token(token, target_scheme);
+            match decision {
+                ParsedProxyListDecision::Direct => Some(ParsedProxyListDecision::Direct),
+                ParsedProxyListDecision::Proxy(url) => Some(ParsedProxyListDecision::Proxy(url)),
+                ParsedProxyListDecision::UnsupportedScheme => {
+                    saw_unsupported = true;
+                    None
+                }
+                ParsedProxyListDecision::Unavailable => None,
+            }
+        };
+
+        for segment in input
+            .split(';')
+            .map(str::trim)
+            .filter(|segment| !segment.is_empty())
+        {
+            let mut parts = segment.split_whitespace();
+            let directive = parts.next();
+            let hostport = parts.next();
+            let extra = parts.next();
+            let is_proxy_directive = matches!(
+                directive.map(str::to_ascii_lowercase).as_deref(),
+                Some("proxy" | "http" | "https" | "socks" | "socks4" | "socks5")
+            ) && hostport.is_some()
+                && extra.is_none();
+
+            if is_proxy_directive {
+                if let Some(decision) = process_token(segment) {
+                    return decision;
+                }
+            } else {
+                for token in segment.split_whitespace() {
+                    if let Some(decision) = process_token(token) {
+                        return decision;
+                    }
+                }
+            }
+        }
+    }
+
+    if saw_unsupported {
+        ParsedProxyListDecision::UnsupportedScheme
+    } else {
+        ParsedProxyListDecision::Unavailable
+    }
+}
+
+#[cfg(any(test, target_os = "windows"))]
+fn parse_proxy_token(token: &str, target_scheme: &str) -> ParsedProxyListDecision {
+    if token.eq_ignore_ascii_case("DIRECT") {
+        return ParsedProxyListDecision::Direct;
+    }
+
+    if let Some(decision) = parse_proxy_key_token(token, target_scheme) {
+        return decision;
+    }
+    if token.contains('=') {
+        return ParsedProxyListDecision::Unavailable;
+    }
+
+    let mut parts = token.split_whitespace();
+    let directive = parts.next();
+    let hostport = parts.next();
+    if let (Some(directive), Some(hostport), None) = (directive, hostport, parts.next()) {
+        return match directive.to_ascii_lowercase().as_str() {
+            "proxy" | "http" => proxy_url_from_hostport("http", hostport),
+            "https" => proxy_url_from_hostport("https", hostport),
+            "socks" | "socks4" | "socks5" => ParsedProxyListDecision::UnsupportedScheme,
+            _ => ParsedProxyListDecision::Unavailable,
+        };
+    }
+
+    proxy_url_from_hostport("http", token)
+}
+
+#[cfg(any(test, target_os = "windows"))]
+fn parse_proxy_key_token(token: &str, target_scheme: &str) -> Option<ParsedProxyListDecision> {
+    let (key, value) = token.split_once('=')?;
+    if key.trim().eq_ignore_ascii_case(target_scheme) {
+        Some(proxy_url_from_hostport("http", value.trim()))
+    } else {
+        Some(ParsedProxyListDecision::Unavailable)
+    }
+}
+
+#[cfg(any(test, target_os = "windows"))]
+fn proxy_url_from_hostport(proxy_scheme: &str, hostport: &str) -> ParsedProxyListDecision {
+    if hostport.is_empty() {
+        return ParsedProxyListDecision::Unavailable;
+    }
+    if hostport.contains("://") {
+        return ParsedProxyListDecision::Proxy(hostport.to_string());
+    }
+    ParsedProxyListDecision::Proxy(format!("{proxy_scheme}://{hostport}"))
+}
+pub(super) fn resolve(request_url: &str, origin: &RequestOrigin) -> SystemProxyDecision {
+    let ie_config = match current_user_ie_proxy_config() {
+        Ok(config) => config,
+        Err(failure) => {
+            return SystemProxyDecision::Unavailable { failure };
+        }
+    };
+
+    if let Some(pac_url) = ie_config.auto_config_url.as_deref() {
+        let decision = resolve_with_pac_url(request_url, origin, pac_url);
+        if !matches!(decision, SystemProxyDecision::Unavailable { .. }) {
+            return decision;
+        }
+    }
+
+    if ie_config.auto_detect {
+        let decision = resolve_with_auto_detect(request_url, origin);
+        if !matches!(decision, SystemProxyDecision::Unavailable { .. }) {
+            return decision;
+        }
+    }
+
+    if let Some(proxy) = ie_config.static_proxy.as_deref() {
+        if ie_config
+            .proxy_bypass
+            .as_deref()
+            .is_some_and(|bypass| proxy_bypass_matches_origin(bypass, origin))
+        {
+            return SystemProxyDecision::Direct;
+        }
+        return proxy_list_decision(proxy, origin);
+    }
+
+    if ie_config.auto_config_url.is_some() || ie_config.auto_detect {
+        SystemProxyDecision::Unavailable {
+            failure: RouteFailureClass::ProxyResolutionUnavailable,
+        }
+    } else {
+        SystemProxyDecision::Direct
+    }
+}
+
+fn resolve_with_pac_url(
+    request_url: &str,
+    origin: &RequestOrigin,
+    pac_url: &str,
+) -> SystemProxyDecision {
+    let pac_url = wide_null(pac_url);
+    let options = WINHTTP_AUTOPROXY_OPTIONS {
+        dwFlags: WINHTTP_AUTOPROXY_CONFIG_URL,
+        dwAutoDetectFlags: 0,
+        lpszAutoConfigUrl: pac_url.as_ptr(),
+        lpvReserved: ptr::null_mut(),
+        dwReserved: 0,
+        fAutoLogonIfChallenged: TRUE,
+    };
+    resolve_with_winhttp_options(request_url, origin, options)
+}
+
+fn resolve_with_auto_detect(request_url: &str, origin: &RequestOrigin) -> SystemProxyDecision {
+    let options = WINHTTP_AUTOPROXY_OPTIONS {
+        dwFlags: WINHTTP_AUTOPROXY_AUTO_DETECT,
+        dwAutoDetectFlags: WINHTTP_AUTO_DETECT_TYPE_DHCP | WINHTTP_AUTO_DETECT_TYPE_DNS_A,
+        lpszAutoConfigUrl: ptr::null(),
+        lpvReserved: ptr::null_mut(),
+        dwReserved: 0,
+        fAutoLogonIfChallenged: FALSE,
+    };
+    resolve_with_winhttp_options(request_url, origin, options)
+}
+
+fn resolve_with_winhttp_options(
+    request_url: &str,
+    origin: &RequestOrigin,
+    mut options: WINHTTP_AUTOPROXY_OPTIONS,
+) -> SystemProxyDecision {
+    let Some(session) = WinHttpSession::open() else {
+        return SystemProxyDecision::Unavailable {
+            failure: classify_winhttp_error(last_error()),
+        };
+    };
+
+    let request_url = wide_null(request_url);
+    let mut proxy_info = WINHTTP_PROXY_INFO {
+        dwAccessType: WINHTTP_ACCESS_TYPE_NO_PROXY,
+        lpszProxy: ptr::null_mut(),
+        lpszProxyBypass: ptr::null_mut(),
+    };
+    let ok = unsafe {
+        WinHttpGetProxyForUrl(
+            session.0,
+            request_url.as_ptr(),
+            &mut options,
+            &mut proxy_info,
+        )
+    };
+    if ok == FALSE {
+        return SystemProxyDecision::Unavailable {
+            failure: classify_winhttp_error(last_error()),
+        };
+    }
+
+    let proxy_info = ProxyInfo::from_raw(proxy_info);
+    if proxy_info.access_type == WINHTTP_ACCESS_TYPE_NO_PROXY {
+        return SystemProxyDecision::Direct;
+    }
+    if proxy_info.access_type != WINHTTP_ACCESS_TYPE_NAMED_PROXY {
+        return SystemProxyDecision::Unavailable {
+            failure: RouteFailureClass::ProxyResolutionUnavailable,
+        };
+    }
+    let Some(proxy) = proxy_info.proxy.as_deref() else {
+        return SystemProxyDecision::Unavailable {
+            failure: RouteFailureClass::ProxyResolutionUnavailable,
+        };
+    };
+    proxy_list_decision(proxy, origin)
+}
+
+fn proxy_list_decision(proxy_list: &str, origin: &RequestOrigin) -> SystemProxyDecision {
+    match parse_proxy_list(proxy_list, &origin.scheme) {
+        ParsedProxyListDecision::Direct => SystemProxyDecision::Direct,
+        ParsedProxyListDecision::Proxy(url) => SystemProxyDecision::Proxy { url },
+        ParsedProxyListDecision::UnsupportedScheme => SystemProxyDecision::Unavailable {
+            failure: RouteFailureClass::UnsupportedProxyScheme,
+        },
+        ParsedProxyListDecision::Unavailable => SystemProxyDecision::Unavailable {
+            failure: RouteFailureClass::ProxyResolutionUnavailable,
+        },
+    }
+}
+
+fn current_user_ie_proxy_config() -> Result<IeProxyConfig, RouteFailureClass> {
+    let mut raw = WINHTTP_CURRENT_USER_IE_PROXY_CONFIG {
+        fAutoDetect: FALSE,
+        lpszAutoConfigUrl: ptr::null_mut(),
+        lpszProxy: ptr::null_mut(),
+        lpszProxyBypass: ptr::null_mut(),
+    };
+    let ok = unsafe { WinHttpGetIEProxyConfigForCurrentUser(&mut raw) };
+    if ok == FALSE {
+        let error = last_error();
+        if error == ERROR_FILE_NOT_FOUND {
+            // Match WinHTTP's fallback by attempting WPAD when no IE proxy settings exist.
+            return Ok(IeProxyConfig {
+                auto_detect: true,
+                ..Default::default()
+            });
+        }
+        return Err(classify_winhttp_error(error));
+    }
+
+    let auto_config_url = GlobalWideString::from_raw(raw.lpszAutoConfigUrl).into_string();
+    let static_proxy = GlobalWideString::from_raw(raw.lpszProxy).into_string();
+    let proxy_bypass = GlobalWideString::from_raw(raw.lpszProxyBypass).into_string();
+
+    Ok(IeProxyConfig {
+        auto_detect: raw.fAutoDetect != FALSE,
+        auto_config_url,
+        static_proxy,
+        proxy_bypass,
+    })
+}
+
+fn proxy_bypass_matches_origin(proxy_bypass: &str, origin: &RequestOrigin) -> bool {
+    proxy_bypass
+        .split(|ch: char| ch == ';' || ch == ',' || ch.is_whitespace())
+        .map(str::trim)
+        .filter(|entry| !entry.is_empty())
+        .any(|entry| {
+            if entry.eq_ignore_ascii_case("<local>") {
+                !origin.host.contains('.')
+            } else {
+                no_proxy_matches_origin(entry, origin)
+            }
+        })
+}
