@@ -21,6 +21,8 @@ mod milestones;
 mod output;
 #[path = "cargo_modules.rs"]
 mod selected_modules;
+#[path = "uds.rs"]
+mod uds;
 use serde_json::Value;
 use std::collections::BTreeMap;
 use std::{collections::BTreeSet, fs, path::Path, process::Command};
@@ -185,6 +187,14 @@ fn translate(
         None
     };
     let entries = array(pkg, "dependencies")?;
+    if !program && pkg["name"] == uds::PACKAGE {
+        let source = inside(dir, string(lib, "src_path")?)?;
+        let code = uds::translate(&source, target, namespace, entries)?;
+        for name in ["UnixListener", "UnixStream"] {
+            types.insert(name.into(), format!("{namespace}.{name}"));
+        }
+        return Ok(code);
+    }
     if !program && pkg["name"] == fragments::PACKAGE {
         let source = inside(dir, string(lib, "src_path")?)?;
         let code = fragments::translate(root, pkg, &source, namespace, entries, libs)?;

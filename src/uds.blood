@@ -1,0 +1,149 @@
+priv const PRIVATE_MODE: u32 = 448 // 0700
+priv const PERMISSIONS: u16 = 511 // 0777
+priv const TYPE_MASK: u16 = 61440
+priv const DIRECTORY: u16 = 16384
+priv const SOCKET: u16 = 49152
+
+priv fn validate_path(path: str) fails { std.sys.IoError } {
+    if path.is_empty() || path.contains("\u{0}") { fail std.sys.io(.Invalid,path) }
+}
+
+priv fn owner() -> u32 fails { std.sys.IoError } {
+    let .Some(uid) = std.os.current_euid() else { fail std.sys.io(.Denied,"effective uid") }
+    uid
+}
+
+pub fn shared_daemon_socket_directory() -> str needs { std.sys.Fs } fails { std.sys.IoError } {
+    let base = std.sys.Fs.resolve("/tmp")?
+    let uid = owner()?
+    "$base/codex-daemon-$uid"
+}
+
+priv fn info(path: str) -> std.sys.CStat needs { std.os.Libc } fails { std.sys.IoError } {
+    validate_path(path)?
+    std.os.lstat(path) catch { std.os.Errno { code } => { fail std.sys.io_of(code,path) } }
+}
+
+priv fn create(path: str) -> bool needs { std.os.Libc } fails { std.sys.IoError } {
+    validate_path(path)?
+    std.os.mkdir(path,PRIVATE_MODE) catch { std.os.Errno { code } => {
+        if code == std.os.EEXIST { return false }
+        fail std.sys.io_of(code,path)
+    } }
+    true
+}
+
+pub fn check_private_directory(path: str) needs { std.os.Libc } fails { std.sys.IoError } {
+    let st = info(path)?
+    let mode = std.sys.stat_mode(st)
+    if (mode & TYPE_MASK) != DIRECTORY || (mode & PERMISSIONS).to_u32() != PRIVATE_MODE || std.sys.stat_uid(st) != owner()? {
+        fail std.sys.io(.Denied,path)
+    }
+}
+
+pub fn prepare_shared_daemon_socket_directory() -> str needs { std.sys.Fs, std.os.Libc } fails { std.sys.IoError } {
+    let path = shared_daemon_socket_directory()?
+    let _ = create(path)?
+    check_private_directory(path)?
+    move path
+}
+
+pub fn prepare_private_socket_directory(path: str) needs { std.os.Libc } fails { std.sys.IoError } {
+    if create(path)? { return }
+    let mode = std.sys.stat_mode(info(path)?)
+    if (mode & TYPE_MASK) != DIRECTORY { fail std.sys.io(.Exists,path) }
+    if (mode & PERMISSIONS).to_u32() == PRIVATE_MODE { return }
+    // Pin the final component so a symlink substitution cannot redirect chmod.
+    let dir = std.os.DirFd.open_dir_nofollow(path) catch { std.os.Errno { code } => { fail std.sys.io_of(code,path) } }
+    defer std.os.DirFd.close(move dir) catch { _ => {} }
+    std.os.fchmod(dir.raw_fd(),PRIVATE_MODE) catch { std.os.Errno { code } => { fail std.sys.io_of(code,path) } }
+}
+
+pub fn is_stale_socket_path(path: str) -> bool needs { std.os.Libc } fails { std.sys.IoError } {
+    (std.sys.stat_mode(info(path)?) & TYPE_MASK) == SOCKET
+}
+
+pub struct UnixListener { fd: std.os.Fd }
+pub struct UnixStream { fd: std.os.Fd }
+
+priv fn configure(move fd: std.os.Fd) -> std.os.Fd needs { std.os.Libc } fails { std.sys.IoError } {
+    std.sys.close_on_exec(fd.borrow().raw_fd()) catch { std.os.Errno { code } => {
+        std.os.close_quiet(move fd)
+        fail std.sys.io_of(code,"close-on-exec")
+    } }
+    std.os.set_nonblocking(fd) catch { std.os.Errno { code } => {
+        std.os.close_quiet(move fd)
+        fail std.sys.io_of(code,"nonblocking")
+    } }
+    move fd
+}
+
+pub fn UnixListener.bind(path: str) -> UnixListener needs { std.os.Libc } fails { std.sys.IoError } {
+    validate_path(path)?
+    let fd = std.os.unix_listen(path,128) catch { std.os.Errno { code } => { fail std.sys.io_of(code,path) } }
+    UnixListener { fd: configure(move fd)? }
+}
+
+pub fn UnixListener.accept(listener: UnixListener) -> Option<UnixStream> needs { std.os.Libc } fails { std.sys.IoError } {
+    loop {
+        let fd = std.os.unix_accept(listener.fd) catch { std.os.Errno { code } => {
+            if code == std.os.EINTR { continue }
+            if code == std.os.EAGAIN { return .None }
+            fail std.sys.io_of(code,"accept")
+        } }
+        return .Some(UnixStream { fd: configure(move fd)? })
+    }
+}
+
+pub fn UnixStream.connect(path: str) -> UnixStream needs { std.os.Libc, std.sys.Fs } fails { std.sys.IoError } {
+    validate_path(path)?
+    let fd = std.os.unix_connect_nonblocking(path) catch { std.os.Errno { code } => {
+        if code != std.os.EINVAL && code != std.os.ENAMETOOLONG { fail std.sys.io_of(code,path) }
+        let resolved = std.sys.Fs.resolve(path)?
+        std.os.unix_connect_nonblocking(resolved) catch { std.os.Errno { code: c } => { fail std.sys.io_of(c,resolved) } }
+    } }
+    UnixStream { fd: configure(move fd)? }
+}
+
+pub fn UnixListener.descriptor(listener: UnixListener) -> std.os.BorrowedFd from { listener } {
+    listener.fd.borrow()
+}
+pub fn UnixStream.descriptor(stream: UnixStream) -> std.os.BorrowedFd from { stream } {
+    stream.fd.borrow()
+}
+pub fn UnixStream.check_peer(stream: UnixStream) needs { std.os.Libc } fails { std.sys.IoError } {
+    let peer = std.os.unix_peer(stream.fd) catch { std.os.Errno { code } => { fail std.sys.io_of(code,"peer") } }
+    if peer.uid() != owner()? { fail std.sys.io(.Denied,"peer") }
+}
+
+pub fn UnixStream.poll_read(stream: UnixStream, mut bytes: [u8]) -> Option<u64> needs { std.os.Libc } fails { std.sys.IoError } {
+    if bytes.len == 0 { return .Some(0) }
+    loop {
+        let n = std.os.recv(stream.fd,mut bytes) catch { std.os.Errno { code } => {
+            if code == std.os.EINTR { continue }
+            if code == std.os.EAGAIN { return .None }
+            fail std.sys.io_of(code,"read")
+        } }
+        return .Some(n)
+    }
+}
+
+pub fn UnixStream.poll_write(stream: UnixStream, bytes: [u8]) -> Option<u64> needs { std.os.Libc } fails { std.sys.IoError } {
+    if bytes.len == 0 { return .Some(0) }
+    loop {
+        let n = std.os.send(stream.fd,bytes) catch { std.os.Errno { code } => {
+            if code == std.os.EINTR { continue }
+            if code == std.os.EAGAIN { return .None }
+            fail std.sys.io_of(code,"write")
+        } }
+        return .Some(n)
+    }
+}
+
+// Writes go directly to the kernel; there is no userspace buffer.
+pub fn UnixStream.poll_flush(stream: UnixStream) {}
+pub fn UnixStream.poll_shutdown(stream: UnixStream) needs { std.os.Libc } fails { std.sys.IoError } {
+    std.os.shutdown_write(stream.fd) catch { std.os.Errno { code } => { fail std.sys.io_of(code,"shutdown") } }
+}
+pub fn UnixListener.close(move listener: UnixListener) needs { std.os.Libc } { std.os.close_quiet(move listener.fd) }
+pub fn UnixStream.close(move stream: UnixStream) needs { std.os.Libc } { std.os.close_quiet(move stream.fd) }

@@ -1004,6 +1004,18 @@ release the host after the last user. Thread IDs use the checked protocol
 UUID representation; cutoff and elapsed values use nanoseconds. Changes to
 the Rust watch policy require a new lowering rather than silently reusing it.
 
+`rust2blood libraries ROOT codex-uds` checks the target-selected Unix
+listener, stream and daemon-directory modules on Linux and macOS. The
+generated Blood operations use UTF-8 filesystem paths, not Linux abstract
+socket addresses. They require the caller to supply `std.os.Libc` and,
+for canonicalization, `std.sys.Fs`. No Tokio runtime is linked. Accept,
+read and write return `.None` when pending; register the borrowed descriptor
+with the caller's poller and retry on readiness. A positive-size read
+returning `.Some(0)` means EOF. Shutdown closes the write half only.
+Explicitly close both listener and stream handles. Private directory mode
+repair uses a no-follow directory descriptor and can fail if the directory
+cannot be opened. The Windows socket and peer-validation code is not lowered.
+
 `rust2blood libraries ROOT codex-context-fragments` emits the fragment
 library and its string dependency. The binding reads the recap and side
 conversation instructions, question quote prefix and UTF-8 byte limits
