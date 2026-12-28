@@ -1,0 +1,112 @@
+// Adapted from OpenAI Codex http-client, Apache-2.0.
+#[derive(Clone, Debug)]
+pub struct HttpClient {
+    pub(crate) backend: HttpClientBackend,
+}
+
+#[derive(Clone, Debug)]
+pub(crate) enum HttpClientBackend {
+    Direct(TransportClient),
+    Routed(Arc<RouteAwareClientPool>),
+}
+
+/// A resolved transport used by direct clients and the route cache.
+#[derive(Clone)]
+pub(crate) struct TransportClient {
+    pub(crate) inner: reqwest::Client,
+    pub(crate) request_logging: RequestLogging,
+    default_headers: Arc<HeaderMap>,
+}
+
+impl std::fmt::Debug for TransportClient {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter
+            .debug_struct("TransportClient")
+            .field("request_logging", &self.request_logging)
+            .finish_non_exhaustive()
+    }
+}
+
+impl HttpClient {
+    pub fn new(inner: reqwest::Client) -> Self {
+        Self {
+            backend: HttpClientBackend::Direct(TransportClient {
+                inner,
+                request_logging: RequestLogging::Enabled,
+                default_headers: Arc::new(HeaderMap::new()),
+            }),
+        }
+    }
+
+    /// Suppresses diagnostics for endpoints whose URLs or headers may contain credentials.
+    pub fn new_without_request_logging(inner: reqwest::Client) -> Self {
+        Self::new(inner).without_request_logging()
+    }
+
+    /// Suppresses URL and response-header diagnostics while preserving this client's routing.
+    pub fn without_request_logging(mut self) -> Self {
+        match &mut self.backend {
+            HttpClientBackend::Direct(client) => client.request_logging = RequestLogging::Disabled,
+            HttpClientBackend::Routed(pool) => {
+                Arc::make_mut(pool).client_builder.request_logging = RequestLogging::Disabled;
+            }
+        }
+        self
+    }
+
+    pub(crate) fn from_parts(
+        inner: reqwest::Client,
+        request_logging: RequestLogging,
+        default_headers: HeaderMap,
+    ) -> Self {
+        Self {
+            backend: HttpClientBackend::Direct(TransportClient::new(
+                inner,
+                request_logging,
+                default_headers,
+            )),
+        }
+    }
+
+    /// Compare the headers installed at construction without exposing their values.
+    pub fn has_default_headers(&self, headers: &HeaderMap) -> bool {
+        match &self.backend {
+            HttpClientBackend::Direct(client) => client.default_headers.as_ref() == headers,
+            HttpClientBackend::Routed(pool) => &pool.default_headers == headers,
+        }
+    }
+
+    pub fn get<U: IntoUrl>(&self, url: U) -> RequestBuilder {
+        self.request(Method::GET, url)
+    }
+
+    pub fn head<U: IntoUrl>(&self, url: U) -> RequestBuilder {
+        self.request(Method::HEAD, url)
+    }
+
+    pub fn post<U: IntoUrl>(&self, url: U) -> RequestBuilder {
+        self.request(Method::POST, url)
+    }
+
+    pub fn delete<U: IntoUrl>(&self, url: U) -> RequestBuilder {
+        self.request(Method::DELETE, url)
+    }
+
+    pub fn request<U: IntoUrl>(&self, method: Method, url: U) -> RequestBuilder {
+        match &self.backend {
+            HttpClientBackend::Direct(client) => RequestBuilder::direct(client, method, url),
+            HttpClientBackend::Routed(pool) => {
+                RequestBuilder::routed(Arc::clone(pool), method, url)
+            }
+        }
+    }
+
+    pub(crate) fn request_logging_enabled(&self) -> bool {
+        match &self.backend {
+            HttpClientBackend::Direct(client) => client.request_logging == RequestLogging::Enabled,
+            HttpClientBackend::Routed(pool) => {
+                pool.client_builder.request_logging == RequestLogging::Enabled
+            }
+        }
+    }
+}

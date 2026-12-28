@@ -1161,6 +1161,14 @@ builder methods. Generate sibling `app.redirect` and `app.provider_headers`
 modules with the redirect and headers commands. Changes to the Rust
 construction, default header, timeout or redirect policies stop generation.
 
+The compiler extracts GET, HEAD, POST and DELETE mappings from the client.
+`HttpClient.request` also accepts an explicit method. Configure the request
+through `builder.draft` and consume the builder with `RequestBuilder.send`.
+The direct callback gets a built request with defaults applied. The
+routed callback gets the draft and default headers for deferred resolution.
+Both callbacks receive the logging preference. Neither runs on a recorded
+builder error.
+
 Use a parsed HTTP URL and method with `Draft.new`, or move an existing
 redirect request into `Draft.from_request`. Queue append and replacement
 operations before calling `Draft.build`. URL authentication precedes these

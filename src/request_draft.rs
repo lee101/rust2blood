@@ -1,6 +1,5 @@
 //! Bind the buffered RequestBuilder methods to a Blood draft and the
-//! redirect module's request representation. Transport dispatch and
-//! async streams have their own ownership and are not emitted here.
+//! redirect module's request representation. Drivers own transport I/O.
 use quote::ToTokens;
 use std::{fs, path::Path};
 use syn::{ImplItem, Item, visit_mut::VisitMut};
@@ -27,7 +26,9 @@ fn shape(src: &str, builder: bool) -> Result<String, String> {
                 && block.trait_.is_none()
                 && matches!(&*block.self_ty,syn::Type::Path(p) if p.path.is_ident("RequestBuilder"))
             {
-                block.items.retain(|i| !matches!(i,ImplItem::Fn(f) if f.sig.ident=="body_stream" || f.sig.ident=="send"));
+                block
+                    .items
+                    .retain(|i| !matches!(i,ImplItem::Fn(f) if f.sig.ident=="body_stream"));
             }
         }
     }
@@ -77,18 +78,108 @@ fn emit(draft: &str, builder: &str, ns: &str) -> Result<String, String> {
     let body = include_str!("request_draft.blood").replace("@PARENT@", parent);
     Ok(format!("namespace {ns}\n{body}"))
 }
+const CLIENT: &str = include_str!("http_client.rs.in");
+
+fn client_shape(source: &str) -> Result<(String, Vec<(String, String)>), String> {
+    let mut file = syn::parse_file(source).map_err(|e| e.to_string())?;
+    file.items.retain(|item| match item {
+        Item::Struct(s) => s.ident == "HttpClient" || s.ident == "TransportClient",
+        Item::Enum(e) => e.ident == "HttpClientBackend",
+        Item::Impl(i) => {
+            let syn::Type::Path(p) = &*i.self_ty else {
+                return false;
+            };
+            p.path.is_ident("HttpClient")
+                || (p.path.is_ident("TransportClient") && i.trait_.is_some())
+        }
+        _ => false,
+    });
+    let mut verbs = Vec::new();
+    Normalize.visit_file_mut(&mut file);
+    for item in &mut file.items {
+        let Item::Impl(block) = item else { continue };
+        for method in &mut block.items {
+            let ImplItem::Fn(f) = method else { continue };
+            let name = f.sig.ident.to_string();
+            if !matches!(name.as_str(), "get" | "head" | "post" | "delete") {
+                continue;
+            }
+            let bad = "unsupported HTTP method wrapper";
+            let [syn::Stmt::Expr(syn::Expr::MethodCall(call), None)] = f.block.stmts.as_mut_slice()
+            else {
+                return Err(bad.into());
+            };
+            let Some(syn::Expr::Path(path)) = call.args.first_mut() else {
+                return Err(bad.into());
+            };
+            let last = path.path.segments.last_mut().ok_or(bad)?;
+            let verb = last.ident.to_string();
+            if !matches!(
+                verb.as_str(),
+                "GET"
+                    | "HEAD"
+                    | "POST"
+                    | "DELETE"
+                    | "PUT"
+                    | "PATCH"
+                    | "OPTIONS"
+                    | "CONNECT"
+                    | "TRACE"
+            ) {
+                return Err(bad.into());
+            }
+            last.ident = syn::parse_quote!(GET);
+            verbs.push((name, verb));
+        }
+    }
+    Ok((file.into_token_stream().to_string(), verbs))
+}
+fn client_api(source: &str, parent: &str) -> Result<String, String> {
+    let (shape, verbs) = client_shape(source)?;
+    if shape != client_shape(CLIENT)?.0 {
+        return Err("unsupported HTTP client dispatch or logging policy".into());
+    }
+    let mut output = include_str!("http_client.blood").replace("@PARENT@", parent);
+    for (name, verb) in verbs {
+        output.push_str(&format!("pub fn HttpClient.{name}(c: HttpClient, move url: std.url.Url) -> RequestBuilder {{ c.request(\"{verb}\",move url) }}\n"));
+    }
+    Ok(output)
+}
 pub fn translate(path: &Path, ns: &str) -> Result<String, String> {
     let read = |name: &str| fs::read_to_string(path.join(name)).map_err(|e| format!("{name}: {e}"));
-    check_hops(
-        &read("route_aware_client_pool/execution.rs")?,
-        &read("client.rs")?,
-    )?;
-    emit(&read("request_draft.rs")?, &read("request_builder.rs")?, ns)
+    let client = read("client.rs")?;
+    check_hops(&read("route_aware_client_pool/execution.rs")?, &client)?;
+    let mut code = emit(&read("request_draft.rs")?, &read("request_builder.rs")?, ns)?;
+    let (parent, _) = ns.rsplit_once('.').ok_or("missing HTTP parent")?;
+    code.push_str(&client_api(&client, parent)?);
+    Ok(code)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn client_dispatch_tracks_methods_and_rejects_changed_backends() {
+        let code = client_api(&CLIENT.replace("Method::GET", "Method::PATCH"), "demo").unwrap();
+        assert!(code.contains("c.request(\"PATCH\""));
+        assert!(
+            client_api(
+                &CLIENT.replace("RequestBuilder::direct", "RequestBuilder::routed"),
+                "demo"
+            )
+            .is_err()
+        );
+        assert!(client_api(&CLIENT.replace("Method::GET", "other::GET"), "demo").is_err());
+        assert!(
+            emit(
+                DRAFT,
+                &BUILDER.replace("pool.send", "pool.replay"),
+                "app.draft"
+            )
+            .is_err()
+        );
+    }
+
     #[test]
     fn requires_checked_replay_and_deadline_policy() {
         let (execution, defaults) = HOPS

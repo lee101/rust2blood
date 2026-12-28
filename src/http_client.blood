@@ -1,0 +1,69 @@
+
+// The host binds the direct transport and route-aware pool at send time.
+@derive(Copy,std.Eq)
+pub enum Backend { Direct, Routed { protected: bool } }
+pub struct HttpClient {
+    priv backend: Backend
+    priv logging: bool
+    priv defaults: Vec<@PARENT@.redirect.Header>
+}
+pub struct RequestBuilder { pub draft: Draft, priv client: HttpClient }
+
+pub fn HttpClient.new() -> HttpClient {
+    HttpClient { backend: .Direct, logging: true, defaults: [] }
+}
+pub fn HttpClient.new_without_request_logging() -> HttpClient {
+    HttpClient { backend: .Direct, logging: false, defaults: [] }
+}
+pub fn HttpClient.from_parts(backend: Backend, logging: bool, move defaults: Vec<@PARENT@.redirect.Header>) -> HttpClient {
+    HttpClient { backend, logging, defaults: move defaults }
+}
+pub fn HttpClient.without_request_logging(move c: HttpClient) -> HttpClient {
+    c.logging = false
+    move c
+}
+pub fn HttpClient.request_logging_enabled(c: HttpClient) -> bool { c.logging }
+pub fn HttpClient.has_default_headers(c: HttpClient, headers: Vec<@PARENT@.redirect.Header>) -> bool {
+    if c.defaults.len() != headers.len() { return false }
+    // Link same-name values in insertion order without copying header bytes.
+    let positions = Map.new<str,u64>()
+    let next = Vec.filled<u64>(headers.len(),headers.len())
+    let cursor = headers.len()
+    while cursor > 0 {
+        cursor -= 1
+        let name = std.text.ascii_lower_str(headers[cursor].name)
+        next[cursor] = positions.lookup(name) ?? headers.len()
+        positions.insert(name.clone(),cursor)
+    }
+    for expected in c.defaults {
+        let name = std.text.ascii_lower_str(expected.name)
+        let i = positions.lookup(name) ?? headers.len()
+        if i == headers.len() || headers[i].value != expected.value { return false }
+        positions.insert(name.clone(),next[i])
+    }
+    true
+}
+pub fn HttpClient.request(c: HttpClient, method: str, move url: std.url.Url) -> RequestBuilder {
+    let protected = match c.backend { .Direct => false, .Routed { protected } => protected }
+    RequestBuilder { draft: Draft.new(method,move url,protected), client: c.clone() }
+}
+pub fn RequestBuilder.protects_sensitive_headers(b: RequestBuilder) -> bool { b.draft.protected }
+
+pub fn RequestBuilder.send<T: std.Storable>(move b: RequestBuilder,
+    direct: |move Built,bool| -> T from {},
+    routed: |move Draft,move Vec<@PARENT@.redirect.Header>,bool| -> T from {}) -> Result<T,BuildError> {
+    if b.draft.error is .Some(err) { return .Err(err) }
+    let RequestBuilder { draft, client } = move b
+    if client.backend is .Routed { .. } {
+        return .Ok(routed(move draft,move client.defaults,client.logging))
+    }
+    match move Draft.build(move draft) {
+        .Err(err) => .Err(err),
+        .Ok(built) => {
+            if !client.defaults.is_empty() {
+                built.apply_defaults(client.defaults) catch { _ => { return .Err(.InvalidHeader) } }
+            }
+            .Ok(direct(move built,client.logging))
+        }
+    }
+}
