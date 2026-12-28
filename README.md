@@ -1057,6 +1057,14 @@ prints the contracts as its first JSON line, followed by replay results.
 
 ### HTTP network policy
 
+`rust2blood http-library CODEX_RS PACKAGE` emits a deterministic JSON map
+from 14 module names to Blood source. Each module uses a subnamespace of
+the supplied package identifier. The compiler checks all inputs before
+writing the map, so a failed translation cannot publish a subset. This
+includes the provider header and request body policies from related crates.
+Consumers supply the Blood `http` dependency for cookie storage. Transport
+and the complete Cargo package remain outside this command.
+
 `rust2blood network-policy CODEX_RS NS` checks the HTTP policy module, the
 TUI's destination projection and the two app-server protocol declarations.
 It reads the secure scheme matcher and error strings from Rust. Changes to

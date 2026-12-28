@@ -22,6 +22,7 @@ mod futures;
 mod headers;
 mod home;
 mod http_errors;
+mod http_library;
 mod inventory;
 mod json_equality;
 mod keyed_max;
@@ -86,6 +87,7 @@ const HELP: &str = "rust2blood 0.1.0
   rust2blood audit DIRECTORY                 Report top-level function coverage as TSV
   rust2blood provider FILE NS                 Bind a rustls provider initializer
   rust2blood model-instructions ROOT NS  Translate catalog instruction selection and personality removal
+  rust2blood http-library ROOT NS    Emit supported HTTP modules as a JSON map
   rust2blood network-policy ROOT NS  Translate HTTP permits and server restrictions
   rust2blood redirect FILE NS      Translate route-aware HTTP redirect policy
   rust2blood response-limit FILE NS [RESPONSE POLICY_NS [--transport NS]]  Translate bounded HTTP readers
@@ -267,6 +269,13 @@ fn run() -> Result<(), String> {
         }
         [cmd, path, ns] if cmd == "model-instructions" && ns.split('.').all(ident) => {
             print!("{}", model_instructions::translate(Path::new(path), ns)?);
+        }
+        [cmd, path, ns] if cmd == "http-library" && ident(ns) => {
+            let units = http_library::translate(Path::new(path), ns)?;
+            println!(
+                "{}",
+                serde_json::to_string(&units).map_err(|e| e.to_string())?
+            );
         }
         [cmd, path, ns] if cmd == "network-policy" && ns.split('.').all(ident) => {
             print!("{}", network_policy::translate(Path::new(path), ns)?);

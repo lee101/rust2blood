@@ -834,3 +834,27 @@ fn selected_modules_are_explicit_private_by_default_and_executable_only() {
     }
     fs::remove_dir_all(root).unwrap();
 }
+
+#[test]
+fn http_library_fails_atomically_after_reading_headers() {
+    let root = std::env::temp_dir().join(format!("r2b-http-{}", std::process::id()));
+    let src = root.join("http-client/src");
+    fs::create_dir_all(&src).unwrap();
+    fs::write(
+        src.join("openai_headers.rs"),
+        "pub const NAME: &str = \"name\";",
+    )
+    .unwrap();
+    for namespace in ["client", "bad.name"] {
+        let output = Command::new(env!("CARGO_BIN_EXE_rust2blood"))
+            .arg("http-library")
+            .arg(&root)
+            .arg(namespace)
+            .output()
+            .unwrap();
+        assert!(!output.status.success());
+        assert!(output.stdout.is_empty());
+        assert!(!output.stderr.is_empty());
+    }
+    fs::remove_dir_all(root).unwrap();
+}

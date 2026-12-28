@@ -1,0 +1,76 @@
+//! Assemble the supported HTTP modules without publishing a partial result on error.
+use std::{collections::BTreeMap, fs, path::Path};
+
+fn read(path: &Path) -> Result<String, String> {
+    fs::read_to_string(path).map_err(|e| format!("{}: {e}", path.display()))
+}
+
+fn parse(path: &Path) -> Result<syn::File, String> {
+    syn::parse_file(&read(path)?).map_err(|e| format!("{}: {e}", path.display()))
+}
+
+pub fn translate(root: &Path, package: &str) -> Result<BTreeMap<&'static str, String>, String> {
+    let dir = root.join("http-client/src");
+    let ns = |name: &str| format!("{package}.{name}");
+    let constants = parse(&dir.join("openai_headers.rs"))?;
+    let mut units = BTreeMap::new();
+    units.insert(
+        "headers",
+        rust2blood::translate_module(&constants, &ns("headers"))?,
+    );
+    units.insert("hosts", crate::endpoints::from_dir(&dir, &ns("hosts"))?);
+    for (name, translate) in [
+        (
+            "cookies",
+            crate::cookies::translate as fn(&Path, &str) -> Result<String, String>,
+        ),
+        ("proxy", crate::proxy::translate),
+        ("tls_fallback", crate::tls_fallback::translate),
+        ("request_draft", crate::request_draft::translate),
+        ("http_errors", crate::http_errors::translate),
+    ] {
+        units.insert(name, translate(&dir, &ns(name))?);
+    }
+    units.insert(
+        "request_body",
+        crate::request_body::translate(
+            &read(&dir.join("request.rs"))?,
+            &read(&root.join("core/src/client.rs"))?,
+            &ns("request_body"),
+        )?,
+    );
+    units.insert(
+        "custom_ca",
+        crate::custom_ca::translate(&read(&dir.join("custom_ca.rs"))?, &ns("custom_ca"))?,
+    );
+    units.insert(
+        "retry_after",
+        crate::retry_after::translate(&read(&dir.join("retry_after.rs"))?, &ns("retry_after"))?,
+    );
+    units.insert(
+        "request_ids",
+        crate::request_ids::translate(&parse(&dir.join("header_map.rs"))?, &ns("request_ids"))?,
+    );
+    units.insert(
+        "provider_headers",
+        crate::headers::translate(
+            &parse(&root.join("model-provider-info/src/lib.rs"))?,
+            &constants,
+            &ns("provider_headers"),
+            "ModelProviderInfo",
+            "create_openai_provider",
+        )?,
+    );
+    units.insert(
+        "redirect",
+        crate::redirect::translate(
+            &read(&dir.join("route_aware_redirect.rs"))?,
+            &ns("redirect"),
+        )?,
+    );
+    units.insert(
+        "network_policy",
+        crate::network_policy::translate(root, &ns("network_policy"))?,
+    );
+    Ok(units)
+}
