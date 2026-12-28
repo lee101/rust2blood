@@ -1,0 +1,93 @@
+@derive(Copy,std.Eq,std.Hash)
+pub enum SkillDiscoveryMode { Recursive, DirectChildren }
+pub fn SkillDiscoveryMode.default() -> SkillDiscoveryMode { .Recursive }
+
+@derive(std.Eq,std.Hash)
+pub struct PluginIdentity { pub plugin_id: str, pub remote_plugin_id: Option<str> }
+
+@derive(Copy,std.Eq)
+pub enum PluginPriority { User, Managed, MarketplaceDefault, Bundled }
+pub fn PluginPriority.default() -> PluginPriority { .User }
+pub fn PluginPriority.for_local_id(id: str) -> PluginPriority {
+    let at = std.text.rfind(id,"@") catch { _ => { return .User } }
+    let market = id[at+1..id.len()]
+    if market == OPENAI_BUNDLED_MARKETPLACE_NAME || market == OPENAI_BUNDLED_ALPHA_MARKETPLACE_NAME || market == OPENAI_PRIMARY_RUNTIME_MARKETPLACE_NAME {
+        return .Bundled
+    }
+    .User
+}
+
+@derive(std.Eq)
+pub struct PluginMetadata {
+    pub remote_id: Option<str>
+    pub description: Option<str>
+    pub priority: PluginPriority
+}
+pub fn PluginMetadata.default() -> PluginMetadata {
+    PluginMetadata { remote_id: .None, description: .None, priority: .User }
+}
+@derive(std.Eq)
+pub struct PluginIndex { pub plugins: Map<str,PluginMetadata> }
+pub fn PluginIndex.default() -> PluginIndex { PluginIndex { plugins: Map.new<str,PluginMetadata>() } }
+pub fn PluginIndex.ordered_ids(index: PluginIndex) -> Vec<str> {
+    let ids = index.plugins.keys()
+    ids.sort()
+    move ids
+}
+@derive(std.Eq,std.Hash)
+pub struct PluginSkillRoot {
+    pub path: @PATH@.AbsolutePathBuf
+    pub plugin_identity: PluginIdentity
+    pub plugin_namespace: str
+    pub plugin_root: @PATH@.AbsolutePathBuf
+    pub discovery_mode: SkillDiscoveryMode
+}
+pub fn migrated_command_skills_root(root: @PATH@.AbsolutePathBuf) -> @PATH@.AbsolutePathBuf {
+    root.join_literal(PLUGIN_METADATA_DIR).join_literal(MIGRATED_COMMAND_SKILLS_DIR)
+}
+
+@derive(Copy,std.Eq)
+pub enum AgentPluginSchemaStatus { Supported, Unsupported, Unrelated }
+// The executor protocol enables serde_json arbitrary_precision. Keep numeric lexemes.
+pub fn agent_plugin_schema_status(contents: str) -> AgentPluginSchemaStatus {
+    let value = std.json.decode_value_bytes(contents,127) catch { _ => { return .Unrelated } }
+    let .Object { keys, values } = value else { return .Unrelated }
+    let i = keys.len()
+    while i > 0 {
+        i -= 1
+        if keys[i] != "$$schema" { continue }
+        let .Some(schema) = values[i].as_str_view() else { return .Unrelated }
+        if schema == AGENT_PLUGIN_SCHEMA_URI { return .Supported }
+        if schema.starts_with(AGENT_PLUGIN_SCHEMA_PREFIX) { return .Unsupported }
+        return .Unrelated
+    }
+    .Unrelated
+}
+
+priv fn kind(path: str) -> Option<std.sys.FileKind> needs { std.sys.Fs } fails { std.sys.IoError } {
+    let info = std.sys.Fs.lstat(path) catch {
+        err => { if err.kind is .NotFound { return .None }; fail err }
+    }
+    .Some(info.kind)
+}
+pub fn find_plugin_manifest_path(root: str) -> Option<str> needs { std.sys.Fs } {
+    let first = std.path.join(root,AGENT_PLUGIN_MANIFEST_RELATIVE_PATH)
+    let status = kind(first) catch { _ => { return .None } }
+    if status is .Some(t) {
+        if !(t is .File) { return .None }
+        let contents = std.sys.Fs.read_text(first) ?? ""
+        if agent_plugin_schema_status(contents) != .Unrelated { return .Some(move first) }
+    }
+    for relative in discoverable_plugin_manifest_paths() {
+        let path = std.path.join(root,relative)
+        let parent = std.path.parent(path) catch { _ => { return .None } }
+        let folder = kind(parent) catch { _ => { return .None } }
+        let .Some(dir) = folder else { continue }
+        if !(dir is .Dir) { return .None }
+        let manifest = kind(path) catch { _ => { return .None } }
+        let .Some(file) = manifest else { continue }
+        if !(file is .File) { return .None }
+        return .Some(move path)
+    }
+    .None
+}

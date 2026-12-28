@@ -19,6 +19,8 @@ mod links;
 mod milestones;
 #[path = "output.rs"]
 mod output;
+#[path = "plugins.rs"]
+mod plugins;
 #[path = "cargo_modules.rs"]
 mod selected_modules;
 #[path = "uds.rs"]
@@ -187,6 +189,29 @@ fn translate(
         None
     };
     let entries = array(pkg, "dependencies")?;
+    if !program && pkg["name"] == plugins::PACKAGE {
+        let source = inside(dir, string(lib, "src_path")?)?;
+        let code = plugins::translate(root, pkg, &source, namespace, entries, libs)?;
+        for name in [
+            "PluginIdentity",
+            "PluginMetadata",
+            "PluginIndex",
+            "PluginPriority",
+            "PluginSkillRoot",
+            "SkillDiscoveryMode",
+            "AgentPluginSchemaStatus",
+        ] {
+            types.insert(name.into(), format!("{namespace}.{name}"));
+        }
+        for name in [
+            "agent_plugin_schema_status",
+            "sanitize_name",
+            "sanitize_slug",
+        ] {
+            exports.insert(name.into(), 1);
+        }
+        return Ok(code);
+    }
     if !program && pkg["name"] == uds::PACKAGE {
         let source = inside(dir, string(lib, "src_path")?)?;
         let code = uds::translate(&source, target, namespace, entries)?;

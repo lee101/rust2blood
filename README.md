@@ -1004,6 +1004,15 @@ release the host after the last user. Thread IDs use the checked protocol
 UUID representation; cutoff and elapsed values use nanoseconds. Changes to
 the Rust watch policy require a new lowering rather than silently reusing it.
 
+`rust2blood libraries ROOT codex-utils-plugins` translates connector
+normalization and emits the plugin inventory, marketplace priorities,
+mention sigils, migrated skill roots and manifest discovery. The three
+Rust modules share one package namespace. The emitter checks the executor
+protocol's public re-export and ordered path constant, not the entire RPC
+crate. It links the translated absolute-path package. Slice constants become
+vector functions; use `PluginIndex.ordered_ids()` for BTreeMap key order.
+Discovery uses Blood's filesystem capability on UTF-8 paths.
+
 `rust2blood libraries ROOT codex-uds` checks the target-selected Unix
 listener, stream and daemon-directory modules on Linux and macOS. The
 generated Blood operations use UTF-8 filesystem paths, not Linux abstract
