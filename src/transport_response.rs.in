@@ -1,0 +1,129 @@
+// Adapted from OpenAI Codex http-client/src/transport.rs (Apache-2.0).
+pub type ByteStream = BoxStream<'static, Result<Bytes, TransportError>>;
+
+pub struct StreamResponse {
+    pub status: StatusCode,
+    pub headers: HeaderMap,
+    pub bytes: ByteStream,
+}
+
+async fn before_deadline<T>(
+    deadline: Option<Instant>,
+    operation: impl Future<Output = Result<T, TransportError>>,
+) -> Result<T, TransportError> {
+    match deadline {
+        Some(deadline) => tokio::time::timeout_at(deadline, operation)
+            .await
+            .map_err(|_| TransportError::Timeout)?,
+        None => operation.await,
+    }
+}
+
+impl HttpTransport for ReqwestTransport {
+    async fn execute(&self, req: Request) -> Result<Response, TransportError> {
+        self.trace_request(&req);
+
+        let url = req.url.clone();
+        let response_body_limit_bytes = req.response_body_limit_bytes;
+        let resp = self.send(req).await?;
+        let status = resp.status();
+        let headers = resp.headers().clone();
+        let retry_after = RetryAfter::from_headers(&headers);
+        let bytes = match response_body_limit_bytes {
+            Some(max_bytes) => bounded_response_bytes(resp, max_bytes).await,
+            None => resp.bytes().await.map_err(Self::map_error),
+        };
+        if !status.is_success() {
+            let body = match bytes {
+                Ok(bytes) => String::from_utf8(bytes.to_vec()).ok(),
+                Err(
+                    error @ (TransportError::ResponseTooLarge { .. } | TransportError::Policy(_)),
+                ) => return Err(error),
+                // Keep bounded diagnostic-body failures from hiding HTTP auth/retry status.
+                Err(_) if response_body_limit_bytes.is_some() => None,
+                // TODO(anp): Preserve retry advice on body failures without changing their
+                // network/timeout classification to HTTP status handling.
+                Err(error) => return Err(error),
+            };
+            return Err(TransportError::Http {
+                status,
+                url: Some(url),
+                headers: Some(headers),
+                body,
+                retry_after,
+            });
+        }
+        Ok(Response {
+            status,
+            headers,
+            body: bytes?,
+        })
+    }
+
+    async fn stream(&self, req: Request) -> Result<StreamResponse, TransportError> {
+        self.stream_with_deadline(req, /*deadline*/ None).await
+    }
+
+    async fn stream_with_deadline(
+        &self,
+        req: Request,
+        deadline: Option<Instant>,
+    ) -> Result<StreamResponse, TransportError> {
+        self.trace_request(&req);
+
+        let url = req.url.clone();
+        let response_body_limit_bytes = req.response_body_limit_bytes;
+        let resp = before_deadline(deadline, self.send(req)).await?;
+        let status = resp.status();
+        let headers = resp.headers().clone();
+        if !status.is_success() {
+            let retry_after = RetryAfter::from_headers(&headers);
+            let body = match response_body_limit_bytes {
+                Some(max_bytes) => {
+                    match before_deadline(deadline, bounded_response_bytes(resp, max_bytes)).await {
+                        Ok(bytes) => {
+                            // Reuse the unbounded path's charset, BOM and replacement decoding,
+                            // but only after the body has passed the byte limit.
+                            let mut buffered = http::Response::new(bytes);
+                            *buffered.headers_mut() = headers.clone();
+                            reqwest::Response::from(buffered).text().await.ok()
+                        }
+                        Err(
+                            error @ (TransportError::ResponseTooLarge { .. }
+                            | TransportError::Policy(_)),
+                        ) => return Err(error),
+                        // A failed diagnostic body must not hide HTTP auth or retry semantics.
+                        Err(_) => None,
+                    }
+                }
+                None => match before_deadline(deadline, async {
+                    resp.text().await.map_err(Self::map_error)
+                })
+                .await
+                {
+                    Err(error @ TransportError::Policy(_)) => return Err(error),
+                    body => body.ok(),
+                },
+            };
+            return Err(TransportError::Http {
+                status,
+                url: Some(url),
+                headers: Some(headers),
+                body,
+                retry_after,
+            });
+        }
+        let bytes = match response_body_limit_bytes {
+            Some(max_bytes) => bounded_response_stream(resp, max_bytes)?,
+            None => Box::pin(
+                resp.bytes_stream()
+                    .map(|result| result.map_err(Self::map_error)),
+            ),
+        };
+        Ok(StreamResponse {
+            status,
+            headers,
+            bytes,
+        })
+    }
+}

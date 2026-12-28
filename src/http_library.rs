@@ -3,6 +3,8 @@ use std::{collections::BTreeMap, fs, path::Path};
 
 #[path = "response_frames.rs"]
 mod frames;
+#[path = "transport_response.rs"]
+mod transport_response;
 
 fn read(path: &Path) -> Result<String, String> {
     fs::read_to_string(path).map_err(|e| format!("{}: {e}", path.display()))
@@ -35,10 +37,11 @@ pub fn translate(root: &Path, package: &str) -> Result<BTreeMap<&'static str, St
     ] {
         units.insert(name, translate(&dir, &ns(name))?);
     }
+    let request = read(&dir.join("request.rs"))?;
     units.insert(
         "request_body",
         crate::request_body::translate(
-            &read(&dir.join("request.rs"))?,
+            &request,
             &read(&root.join("core/src/client.rs"))?,
             &ns("request_body"),
         )?,
@@ -80,10 +83,15 @@ pub fn translate(root: &Path, package: &str) -> Result<BTreeMap<&'static str, St
     let mut frames = frames::emit(&response, package)?;
     frames.push_str(&crate::response_limit::frame_readers(&response, package)?);
     units.insert("response", frames);
+    let transport = read(&dir.join("transport.rs"))?;
+    units.insert(
+        "transport",
+        transport_response::emit(&transport, &request, package)?,
+    );
     units.insert(
         "response_limit",
         crate::response_limit::guarded(
-            &read(&dir.join("transport.rs"))?,
+            &transport,
             &ns("response_limit"),
             &response,
             &ns("network_policy"),

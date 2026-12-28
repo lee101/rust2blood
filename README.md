@@ -1079,7 +1079,7 @@ prints the contracts as its first JSON line, followed by replay results.
 ### HTTP network policy
 
 `rust2blood http-library CODEX_RS PACKAGE` emits a deterministic JSON map
-from 18 module names to Blood source. Each module uses a subnamespace of
+from 19 module names to Blood source. Each module uses a subnamespace of
 the supplied package identifier. The compiler checks all inputs before
 writing the map, so a failed translation cannot publish a subset. This
 includes the provider header and request body policies from related crates.
@@ -1107,7 +1107,14 @@ Blood library has no Rust runtime dependency for text decoding. Unknown
 labels default to UTF-8. With `R2B_BLOOD_TEST=1`, the decoder test compares
 Blood against encoding_rs on streams containing every byte pair, mixed
 input, escape sequences and GB18030 four-byte range boundaries.
-The wire protocol driver remains separate.
+The `transport` module starts after the driver has received headers.
+`finish_execute` collects a buffered response; `finish_stream` returns
+a stream on success and reads diagnostics on failure. The driver supplies
+the original URL and byte limit and enforces the opening deadline through
+header receipt. Pass the same absolute monotonic deadline in nanoseconds
+to `finish_stream` for error-body reads. Successful streams are not timed
+out by this deadline. Call `StreamResponse.close` even after EOF.
+Sending, tracing and wire protocol drivers remain separate.
 Use `response-limit FILE NS RESPONSE POLICY_NS --transport DRIVER --budget PACKAGE.response_limit`
 to share the same budget with a custom driver generated from the same
 Rust inputs. Native drivers and the complete Cargo package remain outside

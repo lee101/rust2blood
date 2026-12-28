@@ -1,0 +1,129 @@
+namespace @HTTP@.transport
+
+pub struct Response {
+    pub status: u64
+    pub headers: @HTTP@.request_ids.CodexHeaderMap
+    pub body: std.bytes.Bytes
+}
+pub struct StreamResponse<S> {
+    pub status: u64
+    pub headers: @HTTP@.request_ids.CodexHeaderMap
+    priv bytes: @HTTP@.response.ByteStream<S>
+}
+
+priv fn map_read(move e: @HTTP@.response.ReadError) -> @HTTP@.http_errors.TransportError {
+    match move e {
+        .Transport(error) => move error,
+        .Request(request) => @HTTP@.http_errors.map_error(.Request(move request)),
+        .Revoked => .Policy(.Revoked),
+        .Cancelled => .Timeout,
+        .InvalidJson => .Network("invalid JSON"),
+        .UnsupportedCharset => .Network("unsupported charset"),
+    }
+}
+priv fn advice(headers: @HTTP@.request_ids.CodexHeaderMap) -> Option<@HTTP@.retry_after.RetryAfter> needs { std.sys.Clock } {
+    let .Some(value) = headers.retry_after_value() else { return .None }
+    @HTTP@.retry_after.from_header(value)
+}
+priv fn open<S: ?Discard + @HTTP@.response.FrameSource>(
+    move r: @HTTP@.response.HttpResponse<S>, limit: Option<u64>
+) -> @HTTP@.response.ByteStream<S> fails { @HTTP@.http_errors.TransportError } {
+    if limit is .Some(maximum) {
+        return @HTTP@.response.HttpResponse.bounded_stream(move r,maximum) catch { e => { fail map_read(move e) } }
+    }
+    @HTTP@.response.HttpResponse.bytes_stream(move r)
+}
+
+pub fn finish_execute<S: ?Discard + std.Storable + @HTTP@.response.FrameSource>(
+    move r: @HTTP@.response.HttpResponse<S>, url: str, limit: Option<u64>
+) -> Response needs { std.sys.Clock, std.tasks.Tasks } fails { @HTTP@.http_errors.TransportError } {
+    let status = r.status
+    let headers = std.mem.replace(mut r.headers,@HTTP@.request_ids.CodexHeaderMap.default())
+    let stream = open(move r,limit)?
+    if status >= 200 && status < 300 {
+        let bytes = @HTTP@.response.ByteStream.collect(move stream) catch { e => { fail map_read(move e) } }
+        return Response { status, headers: move headers, body: move bytes }
+    }
+    let retry = advice(headers)
+    let result = try @HTTP@.response.ByteStream.collect(move stream)
+    let body: Option<str> = .None
+    match move result {
+        .Ok(data) => { body = try std.bytes.Bytes.into_str(move data) },
+        .Err(e) => {
+            let err = map_read(move e)
+            if limit is .None || err is .ResponseTooLarge { .. } || err is .Policy(_) { fail err }
+        },
+    }
+    fail .Http { status, url: .Some(url.clone()), headers: .Some(move headers), body: move body, retry_after: move retry }
+}
+
+priv fn diagnostic<S: ?Discard + std.Storable + @HTTP@.response.FrameSource>(
+    move stream: @HTTP@.response.ByteStream<S>
+) -> Option<str> needs { std.tasks.Tasks } fails { @HTTP@.http_errors.TransportError } {
+    let result = try @HTTP@.response.ByteStream.text(move stream)
+    match move result {
+        .Ok(text) => .Some(move text),
+        .Err(e) => {
+            let err = map_read(move e)
+            if err is .ResponseTooLarge { .. } || err is .Policy(_) { fail err }
+            .None
+        },
+    }
+}
+
+// The sender enforces this absolute monotonic deadline up to headers.
+// Only diagnostic reads stay under it; successful streams outlive setup.
+priv fn read_until<S: ?Discard + std.Storable + @HTTP@.response.FrameSource>(
+    move stream: @HTTP@.response.ByteStream<S>, deadline: Option<u64>
+) -> Option<str> needs { std.sys.Clock, std.tasks.Tasks } fails { @HTTP@.http_errors.TransportError } {
+    let .Some(end) = deadline else { return diagnostic(move stream)? }
+    let now = std.sys.Clock.now()
+    let body: Option<str> = .None
+    if end <= now {
+        // A ready read can still win at the deadline; never wait for Pending.
+        scope {
+            let stop = std.tasks.scope_token()
+            stop.cancel()
+            body = diagnostic(move stream)?
+        }
+        return move body
+    }
+    scope {
+        let stop = std.tasks.scope_token()
+        scope {
+            let timer = fork {
+                let signal = std.sync.WaitFlag.new()
+                defer std.sync.WaitFlag.close(move signal)
+                let _ = signal.wait_cancel(.Some(end-now))
+                if !std.tasks.scope_cancelled() { stop.cancel() }
+            }
+            defer std.tasks.Task.cancel(move timer)
+            body = diagnostic(move stream)?
+        }
+    }
+    move body
+}
+
+pub fn finish_stream<S: ?Discard + std.Storable + @HTTP@.response.FrameSource>(
+    move r: @HTTP@.response.HttpResponse<S>, url: str, limit: Option<u64>, deadline: Option<u64>
+) -> StreamResponse<S> needs { std.sys.Clock, std.tasks.Tasks } fails { @HTTP@.http_errors.TransportError } {
+    let status = r.status
+    if status >= 200 && status < 300 {
+        let headers = std.mem.replace(mut r.headers,@HTTP@.request_ids.CodexHeaderMap.default())
+        let bytes = open(move r,limit)?
+        return StreamResponse { status, headers: move headers, bytes: move bytes }
+    }
+    let retry = advice(r.headers)
+    let headers = r.headers.clone()
+    let stream = open(move r,limit)?
+    let body = read_until(move stream,deadline)?
+    fail .Http { status, url: .Some(url.clone()), headers: .Some(move headers), body: move body, retry_after: move retry }
+}
+pub fn StreamResponse.next<S: ?Discard + std.Storable + @HTTP@.response.FrameSource>(
+    mut r: StreamResponse<S>
+) -> Option<std.bytes.Bytes> needs { std.tasks.Tasks } fails { @HTTP@.http_errors.TransportError } {
+    r.bytes.next() catch { e => { fail map_read(move e) } }
+}
+pub fn StreamResponse.close<S: ?Discard + @HTTP@.response.FrameSource>(move r: StreamResponse<S>) {
+    @HTTP@.response.ByteStream.close(move r.bytes)
+}
