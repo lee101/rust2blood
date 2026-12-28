@@ -1,0 +1,130 @@
+priv fn rows(name: str) -> str {
+@ROWS@    ""
+}
+priv fn unpack(table: str, index: u64) -> u32 {
+    let i = index * 3
+    (table.byte(i).to_u32()-48)*4096 + (table.byte(i+1).to_u32()-48)*64 + table.byte(i+2).to_u32()-48
+}
+priv fn gb_scalar(p: u32) -> u32 {
+    if p >= 189000 && p <= 1237575 { return p-189000+65536 }
+    if p > 39419 { return 65533 }
+    let ranges = r#"@GB_RANGES@"#
+    let lo: u64 = 0
+    let hi = ranges.len()/6
+    while lo+1 < hi {
+        let mid = (lo+hi)/2
+        if unpack(ranges,mid*2) <= p { lo = mid } else { hi = mid }
+    }
+    unpack(ranges,lo*2+1) + (p-unpack(ranges,lo*2))
+}
+priv fn jis_mode(a: u8, b: u8) -> u8 {
+    if a == 40 && (b == 66 || b == 74 || b == 73) { return b }
+    if a == 36 && (b == 64 || b == 66) { return 36 }
+    0
+}
+priv fn jis_text(data: [u8], table: str) -> str {
+    let out = ""
+    let mode: u8 = 66
+    let escaped = false
+    let i: u64 = 0
+    while i < data.len() {
+        let a = data[i]
+        i += 1
+        if a == 27 {
+            let next: u8 = if i+1 < data.len() { jis_mode(data[i],data[i+1]) } else { 0 }
+            if next == 0 || escaped { std.text.push_scalar(mut out,65533) }
+            escaped = next != 0
+            if escaped { mode = next; i += 2 }
+            continue
+        }
+        escaped = false
+        let scalar: u32 = 65533
+        if mode == 36 {
+            if a >= 33 && a <= 126 && i < data.len() && data[i] != 27 {
+                let b = data[i]
+                i += 1
+                if b >= 33 && b <= 126 {
+                    let value = unpack(table,(a.to_u64()-33)*94+b.to_u64()-33)
+                    if value != 0 { scalar = value }
+                }
+            }
+        } else if mode == 73 {
+            if a >= 33 && a <= 95 { scalar = 65377+a.to_u32()-33 }
+        } else if mode == 74 && a == 92 { scalar = 165 }
+        else if mode == 74 && a == 126 { scalar = 8254 }
+        else if a < 128 && a != 14 && a != 15 { scalar = a.to_u32() }
+        std.text.push_scalar(mut out,scalar)
+    }
+    move out
+}
+
+priv fn multibyte(data: [u8], name: str) -> str fails { ReadError } {
+    if name == "ISO-2022-JP" { return jis_text(data,rows("EUC-JP")) }
+    let gb = name == "GBK" || name == "gb18030"
+    let sjis = name == "Shift_JIS"
+    let jp = name == "EUC-JP"
+    let table = if gb { rows("gb18030") } else { rows(name) }
+    if table.is_empty() { fail .UnsupportedCharset }
+    let out = ""
+    let i: u64 = 0
+    while i < data.len() {
+        let a = data[i]
+        i += 1
+        if a < 128 { std.text.push_scalar(mut out,a.to_u32()); continue }
+        if a == 128 && (sjis || gb) {
+            std.text.push_scalar(mut out,if gb { 8364 } else { 128 })
+            continue
+        }
+        if sjis && a >= 161 && a <= 223 { std.text.push_scalar(mut out,65377+a.to_u32()-161); continue }
+        if i == data.len() { std.text.push_scalar(mut out,65533); break }
+        let b = data[i]
+        let value: u32 = 0
+        if jp {
+            if a == 142 {
+                if b >= 161 && b <= 223 { value = 65377+b.to_u32()-161 }
+            } else if a == 143 {
+                if b >= 161 && b <= 254 {
+                    i += 1
+                    if i == data.len() { std.text.push_scalar(mut out,65533); break }
+                    let c = data[i]
+                    if c >= 161 && c <= 254 {
+                        value = unpack(table,8836+(b.to_u64()-161)*94+c.to_u64()-161)
+                    }
+                }
+            } else if a >= 161 && a <= 254 {
+                if b >= 161 && b <= 254 { value = unpack(table,(a.to_u64()-161)*94+b.to_u64()-161) }
+            } else { std.text.push_scalar(mut out,65533); continue }
+        } else if a < 129 || a > 254 || (sjis && (a == 160 || a > 252)) {
+            std.text.push_scalar(mut out,65533)
+            continue
+        } else if gb && b >= 48 && b <= 57 {
+            // On malformed input resume at the digit. A truncated prefix is one error.
+            if i+1 == data.len() { std.text.push_scalar(mut out,65533); break }
+            let c = data[i+1]
+            if c >= 129 && c <= 254 {
+                if i+2 == data.len() { std.text.push_scalar(mut out,65533); break }
+                let d = data[i+2]
+                if d >= 48 && d <= 57 {
+                    let p = (a.to_u32()-129)*12600+(b.to_u32()-48)*1260+(c.to_u32()-129)*10+d.to_u32()-48
+                    std.text.push_scalar(mut out,gb_scalar(p))
+                    i += 3
+                    continue
+                }
+            }
+        } else if b >= 64 && b <= 254 {
+            let row = if sjis && a >= 224 { a.to_u64()-193 } else { a.to_u64()-129 }
+            value = unpack(table,row*191+b.to_u64()-64)
+        }
+        if value == 0 {
+            std.text.push_scalar(mut out,65533)
+            if data[i] >= 128 { i += 1 }
+        } else {
+            i += 1
+            if value <= 4 {
+                std.text.push_scalar(mut out,if value <= 2 { 202 } else { 234 })
+                std.text.push_scalar(mut out,if value % 2 == 1 { 772 } else { 780 })
+            } else { std.text.push_scalar(mut out,value) }
+        }
+    }
+    move out
+}

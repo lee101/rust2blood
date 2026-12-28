@@ -1,10 +1,13 @@
-//! Generate the label dispatcher and single-byte tables at translation time.
+//! Generate the label dispatcher and decoding tables at translation time.
 use encoding_rs::Encoding;
 use std::collections::BTreeMap;
 use std::fmt::Write;
 
 // Labels from encoding_rs 0.8.35 src/test_labels_names.rs (CC0).
 const LABELS: &str = include_str!("response_labels.txt");
+
+#[path = "response_multibyte.rs"]
+mod multibyte;
 
 pub(super) fn emit(package: &str) -> Result<String, String> {
     let mut aliases = BTreeMap::new();
@@ -46,7 +49,8 @@ pub(super) fn emit(package: &str) -> Result<String, String> {
     Ok(include_str!("response_text.blood")
         .replace("@LABELS@", &labels)
         .replace("@TABLES@", &lookup)
-        .replace("@HTTP@", package))
+        .replace("@HTTP@", package)
+        .replace("@MULTIBYTE@", &multibyte::emit()?))
 }
 
 #[cfg(test)]
@@ -74,7 +78,7 @@ mod tests {
         fs::create_dir(&dir).unwrap();
         fs::write(
             dir.join("package.blood"),
-            r#"Package { name: "fixture", version: "0.1.0" }"#,
+            r#"Package { name: "fixture", version: "0.1.0", entry: "fixture.main" }"#,
         )
         .unwrap();
         let code = emit("fixture").unwrap();
@@ -89,6 +93,13 @@ priv fn decoded(label: str, hex: str) -> str fails { std.Malformed, ReadError } 
     let value = decode_text(move data,.Some("text/plain; charset=$label"))?
     std.enc.hex_str(std.bytes.of_str(value))
 }
+pub fn main() -> u8 needs { std.sys.Stdio, std.sys.Env } fails { std.sys.IoError } {
+    let args = std.os.args()
+    let data = std.sys.Stdio.read_all_bytes(1048576)?
+    let text = decode_text(move data,.Some("text/plain; charset=${args[0]}")) catch { _ => { return 1 } }
+    std.sys.Stdio.write_out(text)?
+    0
+}
 test "charset labels and decoded bytes" {
 "#,
         );
@@ -99,10 +110,7 @@ test "charset labels and decoded bytes" {
             let enc = Encoding::for_label(label.as_bytes()).unwrap();
             let name = enc.name();
             writeln!(fixture, "    assert encoding({label:?}) == {name:?}").unwrap();
-            if seen.insert(name)
-                && (enc.is_single_byte()
-                    || matches!(name, "UTF-8" | "UTF-16LE" | "UTF-16BE" | "replacement"))
-            {
+            if seen.insert(name) {
                 let (expected, _, _) = enc.decode(&bytes);
                 writeln!(
                     fixture,
@@ -120,12 +128,13 @@ test "charset labels and decoded bytes" {
             .current_dir(&dir)
             .output()
             .unwrap();
-        fs::remove_dir_all(dir).unwrap();
         assert!(
             result.status.success(),
             "{}{}",
             String::from_utf8_lossy(&result.stdout),
             String::from_utf8_lossy(&result.stderr)
         );
+        multibyte::compare(&dir);
+        fs::remove_dir_all(dir).unwrap();
     }
 }

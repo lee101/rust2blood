@@ -1100,11 +1100,13 @@ close the stream; manual callers of `next` must close it themselves.
 Typed decoding uses Blood's `std.Json`, not arbitrary serde deserializers.
 `HttpResponse.text` and `ByteStream.text` detect UTF-8 and UTF-16 BOMs
 before consulting the first Content-Type header. The compiler uses
-encoding_rs 0.8.35 at translation time to generate the 228 label aliases
-and 29 single-byte decoding tables. The resulting Blood library has no
-Rust runtime dependency for text decoding. Unknown labels default to
-UTF-8. Legacy East Asian multibyte decoding remains incomplete: bodies
-requiring it return `UnsupportedCharset` instead of silently using UTF-8.
+encoding_rs 0.8.35 at translation time to generate 228 label aliases,
+29 single-byte tables and packed multibyte mappings. GBK and GB18030
+share a table, and ISO-2022-JP reuses the first EUC-JP plane. The resulting
+Blood library has no Rust runtime dependency for text decoding. Unknown
+labels default to UTF-8. With `R2B_BLOOD_TEST=1`, the decoder test compares
+Blood against encoding_rs on streams containing every byte pair, mixed
+input, escape sequences and GB18030 four-byte range boundaries.
 The wire protocol driver remains separate.
 Use `response-limit FILE NS RESPONSE POLICY_NS --transport DRIVER --budget PACKAGE.response_limit`
 to share the same budget with a custom driver generated from the same
