@@ -4,6 +4,9 @@ use quote::ToTokens;
 use std::collections::BTreeMap;
 use syn::{Item, ItemFn};
 
+#[path = "response_text.rs"]
+mod response_text;
+
 fn functions(file: &syn::File, name: &str) -> Result<ItemFn, String> {
     let mut found = file.items.iter().filter_map(|item| match item {
         Item::Fn(f) if f.sig.ident == name => Some(f.clone()),
@@ -125,8 +128,10 @@ fn check_methods(source: &str, names: &[&str]) -> Result<(), String> {
 }
 
 pub fn frame_readers(source: &str, package: &str) -> Result<String, String> {
-    check_methods(source, &["chunk", "bytes_stream", "bytes", "json"])?;
-    Ok(include_str!("response_readers.blood").replace("@HTTP@", package))
+    check_methods(source, &["chunk", "bytes_stream", "bytes", "json", "text"])?;
+    let mut code = include_str!("response_readers.blood").replace("@HTTP@", package);
+    code.push_str(&response_text::emit(package)?);
+    Ok(code)
 }
 
 pub fn guarded(source: &str, ns: &str, response: &str, policy: &str) -> Result<String, String> {
@@ -247,6 +252,7 @@ mod tests {
         for changed in [
             RESPONSE.replace("self.permit.run(self.inner.json())", "self.inner.json()"),
             RESPONSE.replace("self.inner.bytes()", "other.bytes()"),
+            RESPONSE.replace("self.permit.run(self.inner.text())", "self.inner.text()"),
             RESPONSE.replace("permit.run(body.next())", "body.next()"),
             RESPONSE.replace("pub async fn chunk", "#[cfg(test)] pub async fn chunk"),
             RESPONSE.repeat(2),

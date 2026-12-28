@@ -1,0 +1,127 @@
+
+priv fn mime_token(b: u8) -> bool {
+    std.text.is_ascii_alnum(b) || b == 33 || (b >= 35 && b <= 39) ||
+        b == 42 || b == 43 || b == 45 || b == 46 || (b >= 94 && b <= 96) || b == 124 || b == 126
+}
+priv fn token_end(s: str, start: u64) -> u64 {
+    let i = start
+    while i < s.len() && mime_token(s.byte(i)) { i += 1 }
+    i
+}
+
+// Parse the whole value: a malformed later parameter invalidates the MIME type.
+priv fn charset_label(s: str) -> str {
+    let i = token_end(s,0)
+    if i == 0 || i == s.len() || s.byte(i) != 47 { return "" }
+    let subtype = i + 1
+    i = token_end(s,subtype)
+    if i == subtype { return "" }
+    let found = false
+    let label = ""
+    while i < s.len() {
+        if s.byte(i) != 59 { return "" }
+        i += 1
+        while i < s.len() && s.byte(i) == 32 { i += 1 }
+        if i == s.len() { break }
+        let start = i
+        i = token_end(s,i)
+        if i == start || i == s.len() || s.byte(i) != 61 { return "" }
+        let charset = std.text.eq_ignore_ascii_case(s[start..i],"charset")
+        i += 1
+        let quoted = i < s.len() && s.byte(i) == 34
+        if quoted { i += 1 }
+        let begin = i
+        if quoted {
+            while i < s.len() && s.byte(i) != 34 { i += 1 }
+            if i == s.len() || i == begin { return "" }
+        } else { i = token_end(s,i) }
+        if charset && !found {
+            label = std.text.ascii_lower_str(s[begin..i].trim())
+            found = true
+        }
+        if quoted {
+            i += 1
+            while i < s.len() && s.byte(i) == 32 { i += 1 }
+        }
+    }
+    move label
+}
+
+priv fn encoding(key: str) -> str {
+    if key.is_empty() || key == "utf-8" { return "UTF-8" }
+@LABELS@    "UTF-8"
+}
+priv fn high_bytes(name: str) -> str {
+@TABLES@    ""
+}
+priv fn wide_text(data: [u8], big: bool) -> str {
+    let text = ""
+    let lead: u16 = 0
+    let i: u64 = 0
+    while i + 1 < data.len() {
+        let unit = if big { std.bytes.load_u16_be(data,i) } else { std.bytes.load_u16_le(data,i) }
+        i += 2
+        if lead != 0 {
+            if std.utf16.is_low_surrogate(unit) {
+                std.text.push_scalar(mut text,std.utf16.surrogate_scalar(lead,unit))
+                lead = 0
+                continue
+            }
+            std.text.push_scalar(mut text,65533)
+            lead = 0
+        }
+        if std.utf16.is_high_surrogate(unit) { lead = unit }
+        else if std.utf16.is_low_surrogate(unit) { std.text.push_scalar(mut text,65533) }
+        else { std.text.push_scalar(mut text,unit.to_u32()) }
+    }
+    // A final high surrogate plus one stray byte is a single malformed sequence.
+    if lead != 0 || i < data.len() { std.text.push_scalar(mut text,65533) }
+    move text
+}
+priv fn decode_text(move data: std.bytes.Bytes, content_type: Option<str>) -> str fails { ReadError } {
+    if data.len() >= 3 && data.byte(0) == 239 && data.byte(1) == 187 && data.byte(2) == 191 {
+        return std.text.from_utf8_lossy(data.view_range(3,data.len()))
+    }
+    if data.len() >= 2 {
+        let bom = std.bytes.load_u16_be(data.view_of(),0)
+        if bom == 65279 || bom == 65534 { return wide_text(data.view_range(2,data.len()),bom == 65279) }
+    }
+    let .Some(header) = content_type else { return std.bytes.Bytes.into_str_lossy(move data) }
+    let name = encoding(charset_label(header))
+    if name == "UTF-8" { return std.bytes.Bytes.into_str_lossy(move data) }
+    if name == "UTF-16LE" || name == "UTF-16BE" { return wide_text(data.view_of(),name == "UTF-16BE") }
+    if data.len() == 0 { return "" }
+    if name == "replacement" { return "�" }
+    if name != "ISO-2022-JP" && std.bytes.is_ascii(data.view_of()) {
+        return std.bytes.Bytes.into_str_lossy(move data)
+    }
+    let hex = high_bytes(name)
+    if hex.is_empty() { fail .UnsupportedCharset }
+    let table = std.bytes.Bytes.new()
+    let _ = table.push_hex_decoded(hex) catch { _ => { fail .UnsupportedCharset } }
+    let text = ""
+    for b in data.view_of() {
+        if b < 128 { std.text.push_scalar(mut text,b.to_u32()) }
+        else {
+            let scalar = std.bytes.load_u16_be(table.view_of(),(b.to_u64()-128)*2)
+            std.text.push_scalar(mut text,scalar.to_u32())
+        }
+    }
+    move text
+}
+pub fn ByteStream.text<S: ?Discard + std.Storable + FrameSource>(
+    move s: ByteStream<S>
+) -> str needs { std.tasks.Tasks } fails { ReadError } {
+    let header = s.response.headers.content_type()
+    let permit = s.response.permit.share()
+    defer @HTTP@.network_policy.NetworkPermit.close(move permit)
+    let data = ByteStream.collect(move s)?
+    let decoded = try decode_text(move data,header)
+    permit.check() catch { _ => { fail .Revoked } }
+    (move decoded)?
+}
+pub fn HttpResponse.text<S: ?Discard + std.Storable + FrameSource>(
+    move r: HttpResponse<S>
+) -> str needs { std.tasks.Tasks } fails { ReadError } {
+    ByteStream.text(HttpResponse.bytes_stream(move r))?
+}

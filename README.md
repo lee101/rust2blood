@@ -1098,7 +1098,14 @@ hints before reading and charges each chunk against the same budget as
 the process reader. `ByteStream.collect` and `ByteStream.json` consume and
 close the stream; manual callers of `next` must close it themselves.
 Typed decoding uses Blood's `std.Json`, not arbitrary serde deserializers.
-Charset-aware text decoding and the wire protocol driver remain separate.
+`HttpResponse.text` and `ByteStream.text` detect UTF-8 and UTF-16 BOMs
+before consulting the first Content-Type header. The compiler uses
+encoding_rs 0.8.35 at translation time to generate the 228 label aliases
+and 29 single-byte decoding tables. The resulting Blood library has no
+Rust runtime dependency for text decoding. Unknown labels default to
+UTF-8. Legacy East Asian multibyte decoding remains incomplete: bodies
+requiring it return `UnsupportedCharset` instead of silently using UTF-8.
+The wire protocol driver remains separate.
 Use `response-limit FILE NS RESPONSE POLICY_NS --transport DRIVER --budget PACKAGE.response_limit`
 to share the same budget with a custom driver generated from the same
 Rust inputs. Native drivers and the complete Cargo package remain outside
