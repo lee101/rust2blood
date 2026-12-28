@@ -90,7 +90,7 @@ const HELP: &str = "rust2blood 0.1.0
   rust2blood http-library ROOT NS    Emit supported HTTP modules as a JSON map
   rust2blood network-policy ROOT NS  Translate HTTP permits and server restrictions
   rust2blood redirect FILE NS      Translate route-aware HTTP redirect policy
-  rust2blood response-limit FILE NS [RESPONSE POLICY_NS [--transport NS]]  Translate bounded HTTP readers
+  rust2blood response-limit FILE NS [RESPONSE POLICY_NS [--transport NS [--budget NS]]]  Translate bounded HTTP readers
   rust2blood http-errors HTTP_SRC NS  Translate HTTP failure classes, URL removal and retry advice access
   rust2blood retry-after FILE NS  Translate monotonic HTTP retry advice
   rust2blood custom-ca FILE NS     Translate environment bundle selection and PEM extraction
@@ -294,7 +294,22 @@ fn run() -> Result<(), String> {
             let code = match rest {
                 [] => response_limit::guarded(&src, ns, &guard, policy)?,
                 [flag, transport] if flag == "--transport" && transport.split('.').all(ident) => {
-                    response_limit::with_transport(&src, ns, &guard, policy, transport)?
+                    response_limit::with_transport(&src, ns, &guard, policy, transport, None)?
+                }
+                [flag, transport, option, budget]
+                    if flag == "--transport"
+                        && option == "--budget"
+                        && transport.split('.').all(ident)
+                        && budget.split('.').all(ident) =>
+                {
+                    response_limit::with_transport(
+                        &src,
+                        ns,
+                        &guard,
+                        policy,
+                        transport,
+                        Some(budget),
+                    )?
                 }
                 _ => return Err("invalid response transport".into()),
             };

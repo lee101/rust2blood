@@ -78,7 +78,7 @@ fn normalize(mut f: ItemFn) -> proc_macro2::TokenStream {
 }
 
 pub fn translate(source: &str, ns: &str) -> Result<String, String> {
-    lower(source, ns, "std.sys.IoChild")
+    lower(source, ns, "std.sys.IoChild", None)
 }
 
 const RESPONSE: &str = include_str!("response_policy.rs.in");
@@ -114,10 +114,20 @@ fn methods(source: &str) -> Result<BTreeMap<String, String>, String> {
 }
 
 pub fn guarded(source: &str, ns: &str, response: &str, policy: &str) -> Result<String, String> {
+    guarded_using(source, ns, response, policy, None)
+}
+
+fn guarded_using(
+    source: &str,
+    ns: &str,
+    response: &str,
+    policy: &str,
+    budget: Option<&str>,
+) -> Result<String, String> {
     if methods(response)? != methods(RESPONSE)? {
         return Err("unsupported HttpResponse chunk or stream permit checks".into());
     }
-    let mut out = lower(source, ns, "PolicyBody")?;
+    let mut out = lower(source, ns, "PolicyBody", budget)?;
     out.push_str(&include_str!("response_policy.blood").replace("@POLICY@", policy));
     Ok(out)
 }
@@ -130,8 +140,9 @@ pub fn with_transport(
     response: &str,
     policy: &str,
     transport: &str,
+    budget: Option<&str>,
 ) -> Result<String, String> {
-    let code = guarded(source, ns, response, policy)?;
+    let code = guarded_using(source, ns, response, policy, budget)?;
     Ok(code
         .replace("std.sys.IoChild", &format!("{transport}.Transfer"))
         .replace(
@@ -144,7 +155,7 @@ pub fn with_transport(
         ))
 }
 
-fn lower(source: &str, ns: &str, reader: &str) -> Result<String, String> {
+fn lower(source: &str, ns: &str, reader: &str, budget: Option<&str>) -> Result<String, String> {
     let file = syn::parse_file(source).map_err(|e| e.to_string())?;
     let stream = normalize(functions(&file, "bounded_response_stream")?);
     let collect = normalize(functions(&file, "bounded_response_bytes")?);
@@ -158,10 +169,11 @@ fn lower(source: &str, ns: &str, reader: &str) -> Result<String, String> {
                 stream.clone(),
                 &mut BTreeMap::new(),
             ) {
-                return Ok(format!(
-                    r#"namespace {ns}
-
-pub struct Budget {{ maximum: u64, remaining: u64 }}
+                let (definitions, prefix) = match budget {
+                    Some(package) => (String::new(), format!("{package}.")),
+                    None => (
+                        format!(
+                            r#"pub struct Budget {{ maximum: u64, remaining: u64 }}
 
 pub fn bounded_response_stream(length: Option<u64>, maximum: u64) -> Option<Budget> {{
     if length is .Some(n) {{ if n {header} maximum {{ return .None }} }}
@@ -176,21 +188,29 @@ pub fn accept_chunk(mut budget: Budget, size: u64) -> bool {{
     false
 }}
 
-pub fn bounded_response_bytes(mut child: {reader}, length: Option<u64>, maximum: u64) -> Option<std.bytes.Bytes> needs {{ std.sys.Process }} fails {{ std.sys.IoError }} {{
+"#
+                        ),
+                        String::new(),
+                    ),
+                };
+                return Ok(format!(
+                    r#"namespace {ns}
+
+{definitions}pub fn bounded_response_bytes(mut child: {reader}, length: Option<u64>, maximum: u64) -> Option<std.bytes.Bytes> needs {{ std.sys.Process }} fails {{ std.sys.IoError }} {{
     bounded_response_tail(mut child, length, maximum, std.bytes.Bytes.new())?
 }}
 
 // The HTTP decoder may already have consumed the start of the body while
 // reading the last header line. Charge it against the same response limit.
 pub fn bounded_response_tail(mut child: {reader}, length: Option<u64>, maximum: u64, move body: std.bytes.Bytes) -> Option<std.bytes.Bytes> needs {{ std.sys.Process }} fails {{ std.sys.IoError }} {{
-    let .Some(budget) = bounded_response_stream(length, maximum) else {{ return .None }}
-    if !accept_chunk(mut budget, body.len()) {{ return .None }}
+    let .Some(budget) = {prefix}bounded_response_stream(length, maximum) else {{ return .None }}
+    if !{prefix}accept_chunk(mut budget, body.len()) {{ return .None }}
     let chunk = std.bytes.Bytes.new()
     loop {{
         chunk.clear()
         let n = child.read_stdout_some(mut chunk)?
         if n == 0 {{ return .Some(move body) }}
-        if !accept_chunk(mut budget, n) {{ return .None }}
+        if !{prefix}accept_chunk(mut budget, n) {{ return .None }}
         body.push_bytes(chunk.view_of())
     }}
 }}
@@ -222,14 +242,42 @@ mod tests {
     }
     #[test]
     fn transport_keeps_revocation_and_byte_guards() {
-        let code =
-            with_transport(&source(), "demo", RESPONSE, "example.policy", "demo.http").unwrap();
+        let code = with_transport(
+            &source(),
+            "demo",
+            RESPONSE,
+            "example.policy",
+            "demo.http",
+            None,
+        )
+        .unwrap();
         assert!(code.contains("demo.http.Transfer.abort(move body.child)"));
         assert!(code.contains("body.child.read_stdout_some(mut bytes,body.permit)"));
         assert!(code.contains("std.sys.Process, demo.http.Driver"));
         assert!(code.contains("bytes.clear(); body.ended = true"));
         assert!(code.contains("size <= budget.remaining"));
-        assert!(with_transport(&source(), "demo", "", "example.policy", "demo.http").is_err());
+        assert!(
+            with_transport(&source(), "demo", "", "example.policy", "demo.http", None).is_err()
+        );
+    }
+
+    #[test]
+    fn external_budget_reuses_both_guards_and_checks_the_source() {
+        let build = |src: &str| {
+            with_transport(
+                src,
+                "demo",
+                RESPONSE,
+                "example.policy",
+                "demo.http",
+                Some("network.response"),
+            )
+        };
+        let code = build(&source()).unwrap();
+        assert!(!code.contains("struct Budget"));
+        assert_eq!(code.matches("network.response.accept_chunk(").count(), 2);
+        assert!(code.contains("network.response.bounded_response_stream("));
+        assert!(build(&source().replace("<= __remaining", "== __remaining")).is_err());
     }
 
     fn source() -> String {
