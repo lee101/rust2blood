@@ -193,6 +193,16 @@ depend on directory order and the sorting implementation. Blood reports
 malformed JSON and file errors using its own diagnostics. Run the companion
 CLI's `make plugin-parity` to compare results with the Rust library.
 
+### Styled transcripts
+
+`rust2blood libraries ../codex-infinity/codex-rs codex-ansi-escape`
+checks the Rust adapter and its dependency features, extracts the tab
+replacement width, and emits a native Blood ANSI parser. The output
+retains spans, inherited colors, explicit resets, and Ratatui modifier
+masks. The single-line adapter requires Stdio. It writes multiline counts
+directly to stderr in place of routing them through a tracing subscriber.
+The companion CLI's `make ansi-parity` compares both APIs against Rust.
+
 ### Terminal detection
 
 `rust2blood libraries ../codex-infinity/codex-rs codex-terminal-detection`

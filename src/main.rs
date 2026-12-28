@@ -1,3 +1,4 @@
+mod ansi;
 mod async_utils;
 mod attachments;
 mod build;

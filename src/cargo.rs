@@ -189,7 +189,11 @@ fn translate(
     let terminal = !program
         && deps == BTreeSet::from(["supports-color", "tracing"])
         && crate::terminal::accepts(entries);
+    let ansi = !program
+        && deps == BTreeSet::from(["ansi-to-tui", "ratatui", "tracing"])
+        && crate::ansi::accepts(entries);
     let linked = !uri
+        && !ansi
         && !plugins
         && !terminal
         && !async_utils
@@ -238,6 +242,13 @@ fn translate(
         return crate::resources::translate(dir, &source, namespace);
     }
     target.resolve(&mut file)?;
+    if ansi {
+        let code = crate::ansi::translate(file, namespace, exports)?;
+        effects
+            .stdio
+            .insert(format!("{namespace}.ansi_escape_line"));
+        return Ok(code);
+    }
     if terminal {
         let child = source.with_file_name("color.rs");
         let path = inside(dir, child.to_str().ok_or("invalid module path")?)?;
