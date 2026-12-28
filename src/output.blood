@@ -1,0 +1,390 @@
+@derive(Copy, std.Eq)
+pub enum TruncationPolicy { Bytes(u64), Tokens(u64) }
+
+pub fn approx_token_count(text: str) -> u64 { codex_utils_string.approx_token_count(text) }
+pub fn approx_bytes_for_tokens(n: u64) -> u64 { codex_utils_string.approx_bytes_for_tokens(n) }
+pub fn approx_tokens_from_byte_count(n: u64) -> u64 { codex_utils_string.approx_tokens_from_byte_count(n) }
+pub fn approx_tokens_from_byte_count_i64(n: i64) -> i64 {
+    if n <= 0 { return 0 }
+    approx_tokens_from_byte_count(n.to_u64()).to_i64()
+}
+
+pub fn TruncationPolicy.byte_budget(p: TruncationPolicy) -> u64 {
+    match p { .Bytes(n) => n, .Tokens(n) => approx_bytes_for_tokens(n) }
+}
+pub fn TruncationPolicy.token_budget(p: TruncationPolicy) -> u64 {
+    match p { .Bytes(n) => approx_tokens_from_byte_count(n), .Tokens(n) => n }
+}
+priv fn allowance(n: u64) -> u64 {
+    let v = std.f64.ceil(n.to_f64()*1.2)
+    if v >= 18446744073709551616.0 { return std.u64.MAX }
+    v.to_u64()
+}
+pub fn with_serialization_allowance(p: TruncationPolicy) -> TruncationPolicy {
+    match p { .Bytes(n) => .Bytes(allowance(n)), .Tokens(n) => .Tokens(allowance(n)) }
+}
+
+pub struct ErrorContextBudget { remaining: u64 }
+pub fn ErrorContextBudget.default() -> ErrorContextBudget { ErrorContextBudget { remaining: @TOTAL@ } }
+pub fn ErrorContextBudget.take(mut budget: ErrorContextBudget, error: str) -> view str from { error } {
+    let n = if budget.remaining < @DETAIL@ { budget.remaining } else { @DETAIL@ }
+    let prefix = codex_utils_string.take_bytes_at_char_boundary(error,n)
+    budget.remaining -= prefix.len()
+    prefix
+}
+
+@derive(Copy, std.Json, std.Eq)
+pub struct OutputBoundary { pub item_index: u64, pub text_offset: u64 }
+@derive(std.Eq)
+pub enum AudioReference { Inline { audio_url: str }, File { file_id: str } }
+@derive(std.Eq)
+pub enum ImageReference { Inline { image_url: str }, File { file_id: str } }
+@derive(Copy, std.Eq)
+pub enum ImageDetail { Auto, Low, High, Original }
+@derive(std.Eq)
+pub enum FunctionCallOutputContentItem {
+    InputText { text: str },
+    InputImage { image: ImageReference, detail: Option<ImageDetail> },
+    InputAudio { audio: AudioReference },
+    EncryptedContent { encrypted_content: str },
+}
+pub enum FunctionCallOutputBody { Text(str), ContentItems(Vec<FunctionCallOutputContentItem>) }
+pub struct FunctionCallOutputPayload { pub body: FunctionCallOutputBody, pub success: Option<bool> }
+
+priv fn remap(edit: codex_utils_string.TextTruncation, at: u64, header: u64) -> u64 {
+    if at == 0 { return 0 }
+    if at <= edit.removed.start { return header+at }
+    header+edit.removed.start+edit.marker.len()+std.u64.saturating_sub(at,edit.removed.end)
+}
+
+priv fn snippet(s: str, p: TruncationPolicy, mut bounds: Vec<OutputBoundary>, start: u64, end: u64, header: u64) -> str {
+    match p {
+        .Bytes(n) => codex_utils_string.truncate_middle_chars(s,n),
+        .Tokens(n) => {
+            let .Some(edit) = codex_utils_string.plan_token_truncation(s,n) else { return s.clone() }
+            for i in start..end {
+                let offset = remap(edit,bounds[i].text_offset,header)
+                bounds[i].text_offset = offset
+            }
+            edit.apply(s)
+        },
+    }
+}
+
+pub fn truncate_text(s: str, p: TruncationPolicy) -> str {
+    let empty = Vec.new<OutputBoundary>()
+    snippet(s,p,mut empty,0,0,0)
+}
+
+priv fn formatted(s: str, p: TruncationPolicy, mut bounds: Vec<OutputBoundary>) -> str {
+    if s.len() <= p.byte_budget() { return s.clone() }
+    let lines: u64 = if s.ends_with("\n") { 0 } else { 1 }
+    for i in 0..s.len() { if s.byte(i) == 10 { lines += 1 } }
+    let tokens = approx_token_count(s)
+    let result = "Warning: truncated output (original token count: $tokens)\nTotal output lines: $lines\n\n"
+    let count = bounds.len()
+    let tail = snippet(s,p,mut bounds,0,count,result.len())
+    result.push(tail)
+    move result
+}
+
+pub fn formatted_truncate_text(s: str, p: TruncationPolicy) -> str {
+    let bounds = Vec.new<OutputBoundary>()
+    formatted(s,p,mut bounds)
+}
+
+priv fn normalize(items: Vec<FunctionCallOutputContentItem>, mut bounds: Vec<OutputBoundary>) {
+    let previous = OutputBoundary { item_index: 0, text_offset: 0 }
+    for i in 0..bounds.len() {
+        let index = if bounds[i].item_index < items.len() { bounds[i].item_index } else { items.len() }
+        let offset: u64 = 0
+        if index < items.len() && items[index] is .InputText { text: s } {
+            let at = bounds[i].text_offset
+            offset = if at >= s.len() { s.len() } else { s.floor_char_boundary(at) }
+        }
+        if index > previous.item_index || (index == previous.item_index && offset > previous.text_offset) {
+            previous = OutputBoundary { item_index: index, text_offset: offset }
+        }
+        bounds[i] = previous
+    }
+}
+
+// Keep one cursor across items: no rescans of earlier boundaries.
+priv struct Meter {
+    policy: TruncationPolicy,
+    left: u64,
+    omitted_text: u64,
+    omitted_audio: u64,
+    cursor: u64,
+}
+priv fn meter(p: TruncationPolicy) -> Meter {
+    Meter { policy: p, left: match p { .Bytes(n) => n, .Tokens(n) => n }, omitted_text: 0, omitted_audio: 0, cursor: 0 }
+}
+
+priv enum Decision { Keep, Drop, Replace(str) }
+
+priv fn charge(mut m: Meter, item: FunctionCallOutputContentItem, audio: u64,
+    mut bounds: Vec<OutputBoundary>, index: u64, out: u64) -> Decision {
+    let start = m.cursor
+    while m.cursor < bounds.len() && bounds[m.cursor].item_index == index {
+        bounds[m.cursor].item_index = out
+        m.cursor += 1
+    }
+    match item {
+        .InputText { text: s } => {
+            if !s.is_empty() && m.left > 0 {
+                let cost = if m.policy is .Tokens(_) { approx_token_count(s) } else { s.len() }
+                if cost <= m.left { m.left -= cost; return .Keep }
+                let p: TruncationPolicy = if m.policy is .Tokens(_) { .Tokens(m.left) } else { .Bytes(m.left) }
+                m.left = 0
+                let part = snippet(s,p,mut bounds,start,m.cursor,0)
+                if !part.is_empty() { return .Replace(move part) }
+            }
+            if !s.is_empty() { m.omitted_text += 1 }
+        },
+        .InputAudio { .. } => {
+            let cost = if m.policy is .Tokens(_) { audio } else { approx_bytes_for_tokens(audio) }
+            if cost <= m.left { m.left -= cost; return .Keep }
+            m.omitted_audio += 1
+        },
+        _ => { return .Keep },
+    }
+    for i in start..m.cursor { bounds[i].text_offset = 0 }
+    .Drop
+}
+
+priv fn notices(m: Meter) -> Vec<FunctionCallOutputContentItem> {
+    let out = Vec.new<FunctionCallOutputContentItem>()
+    if m.omitted_text > 0 { let n = m.omitted_text; out.push(.InputText { text: "[omitted $n text items ...]" }) }
+    if m.omitted_audio > 0 { let n = m.omitted_audio; out.push(.InputText { text: "[omitted $n audio items ...]" }) }
+    move out
+}
+
+priv fn mixed(move items: Vec<FunctionCallOutputContentItem>, p: TruncationPolicy,
+    estimate: (AudioReference) -> u64, mut bounds: Vec<OutputBoundary>) -> Vec<FunctionCallOutputContentItem> {
+    let m = meter(p)
+    let out = Vec.new<FunctionCallOutputContentItem>()
+    let i: u64 = 0
+    for item in move items {
+        let n = if item is .InputAudio { audio: ref_audio } { estimate(ref_audio) } else { 0 }
+        let action = charge(mut m,item,n,mut bounds,i,out.len())
+        match move action {
+            .Keep => { out.push(move item) },
+            .Drop => {},
+            .Replace(s) => { out.push(.InputText { text: move s }) },
+        }
+        i += 1
+    }
+    for j in m.cursor..bounds.len() { bounds[j] = OutputBoundary { item_index: out.len(), text_offset: 0 } }
+    let extra = notices(m)
+    for item in move extra { out.push(move item) }
+    move out
+}
+
+priv fn render(move items: Vec<FunctionCallOutputContentItem>, p: TruncationPolicy,
+    estimate: (AudioReference) -> u64, mut bounds: Vec<OutputBoundary>) -> Vec<FunctionCallOutputContentItem> {
+    let size: u64 = 0
+    let all_text = true
+    for item in items {
+        let .InputText { text: s } = item else { all_text = false; break }
+        if size > 0 { size += 1 }
+        size += s.len()
+    }
+    if !all_text { return mixed(move items,p,estimate,mut bounds) }
+    if size <= p.byte_budget() { return move items }
+    let combined = ""
+    let cursor: u64 = 0
+    for i in 0..items.len() {
+        if !combined.is_empty() { combined.push("\n") }
+        while cursor < bounds.len() && bounds[cursor].item_index == i {
+            bounds[cursor].item_index = 0
+            bounds[cursor].text_offset += combined.len()
+            cursor += 1
+        }
+        if items[i] is .InputText { text: s } { combined.push(s) }
+    }
+    for j in cursor..bounds.len() { bounds[j] = OutputBoundary { item_index: 0, text_offset: combined.len() } }
+    [.InputText { text: formatted(combined,p,mut bounds) }]
+}
+
+pub fn mixed_output_at_token_boundaries(move items: Vec<FunctionCallOutputContentItem>, n: u64,
+    estimate: (AudioReference) -> u64, mut bounds: Vec<OutputBoundary>) -> Vec<FunctionCallOutputContentItem> {
+    normalize(items,mut bounds)
+    mixed(move items,.Tokens(n),estimate,mut bounds)
+}
+pub fn formatted_output_at_token_boundaries(move items: Vec<FunctionCallOutputContentItem>, n: u64,
+    estimate: (AudioReference) -> u64, mut bounds: Vec<OutputBoundary>) -> Vec<FunctionCallOutputContentItem> {
+    normalize(items,mut bounds)
+    render(move items,.Tokens(n),estimate,mut bounds)
+}
+pub fn formatted_truncate_function_output_items_with_policy(move items: Vec<FunctionCallOutputContentItem>, p: TruncationPolicy,
+    estimate: (AudioReference) -> u64) -> Vec<FunctionCallOutputContentItem> {
+    let bounds = Vec.new<OutputBoundary>()
+    render(move items,p,estimate,mut bounds)
+}
+pub fn truncate_function_output_items_with_policy(items: Vec<FunctionCallOutputContentItem>, p: TruncationPolicy,
+    estimate: (AudioReference) -> u64) -> Vec<FunctionCallOutputContentItem> {
+    let bounds = Vec.new<OutputBoundary>()
+    let m = meter(p)
+    let out = Vec.new<FunctionCallOutputContentItem>()
+    for item in items {
+        let n = if item is .InputAudio { audio: ref_audio } { estimate(ref_audio) } else { 0 }
+        let action = charge(mut m,item,n,mut bounds,0,0)
+        match move action {
+            .Keep => { out.push(item.clone()) },
+            .Drop => {},
+            .Replace(s) => { out.push(.InputText { text: move s }) },
+        }
+    }
+    let extra = notices(m)
+    for item in move extra { out.push(move item) }
+    move out
+}
+
+pub fn truncate_function_output_payload(mut payload: FunctionCallOutputPayload, p: TruncationPolicy,
+    estimate: (AudioReference) -> u64) {
+    let bounds = Vec.new<OutputBoundary>()
+    let old = std.mem.replace(mut payload.body,.Text(""))
+    payload.body = match move old {
+        .Text(s) => .Text(truncate_text(s,p)),
+        .ContentItems(items) => .ContentItems(mixed(move items,p,estimate,mut bounds)),
+    }
+}
+
+pub fn truncate_measured_tool_output(move items: Vec<(FunctionCallOutputContentItem,u64)>, p: TruncationPolicy) -> Vec<(FunctionCallOutputContentItem,u64)> {
+    let m = meter(p)
+    let out = Vec.new<(FunctionCallOutputContentItem,u64)>()
+    let bounds = Vec.new<OutputBoundary>()
+    for pair in move items {
+        let action = charge(mut m,pair.0,pair.1,mut bounds,0,0)
+        match move action {
+            .Keep => { out.push(move pair) },
+            .Drop => {},
+            .Replace(s) => { out.push((FunctionCallOutputContentItem.InputText { text: move s },0)) },
+        }
+    }
+    let extra = notices(m)
+    for item in move extra { out.push((move item,0)) }
+    move out
+}
+
+pub fn truncate_measured_tool_output_with_metadata<M: std.Storable>(
+    count: u64, next: (u64) -> (FunctionCallOutputContentItem,u64,M) from {},
+    p: TruncationPolicy, fresh: () -> M from {}) -> Vec<(FunctionCallOutputContentItem,u64,M)> {
+    let m = meter(p)
+    let out = Vec.new<(FunctionCallOutputContentItem,u64,M)>()
+    let bounds = Vec.new<OutputBoundary>()
+    for i in 0..count {
+        let part = next(i)
+        let action = charge(mut m,part.0,part.1,mut bounds,i,0)
+        match move action {
+            .Keep => { out.push(move part) },
+            .Drop => {},
+            .Replace(s) => { out.push((FunctionCallOutputContentItem.InputText { text: move s },0,fresh())) },
+        }
+    }
+    let extra = notices(m)
+    for item in move extra { out.push((move item,0,fresh())) }
+    move out
+}
+
+@derive(std.Json)
+pub struct CallToolResult {
+    pub content: Vec<std.json.Value>,
+    @std.Json(rename: "structuredContent", omit_empty) pub structured_content: Option<std.json.Value>,
+    @std.Json(rename: "isError", omit_empty) pub is_error: Option<bool>,
+    @std.Json(rename: "_meta", omit_empty) pub meta: Option<std.json.Value>,
+}
+
+priv fn plain(block: std.json.Value) -> Option<view str> from { block } {
+    if block.len() != 2 { return .None }
+    let .Some(kind) = block.get_view("type") else { return .None }
+    if kind.as_str_view() != .Some("text") { return .None }
+    let .Some(value) = block.get_view("text") else { return .None }
+    let .Some(text) = value.as_str_view() else { return .None }
+    let i: u64 = 0
+    while i < text.len() {
+        let ch = std.text.decode_char(text,i)
+        if ch.c != 65279 && !std.text.is_whitespace(ch.c) { break }
+        i += ch.len
+    }
+    let rest = text[i..text.len()]
+    if rest.starts_with("{") || rest.starts_with("[") || rest.starts_with("~~~") || rest.starts_with("```") { return .None }
+    .Some(text)
+}
+
+// serde_json's default Value maps are key-sorted, including nested objects.
+// Remove the challenge only at the top of _meta, before it can become text.
+priv fn write_value(mut out: str, v: std.json.Value, redact: bool) {
+    match v {
+        .List { items: values } => {
+            out.push("[")
+            for i in 0..values.len() {
+                if i != 0 { out.push(",") }
+                write_value(mut out,values[i],false)
+            }
+            out.push("]")
+        },
+        .Object { keys: keys, values: values } => {
+            let index = Map.new<str,u64>()
+            for i in 0..keys.len() {
+                if !redact || keys[i] != "mcp/www_authenticate" { index.insert(keys[i].clone(),i) }
+            }
+            let names = index.keys()
+            names.sort()
+            out.push("{")
+            for i in 0..names.len() {
+                if i != 0 { out.push(",") }
+                out.push(std.json.encode(names[i]))
+                out.push(":")
+                if index.get_view(names[i]) is .Some(j) { write_value(mut out,values[j],false) }
+            }
+            out.push("}")
+        },
+        _ => { out.push(std.json.encode(v)) },
+    }
+}
+
+priv fn preview_text(result: CallToolResult) -> str {
+    if result.is_error != .Some(true) && result.structured_content is .None && result.meta is .None {
+        let output = "Truncated tool output:"
+        let valid = true
+        let nonempty = false
+        for block in result.content {
+            let .Some(text) = plain(block) else { valid = false; break }
+            if !text.is_empty() { nonempty = true }
+            output.push("\n")
+            output.push(text)
+        }
+        if valid && nonempty { return move output }
+    }
+    let out = "{\"content\":["
+    for i in 0..result.content.len() {
+        if i != 0 { out.push(",") }
+        write_value(mut out,result.content[i],false)
+    }
+    out.push("]")
+    if result.structured_content is .Some(data) { out.push(",\"structuredContent\":"); write_value(mut out,data,false) }
+    if result.is_error is .Some(error) { out.push(",\"isError\":"); out.push(std.json.encode(error)) }
+    if result.meta is .Some(meta) { out.push(",\"_meta\":"); write_value(mut out,meta,true) }
+    out.push("}")
+    move out
+}
+
+pub fn truncate_mcp_tool_result(move result: CallToolResult, limit: u64) -> CallToolResult {
+    if codex_utils_string.serialized_json_bytes(result) <= limit { return move result }
+    let text = preview_text(result)
+    let budget = limit
+    loop {
+        let part = if budget == 0 { "" } else { truncate_text(text,.Bytes(budget)) }
+        let obj = std.json.object()
+        obj.push("text",.Str { value: move part })
+        obj.push("type",.Str { value: "text" })
+        let candidate = CallToolResult { content: [std.json.ObjectBuilder.finish(move obj)],
+            structured_content: .None, is_error: result.is_error, meta: .None }
+        let size = codex_utils_string.serialized_json_bytes(candidate)
+        if size <= limit || budget == 0 { return move candidate }
+        let scaled = std.u64.saturating_mul(budget,limit)/size
+        budget = if scaled < budget { scaled } else { budget-1 }
+    }
+}

@@ -15,6 +15,8 @@ mod install;
 mod links;
 #[path = "milestones.rs"]
 mod milestones;
+#[path = "output.rs"]
+mod output;
 #[path = "cargo_modules.rs"]
 mod selected_modules;
 use serde_json::Value;
@@ -181,6 +183,26 @@ fn translate(
         None
     };
     let entries = array(pkg, "dependencies")?;
+    if !program && pkg["name"] == output::PACKAGE {
+        let source = inside(dir, string(lib, "src_path")?)?;
+        let code = output::translate(root, pkg, &source, namespace, entries, libs)?;
+        for name in ["OutputBoundary", "ErrorContextBudget", "TruncationPolicy"] {
+            types.insert(name.into(), format!("{namespace}.{name}"));
+        }
+        for name in [
+            "approx_bytes_for_tokens",
+            "approx_token_count",
+            "approx_tokens_from_byte_count",
+            "approx_tokens_from_byte_count_i64",
+            "with_serialization_allowance",
+        ] {
+            exports.insert(name.into(), 1);
+        }
+        for name in ["truncate_text", "formatted_truncate_text"] {
+            exports.insert(name.into(), 2);
+        }
+        return Ok(code);
+    }
     if !program && pkg["name"] == approval::PACKAGE {
         let source = inside(dir, string(lib, "src_path")?)?;
         let code = approval::translate(root, pkg, &source, namespace, entries)?;

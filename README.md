@@ -1004,6 +1004,16 @@ release the host after the last user. Thread IDs use the checked protocol
 UUID representation; cutoff and elapsed values use nanoseconds. Changes to
 the Rust watch policy require a new lowering rather than silently reusing it.
 
+`rust2blood libraries ROOT codex-utils-output-truncation` links the
+translated string library and emits the mixed text, image, encrypted
+content and audio budget operations. The binding checks the production
+module, protocol types, budget conversion, plain-text classifier and MCP
+challenge removal. Per-error and cumulative error byte limits come from
+the Rust constants. The owned Blood API consumes vectors and MCP results
+instead of returning a Rust Cow. For measured metadata, supply a count,
+an indexed producer and a default-value callback; the producer is called
+once per part in order. The generated code does not invoke a tokenizer.
+
 `rust2blood libraries ROOT codex-utils-approval-presets` emits both preset
 functions and the protocol types needed for built-in profiles. It lowers
 display text from the Rust vector and checks the policy assignments, ID

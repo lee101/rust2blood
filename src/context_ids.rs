@@ -12,6 +12,7 @@ const SUPPORT: &str = include_str!("context_support.rs.in");
 pub fn inline_protocol(pkg: &Value, dep: &Value) -> bool {
     (pkg["name"] == PACKAGE
         || pkg["name"] == super::milestones::PACKAGE
+        || pkg["name"] == super::output::PACKAGE
         || pkg["name"] == super::approval::PACKAGE)
         && dep["name"] == "codex-protocol"
         && plain(dep)
