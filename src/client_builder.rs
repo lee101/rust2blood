@@ -146,6 +146,13 @@ mod tests {
         for (from, to) in [
             ("follow_redirects: true", "follow_redirects: false"),
             ("Some(redirect_observed)", "None"),
+            (".with_tls_backend_fallback()", ""),
+            ("if explicit_roots", "if !explicit_roots"),
+            ("https_only(true)", "https_only(false)"),
+            (
+                "tls_built_in_root_certs(false)",
+                "tls_built_in_root_certs(true)",
+            ),
             ("self.reuse_key = Some(key)", "self.reuse_key = None"),
             ("key.fallback.set(())", "key.fallback.get()"),
             (

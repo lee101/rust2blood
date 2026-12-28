@@ -1135,7 +1135,7 @@ prints the contracts as its first JSON line, followed by replay results.
 ### HTTP network policy
 
 `rust2blood http-library CODEX_RS PACKAGE` emits a deterministic JSON map
-from 21 module names to Blood source. Each module uses a subnamespace of
+from 22 module names to Blood source. Each module uses a subnamespace of
 the supplied package identifier. The compiler checks all inputs before
 writing the map, so a failed translation cannot publish a subset. This
 includes the provider header and request body policies from related crates.
@@ -1169,6 +1169,20 @@ a verified direct pin. The legacy CA fallback helper takes injected custom,
 system and fresh transport constructors, marking the shared key on the
 first failure. This projection does not instantiate reqwest or configure
 platform TLS itself.
+
+The `client_tls` projection checks `client_tls.rs`, the strict builder
+branches and the route class formatter. It emits the route names and
+labels from the Rust match arms. The Blood configuration parses explicit
+anchors separately from environment roots. For a combined identity PEM
+it preserves certificate order, parses the last supported private key,
+checks that it matches the leaf and wipes it on final release. The parser
+uses Blood TLS types and can reject inputs accepted by reqwest.
+
+`build_with_tls` creates a strict, lazily populated route pool. A client
+identity selects Rustls and requires HTTPS on each hop. The host transport
+must apply the supplied configuration, including using only the explicit
+anchors when present. This translation does not implement the Windows
+proxy TLS connector or a native client-authentication handshake.
 
 Consumers supply the Blood `http` and `tls` dependencies for cookie storage
 and trust anchor import. The response reader accepts a process stream and

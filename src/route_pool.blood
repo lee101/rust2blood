@@ -25,6 +25,7 @@ priv fn mode(p: Policy) -> BuildMode {
 }
 priv struct Entry<V> { route: @PARENT@.tls_fallback.Route, value: V }
 pub struct Pool<V> {
+    priv https_only: bool
     priv policy: Policy
     priv observer: Option<std.sync.Shared<std.sync.Atomic<bool>>>
     priv clients: std.sync.Shared<std.sync.Mutex<Vec<Entry<V>>>>
@@ -37,7 +38,7 @@ pub fn Pool.new<V: std.Portable + std.Storable>(policy: Policy) -> Pool<V> {
 }
 priv fn make_pool<V: std.Portable + std.Storable>(policy: Policy, move observer: Option<std.sync.Shared<std.sync.Atomic<bool>>>) -> Pool<V> {
     let identity: Option<SocketIdentity> = .None
-    Pool { policy: policy.clone(), observer: move observer, clients: std.sync.Shared.new_mutex(Vec.new<Entry<V>>()),
+    Pool { https_only:false, policy: policy.clone(), observer: move observer, clients: std.sync.Shared.new_mutex(Vec.new<Entry<V>>()),
         build: std.sync.Shared.new_mutex(move identity), tls: @PARENT@.tls_fallback.RustlsClientCache.new<V>() }
 }
 pub fn Pool.from_options<V: std.Portable + std.Storable>(policy: Policy, options: @PARENT@.client_builder.TransportOptions) -> Pool<V> {
@@ -47,8 +48,9 @@ pub fn Pool.from_options<V: std.Portable + std.Storable>(policy: Policy, options
 }
 pub fn Pool.share<V: std.Portable + std.Storable>(p: Pool<V>) -> Pool<V> {
     let observer: Option<std.sync.Shared<std.sync.Atomic<bool>>> = if p.observer is .Some(flag) { .Some(flag.share()) } else { .None }
-    Pool { policy: p.policy.clone(), observer: move observer, clients: p.clients.share(), build: p.build.share(), tls: p.tls.share() }
+    Pool { https_only:p.https_only, policy: p.policy.clone(), observer: move observer, clients: p.clients.share(), build: p.build.share(), tls: p.tls.share() }
 }
+pub fn Pool.require_https<V: std.Portable + std.Storable>(mut p: Pool<V>) { p.https_only = true }
 pub fn Pool.close<V: std.Portable + std.Storable>(move p: Pool<V>) {
     if move p.observer is .Some(flag) { std.sync.Shared.release_atomic(move flag) }
     std.sync.Shared.release_mutex(move p.clients)
@@ -164,6 +166,7 @@ pub fn Pool.send_with_fallback<V: std.Portable + std.Storable + std.Clone,
     if !manual && p.policy.redirects && network.has_endpoint_restrictions() { return .Err(.PolicyMismatch) }
     let previous: Option<@PARENT@.tls_fallback.Route> = .None
     loop {
+        if p.https_only && request.request.url.scheme != "https" { return .Err(.Hop(.InvalidScheme)) }
         let permit = network.acquire(request.request.url) catch { reason => { return .Err(.Policy(reason)) } }
         defer @PARENT@.network_policy.NetworkPermit.close(move permit)
         let step = permit.run() { () -> Result<Reply<R>,SendError<E>> =>

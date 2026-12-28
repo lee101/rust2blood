@@ -28,6 +28,17 @@ enum TlsBackend {
     MacosRustls(Arc<rustls::ClientConfig>),
 }
 impl HttpClientBuilder {
+    pub fn build_with_tls(
+        mut self,
+        http_client_factory: &HttpClientFactory,
+        route_class: ClientRouteClass,
+        tls: HttpClientTlsConfig,
+    ) -> HttpClient {
+        self.tls = tls;
+        crate::RouteAwareClientPool::with_builder(http_client_factory.clone(), route_class, self)
+            .with_tls_backend_fallback()
+            .into_client()
+    }
     pub fn http2_prior_knowledge(mut self) -> Self {
         self.tls_backend = TlsBackend::Rustls;
         self.http2_prior_knowledge = true;
@@ -90,6 +101,33 @@ impl HttpClientBuilder {
         self.request_logging = RequestLogging::Disabled;
         self
     }
+    pub(crate) fn build_for_resolved_route(
+        mut self,
+        http_client_factory: &HttpClientFactory,
+        route_class: ClientRouteClass,
+        route: &OutboundProxyRoute,
+    ) -> Result<TransportClient, BuildRouteAwareHttpClientError> {
+        self.chatgpt_cookie_store = http_client_factory.chatgpt_cookie_store();
+        let explicit_roots = self.tls.root_certificate.is_some();
+        let (builder, request_logging, default_headers) = self.into_reqwest_parts();
+        let inner = if explicit_roots {
+            crate::outbound_proxy::configure_builder_for_resolved_route(
+                builder,
+                route_class,
+                route,
+            )?
+            .build()
+            .map_err(BuildRouteAwareHttpClientError::ExplicitTls)?
+        } else {
+            crate::outbound_proxy::build_reqwest_client_for_route(builder, route_class, route)?
+        };
+        Ok(TransportClient::new(
+            inner,
+            request_logging,
+            default_headers,
+        ))
+    }
+
     fn build_with_custom_ca_fallback_using(
         mut self,
         proxy_routing: ProxyRouting,

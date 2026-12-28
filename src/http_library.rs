@@ -3,6 +3,8 @@ use std::{collections::BTreeMap, fs, path::Path};
 
 #[path = "client_builder.rs"]
 mod client_builder;
+#[path = "client_tls.rs"]
+mod client_tls;
 #[path = "http_factory.rs"]
 mod factory;
 #[path = "response_frames.rs"]
@@ -33,6 +35,14 @@ pub fn translate(root: &Path, package: &str) -> Result<BTreeMap<&'static str, St
         factory::emit(
             &read(&dir.join("outbound_proxy.rs"))?,
             &read(&dir.join("route_aware_client_pool.rs"))?,
+            package,
+        )?,
+    );
+    units.insert(
+        "client_tls",
+        client_tls::emit(
+            &read(&dir.join("client_tls.rs"))?,
+            &read(&dir.join("outbound_proxy.rs"))?,
             package,
         )?,
     );

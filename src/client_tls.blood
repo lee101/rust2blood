@@ -1,0 +1,145 @@
+namespace @HTTP@.client_tls
+
+@derive(Copy,std.Eq)
+pub enum ClientRouteClass { @CLASSES@ }
+pub fn ClientRouteClass.label(route: ClientRouteClass) -> str {
+    match route { @LABELS@ }
+}
+pub enum MaterialError { InvalidRoot, InvalidIdentity }
+pub struct ClientIdentity { pub chain: Vec<Vec<u8>>, pub key: tls.ServerKey }
+pub struct HttpClientTlsConfig {
+    priv roots: Option<std.sync.Shared<tls.TrustStore>>
+    priv identity: Option<std.sync.Shared<std.sync.Mutex<ClientIdentity>>>
+}
+pub fn HttpClientTlsConfig.new() -> HttpClientTlsConfig {
+    HttpClientTlsConfig { roots:.None, identity:.None }
+}
+priv fn release_roots(move roots: Option<std.sync.Shared<tls.TrustStore>>) {
+    if move roots is .Some(store) { std.sync.Shared.release(move store) }
+}
+priv fn release_identity(move identity: Option<std.sync.Shared<std.sync.Mutex<ClientIdentity>>>) {
+    if move identity is .Some(id) {
+        std.sync.Shared.release_mutex_with(move id) { move value => tls.ServerKey.wipe(move value.key) }
+    }
+}
+pub fn HttpClientTlsConfig.close(move c: HttpClientTlsConfig) {
+    release_roots(move c.roots)
+    release_identity(move c.identity)
+}
+pub fn HttpClientTlsConfig.share(c: HttpClientTlsConfig) -> HttpClientTlsConfig {
+    let roots: Option<std.sync.Shared<tls.TrustStore>> = if c.roots is .Some(s) { .Some(s.share()) } else { .None }
+    let identity: Option<std.sync.Shared<std.sync.Mutex<ClientIdentity>>> = if c.identity is .Some(i) { .Some(i.share()) } else { .None }
+    HttpClientTlsConfig { roots:move roots, identity:move identity }
+}
+pub fn HttpClientTlsConfig.explicit_root(c: HttpClientTlsConfig) -> bool { c.roots is .Some(_) }
+pub fn HttpClientTlsConfig.https_only(c: HttpClientTlsConfig) -> bool { c.identity is .Some(_) }
+pub fn HttpClientTlsConfig.with_root_certificate_pem(move c: HttpClientTlsConfig, pem: [u8]) -> HttpClientTlsConfig fails { MaterialError } {
+    let parsed = tls.TrustStore.from_pem(pem) catch { _ => { HttpClientTlsConfig.close(move c); fail MaterialError.InvalidRoot } }
+    if parsed.len() == 0 || parsed.skipped() != 0 { HttpClientTlsConfig.close(move c); fail MaterialError.InvalidRoot }
+    release_roots(move c.roots)
+    c.roots = .Some(std.sync.Shared.new(move parsed))
+    move c
+}
+// Borrow the last key block in place. The server identity parser enforces
+// serverAuth EKU, which would incorrectly reject a clientAuth-only leaf.
+priv fn parse_identity(pem: [u8]) -> ClientIdentity fails { MaterialError } {
+    let certs = std.bytes.Bytes.new()
+    defer certs.zeroize()
+    let at = 0u64
+    let begin = 0u64
+    let key_start = 0u64
+    let key_end = 0u64
+    let end = ""
+    while at < pem.len {
+        let start = at
+        while at < pem.len && pem[at] != 10 && pem[at] != 13 { at += 1 }
+        let line = pem[start..at]
+        while at < pem.len && (pem[at] == 10 || pem[at] == 13) { at += 1 }
+        if std.bytes.starts_with(line,std.bytes.of_str("-----BEGIN ")) {
+            if !end.is_empty() { fail MaterialError.InvalidIdentity }
+            begin = start
+            for label in ["CERTIFICATE","PRIVATE KEY","RSA PRIVATE KEY","EC PRIVATE KEY"] {
+                if std.bytes.eq(line,std.bytes.of_str("-----BEGIN $label-----")) { end = "-----END $label-----"; break }
+            }
+            if end.is_empty() { fail MaterialError.InvalidIdentity }
+        } else if std.bytes.starts_with(line,std.bytes.of_str("-----END ")) {
+            if !std.bytes.eq(line,std.bytes.of_str(end)) { fail MaterialError.InvalidIdentity }
+            if end == "-----END CERTIFICATE-----" {
+                certs.push_bytes(pem[begin..at])
+                certs.push_byte(10)
+            } else { key_start = begin; key_end = at }
+            end = ""
+        }
+    }
+    if !end.is_empty() || key_end == 0 { fail MaterialError.InvalidIdentity }
+    let chain = tls.cfg_chain_pem(certs) catch { _ => { fail MaterialError.InvalidIdentity } }
+    if chain.is_empty() { fail MaterialError.InvalidIdentity }
+    let leaf = tls.Cert.parse(chain[0]) catch { _ => { fail MaterialError.InvalidIdentity } }
+    for i in 1..chain.len() {
+        let _ = tls.Cert.parse(chain[i]) catch { _ => { fail MaterialError.InvalidIdentity } }
+    }
+    let key = tls.ServerKey.from_pem(pem[key_start..key_end]) catch { _ => { fail MaterialError.InvalidIdentity } }
+    if !key.matches(leaf.key,chain[0]) { tls.ServerKey.wipe(move key); fail MaterialError.InvalidIdentity }
+    ClientIdentity { chain:move chain, key:move key }
+}
+pub fn HttpClientTlsConfig.with_client_identity_pem(move c: HttpClientTlsConfig, pem: [u8]) -> HttpClientTlsConfig fails { MaterialError } {
+    let parsed = parse_identity(pem) catch { e => { HttpClientTlsConfig.close(move c); fail e } }
+    release_identity(move c.identity)
+    c.identity = .Some(std.sync.Shared.new_mutex(move parsed))
+    move c
+}
+pub fn HttpClientTlsConfig.roots(c: HttpClientTlsConfig) -> Option<std.sync.Shared<tls.TrustStore>> {
+    if c.roots is .Some(s) { return .Some(s.share()) }
+    .None
+}
+pub fn HttpClientTlsConfig.with_identity<R: std.Storable>(c: HttpClientTlsConfig, use_key: |ClientIdentity| -> R from {}) -> Option<R> {
+    if c.identity is .Some(i) { return .Some(i.with_mutex { mut value => use_key(value) }) }
+    .None
+}
+
+// Keep strict clients separate from the legacy CA fallback constructors.
+pub struct StrictClient<V> {
+    pub client: @HTTP@.request_draft.HttpClient
+    priv pool: @HTTP@.route_pool.Pool<V>
+    priv factory: @HTTP@.factory.HttpClientFactory
+    priv options: @HTTP@.client_builder.TransportOptions
+    priv config: HttpClientTlsConfig
+    priv route_class: ClientRouteClass
+}
+pub fn build_with_tls<V: std.Portable + std.Storable>(move builder: @HTTP@.client_builder.HttpClientBuilder,
+    factory: @HTTP@.factory.HttpClientFactory, route_class: ClientRouteClass, move config: HttpClientTlsConfig) -> StrictClient<V> {
+    let parts = @HTTP@.client_builder.HttpClientBuilder.into_parts(move builder,.Routed { protected:factory.protects_sensitive_headers() })
+    let policy = factory.pool_policy(parts.options)
+    policy.fallback = true
+    if config.https_only() { parts.options.tls_backend = .Rustls }
+    let pool = @HTTP@.route_pool.Pool.from_options<V>(policy,parts.options)
+    parts.options.follow_redirects = false
+    if config.https_only() { pool.require_https() }
+    StrictClient { client:move parts.client, pool:move pool, factory:factory.share(), options:move parts.options,
+        config:move config, route_class }
+}
+pub fn StrictClient.close<V: std.Portable + std.Storable>(move c: StrictClient<V>) {
+    @HTTP@.route_pool.Pool.close(move c.pool)
+    @HTTP@.factory.HttpClientFactory.close(move c.factory)
+    @HTTP@.client_builder.TransportOptions.close(move c.options)
+    HttpClientTlsConfig.close(move c.config)
+}
+
+pub fn StrictClient.send<V: std.Portable + std.Storable + std.Clone,R: std.Portable + std.Storable,E: std.Portable + std.Storable>(
+    c: StrictClient<V>, move request: @HTTP@.request_draft.Built, env: Map<str,str>,
+    cancelled: || -> E from {},
+    build: |ClientRouteClass,@HTTP@.tls_fallback.Route,@HTTP@.route_pool.BuildMode,@HTTP@.client_builder.TransportOptions,HttpClientTlsConfig| -> Result<V,E> from {},
+    elapsed_ns: || -> u64 from {},
+    execute: |@HTTP@.route_pool.Selected<V>,@HTTP@.request_draft.Built| -> Result<@HTTP@.route_pool.Reply<R>,E> from {},
+    classify: |E| -> Option<@HTTP@.tls_fallback.Failure> from {}
+) -> Result<@HTTP@.route_pool.Authorized<R>,@HTTP@.route_pool.SendError<E>> needs { @HTTP@.factory.Resolver, std.tasks.Tasks } {
+    let policy = c.factory.network_policy()
+    defer @HTTP@.network_policy.NetworkPolicy.close(move policy)
+    c.pool.send_with_fallback(policy,move request,c.client.default_headers(),
+        { url =>
+            let route = c.factory.resolve_proxy_route_async(url,env) catch { _ => { return .Err(cancelled()) } }
+            .Ok(move route)
+        },{ => .None },
+        { route,mode,automatic => build(c.route_class,route,mode,c.options,c.config) },
+        elapsed_ns,execute,classify)
+}
