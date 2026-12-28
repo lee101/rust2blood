@@ -81,10 +81,7 @@ fn protocol(models: &File, metadata: &File) -> Result<(), String> {
                     Item::Enum(e) if e.ident == "ContentItemProvenance" => metadata,
                     _ => models,
                 };
-                source.items.iter().any(|item| {
-                    std::mem::discriminant(item) == std::mem::discriminant(&decl)
-                        && tokens(item) == expected
-                })
+                super::context_ids::contains_decl(source, &decl, &expected)
             }
         };
         if !ok {

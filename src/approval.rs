@@ -56,11 +56,7 @@ fn protocol(models: &File, permissions: &File, policy: &File) -> Result<(), Stri
                 _ => None,
             };
             let key = name(&expected).ok_or("unknown permission declaration")?;
-            if !source
-                .items
-                .iter()
-                .any(|item| name(item).as_ref() == Some(&key) && tokens(item) == tokens(&expected))
-            {
+            if !super::context_ids::contains_decl(source, &expected, &tokens(&expected)) {
                 return Err(format!("unsupported permission declaration: {key}"));
             }
         }

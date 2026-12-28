@@ -54,14 +54,31 @@ fn check(file: File, expected: &str) -> Result<(), String> {
     Ok(())
 }
 
+// Skip unrelated declarations before rendering large enum or function bodies.
+// A name match alone never authorizes a binding.
+pub(super) fn contains_decl(file: &File, decl: &Item, tokens: &str) -> bool {
+    fn name(item: &Item) -> Option<&syn::Ident> {
+        match item {
+            Item::Struct(s) => Some(&s.ident),
+            Item::Enum(e) => Some(&e.ident),
+            Item::Fn(f) => Some(&f.sig.ident),
+            Item::Mod(m) => Some(&m.ident),
+            Item::Const(c) => Some(&c.ident),
+            _ => None,
+        }
+    }
+    let key = name(decl);
+    file.items.iter().any(|item| {
+        std::mem::discriminant(item) == std::mem::discriminant(decl)
+            && name(item) == key
+            && item.to_token_stream().to_string() == tokens
+    })
+}
+
 fn require(file: &File, expected: &str) -> Result<(), String> {
     for decl in parse(expected)?.items {
         let tokens = decl.to_token_stream().to_string();
-        if !file
-            .items
-            .iter()
-            .any(|i| i.to_token_stream().to_string() == tokens)
-        {
+        if !contains_decl(file, &decl, &tokens) {
             return Err(format!("missing context ID binding: {tokens}"));
         }
     }
@@ -207,6 +224,14 @@ pub fn support(
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn declaration_filters_still_check_bodies_and_unnamed_imports() {
+        let file = parse("use a::Id; fn other() {} fn id() -> u8 { 1 }").unwrap();
+        require(&file, "fn id() -> u8 { 1 } use a::Id;").unwrap();
+        assert!(require(&file, "fn id() -> u8 { 2 }").is_err());
+        assert!(require(&file, "use b::Id;").is_err());
+    }
+
     #[test]
     fn refuses_changed_namespaces_or_allocation_sites() {
         for (from, to) in [
