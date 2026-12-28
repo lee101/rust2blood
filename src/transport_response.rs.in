@@ -19,6 +19,74 @@ async fn before_deadline<T>(
     }
 }
 
+impl ReqwestTransport {
+    pub fn new(client: reqwest::Client) -> Self {
+        Self::from_http_client(HttpClient::new(client))
+    }
+
+    pub fn from_http_client(client: HttpClient) -> Self {
+        Self {
+            client: TransportClient::Fixed(client),
+        }
+    }
+
+    /// Uses the pool to resolve the route for every request and redirect URL.
+    pub fn from_route_aware_client_pool(client: RouteAwareClientPool) -> Self {
+        Self {
+            client: TransportClient::RouteAware(Box::new(client)),
+        }
+    }
+
+    async fn send(&self, req: Request) -> Result<HttpResponse, TransportError> {
+        let private = req.has_private_body();
+        let prepared = req.prepare_wire_body().map_err(TransportError::Build)?;
+
+        let Request {
+            method,
+            url,
+            headers: _,
+            body: _,
+            compression: _,
+            timeout,
+            response_body_limit_bytes: _,
+        } = req;
+
+        let method = Method::from_bytes(method.as_str().as_bytes()).unwrap_or(Method::GET);
+        let mut request =
+            RequestDraft::new(method, url).map_err(|error| Self::map_error(error.into()))?;
+        request.extend_headers(prepared.headers);
+        *request.request.timeout_mut() = timeout;
+        request.private_body = private;
+        *request.request.body_mut() = prepared.body.map(Into::into);
+
+        match &self.client {
+            TransportClient::Fixed(client) => match &client.backend {
+                HttpClientBackend::Routed(pool) => pool
+                    .send(request)
+                    .await
+                    .map_err(Self::map_route_aware_error),
+                HttpClientBackend::Direct(client) => {
+                    let mut request = request
+                        .build(client)
+                        .map_err(|error| Self::map_error(error.into()))?;
+                    if private {
+                        prevent_body_redirects(&mut request);
+                    }
+                    client
+                        .execute(request)
+                        .await
+                        .map(HttpResponse::from)
+                        .map_err(|error| Self::map_error(error.into()))
+                }
+            },
+            TransportClient::RouteAware(client) => client
+                .send(request)
+                .await
+                .map_err(Self::map_route_aware_error),
+        }
+    }
+}
+
 impl HttpTransport for ReqwestTransport {
     async fn execute(&self, req: Request) -> Result<Response, TransportError> {
         self.trace_request(&req);

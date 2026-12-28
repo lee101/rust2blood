@@ -1,0 +1,105 @@
+
+pub struct Request {
+    pub method: str
+    pub url: str
+    pub headers: Vec<@HTTP@.request_body.Header>
+    pub body: @HTTP@.request_body.Body
+    pub compression: @HTTP@.request_body.Compression
+    pub timeout_ns: Option<u64>
+    pub response_body_limit_bytes: Option<u64>
+}
+pub fn Request.new(method: str, url: str) -> Request {
+    Request { method: method.clone(), url: url.clone(), headers: [], body: @HTTP@.request_body.absent(),
+        compression: .None, timeout_ns: .None, response_body_limit_bytes: .None }
+}
+pub struct Received<S> {
+    priv response: @HTTP@.response.HttpResponse<S>
+    priv url: str
+    priv limit: Option<u64>
+    priv deadline: Option<u64>
+}
+
+priv fn route_error(move e: @HTTP@.route_pool.SendError<@HTTP@.http_errors.RouteAwareRequestError>) -> @HTTP@.http_errors.TransportError {
+    match move e {
+        .Policy(reason) => .Policy(reason),
+        .PolicyMismatch => .Policy(.UnsupportedTransport),
+        .Transport(err) => @HTTP@.http_errors.map_route_aware_error(move err),
+        .Hop(reason) => match reason {
+            .Timeout => .Timeout,
+            .DestinationDenied => .Policy(.Destination),
+            .InvalidDefaults => .Build("invalid default header"),
+            .InvalidScheme => .Network("unsupported redirect scheme"),
+            .TooManyRedirects => @HTTP@.http_errors.map_route_aware_error(.TooManyRedirects),
+        },
+    }
+}
+
+// A driver owns socket I/O and must honor the absolute opening deadline and
+// Built.prevent_body_redirects(). Routed sends retain the pool's final permit.
+pub fn send<S: std.Storable + @HTTP@.response.FrameSource>(
+    client: @HTTP@.request_draft.HttpClient, move req: Request, deadline: Option<u64>,
+    direct: |move @HTTP@.request_draft.Built,bool,Option<u64>| -> Result<@HTTP@.route_pool.Reply<@HTTP@.response.Payload<S>>,@HTTP@.http_errors.RequestFailure> from {},
+    routed: |move @HTTP@.request_draft.Built,move Vec<@HTTP@.redirect.Header>,bool,Option<u64>| ->
+        Result<@HTTP@.route_pool.Authorized<@HTTP@.response.Payload<S>>,@HTTP@.route_pool.SendError<@HTTP@.http_errors.RouteAwareRequestError>> from {}
+) -> Received<S> fails { @HTTP@.http_errors.TransportError } {
+    let private = req.body.has_private_body()
+    let wire = @HTTP@.request_body.into_prepared(move req.body,move req.headers,req.compression,false)
+    let prepared = match move wire {
+        .Ok(value) => move value,
+        .Err(message) => { fail .Build(move message) },
+    }
+    let url = std.url.parse(req.url) catch { _ => { fail .Network("invalid request URL") } }
+    if (url.scheme != "http" && url.scheme != "https") || url.host.is_empty() { fail .Network("invalid request URL") }
+    if @HTTP@.provider_headers.canonical_name(req.method) is .None { fail .Build("invalid HTTP method") }
+    let builder = client.request(req.method,move url)
+    let headers = Vec.new<@HTTP@.redirect.Header>()
+    for h in move prepared.headers {
+        headers.push(@HTTP@.redirect.Header { name: move h.name, value: move h.value, sensitive: h.sensitive })
+    }
+    builder.draft.headers(move headers)
+    if req.timeout_ns is .Some(ns) { builder.draft.timeout(ns) }
+    if private { builder.draft.mark_private() }
+    if prepared.body.present() { builder.draft.body(@HTTP@.request_body.Body.into_bytes(move prepared.body)) }
+    let sent = @HTTP@.request_draft.RequestBuilder.send<Result<@HTTP@.route_pool.Authorized<@HTTP@.response.Payload<S>>,@HTTP@.http_errors.TransportError>>(
+        move builder,
+        { move built, logging =>
+            let policy = @HTTP@.network_policy.NetworkPolicy.unmanaged()
+            defer @HTTP@.network_policy.NetworkPolicy.close(move policy)
+            let permit = policy.acquire(built.request.url) catch { reason => { return .Err(.Policy(reason)) } }
+            let result = direct(move built,logging,deadline)
+            match move result {
+                .Ok(reply) => .Ok(@HTTP@.route_pool.Authorized { reply: move reply, permit: move permit }),
+                .Err(e) => {
+                    @HTTP@.network_policy.NetworkPermit.close(move permit)
+                    .Err(@HTTP@.http_errors.map_error(.Request(move e)))
+                },
+            }
+        },
+        { move draft, move defaults, logging =>
+            let .Ok(built) = @HTTP@.request_draft.Draft.build(move draft) else { return .Err(.Build("invalid routed request")) }
+            let result = routed(move built,move defaults,logging,deadline)
+            match move result {
+                .Ok(reply) => .Ok(move reply),
+                .Err(e) => .Err(route_error(move e)),
+            }
+        })
+    let .Ok(result) = move sent else { fail .Build("invalid HTTP request") }
+    match move result {
+        .Err(e) => { fail e },
+        .Ok(authorized) => Received { response: @HTTP@.response.from_authorized(move authorized),
+            url: move req.url, limit: req.response_body_limit_bytes, deadline },
+    }
+}
+pub fn Received.execute<S: std.Storable + @HTTP@.response.FrameSource>(
+    move received: Received<S>
+) -> Response needs { std.sys.Clock, std.tasks.Tasks } fails { @HTTP@.http_errors.TransportError } {
+    finish_execute(move received.response,received.url,received.limit)?
+}
+pub fn Received.stream<S: std.Storable + @HTTP@.response.FrameSource>(
+    move received: Received<S>
+) -> StreamResponse<S> needs { std.sys.Clock, std.tasks.Tasks } fails { @HTTP@.http_errors.TransportError } {
+    finish_stream(move received.response,received.url,received.limit,received.deadline)?
+}
+pub fn Received.close<S: std.Storable + @HTTP@.response.FrameSource>(move received: Received<S>) {
+    @HTTP@.response.HttpResponse.close(move received.response)
+}

@@ -1107,14 +1107,18 @@ Blood library has no Rust runtime dependency for text decoding. Unknown
 labels default to UTF-8. With `R2B_BLOOD_TEST=1`, the decoder test compares
 Blood against encoding_rs on streams containing every byte pair, mixed
 input, escape sequences and GB18030 four-byte range boundaries.
-The `transport` module starts after the driver has received headers.
-`finish_execute` collects a buffered response; `finish_stream` returns
-a stream on success and reads diagnostics on failure. The driver supplies
-the original URL and byte limit and enforces the opening deadline through
-header receipt. Pass the same absolute monotonic deadline in nanoseconds
-to `finish_stream` for error-body reads. Successful streams are not timed
-out by this deadline. Call `StreamResponse.close` even after EOF.
-Sending, tracing and wire protocol drivers remain separate.
+The `transport.send` lowering consumes a request, prepares its wire body,
+and dispatches through the generated client. The direct driver receives
+a built request with defaults applied. The routed driver receives the
+defaults separately for `Pool.send_authorized` or `Pool.send_with_fallback`.
+Both drivers must enforce the request timeout, the absolute monotonic
+opening deadline in nanoseconds through header receipt and the private
+body replay veto. Drivers own wire I/O; the direct path is unmanaged.
+The result retains the original URL, byte limit, deadline and final permit.
+Consume it with `Received.execute`, `Received.stream` or `Received.close`.
+Successful streams outlive the opening deadline. Call `StreamResponse.close`
+even after EOF. The separate `finish_execute` and `finish_stream` adapters
+remain available to drivers that already own a framed response.
 Use `response-limit FILE NS RESPONSE POLICY_NS --transport DRIVER --budget PACKAGE.response_limit`
 to share the same budget with a custom driver generated from the same
 Rust inputs. Native drivers and the complete Cargo package remain outside

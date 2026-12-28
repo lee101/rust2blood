@@ -1,4 +1,4 @@
-//! Translate the response half of HttpTransport, after a driver has sent the request.
+//! Bind HttpTransport to the generated draft, driver callbacks and response readers.
 use quote::ToTokens;
 use syn::{ImplItem, Item};
 
@@ -11,6 +11,12 @@ fn response_policy(src: &str) -> Result<String, String> {
         Item::Type(t) => t.ident == "ByteStream",
         Item::Struct(s) => s.ident == "StreamResponse",
         Item::Fn(f) => f.sig.ident == "before_deadline",
+        Item::Impl(i) if i.trait_.is_none()
+            && matches!(&*i.self_ty, syn::Type::Path(p) if p.path.is_ident("ReqwestTransport")) => {
+            i.items.retain(|m| matches!(m, ImplItem::Fn(f) if matches!(f.sig.ident.to_string().as_str(),
+                "new" | "from_http_client" | "from_route_aware_client_pool" | "send")));
+            !i.items.is_empty()
+        }
         Item::Impl(i) if i.trait_.as_ref().is_some_and(|(_, path, _)| path.is_ident("HttpTransport"))
             && matches!(&*i.self_ty, syn::Type::Path(p) if p.path.is_ident("ReqwestTransport")) => {
             i.items.retain(|m| matches!(m, ImplItem::Fn(f) if matches!(f.sig.ident.to_string().as_str(),
@@ -42,9 +48,15 @@ pub(super) fn emit(src: &str, request: &str, package: &str) -> Result<String, St
         return Err("unsupported buffered HTTP response fields".into());
     }
     if response_policy(src)? != response_policy(MODEL)? {
-        return Err("unsupported HTTP response delivery, deadline or diagnostic policy".into());
+        return Err(
+            "unsupported HTTP dispatch, response delivery, deadline or diagnostic policy".into(),
+        );
     }
-    Ok(include_str!("transport_response.blood").replace("@HTTP@", package))
+    Ok(concat!(
+        include_str!("transport_response.blood"),
+        include_str!("transport_send.blood")
+    )
+    .replace("@HTTP@", package))
 }
 
 #[cfg(test)]
@@ -57,6 +69,12 @@ mod tests {
         assert!(emit(MODEL, &request.replace("Bytes", "String"), "probe").is_err());
         assert!(code.starts_with("namespace probe.transport"));
         for (old, new) in [
+            ("req.has_private_body()", "false"),
+            ("prevent_body_redirects(&mut request);", ""),
+            ("request.private_body = private;", ""),
+            ("req.prepare_wire_body()", "req.prepare_body_for_send()"),
+            ("timeout_mut() = timeout", "timeout_mut() = None"),
+            ("Self::map_route_aware_error", "Self::map_error"),
             ("!status.is_success()", "status.is_success()"),
             ("RetryAfter::from_headers(&headers)", "None"),
             ("response_body_limit_bytes.is_some()", "true"),
