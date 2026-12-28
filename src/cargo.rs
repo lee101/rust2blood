@@ -7,6 +7,8 @@ mod build_script;
 pub use build_script::Link;
 #[path = "build_info.rs"]
 mod build_info;
+#[path = "cargo_bin.rs"]
+mod cargo_bin;
 #[path = "content_support.rs"]
 mod content_support;
 #[path = "context_ids.rs"]
@@ -211,6 +213,18 @@ fn translate(
             "sanitize_slug",
         ] {
             exports.insert(name.into(), 1);
+        }
+        return Ok(code);
+    }
+    if !program && pkg["name"] == cargo_bin::PACKAGE {
+        let source = inside(dir, string(lib, "src_path")?)?;
+        let code = cargo_bin::translate(&source, target, namespace, entries)?;
+        exports.insert("runfiles_available".into(), 0);
+        effects
+            .env
+            .insert(format!("{namespace}.runfiles_available"));
+        for name in ["CargoBinError", "Runfiles", "BuildContext"] {
+            types.insert(name.into(), format!("{namespace}.{name}"));
         }
         return Ok(code);
     }

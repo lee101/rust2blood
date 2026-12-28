@@ -1013,6 +1013,14 @@ crate. It links the translated absolute-path package. Slice constants become
 vector functions; use `PluginIndex.ordered_ids()` for BTreeMap key order.
 Discovery uses Blood's filesystem capability on UTF-8 paths.
 
+`rust2blood libraries ROOT codex-utils-cargo-bin` validates the Unix
+fixture helpers and runfiles dependency before emitting Cargo binary
+discovery, Bazel manifest and directory lookups, repository mappings,
+and executable writing and copying. Blood callers pass a `BuildContext`
+instead of relying on Rust macro expansion for caller paths. The port
+targets UTF-8 paths on macOS and Linux. It does not implement Windows
+executable lookup or reproduce Rust error strings.
+
 `rust2blood libraries ROOT codex-uds` checks the target-selected Unix
 listener, stream and daemon-directory modules on Linux and macOS. The
 generated Blood operations use UTF-8 filesystem paths, not Linux abstract

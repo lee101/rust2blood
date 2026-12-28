@@ -1,0 +1,228 @@
+// The build system supplies paths from the macro's call site explicitly.
+pub struct BuildContext {
+    pub manifest_dir: str
+    pub helper_manifest_dir: str
+    pub bazel: bool = false
+    pub bazel_package: Option<str> = .None
+    pub repository: str = ""
+    pub marker: Option<str> = .None
+}
+pub enum CargoBinError {
+    CurrentExe { source: std.sys.IoError }
+    CurrentDir { source: std.sys.IoError }
+    ResolvedPathDoesNotExist { key: str, path: str }
+    NotFound { name: str, env_keys: Vec<str>, fallback: str }
+}
+pub fn runfiles_available() -> bool needs { std.sys.Env } {
+    std.sys.Env.var_bytes("@MARKER@") is .Some(_)
+}
+priv fn exists(path: str) -> bool needs { std.sys.Fs } {
+    let _ = std.sys.Fs.stat_follow_os(std.path.OsPath.from_str(path)) catch { _ => { return false } }
+    true
+}
+priv fn directory(path: str) -> bool needs { std.sys.Fs } {
+    let info = std.sys.Fs.stat_follow_os(std.path.OsPath.from_str(path)) catch { _ => { return false } }
+    info.kind is .Dir
+}
+priv fn absolute(path: str) -> str needs { std.sys.Fs } fails { std.sys.IoError } {
+    if path.starts_with("/") { return path.clone() }
+    std.path.join(std.sys.Fs.resolve(".")?,path)
+}
+pub fn normalize_runfile_path(path: str) -> str {
+    let parts = Vec.new<str>()
+    for part in std.text.split(path,"/") {
+        if part.is_empty() || part == "." { continue }
+        if part == ".." && !parts.is_empty() && parts[parts.len()-1] != ".." {
+            let _ = parts.pop() catch { _ => { return path.clone() } }
+        } else { parts.push(part.clone()) }
+    }
+    let joined = std.text.join(parts,"/")
+    if path.starts_with("/") { return "/$joined" }
+    move joined
+}
+
+pub fn find_runfiles_dir() -> str needs { std.sys.Env, std.sys.Fs, std.sys.Process } fails { std.sys.IoError } {
+    for key in ["RUNFILES_DIR","TEST_SRCDIR"] {
+        if std.sys.Env.var(key) is .Some(dir) && directory(dir) { return dir.clone() }
+    }
+    let binary = std.sys.Process.self_path()?
+    if std.os.argv0_bytes() is .Some(raw) {
+        binary = raw.to_str() catch { _ => { fail std.sys.io(.Invalid,"argv0") } }
+    }
+    for _i in 0..64 {
+        let adjacent = "$binary.runfiles"
+        if directory(adjacent) { return move adjacent }
+        let ancestor = binary.clone()
+        loop {
+            let .Some(parent) = std.path.parent_view(ancestor) else { break }
+            if parent.is_empty() || parent == ancestor { break }
+            if parent.ends_with(".runfiles") { return parent.to_owned() }
+            ancestor = parent.to_owned()
+        }
+        if !(std.sys.Fs.stat(binary)?.kind is .Symlink) { break }
+        let target = std.sys.Fs.read_link(binary)?
+        binary = absolute(std.path.join(std.path.parent(binary) ?? "",target))?
+    }
+    fail std.sys.io(.NotFound,"runfiles directory")
+}
+priv struct Prefix { source: str, alias: str, target: str }
+pub struct Runfiles {
+    priv directory: Option<str>
+    priv paths: Map<str,str>
+    priv exact: Map<str,str>
+    priv prefixes: Vec<Prefix>
+}
+priv fn read_utf8(path: str) -> str needs { std.sys.Fs } fails { std.sys.IoError } {
+    let bytes = std.sys.Fs.read(path)?
+    std.text.from_utf8_slice(bytes) catch { _ => { fail std.sys.io(.Invalid,path) } }
+}
+pub fn Runfiles.create() -> Runfiles needs { std.sys.Fs, std.sys.Env, std.sys.Process } fails { std.sys.IoError } {
+    let r = Runfiles { directory:.None, paths:Map.new<str,str>(), exact:Map.new<str,str>(), prefixes:[] }
+    let manifest = std.sys.Env.var("RUNFILES_MANIFEST_FILE") ?? ""
+    if manifest.is_empty() {
+        let dir = find_runfiles_dir()?
+        manifest = std.path.join(dir,"MANIFEST")
+        if !exists(manifest) { r.directory = .Some(move dir) }
+    }
+    if r.directory is .None {
+        for line in std.text.lines(read_utf8(manifest)?) {
+            let pair = std.text.split_once(line," ") catch { _ => { continue } }
+            r.paths.insert(move pair.before,move pair.after)
+        }
+    }
+    if r.rlocation("_repo_mapping") is .Some(path) && exists(path) {
+        for line in std.text.lines(read_utf8(path)?) {
+            let fields = std.text.splitn(line,",",3)
+            if fields.len() != 3 { fail std.sys.io(.Invalid,path) }
+            if fields[0].ends_with("*") {
+                let prefix = fields[0][0..fields[0].len()-1].clone()
+                r.prefixes.push(Prefix { source:move prefix, alias:fields[1].clone(), target:fields[2].clone() })
+            } else {
+                r.exact.insert("${fields[0]},${fields[1]}",fields[2].clone())
+            }
+        }
+    }
+    move r
+}
+pub fn Runfiles.rlocation(r: Runfiles, path: str) -> Option<str> {
+    if path.starts_with("/") { return .Some(path.clone()) }
+    if r.directory is .Some(base) { return .Some(std.path.join(base,path)) }
+    if r.paths.get_view(path) is .Some(value) { return .Some(value.to_owned()) }
+    .None
+}
+pub fn Runfiles.rlocation_from(r: Runfiles, path: str, repository: str) -> Option<str> {
+    if path.starts_with("/") { return .Some(path.clone()) }
+    let fields = std.text.splitn(path,"/",2)
+    if fields.is_empty() { return r.rlocation(path) }
+    let alias = fields[0].clone()
+    let suffix = path[alias.len()..path.len()]
+    if r.exact.get_view("$repository,$alias") is .Some(target) { return r.rlocation("$target$suffix") }
+    // rules_rust iterates prefixes in BTreeMap order, not longest-match order.
+    let best = r.prefixes.len()
+    for i in 0..r.prefixes.len() {
+        let p = r.prefixes[i]
+        if p.alias == alias && repository.starts_with(p.source)
+            && (best == r.prefixes.len() || !(std.text.cmp(p.source,r.prefixes[best].source) is .Greater)) { best = i }
+    }
+    if best == r.prefixes.len() { return r.rlocation(path) }
+    r.rlocation("${r.prefixes[best].target}$suffix")
+}
+pub fn resolve_bazel_runfile(context: BuildContext, resource: str) -> str needs { std.sys.Fs, std.sys.Env, std.sys.Process } fails { std.sys.IoError } {
+    let r = Runfiles.create()?
+    let .Some(pkg) = context.bazel_package else { fail std.sys.io(.NotFound,"BAZEL_PACKAGE") }
+    let path = normalize_runfile_path(std.path.join(std.path.join("_main",pkg),resource))
+    if r.rlocation_from(path,context.repository) is .Some(file) && exists(file) { return file.clone() }
+    fail std.sys.io(.NotFound,path)
+}
+pub fn find_resource(context: BuildContext, resource: str) -> str needs { std.sys.Fs, std.sys.Env, std.sys.Process } fails { std.sys.IoError } {
+    if context.bazel || runfiles_available() { return resolve_bazel_runfile(context,resource)? }
+    std.path.join(context.manifest_dir,resource)
+}
+pub fn resolve_cargo_runfile(context: BuildContext, resource: str) -> str fails { std.sys.IoError } {
+    if context.bazel { fail std.sys.io(.Invalid,"Cargo source lookup unavailable under Bazel") }
+    std.path.join(context.helper_manifest_dir,resource)
+}
+pub fn repo_root(context: BuildContext) -> str needs { std.sys.Fs, std.sys.Env, std.sys.Process } fails { std.sys.IoError } {
+    let root = ""
+    if runfiles_available() {
+        let r = Runfiles.create()?
+        let .Some(marker) = context.marker else { fail std.sys.io(.NotFound,"CODEX_REPO_ROOT_MARKER") }
+        root = r.rlocation_from(marker,context.repository) ?? ""
+    } else {
+        root = resolve_cargo_runfile(context,"repo_root.marker")?
+    }
+    for _i in 0..@DEPTH@ {
+        root = std.path.parent(root) catch { _ => { fail std.sys.io(.NotFound,"repo_root.marker") } }
+    }
+    move root
+}
+
+pub fn cargo_bin_env_keys(name: str) -> Vec<str> {
+    let keys: Vec<str> = ["CARGO_BIN_EXE_$name"]
+    let other = name.replace("-","_")
+    if other != name { keys.push("CARGO_BIN_EXE_$other") }
+    move keys
+}
+priv fn resolve_env(key: str, raw: str, repository: str) -> str needs { std.sys.Env, std.sys.Fs, std.sys.Process } fails { CargoBinError } {
+    if runfiles_available() {
+        let r = Runfiles.create() catch { e => { fail CargoBinError.CurrentExe { source:move e } } }
+        if r.rlocation_from(raw,repository) is .Some(mapped) {
+            let path = absolute(mapped) catch { e => { fail CargoBinError.CurrentDir { source:move e } } }
+            if exists(path) { return move path }
+        }
+    } else if raw.starts_with("/") && exists(raw) { return raw.clone() }
+    fail CargoBinError.ResolvedPathDoesNotExist { key:key.clone(), path:raw.clone() }
+}
+pub fn cargo_bin_from(name: str, repository: str, target: str) -> str needs { std.sys.Env, std.sys.Fs, std.sys.Process } fails { CargoBinError } {
+    let keys = cargo_bin_env_keys(name)
+    for key in keys {
+        let value = std.sys.Env.var_strict(key) catch { _ => {
+            fail CargoBinError.CurrentExe { source:std.sys.io(.Invalid,key) }
+        } }
+        if value is .Some(raw) { return resolve_env(key,raw,repository)? }
+    }
+    let exe = std.sys.Process.self_path() catch { e => { fail CargoBinError.CurrentExe { source:move e } } }
+    let directory = std.path.parent(exe) ?? ""
+    if (std.path.file_name(directory) ?? "") == "deps" { directory = std.path.parent(directory) ?? "" }
+    let path = std.path.join(directory,name)
+    let meta = try std.sys.Fs.stat_follow_os(std.path.OsPath.from_str(path))
+    if !(meta is .Ok(file) && file.kind is .File) {
+        fail CargoBinError.NotFound { name:name.clone(), env_keys:move keys, fallback:"assert_cmd fallback failed: Cause: Cargo command not found: $path\n\n" }
+    }
+    let platform = std.text.ascii_upper_str(target.replace("-","_"))
+    if std.sys.Env.var("CARGO_TARGET_${platform}_RUNNER") is .Some(command) {
+        let program = std.text.split(command," ")
+        let runner = absolute(program[0]) catch { e => { fail CargoBinError.CurrentDir { source:move e } } }
+        if !exists(runner) {
+            fail CargoBinError.ResolvedPathDoesNotExist { key:"assert_cmd::Command::cargo_bin", path:move runner }
+        }
+        return move runner
+    }
+    move path
+}
+pub fn cargo_bin(name: str) -> str needs { std.sys.Env, std.sys.Fs, std.sys.Process } fails { CargoBinError } {
+    let arch = if std.os.host_arch() is .Some(.Aarch64) { "aarch64" } else { "x86_64" }
+    let platform = if std.os.target() is .MacOs { "apple-darwin" } else { "unknown-linux-gnu" }
+    cargo_bin_from(name,"","$arch-$platform")?
+}
+
+priv fn fixture(program: str, move args: Vec<str>, path: str) needs { std.sys.Process } fails { std.sys.IoError } {
+    let command = std.sys.command(program)
+    command.args = move args
+    let out = std.sys.Process.run_status(command)?
+    if !(out.status is .Code { code:0 }) { fail std.sys.io(.Invalid,path) }
+}
+pub fn write_executable(path: str, script: str) needs { std.sys.Fs, std.sys.Process } fails { std.sys.IoError } {
+    if std.os.target() is .Linux {
+        fixture("/bin/sh",["-c","printf '%s' \"$1\" > \"$2\"","write-executable-fixture",script.clone(),path.clone()],path)?
+    } else { std.sys.Fs.write(path,std.bytes.of_str(script))? }
+    fixture("/bin/chmod",["755",absolute(path)?],path)?
+}
+pub fn copy_executable(source: str, destination: str) needs { std.sys.Fs, std.sys.Process } fails { std.sys.IoError } {
+    if std.os.target() is .Linux {
+        fixture("/bin/cp",["--",source.clone(),destination.clone()],destination)?
+        fixture("/bin/chmod",["--reference=$source","--",destination.clone()],destination)?
+    } else {
+        let _ = std.sys.Fs.copy_file_with(source,destination,std.sys.CopyOptions {})?
+    }
+}
