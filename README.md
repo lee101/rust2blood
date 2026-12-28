@@ -1337,7 +1337,7 @@ Codex Infinity Blood to compare the generated code against the Rust sources.
 ### Buffered HTTP request drafts
 
 `rust2blood request-draft "$root/http-client/src" app.request_draft`
-emits a Blood adapter for the checked Codex request draft and buffered
+emits a Blood adapter for the checked Codex request draft and request
 builder methods. Generate sibling `app.redirect` and `app.provider_headers`
 modules with the redirect and headers commands. Changes to the Rust
 construction, default header, timeout or redirect policies stop generation.
@@ -1360,10 +1360,20 @@ returns a typed error on invalid headers or unprotected same-origin mode.
 `Built.apply_defaults` runs once before the first send. The caller acquires
 a permit and resolves each route, then supplies total elapsed time and
 route changes to `prepare_hop`. `Built.redirect` returns an optional next
-request or a policy error. This adapter handles buffered requests. Socket
-operations, route selection, asynchronous upload streams, tracing and TLS
-retry dispatch remain outside it. See CIB's `make request-draft-parity`
-for the offline Rust comparison.
+request or a policy error.
+
+For one-shot uploads, configure the builder first and call
+`RequestBuilder.body_stream` with an owned `UploadSource`. This replaces
+any buffered body. Consume the result with `StreamingRequest.cancel` or
+`StreamingRequest.send`. Both send callbacks receive a built request and
+a linear upload; the routed callback also receives unapplied defaults.
+Poll only when the transport can accept a chunk. On Pending, wait for
+readiness with cancellation and deadline handling in the driver. Close
+the upload on every exit. EOF and source errors release the source once.
+The generated TLS fallback rejects streaming requests before selecting a
+retry client. Redirects may drop the body but never replay the stream.
+Socket I/O and task scheduling remain driver responsibilities. See CIB's
+`make request-draft-parity` for the offline Rust comparison.
 
 ### HTTP and WebSocket cookies
 

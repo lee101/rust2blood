@@ -16,6 +16,7 @@ pub struct Built {
     priv protected: bool,
     priv private_body: bool,
     priv redirects: u64,
+    priv streaming: bool,
     priv budget_ns: Option<u64>,
 }
 
@@ -182,7 +183,7 @@ pub fn Draft.build(move d: Draft) -> Result<Built,BuildError> {
     }
     let budget_ns = d.request.timeout_ns
     .Ok(Built { request: move d.request, same_origin_redirects_only: d.same_origin,
-        protected: d.protected, private_body: d.private_body, redirects: 0, budget_ns })
+        protected: d.protected, private_body: d.private_body, redirects: 0, streaming: false, budget_ns })
 
 }
 
@@ -191,6 +192,7 @@ pub enum HopError { InvalidScheme, TooManyRedirects, DestinationDenied, Timeout,
 
 pub fn Built.protects_sensitive_headers(b: Built) -> bool { b.protected }
 pub fn Built.prevent_body_redirects(b: Built) -> bool { b.private_body && b.redirects == 0 }
+pub fn Built.has_streaming_body(b: Built) -> bool { b.streaming }
 pub fn Built.expired(b: Built, elapsed_ns: u64) -> bool {
     b.budget_ns is .Some(ns) && elapsed_ns >= ns
 }
@@ -229,7 +231,7 @@ pub fn Built.redirect_observing(move b: Built, status: u64, location: str, obser
     if !@PARENT@.redirect.is_redirect(status) { return .None }
     let previous = b.request.url.clone()
     let .Some(url) = @PARENT@.redirect.redirect_url(previous,location) else { return .None }
-    let replay = !b.prevent_body_redirects()
+    let replay = !b.streaming && !b.prevent_body_redirects()
     let result = @PARENT@.redirect.redirect_request(status,move b.request,replay,url.clone())
     let .Some(next) = move result else { return .None }
     observe()
@@ -239,5 +241,5 @@ pub fn Built.redirect_observing(move b: Built, status: u64, location: str, obser
     @PARENT@.redirect.remove_sensitive_headers(mut next.headers,previous,url,b.protected)
     @PARENT@.redirect.insert_referer(mut next.headers,previous,url)
     .Some(Built { request: move next, same_origin_redirects_only: b.same_origin_redirects_only,
-        protected: b.protected, private_body: b.private_body, redirects: b.redirects+1, budget_ns: b.budget_ns })
+        protected: b.protected, private_body: b.private_body, redirects: b.redirects+1, streaming: false, budget_ns: b.budget_ns })
 }

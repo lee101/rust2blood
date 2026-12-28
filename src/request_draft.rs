@@ -1,4 +1,4 @@
-//! Bind the buffered RequestBuilder methods to a Blood draft and the
+//! Bind RequestBuilder methods to a Blood draft and the
 //! redirect module's request representation. Drivers own transport I/O.
 use quote::ToTokens;
 use std::{fs, path::Path};
@@ -21,16 +21,6 @@ fn shape(src: &str, builder: bool) -> Result<String, String> {
                 && m.attrs.iter().any(|a|a.path().is_ident("cfg")
                     && a.parse_args::<syn::Ident>().is_ok_and(|id|id=="test")))
         });
-        for item in &mut file.items {
-            if let Item::Impl(block) = item
-                && block.trait_.is_none()
-                && matches!(&*block.self_ty,syn::Type::Path(p) if p.path.is_ident("RequestBuilder"))
-            {
-                block
-                    .items
-                    .retain(|i| !matches!(i,ImplItem::Fn(f) if f.sig.ident=="body_stream"));
-            }
-        }
     }
     Normalize.visit_file_mut(&mut file);
     Ok(file.into_token_stream().to_string())
@@ -231,6 +221,10 @@ mod tests {
             ("set_sensitive(true)", "set_sensitive(false)"),
             ("if !protected", "if protected"),
             ("application/json", "text/plain"),
+            (
+                "reqwest::Body::wrap_stream(stream)",
+                "reqwest::Body::default()",
+            ),
             ("request.headers.push", "request.headers.clear"),
         ] {
             assert!(emit(DRAFT, &BUILDER.replace(a, b), "app.draft").is_err());

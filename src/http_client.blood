@@ -58,6 +58,68 @@ pub fn HttpClient.request(c: HttpClient, method: str, move url: std.url.Url) -> 
 }
 pub fn RequestBuilder.protects_sensitive_headers(b: RequestBuilder) -> bool { b.draft.protected }
 
+// The driver pulls at most one chunk per poll and owns readiness scheduling.
+pub enum UploadFrame { Pending, Data(std.bytes.Bytes), Failed(str), End }
+pub trait UploadSource {
+    fn poll_upload(mut source: Self) -> UploadFrame
+    fn wait_upload(source: Self)
+    fn release_upload(move source: Self)
+}
+pub linear struct Upload<S> { priv source: Option<S> }
+pub linear struct StreamingRequest<S> { priv builder: RequestBuilder, priv upload: Upload<S> }
+
+pub fn Upload.close<S: ?Discard + UploadSource>(move u: Upload<S>) {
+    let Upload { source } = move u
+    if move source is .Some(s) { UploadSource.release_upload(move s) }
+}
+pub fn Upload.wait_ready<S: ?Discard + UploadSource>(u: Upload<S>) {
+    if u.source is .Some(source) { source.wait_upload() }
+}
+pub fn Upload.poll<S: ?Discard + std.Storable + UploadSource>(mut u: Upload<S>) -> UploadFrame {
+    let .Some(source) = u.source.take() else { return .End }
+    let result = source.poll_upload()
+    if result is .Failed(_) || result is .End {
+        UploadSource.release_upload(move source)
+    } else {
+        if move std.mem.replace(mut u.source,.Some(move source)) is .Some(old) { UploadSource.release_upload(move old) }
+    }
+    move result
+}
+pub fn RequestBuilder.body_stream<S: ?Discard + std.Storable + UploadSource>(
+    move b: RequestBuilder, move source: S
+) -> StreamingRequest<S> {
+    b.draft.request.body = .None
+    StreamingRequest { builder: move b, upload: Upload { source: .Some(move source) } }
+}
+pub fn StreamingRequest.cancel<S: ?Discard + UploadSource>(move r: StreamingRequest<S>) {
+    let StreamingRequest { builder, upload } = move r
+    Upload.close(move upload)
+}
+pub fn StreamingRequest.send<S: ?Discard + std.Storable + UploadSource,T: ?Discard + std.Storable>(
+    move r: StreamingRequest<S>,
+    direct: |move Built,move Upload<S>,bool| -> T from {},
+    routed: |move Built,move Upload<S>,move Vec<@PARENT@.redirect.Header>,bool| -> T from {}
+) -> Result<T,BuildError> {
+    let StreamingRequest { builder, upload } = move r
+    let RequestBuilder { draft, client } = move builder
+    match move Draft.build(move draft) {
+        .Err(err) => { Upload.close(move upload); .Err(err) },
+        .Ok(built) => {
+            built.streaming = true
+            if client.backend is .Routed { .. } {
+                return .Ok(routed(move built,move upload,move client.defaults,client.logging))
+            }
+            if !client.defaults.is_empty() {
+                built.apply_defaults(client.defaults) catch { _ => {
+                    Upload.close(move upload)
+                    return .Err(.InvalidHeader)
+                } }
+            }
+            .Ok(direct(move built,move upload,client.logging))
+        }
+    }
+}
+
 pub fn RequestBuilder.send<T: ?Discard + std.Storable>(move b: RequestBuilder,
     direct: |move Built,bool| -> T from {},
     routed: |move Draft,move Vec<@PARENT@.redirect.Header>,bool| -> T from {}) -> Result<T,BuildError> {
