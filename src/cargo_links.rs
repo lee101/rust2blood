@@ -23,6 +23,7 @@ pub enum Backend {
 
 #[derive(Default)]
 pub struct Library {
+    pub content_protocol: Option<String>,
     pub name: String,
     pub namespace: String,
     pub exports: BTreeMap<String, usize>,
@@ -67,6 +68,13 @@ pub fn order<'a>(
         }
         for d in array(p, "dependencies")? {
             if super::context_ids::inline_protocol(p, d) {
+                if p["name"] == super::content_support::PACKAGE
+                    && let Some(owner) = dirs
+                        .values()
+                        .find(|q| q["name"] == super::fragments::PACKAGE)
+                {
+                    visit(owner, dirs, seen, ordered, leaf)?;
+                }
                 continue;
             }
             if d["kind"].is_null()

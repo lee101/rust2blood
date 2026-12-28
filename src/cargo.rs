@@ -7,6 +7,8 @@ mod build_script;
 pub use build_script::Link;
 #[path = "build_info.rs"]
 mod build_info;
+#[path = "content_support.rs"]
+mod content_support;
 #[path = "context_ids.rs"]
 mod context_ids;
 #[path = "fragments.rs"]
@@ -219,6 +221,10 @@ fn translate(
             types.insert(name.into(), format!("{namespace}.{name}"));
         }
         return Ok(code);
+    }
+    if !program && pkg["name"] == content_support::PACKAGE {
+        let source = inside(dir, string(lib, "src_path")?)?;
+        return content_support::translate(pkg, &source, namespace, entries, libs);
     }
     if !program && pkg["name"] == fragments::PACKAGE {
         let source = inside(dir, string(lib, "src_path")?)?;
@@ -722,6 +728,11 @@ impl Package<'_> {
                 }
             })?;
             own = Some(links::Library {
+                content_protocol: if pkg["name"] == fragments::PACKAGE {
+                    Some(content_support::protocol_path(pkg, array(pkg, "dependencies")?)?.into())
+                } else {
+                    None
+                },
                 name: string(unit, "name")?.into(),
                 namespace: library_ns.into(),
                 exports,
@@ -1075,6 +1086,12 @@ fn run_inner(
                     .ok_or("non UTF-8 path")?;
                 if roots.is_some() {
                     let mut deps = BTreeSet::new();
+                    if name == content_support::PACKAGE {
+                        deps.insert(
+                            content_support::namespace(pkg, array(pkg, "dependencies")?, &libs)?
+                                .to_owned(),
+                        );
+                    }
                     for dep in array(pkg, "dependencies")? {
                         if context_ids::inline_protocol(pkg, dep) {
                             continue;

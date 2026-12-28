@@ -58,6 +58,9 @@ fn protocol(models: &File, metadata: &File) -> Result<(), String> {
                     && message_arm(i).is_some()
                     && message_arm(i) == message_arm(actual)
             }),
+            Item::Impl(i) if tokens(&i.self_ty) == "ContentItem" => {
+                super::context_ids::contains_decl(models, &decl, &tokens(&decl))
+            }
             Item::Impl(i) => metadata.items.iter().any(|item| {
                 let Item::Impl(actual) = item else {
                     return false;
@@ -217,6 +220,12 @@ pub fn translate(
         return Err("protocol outside workspace".into());
     }
     protocol(&read(&dir, "models")?, &read(&dir, "models/item_metadata")?)?;
+    let module = syn::parse_quote!(
+        pub mod models;
+    );
+    if !super::context_ids::contains_decl(&read(&dir, "lib")?, &module, &tokens(&module)) {
+        return Err("missing protocol models export".into());
+    }
     let quote = read(&dir, "user_input")?
         .items
         .into_iter()
@@ -294,6 +303,8 @@ mod tests {
         );
         let good = parse(PROTOCOL).unwrap();
         protocol(&good, &good).unwrap();
+        let changed = parse(&PROTOCOL.replace("=> Some(text)", "=> None")).unwrap();
+        assert!(protocol(&changed, &good).is_err());
         let changed = parse(&PROTOCOL.replace("hook: false", "hook: true")).unwrap();
         assert!(protocol(&good, &changed).is_err());
     }

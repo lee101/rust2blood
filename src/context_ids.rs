@@ -17,6 +17,7 @@ pub fn inline_protocol(pkg: &Value, dep: &Value) -> bool {
             || pkg["name"] == super::milestones::PACKAGE
             || pkg["name"] == super::output::PACKAGE
             || pkg["name"] == super::fragments::PACKAGE
+            || pkg["name"] == super::content_support::PACKAGE
             || pkg["name"] == super::approval::PACKAGE)
             && dep["name"] == "codex-protocol"
     };

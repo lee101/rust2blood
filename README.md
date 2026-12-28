@@ -1035,6 +1035,13 @@ uses public fields for content access, generic fragment operations for
 trait helpers, and an opaque JSON payload for non-message response items.
 This does not translate the rest of codex-protocol.
 
+`rust2blood libraries ROOT codex-protocol-test-support` resolves the
+checked `ContentItem` from the context-fragments binding instead of emitting
+a second copy of the enum. Both crates must reference the same Cargo
+protocol path. The compiler checks the Rust `into_text` match and the
+assertion trait, including its caller attributes. Blood reports the
+failing test and assertion label, not Rust's exact `#[track_caller]` span.
+
 `rust2blood libraries ROOT codex-utils-output-truncation` links the
 translated string library and emits the mixed text, image, encrypted
 content and audio budget operations. The binding checks the production
