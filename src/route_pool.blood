@@ -1,0 +1,105 @@
+
+@derive(Copy,std.Eq)
+pub enum CustomCaFallback { Disabled, LegacyDirect, LegacyTransportDefault }
+@derive(Copy,std.Eq)
+pub enum BuildMode { Resolved, LegacyDirect, LegacyTransportDefault }
+@derive(Copy,std.Eq)
+pub struct SocketIdentity { pub device: u64, pub inode: u64, pub ctime: i64, pub nanos: i64 }
+pub struct Policy {
+    pub direct: bool
+    pub system_proxy: bool
+    pub managed: bool
+    pub protected: bool
+    pub redirects: bool
+    pub fallback: bool
+    pub unix_socket: bool
+    pub ca: CustomCaFallback
+}
+pub fn Policy.follows_redirects_manually(p: Policy) -> bool {
+    p.redirects && (p.system_proxy || p.managed || p.protected || p.fallback)
+}
+priv fn mode(p: Policy) -> BuildMode {
+    if p.ca == .LegacyDirect { return .LegacyDirect }
+    if !p.system_proxy && p.ca == .LegacyTransportDefault { return .LegacyTransportDefault }
+    .Resolved
+}
+priv struct Entry<V> { route: @PARENT@.tls_fallback.Route, value: V }
+pub struct Pool<V> {
+    priv policy: Policy
+    priv clients: std.sync.Shared<std.sync.Mutex<Vec<Entry<V>>>>
+    priv build: std.sync.Shared<std.sync.Mutex<Option<SocketIdentity>>>
+    priv tls: @PARENT@.tls_fallback.RustlsClientCache<V>
+}
+pub struct Selected<V> { pub route: @PARENT@.tls_fallback.Route, pub client: V, pub backend: @PARENT@.tls_fallback.Backend }
+pub fn Pool.new<V: std.Portable + std.Storable>(policy: Policy) -> Pool<V> {
+    let identity: Option<SocketIdentity> = .None
+    Pool { policy: policy.clone(), clients: std.sync.Shared.new_mutex(Vec.new<Entry<V>>()),
+        build: std.sync.Shared.new_mutex(move identity), tls: @PARENT@.tls_fallback.RustlsClientCache.new<V>() }
+}
+pub fn Pool.share<V: std.Portable + std.Storable>(p: Pool<V>) -> Pool<V> {
+    Pool { policy: p.policy.clone(), clients: p.clients.share(), build: p.build.share(), tls: p.tls.share() }
+}
+pub fn Pool.close<V: std.Portable + std.Storable>(move p: Pool<V>) {
+    std.sync.Shared.release_mutex(move p.clients)
+    std.sync.Shared.release_mutex(move p.build)
+    @PARENT@.tls_fallback.RustlsClientCache.close(move p.tls)
+}
+pub fn Pool.tls_cache<V: std.Portable + std.Storable>(p: Pool<V>) -> @PARENT@.tls_fallback.RustlsClientCache<V> { p.tls.share() }
+pub fn Pool.count<V: std.Portable + std.Storable>(p: Pool<V>) -> u64 {
+    p.clients.with_mutex { mut entries => entries.len() }
+}
+priv fn cached<V: std.Portable + std.Storable + std.Clone>(p: Pool<V>, route: @PARENT@.tls_fallback.Route) -> Option<V> {
+    p.clients.with_mutex { (mut entries: Vec<Entry<V>>) -> Option<V> =>
+        for item in entries { if item.route == route { return .Some(item.value.clone()) } }
+        .None
+    }
+}
+// The build lock serializes construction, not hits on already built routes.
+pub fn Pool.select<V: std.Portable + std.Storable + std.Clone,E: std.Storable>(
+    p: Pool<V>, url: std.url.Url,
+    resolve: |std.url.Url| -> Result<@PARENT@.tls_fallback.Route,E> from {},
+    stat: || -> Option<SocketIdentity> from {},
+    factory: |@PARENT@.tls_fallback.Route,BuildMode,bool| -> Result<V,E> from {}
+) -> Result<Selected<V>,E> {
+    let route: @PARENT@.tls_fallback.Route = .Direct
+    if !p.policy.direct && p.policy.ca != .LegacyDirect {
+        let resolved = resolve(url)
+        match move resolved { .Err(e) => return .Err(move e), .Ok(r) => { route = move r } }
+    }
+    if p.policy.unix_socket {
+        p.build.with_mutex { mut last =>
+            let identity = stat()
+            if identity is .None || identity != last {
+                p.clients.with_mutex { mut entries => entries.clear() }
+                last = identity
+            }
+        }
+    }
+    if p.policy.fallback {
+        if p.tls.select(url,route) is .Some(client) {
+            return .Ok(Selected { route: route.clone(), client: client.clone(), backend: .RustlsFallback })
+        }
+    }
+    if cached(p,route) is .Some(client) {
+        return .Ok(Selected { route: route.clone(), client: client.clone(), backend: .TransportDefault })
+    }
+    p.build.with_mutex { (mut last: Option<SocketIdentity>) -> Result<Selected<V>,E> =>
+        if cached(p,route) is .Some(client) {
+            return .Ok(Selected { route: route.clone(), client: client.clone(), backend: .TransportDefault })
+        }
+        let redirects = p.policy.redirects && !p.policy.follows_redirects_manually()
+        let built = factory(route,mode(p.policy),redirects)
+        match move built {
+            .Err(e) => .Err(move e),
+            .Ok(client) => {
+                p.clients.with_mutex { mut entries =>
+                    if entries.len() >= @CAP@ {
+                        let old = entries.remove(0) catch { _ => { return } }
+                    }
+                    entries.push(Entry { route: route.clone(), value: client.clone() })
+                }
+                .Ok(Selected { route: route.clone(), client: move client, backend: .TransportDefault })
+            },
+        }
+    }
+}

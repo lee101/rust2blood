@@ -27,6 +27,7 @@ pub fn translate(root: &Path, package: &str) -> Result<BTreeMap<&'static str, St
         ("proxy", crate::proxy::translate),
         ("tls_fallback", crate::tls_fallback::translate),
         ("request_draft", crate::request_draft::translate),
+        ("route_pool", crate::route_pool::translate),
         ("http_errors", crate::http_errors::translate),
     ] {
         units.insert(name, translate(&dir, &ns(name))?);

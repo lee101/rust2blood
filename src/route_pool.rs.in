@@ -1,0 +1,156 @@
+const MAX_CACHED_ROUTES: usize = 16;
+
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+enum CustomCaFallback {
+    LegacyDirect,
+    #[default]
+    Disabled,
+    LegacyTransportDefault,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum SelectedTlsBackend {
+    TransportDefault,
+    RustlsFallback,
+}
+
+#[derive(Default)]
+struct ClientBuildState {
+    #[cfg(unix)]
+    socket_identity: Option<(u64, u64, i64, i64)>,
+}
+impl RouteAwareClientPool {
+
+    async fn client_for_url_with_resolver<F, Fut>(
+        &self,
+        request_url: &str,
+        resolve_route: F,
+    ) -> Result<(OutboundProxyRoute, TransportClient, SelectedTlsBackend), RouteAwareClientPoolError>
+    where
+        F: FnOnce(String) -> Fut,
+        Fut: Future<Output = io::Result<OutboundProxyRoute>>,
+    {
+        let route =
+            if self.direct_proxy || self.custom_ca_fallback == CustomCaFallback::LegacyDirect {
+                OutboundProxyRoute::Direct
+            } else {
+                resolve_route(request_url.to_string())
+                    .await
+                    .map_err(RouteAwareClientPoolError::Resolve)?
+            };
+        #[cfg(unix)]
+        if let Some(path) = self.client_builder.unix_socket.clone() {
+            // SSH can replace the listener while the old keep-alive connection stays
+            // open. Serialize the identity check and eviction with transport builds.
+            let mut build = Arc::clone(&self.client_build).lock_owned().await;
+            let clients = Arc::clone(&self.clients);
+            tokio::task::spawn_blocking(move || {
+                use std::os::unix::fs::MetadataExt;
+                // Include ctime in case the filesystem recycles the inode.
+                let identity = std::fs::metadata(path)
+                    .ok()
+                    .map(|meta| (meta.dev(), meta.ino(), meta.ctime(), meta.ctime_nsec()));
+                if identity.is_none() || identity != build.socket_identity {
+                    clients
+                        .lock()
+                        .unwrap_or_else(|error| {
+                            panic!("route-aware client cache lock should not be poisoned: {error}")
+                        })
+                        .clear();
+                    build.socket_identity = identity;
+                }
+            })
+            .await
+            .map_err(RouteAwareClientPoolError::BuildTask)?;
+        }
+        if let Some(rustls_clients) = self.rustls_clients.as_ref()
+            && let Ok(url) = reqwest::Url::parse(request_url)
+            && rustls_clients.requires_rustls(&url, &route)
+            && let Some(client) = rustls_clients.client_for_route(&route)
+        {
+            return Ok((route, client, SelectedTlsBackend::RustlsFallback));
+        }
+        {
+            let clients = match self.clients.lock() {
+                Ok(clients) => clients,
+                Err(error) => {
+                    panic!("route-aware client cache lock should not be poisoned: {error}")
+                }
+            };
+            if let Some(client) = clients.get(&route) {
+                return Ok((route, client.clone(), SelectedTlsBackend::TransportDefault));
+            }
+        }
+
+        let build_permit = Arc::clone(&self.client_build).lock_owned().await;
+        {
+            let clients = self.clients.lock().unwrap_or_else(|error| {
+                panic!("route-aware client cache lock should not be poisoned: {error}")
+            });
+            if let Some(client) = clients.get(&route) {
+                return Ok((route, client.clone(), SelectedTlsBackend::TransportDefault));
+            }
+        }
+        let client_builder = self.client_builder_for_route();
+        let pool = self.clone();
+        let build_route = route.clone();
+        let client = tokio::task::spawn_blocking(move || {
+            // A timed-out caller must not release the slot or discard a successful build.
+            let _build_permit = build_permit;
+            let client = match (
+                pool.http_client_factory.outbound_proxy_policy(),
+                pool.custom_ca_fallback,
+            ) {
+                (_, CustomCaFallback::LegacyDirect) => {
+                    Ok(client_builder.build_with_custom_ca_fallback(ProxyRouting::Direct))
+                }
+                (OutboundProxyPolicy::ReqwestDefault, CustomCaFallback::LegacyTransportDefault) => {
+                    Ok(
+                        client_builder
+                            .build_with_custom_ca_fallback(ProxyRouting::TransportDefault),
+                    )
+                }
+                (OutboundProxyPolicy::ReqwestDefault, CustomCaFallback::Disabled)
+                | (OutboundProxyPolicy::RespectSystemProxy, CustomCaFallback::Disabled)
+                | (
+                    OutboundProxyPolicy::RespectSystemProxy,
+                    CustomCaFallback::LegacyTransportDefault,
+                ) => client_builder.build_for_resolved_route(
+                    &pool.http_client_factory,
+                    pool.route_class,
+                    &build_route,
+                ),
+            }?;
+            let mut clients = pool.clients.lock().unwrap_or_else(|error| {
+                panic!("route-aware client cache lock should not be poisoned: {error}")
+            });
+            if clients.len() >= MAX_CACHED_ROUTES
+                && let Some(route_to_evict) = clients.keys().next().cloned()
+            {
+                clients.remove(&route_to_evict);
+            }
+            clients.insert(build_route, client.clone());
+            Ok::<_, BuildRouteAwareHttpClientError>(client)
+        })
+        .await
+        .map_err(RouteAwareClientPoolError::BuildTask)??;
+        Ok((route, client, SelectedTlsBackend::TransportDefault))
+    }
+
+    fn follows_redirects_manually(&self) -> bool {
+        self.client_builder.follows_redirects()
+            && (self.http_client_factory.outbound_proxy_policy()
+                == OutboundProxyPolicy::RespectSystemProxy
+                || self.http_client_factory.network_policy().is_managed()
+                || self.http_client_factory.protects_sensitive_headers()
+                || self.rustls_clients.is_some())
+    }
+
+    fn client_builder_for_route(&self) -> HttpClientBuilder {
+        if self.follows_redirects_manually() {
+            self.client_builder.clone().without_redirects()
+        } else {
+            self.client_builder.clone()
+        }
+    }
+}

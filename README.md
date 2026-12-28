@@ -1058,7 +1058,7 @@ prints the contracts as its first JSON line, followed by replay results.
 ### HTTP network policy
 
 `rust2blood http-library CODEX_RS PACKAGE` emits a deterministic JSON map
-from 16 module names to Blood source. Each module uses a subnamespace of
+from 17 module names to Blood source. Each module uses a subnamespace of
 the supplied package identifier. The compiler checks all inputs before
 writing the map, so a failed translation cannot publish a subset. This
 includes the provider header and request body policies from related crates.
@@ -1069,6 +1069,14 @@ Use `response-limit FILE NS RESPONSE POLICY_NS --transport DRIVER --budget PACKA
 to share the same budget with a custom driver generated from the same
 Rust inputs. Native drivers and the complete Cargo package remain outside
 this command.
+
+The `route_pool` lowering extracts `MAX_CACHED_ROUTES` and checks the
+route selection, build and redirect policy methods in
+`http-client/src/route_aware_client_pool.rs` against a supported Rust AST.
+Blood uses a bounded FIFO instead of choosing an arbitrary HashMap entry
+for eviction. The host supplies synchronous route, socket identity and
+transport build callbacks. Async task lifetime and cancellation are not
+translated.
 
 `rust2blood network-policy CODEX_RS NS` checks the HTTP policy module, the
 TUI's destination projection and the two app-server protocol declarations.
