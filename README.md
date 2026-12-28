@@ -996,6 +996,14 @@ for the comparison against the original reqwest helpers.
 
 ### Session identifiers
 
+`rust2blood libraries ROOT codex-turn-milestones` recognizes the checked
+registration, predicates and observer implementation. A shared host supplies
+callbacks in Blood. One mutex protects registration transfer; once taken,
+the two watches use independent relaxed atomic swaps. Close each handle to
+release the host after the last user. Thread IDs use the checked protocol
+UUID representation; cutoff and elapsed values use nanoseconds. Changes to
+the Rust watch policy require a new lowering rather than silently reusing it.
+
 `rust2blood libraries ROOT codex-thread-context-ids-test-support` emits
 the thread allocator followed by the fixture package. The allocator's
 protocol dependency is specialized to the checked UUID display, text

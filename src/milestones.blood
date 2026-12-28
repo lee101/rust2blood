@@ -1,0 +1,80 @@
+@derive(std.Eq)
+pub struct AssistantTextCandidate { pub text: str, pub response_id: Option<str>, pub item_id: str }
+@derive(std.Eq)
+pub enum MilestoneSourceId {
+    AssistantText { response_id: Option<str>, item_id: str },
+    DirectToolStart { call_id: str, resource_uri: str },
+}
+@derive(std.Eq)
+pub struct MilestoneObservation<T> {
+    pub thread_id: std.Uuid
+    pub turn_id: str
+    pub source: MilestoneSourceId
+    pub cutoff: u64
+    pub elapsed: u64
+    pub critical_path: T
+}
+
+// Captured Rust callbacks become methods on one shared host. The caller
+// evaluates predicates before its timing lock and delivers after unlocking.
+pub trait Host {
+    fn matches_text(host: Self, candidate: AssistantTextCandidate) -> bool
+    fn matches_uri(host: Self, uri: str) -> bool
+    fn release(move host: Self)
+}
+pub trait Observer<T> {
+    fn observe(host: Self, move observation: MilestoneObservation<T>)
+}
+@derive(Copy)
+pub struct MilestoneWatches { pub assistant_text: bool, pub direct_apps_tool_start: bool }
+priv struct State<C> {
+    host: C
+    text: std.sync.Atomic<bool>
+    tool: std.sync.Atomic<bool>
+}
+pub struct ActiveMilestoneWatches<C> { priv state: std.sync.Shared<State<C>> }
+pub struct TurnMilestoneWatches<C> {
+    priv slot: std.sync.Shared<std.sync.Mutex<Option<ActiveMilestoneWatches<C>>>>
+}
+pub fn TurnMilestoneWatches.new<C: ?Discard + std.Portable + std.Shareable + Host>(
+    watches: MilestoneWatches, move host: C
+) -> TurnMilestoneWatches<C> {
+    let s = State { host: move host, text: std.sync.Atomic.new(watches.assistant_text),
+        tool: std.sync.Atomic.new(watches.direct_apps_tool_start) }
+    let active = ActiveMilestoneWatches { state: std.sync.Shared.new(move s) }
+    let slot: Option<ActiveMilestoneWatches<C>> = .Some(move active)
+    TurnMilestoneWatches { slot: std.sync.Shared.new_mutex(move slot) }
+}
+pub fn TurnMilestoneWatches.share<C: ?Discard + std.Portable + std.Shareable + Host>(r: TurnMilestoneWatches<C>) -> TurnMilestoneWatches<C> {
+    TurnMilestoneWatches { slot: r.slot.share() }
+}
+pub fn TurnMilestoneWatches.take<C: ?Discard + std.Portable + std.Shareable + Host>(r: TurnMilestoneWatches<C>) -> Option<ActiveMilestoneWatches<C>> {
+    r.slot.with_mutex { mut slot => slot.take() }
+}
+pub fn TurnMilestoneWatches.close<C: ?Discard + std.Portable + std.Shareable + Host>(move r: TurnMilestoneWatches<C>) {
+    std.sync.Shared.release_mutex_with(move r.slot) { move slot =>
+        if move slot is .Some(active) { ActiveMilestoneWatches.close(move active) }
+    }
+}
+priv fn release_state<C: ?Discard + std.Portable + std.Shareable + Host>(move state: std.sync.Shared<State<C>>) {
+    std.sync.Shared.release_with(move state) { move s =>
+        let _ = std.sync.Atomic.into_inner(move s.text)
+        let _ = std.sync.Atomic.into_inner(move s.tool)
+        Host.release(move s.host)
+    }
+}
+pub fn ActiveMilestoneWatches.close<C: ?Discard + std.Portable + std.Shareable + Host>(move a: ActiveMilestoneWatches<C>) {
+    release_state(move a.state)
+}
+pub fn ActiveMilestoneWatches.share<C: ?Discard + std.Portable + std.Shareable + Host>(a: ActiveMilestoneWatches<C>) -> ActiveMilestoneWatches<C> {
+    ActiveMilestoneWatches { state: a.state.share() }
+}
+pub fn ActiveMilestoneWatches.deliver<C: ?Discard + std.Portable + std.Shareable + Host + Observer<T>, T: std.Storable>(
+    a: ActiveMilestoneWatches<C>, move observation: MilestoneObservation<T>
+) {
+    let pending: Option<MilestoneObservation<T>> = .Some(move observation)
+    a.state.with { s =>
+        let .Some(value) = pending.take() else { return }
+        s.host.observe(move value)
+    }
+}

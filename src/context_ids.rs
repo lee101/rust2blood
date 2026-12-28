@@ -10,7 +10,7 @@ const SOURCE: &str = include_str!("context_ids.rs.in");
 const SUPPORT: &str = include_str!("context_support.rs.in");
 
 pub fn inline_protocol(pkg: &Value, dep: &Value) -> bool {
-    pkg["name"] == PACKAGE
+    (pkg["name"] == PACKAGE || pkg["name"] == super::milestones::PACKAGE)
         && dep["name"] == "codex-protocol"
         && plain(dep)
         && dep["source"].is_null()
@@ -33,7 +33,7 @@ impl VisitMut for StripDocs {
     }
 }
 
-fn parse(text: &str) -> Result<File, String> {
+pub(super) fn parse(text: &str) -> Result<File, String> {
     let mut file = syn::parse_file(text).map_err(|e| e.to_string())?;
     StripDocs.visit_file_mut(&mut file);
     Ok(file)
@@ -64,7 +64,7 @@ fn require(file: &File, expected: &str) -> Result<(), String> {
     Ok(())
 }
 
-fn protocol(root: &Path, path: &Path) -> Result<(), String> {
+pub(super) fn protocol(root: &Path, path: &Path, thread_only: bool) -> Result<(), String> {
     let dir = path.canonicalize().map_err(|e| e.to_string())?;
     if !dir.starts_with(root) {
         return Err("protocol outside workspace".into());
@@ -104,6 +104,9 @@ fn protocol(root: &Path, path: &Path) -> Result<(), String> {
         }"#,
         ),
     ] {
+        if thread_only && ty != "ThreadId" {
+            continue;
+        }
         require(&lib, &format!("mod {module}; pub use {module}::{ty};"))?;
         let mut file = source(module)?;
         if ty != "ResponseItemId" {
@@ -164,7 +167,7 @@ pub fn translate(root: &Path, source: &Path, ns: &str, deps: &[Value]) -> Result
     }
     let path = string(protocol_dep.ok_or("missing protocol binding")?, "path")?;
     check(read(source)?, SOURCE)?;
-    protocol(root, Path::new(path))?;
+    protocol(root, Path::new(path), false)?;
     Ok(format!(
         "namespace {ns}\n\n{}",
         include_str!("context_ids.blood")

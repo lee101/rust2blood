@@ -11,6 +11,8 @@ mod context_ids;
 mod install;
 #[path = "cargo_links.rs"]
 mod links;
+#[path = "milestones.rs"]
+mod milestones;
 #[path = "cargo_modules.rs"]
 mod selected_modules;
 use serde_json::Value;
@@ -177,6 +179,10 @@ fn translate(
         None
     };
     let entries = array(pkg, "dependencies")?;
+    if !program && pkg["name"] == milestones::PACKAGE {
+        let source = inside(dir, string(lib, "src_path")?)?;
+        return milestones::translate(root, pkg, &source, namespace, entries);
+    }
     if !program && pkg["name"] == context_ids::PACKAGE {
         let source = inside(dir, string(lib, "src_path")?)?;
         let code = context_ids::translate(root, &source, namespace, entries)?;
