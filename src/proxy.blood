@@ -59,29 +59,41 @@ pub fn cache_key(url: str) -> [u8; 32] {
     std.crypto.sha256(key)
 }
 priv struct Entry { key: [u8; 32], decision: Decision, expires: u64 }
-pub struct Cache { priv entries: std.sync.Mutex<Vec<Entry>> }
-pub fn Cache.new() -> Cache { Cache { entries: std.sync.Mutex.new(Vec.new<Entry>()) } }
+pub struct Cache { priv entries: std.sync.Mutex<Vec<Entry>>, priv discovery: std.sync.Semaphore }
+pub fn Cache.new() -> Cache {
+    Cache { entries: std.sync.Mutex.new(Vec.new<Entry>()), discovery: std.sync.Semaphore.new(1) }
+}
 pub fn close(move cache: Cache) { let _ = std.sync.Mutex.into_inner(move cache.entries) }
 
-// Serialize platform misses, sampling monotonic time again when the lookup completes.
+priv fn Cache.cached(cache: Cache, key: [u8; 32], now_ns: || -> u64) -> Option<Decision> {
+    cache.entries.with { (mut rows: Vec<Entry>) -> Option<Decision> =>
+        let now = now_ns()
+        for row in rows {
+            if row.key == key && row.expires > now { return .Some(row.decision.clone()) }
+        }
+        .None
+    }
+}
+
+// Only misses queue behind PAC/WinHTTP. Recheck after waiting for another resolver.
 pub fn Cache.resolve(cache: Cache, url: str, now_ns: || -> u64, lookup: |str| -> Decision from {}) -> Decision {
     let normalized = resolution_url(url)
     let key = cache_key(normalized)
-    cache.entries.with { (mut rows: Vec<Entry>) -> Decision =>
-        let now = now_ns()
-        for row in rows {
-            if row.key == key && row.expires > now { return row.decision.clone() }
-        }
+    if cache.cached(key,now_ns) is .Some(hit) { return hit.clone() }
+    cache.discovery.with_permit(1) { () -> Decision =>
+        if cache.cached(key,now_ns) is .Some(hit) { return hit.clone() }
         let d = lookup(normalized)
         let end = now_ns()
-        let ttl = if d is .Unavailable { @N1@u64 } else { @N0@u64 }
-        rows.retain { row => row.expires > end }
-        if rows.len() >= capacity() {
-            let oldest: u64 = 0
-            for i in 1..rows.len() { if rows[i].expires < rows[oldest].expires { oldest = i } }
-            let _ = rows.remove(oldest) catch { _ => { return d.clone() } }
+        cache.entries.with { (mut rows: Vec<Entry>) -> Decision =>
+            let ttl = if d is .Unavailable { @N1@u64 } else { @N0@u64 }
+            rows.retain { row => row.expires > end }
+            if rows.len() >= capacity() {
+                let oldest: u64 = 0
+                for i in 1..rows.len() { if rows[i].expires < rows[oldest].expires { oldest = i } }
+                let _ = rows.remove(oldest) catch { _ => { return d.clone() } }
+            }
+            rows.push(Entry { key, decision: d.clone(), expires: end + ttl*1000000000 })
+            move d
         }
-        rows.push(Entry { key, decision: d.clone(), expires: end + ttl*1000000000 })
-        move d
     }
 }

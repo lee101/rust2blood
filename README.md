@@ -1399,6 +1399,9 @@ compiles ordered Rust `or_else` chains, both cache lifetimes and the entry
 limit. The compiler checks the surrounding syntax, including the scheme
 mapping, bypass handling, upper/lower case precedence and cache key prefix.
 Unsupported calls and unrecognized environment variables fail translation.
+The generated cache serializes discovery per cache, not reads. A miss
+rechecks expiry after acquiring the discovery permit and starts its TTL
+after the platform callback returns.
 
 The compiler also reads `native_roots.rs` and the macOS proxy helpers.
 It checks default pool eligibility, the manual proxy switches, the trust
