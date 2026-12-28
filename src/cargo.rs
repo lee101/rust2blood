@@ -1,5 +1,7 @@
 //! Cargo discovers the actual package roots. Only wholly supported production
 //! packages can emit code. Never emit a successful subset of a selected package.
+#[path = "approval.rs"]
+mod approval;
 #[path = "build_script.rs"]
 mod build_script;
 pub use build_script::Link;
@@ -179,6 +181,23 @@ fn translate(
         None
     };
     let entries = array(pkg, "dependencies")?;
+    if !program && pkg["name"] == approval::PACKAGE {
+        let source = inside(dir, string(lib, "src_path")?)?;
+        let code = approval::translate(root, pkg, &source, namespace, entries)?;
+        exports.insert("builtin_approval_presets".into(), 0);
+        exports.insert(
+            "builtin_permission_profile_for_active_permission_profile".into(),
+            1,
+        );
+        for name in [
+            "ApprovalPreset",
+            "ActivePermissionProfile",
+            "PermissionProfile",
+        ] {
+            types.insert(name.into(), format!("{namespace}.{name}"));
+        }
+        return Ok(code);
+    }
     if !program && pkg["name"] == milestones::PACKAGE {
         let source = inside(dir, string(lib, "src_path")?)?;
         return milestones::translate(root, pkg, &source, namespace, entries);

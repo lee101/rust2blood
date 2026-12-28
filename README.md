@@ -1004,6 +1004,14 @@ release the host after the last user. Thread IDs use the checked protocol
 UUID representation; cutoff and elapsed values use nanoseconds. Changes to
 the Rust watch policy require a new lowering rather than silently reusing it.
 
+`rust2blood libraries ROOT codex-utils-approval-presets` emits both preset
+functions and the protocol types needed for built-in profiles. It lowers
+display text from the Rust vector and checks the policy assignments, ID
+lookup and protocol constructors against reviewed syntax. Workspace entries
+remain symbolic, including the skip-if-missing read-only metadata rules.
+This is a projection for the built-in presets, not a general protocol
+translator, permission resolver or sandbox implementation.
+
 `rust2blood libraries ROOT codex-thread-context-ids-test-support` emits
 the thread allocator followed by the fixture package. The allocator's
 protocol dependency is specialized to the checked UUID display, text

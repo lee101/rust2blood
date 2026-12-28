@@ -1,0 +1,114 @@
+@derive(std.Json, std.Eq)
+pub enum AskForApproval {
+    @std.Json(rename: "on-request") OnRequest,
+    @std.Json(rename: "never") Never,
+}
+
+@derive(std.Json, std.Eq)
+pub struct ActivePermissionProfile {
+    pub id: str,
+    @std.Json(omit_empty) pub extends: Option<str>,
+}
+
+pub fn ActivePermissionProfile.new(id: str) -> ActivePermissionProfile {
+    ActivePermissionProfile { id: id.clone(), extends: .None }
+}
+
+@derive(std.Json, std.Eq)
+@std.Json(tag: "kind")
+pub enum FileSystemSpecialPath {
+    @std.Json(rename: "root") Root,
+    @std.Json(rename: "project_roots") ProjectRoots { @std.Json(omit_empty) subpath: Option<str> },
+    @std.Json(rename: "slash_tmp") SlashTmp,
+    @std.Json(rename: "tmpdir") Tmpdir,
+}
+
+@derive(std.Json, std.Eq)
+@std.Json(tag: "type")
+pub enum FileSystemPath {
+    @std.Json(rename: "special") Special { value: FileSystemSpecialPath },
+}
+
+@derive(std.Json, std.Eq)
+pub enum FileSystemAccessMode {
+    @std.Json(rename: "read") Read,
+    @std.Json(rename: "write") Write,
+}
+
+@derive(std.Json, std.Eq)
+pub enum MissingPathBehavior {
+    @std.Json(rename: "skip") Skip,
+}
+
+@derive(std.Json, std.Eq)
+pub struct FileSystemSandboxEntry {
+    pub path: FileSystemPath,
+    pub access: FileSystemAccessMode,
+    @std.Json(omit_empty) pub missing_path_behavior: Option<MissingPathBehavior>,
+}
+
+@derive(std.Json, std.Eq)
+@std.Json(tag: "type")
+pub enum ManagedFileSystemPermissions {
+    @std.Json(rename: "restricted") Restricted { entries: Vec<FileSystemSandboxEntry> },
+}
+
+@derive(std.Json, std.Eq)
+pub enum NetworkSandboxPolicy {
+    @std.Json(rename: "restricted") Restricted,
+}
+
+@derive(std.Json, std.Eq)
+@std.Json(tag: "type")
+pub enum PermissionProfile {
+    @std.Json(rename: "managed") Managed { file_system: ManagedFileSystemPermissions, network: NetworkSandboxPolicy },
+    @std.Json(rename: "disabled") Disabled,
+}
+
+@derive(std.Json, std.Eq)
+pub struct ApprovalPreset {
+    pub id: str,
+    pub label: str,
+    pub description: str,
+    pub approval: AskForApproval,
+    pub active_permission_profile: ActivePermissionProfile,
+    pub permission_profile: PermissionProfile,
+}
+
+priv fn entry(move path: FileSystemSpecialPath, move access: FileSystemAccessMode, move missing: Option<MissingPathBehavior>) -> FileSystemSandboxEntry {
+    FileSystemSandboxEntry { path: .Special { value: move path }, access: move access, missing_path_behavior: move missing }
+}
+
+pub fn PermissionProfile.read_only() -> PermissionProfile {
+    .Managed { file_system: .Restricted { entries: [entry(.Root,.Read,.None)] }, network: .Restricted }
+}
+
+pub fn PermissionProfile.workspace_write() -> PermissionProfile {
+    let entries: Vec<FileSystemSandboxEntry> = [entry(.Root,.Read,.None),entry(.ProjectRoots { subpath: .None },.Write,.None),
+        entry(.SlashTmp,.Write,.None),entry(.Tmpdir,.Write,.None)]
+    for name in [".git",".agents",".codex",".aws"] {
+        entries.push(entry(.ProjectRoots { subpath: .Some(name.clone()) },.Read,.Some(.Skip)))
+    }
+    .Managed { file_system: .Restricted { entries: move entries }, network: .Restricted }
+}
+
+pub fn builtin_permission_profile_for_active_permission_profile(active: ActivePermissionProfile) -> Option<PermissionProfile> {
+    if active.extends is .Some(_) { return .None }
+    match active.id {
+        ":read-only" => .Some(PermissionProfile.read_only()),
+        ":workspace" => .Some(PermissionProfile.workspace_write()),
+        ":danger-full-access" => .Some(.Disabled),
+        _ => .None,
+    }
+}
+
+pub fn builtin_approval_presets() -> Vec<ApprovalPreset> {
+    [
+        ApprovalPreset { id: "read-only", label: @TEXT@, description: @TEXT@, approval: .OnRequest,
+            active_permission_profile: ActivePermissionProfile.new(":read-only"), permission_profile: PermissionProfile.read_only() },
+        ApprovalPreset { id: "auto", label: @TEXT@, description: @TEXT@, approval: .OnRequest,
+            active_permission_profile: ActivePermissionProfile.new(":workspace"), permission_profile: PermissionProfile.workspace_write() },
+        ApprovalPreset { id: "full-access", label: @TEXT@, description: @TEXT@, approval: .Never,
+            active_permission_profile: ActivePermissionProfile.new(":danger-full-access"), permission_profile: .Disabled },
+    ]
+}
