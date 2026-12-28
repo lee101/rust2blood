@@ -63,7 +63,7 @@ mod wire;
 use std::{collections::BTreeMap, env, fs, path::Path, process::ExitCode};
 const HELP: &str = "rust2blood 0.1.0
   rust2blood workspace ROOT                   Audit complete production packages
-  rust2blood build ROOT NAME OUTPUT [--release] [--bin TARGET] [--char-map PACKAGE DEPENDENCY FUNCTION TABLE] [--rustls-library ARCHIVE | --openssl PREFIX | --no-tls]  Build a translated executable with Blood
+  rust2blood build ROOT NAME OUTPUT [--release] [--bin TARGET] [--modules DEPENDENCY MODULE,...] [--char-map PACKAGE DEPENDENCY FUNCTION TABLE] [--rustls-library ARCHIVE | --openssl PREFIX | --no-tls]  Build a translated executable with Blood
   rust2blood openssl-runtime NEW_DIRECTORY NAME [PREFIX]  Stage native TLS for a standalone Blood package
   rust2blood libraries ROOT NAME...          Emit a JSON graph of separate Blood libraries
   rust2blood package ROOT NAME NS             Translate one complete Cargo package
@@ -220,6 +220,12 @@ fn run() -> Result<(), String> {
                 [flag, name, tail @ ..] if flag == "--bin" => (Some(name.as_str()), tail),
                 _ => (None, rest),
             };
+            let (modules, rest) = match rest {
+                [flag, dep, names, tail @ ..] if flag == "--modules" => {
+                    (Some((dep.as_str(), names.as_str())), tail)
+                }
+                _ => (None, rest),
+            };
             let table_source;
             let (binding, rest) = match rest {
                 [flag, package, dependency, function, table, tail @ ..] if flag == "--char-map" => {
@@ -249,7 +255,7 @@ fn run() -> Result<(), String> {
                 Path::new(root),
                 name,
                 Path::new(output),
-                binary,
+                build::Target { binary, modules },
                 tls,
                 binding,
                 release,

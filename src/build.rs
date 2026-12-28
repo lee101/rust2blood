@@ -92,11 +92,15 @@ fn compile(
     }
     fs::hard_link(stage.0.join("executable"), destination)
 }
+pub struct Target<'a> {
+    pub binary: Option<&'a str>,
+    pub modules: Option<(&'a str, &'a str)>,
+}
 pub fn run(
     root: &Path,
     name: &str,
     destination: &Path,
-    binary: Option<&str>,
+    target: Target,
     tls: Tls<'_>,
     binding: Option<crate::chartable::Binding>,
     release: bool,
@@ -107,7 +111,7 @@ pub fn run(
         Tls::Rustls(_) => Some(crate::provider::Backend::Rustls),
         Tls::OpenSsl(_) => Some(crate::provider::Backend::OpenSsl),
     };
-    let code = super::cargo::program(root, name, binary, backend, binding)?;
+    let code = super::cargo::program(root, name, target.binary, target.modules, backend, binding)?;
     let prefix;
     let selected = match tls {
         Tls::Auto if code.uses_provider => {

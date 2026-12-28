@@ -25,17 +25,24 @@ pub struct Library {
     pub name: String,
     pub namespace: String,
     pub exports: BTreeMap<String, usize>,
+    pub items: Items,
     pub types: BTreeMap<String, String>,
     pub backend: Backend,
 }
 #[derive(Default)]
 pub struct Resolved {
     pub functions: Imports,
+    pub constants: BTreeMap<String, String>,
     pub types: BTreeMap<String, String>,
 }
+pub type Items = BTreeMap<String, (String, Option<usize>)>;
 pub type Imports = BTreeMap<String, (String, usize)>;
 
-pub fn order<'a>(packages: &[&'a Value], selected: Option<&str>) -> Result<Vec<&'a Value>, String> {
+pub fn order<'a>(
+    packages: &[&'a Value],
+    selected: Option<&str>,
+    leaf: Option<&str>,
+) -> Result<Vec<&'a Value>, String> {
     let mut by_dir = BTreeMap::new();
     for p in packages {
         let dir = Path::new(string(p, "manifest_path")?)
@@ -48,8 +55,13 @@ pub fn order<'a>(packages: &[&'a Value], selected: Option<&str>) -> Result<Vec<&
         dirs: &BTreeMap<&Path, &'a Value>,
         seen: &mut BTreeSet<String>,
         ordered: &mut Vec<&'a Value>,
+        leaf: Option<&str>,
     ) -> Result<(), String> {
         if !seen.insert(string(p, "id")?.into()) {
+            return Ok(());
+        }
+        if leaf.is_some_and(|name| p["name"] == name) {
+            ordered.push(p);
             return Ok(());
         }
         for d in array(p, "dependencies")? {
@@ -57,7 +69,7 @@ pub fn order<'a>(packages: &[&'a Value], selected: Option<&str>) -> Result<Vec<&
                 && let Some(path) = d["path"].as_str()
                 && let Some(dep) = dirs.get(Path::new(path))
             {
-                visit(dep, dirs, seen, ordered)?;
+                visit(dep, dirs, seen, ordered, leaf)?;
             }
         }
         ordered.push(p);
@@ -67,7 +79,7 @@ pub fn order<'a>(packages: &[&'a Value], selected: Option<&str>) -> Result<Vec<&
     let mut ordered = vec![];
     for p in packages {
         if selected.is_none_or(|s| p["name"] == s) {
-            visit(p, &by_dir, &mut seen, &mut ordered)?;
+            visit(p, &by_dir, &mut seen, &mut ordered, leaf)?;
         }
     }
     if ordered.is_empty() {
@@ -88,6 +100,14 @@ pub fn resolve(
         let alias = name.replace('-', "_");
         if !crate::ident(&alias) || !aliases.insert(alias.clone()) {
             return Err("invalid dependency alias".into());
+        }
+        for (name, (symbol, arity)) in &lib.items {
+            let path = format!("{alias}::{name}");
+            if let Some(n) = arity {
+                imports.functions.insert(path, (symbol.clone(), *n));
+            } else {
+                imports.constants.insert(path, symbol.clone());
+            }
         }
         for (name, blood_type) in &lib.types {
             imports
@@ -130,7 +150,11 @@ pub fn resolve(
     Ok(imports)
 }
 
-pub fn bind(file: &mut syn::File, imports: &mut Imports) -> Result<(), String> {
+pub fn bind(
+    file: &mut syn::File,
+    imports: &mut Imports,
+    mut constants: BTreeMap<String, String>,
+) -> Result<(), String> {
     let mut kept = vec![];
     for item in file.items.drain(..) {
         if let Item::Use(u) = &item
@@ -148,11 +172,23 @@ pub fn bind(file: &mut syn::File, imports: &mut Imports) -> Result<(), String> {
                 UseTree::Rename(n) => (&n.ident, &n.rename),
                 _ => return Err("unsupported dependency import".into()),
             };
+            if let Some(value) = constants.get(&format!("{}::{from}", p.ident)).cloned() {
+                if !crate::ident(&to.to_string())
+                    || imports.contains_key(&to.to_string())
+                    || constants.insert(to.to_string(), value).is_some()
+                {
+                    return Err("invalid or duplicate constant import".into());
+                }
+                continue;
+            }
             let symbol = imports
                 .get(&format!("{}::{from}", p.ident))
                 .ok_or("missing public dependency function")?
                 .clone();
-            if !crate::ident(&to.to_string()) || imports.insert(to.to_string(), symbol).is_some() {
+            if !crate::ident(&to.to_string())
+                || constants.contains_key(&to.to_string())
+                || imports.insert(to.to_string(), symbol).is_some()
+            {
                 return Err("invalid or duplicate dependency import".into());
             }
         } else {
@@ -160,7 +196,7 @@ pub fn bind(file: &mut syn::File, imports: &mut Imports) -> Result<(), String> {
         }
     }
     file.items = kept;
-    Ok(())
+    super::selected_modules::bind_constants(file, &constants, imports)
 }
 
 // Keep the root API before flattening. A pub type in a private child module

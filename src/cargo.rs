@@ -9,6 +9,8 @@ mod build_info;
 mod install;
 #[path = "cargo_links.rs"]
 mod links;
+#[path = "cargo_modules.rs"]
+mod selected_modules;
 use serde_json::Value;
 use std::collections::BTreeMap;
 use std::{collections::BTreeSet, fs, path::Path, process::Command};
@@ -39,6 +41,7 @@ struct Context<'a> {
     unit: &'a Value,
     backend: &'a mut links::Backend,
     types: &'a mut BTreeMap<String, String>,
+    items: &'a mut links::Items,
     own: Option<&'a links::Library>,
 }
 fn translate(
@@ -58,6 +61,7 @@ fn translate(
         unit: lib,
         backend,
         types,
+        items,
         own,
     } = context;
     if let Some(backend) = provider
@@ -237,9 +241,11 @@ fn translate(
         && file
             .items
             .iter()
-            .all(|item| matches!(item, syn::Item::Const(_)))
+            .all(|item| matches!(item, syn::Item::Const(c) if matches!(&*c.expr,syn::Expr::Macro(m) if m.mac.path.is_ident("include_str"))))
     {
-        return crate::resources::translate(dir, &source, namespace);
+        let code=crate::resources::translate(dir, &source, namespace)?;
+        selected_modules::constants(&file,namespace,items,&code,true)?;
+        return Ok(code);
     }
     target.resolve(&mut file)?;
     if ansi {
@@ -385,6 +391,7 @@ fn translate(
     if models {
         return crate::openapi::translate(file, &source, dir, target, namespace, types);
     }
+    let flat = !file.items.iter().any(|i| matches!(i, syn::Item::Mod(_)));
     let public = links::public_names(&file);
     if file.items.iter().any(|i| matches!(i, syn::Item::Mod(_))) {
         file = crate::modules::join(
@@ -429,15 +436,24 @@ fn translate(
     if file.items.iter().any(
         |item| matches!(item,syn::Item::Const(c) if !matches!(c.vis,syn::Visibility::Inherited)),
     ) {
-        return Err("exported constant needs binding".into());
+        if program || !flat || binding.is_some() || (!linked && !deps.is_empty()) {
+            return Err("exported constant needs binding".into());
+        }
+        links::bind(&mut file, &mut imports, resolved.constants)?;
+        let code = rust2blood::translate_effects(&file, namespace, &imports, false, effects)?;
+        selected_modules::constants(&file, namespace, items, &code, false)?;
+        if items.is_empty() && exports.is_empty() {
+            return Err("no public constants or functions".into());
+        }
+        return Ok(code);
     }
     if program {
         exports.clear();
-        links::bind(&mut file, &mut imports)?;
+        links::bind(&mut file, &mut imports, resolved.constants)?;
         return rust2blood::translate_effects(&file, namespace, &imports, true, effects);
     }
     if linked {
-        links::bind(&mut file, &mut imports)?;
+        links::bind(&mut file, &mut imports, resolved.constants)?;
         if exports.is_empty() {
             return Err("no public library functions".into());
         }
@@ -552,6 +568,7 @@ impl Package<'_> {
                 ns
             };
             let mut exports = BTreeMap::new();
+            let mut items = links::Items::new();
             let mut types = BTreeMap::new();
             let mut backend = links::Backend::Generic;
             code = translate(
@@ -569,6 +586,7 @@ impl Package<'_> {
                     own: None,
                     backend: &mut backend,
                     types: &mut types,
+                    items: &mut items,
                 },
                 &mut exports,
             )
@@ -583,6 +601,7 @@ impl Package<'_> {
                 name: string(unit, "name")?.into(),
                 namespace: library_ns.into(),
                 exports,
+                items,
                 types,
                 backend,
             });
@@ -620,6 +639,7 @@ impl Package<'_> {
                     own: own.as_ref(),
                     backend: &mut links::Backend::Generic,
                     types: &mut BTreeMap::new(),
+                    items: &mut links::Items::new(),
                 },
                 &mut BTreeMap::new(),
             )
@@ -639,12 +659,30 @@ pub fn run(
     binding: Option<crate::chartable::Binding>,
     provider: Option<crate::provider::Backend>,
 ) -> Result<String, String> {
-    run_inner(root, selected, binding, Selection::All, provider, None).map(|p| p.source)
+    run_inner(
+        root,
+        selected,
+        binding,
+        Selection::All,
+        provider,
+        None,
+        None,
+    )
+    .map(|p| p.source)
 }
 /// Compile every selected library and its active path dependencies exactly once.
 /// No partial graph is returned on failure, even if earlier roots compiled.
 pub fn libraries(root: &Path, names: &[String]) -> Result<String, String> {
-    run_inner(root, None, None, Selection::Library, None, Some(names)).map(|p| p.source)
+    run_inner(
+        root,
+        None,
+        None,
+        Selection::Library,
+        None,
+        Some(names),
+        None,
+    )
+    .map(|p| p.source)
 }
 
 pub struct Output {
@@ -657,6 +695,7 @@ pub fn program(
     root: &Path,
     name: &str,
     binary: Option<&str>,
+    modules: Option<(&str, &str)>,
     provider: Option<crate::provider::Backend>,
     binding: Option<crate::chartable::Binding>,
 ) -> Result<Output, String> {
@@ -667,6 +706,7 @@ pub fn program(
         Selection::Executable(binary),
         provider,
         None,
+        modules,
     )
 }
 fn run_inner(
@@ -676,6 +716,7 @@ fn run_inner(
     selection: Selection<'_>,
     provider: Option<crate::provider::Backend>,
     roots: Option<&[String]>,
+    modules: Option<(&str, &str)>,
 ) -> Result<Output, String> {
     let root = root.canonicalize().map_err(|e| e.to_string())?;
     let config = Command::new("rustc")
@@ -768,7 +809,7 @@ fn run_inner(
         let mut seen = BTreeSet::new();
         let mut ordered = Vec::new();
         for name in names {
-            for pkg in links::order(&packages, Some(name))? {
+            for pkg in links::order(&packages, Some(name), None)? {
                 if seen.insert(string(pkg, "id")?) {
                     ordered.push(pkg);
                 }
@@ -776,8 +817,17 @@ fn run_inner(
         }
         ordered
     } else {
-        links::order(&packages, selected.map(|s| s.0))?
+        links::order(&packages, selected.map(|s| s.0), modules.map(|m| m.0))?
     };
+    if let Some((dep, _)) = modules
+        && (!matches!(selection, Selection::Executable(_))
+            || selected.is_none_or(|(s, _)| s == dep)
+            || dep == crate::provider::PACKAGE
+            || binding.as_ref().is_some_and(|b| b.package == dep)
+            || ordered.iter().filter(|p| p["name"] == dep).count() != 1)
+    {
+        return Err("module selection needs one unbound executable dependency".into());
+    }
     let uses_provider = ordered
         .iter()
         .any(|p| p["name"] == crate::provider::PACKAGE);
@@ -805,6 +855,14 @@ fn run_inner(
     let mut link = Link::Normal;
     for pkg in ordered {
         let name = string(pkg, "name")?;
+        let projection = modules.filter(|(dep, _)| *dep == name);
+        if projection.is_some()
+            && array(pkg, "targets")?
+                .iter()
+                .any(|t| t["kind"][0] == "custom-build")
+        {
+            return Err(format!("{name}: module linking rejects build scripts"));
+        }
         let mut target_env = None;
         let mut filtered;
         let pkg = if let Some(script) = array(pkg, "targets")?
@@ -877,7 +935,13 @@ fn run_inner(
             binding: active,
         };
         let mut staged_effects = effects.clone();
-        match package.compile(pkg, &ns, mode, &mut staged_effects) {
+        let compiled = if let Some((_, names)) = projection {
+            eprintln!("rust2blood: executable links only {name} modules {names}");
+            selected_modules::compile(&root, pkg, &ns, &target, names)
+        } else {
+            package.compile(pkg, &ns, mode, &mut staged_effects)
+        };
+        match compiled {
             Ok((code, library)) => {
                 effects = staged_effects;
                 let dir = Path::new(string(pkg, "manifest_path")?)

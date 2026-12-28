@@ -673,3 +673,164 @@ fn cargo_target_env_binding_is_local_and_cannot_read_host_overrides() {
     }
     fs::remove_dir_all(root).unwrap();
 }
+
+#[test]
+fn selected_modules_are_explicit_private_by_default_and_executable_only() {
+    let root = std::env::temp_dir().join(format!("r2b-modules-{}", std::process::id()));
+    fs::create_dir(&root).unwrap();
+    for name in ["caller", "engine", "unavailable"] {
+        fs::create_dir_all(root.join(name).join("src")).unwrap();
+    }
+    fs::write(
+        root.join("Cargo.toml"),
+        "[workspace]\nresolver='3'\nmembers=['caller','engine','unavailable']\n",
+    )
+    .unwrap();
+    for (name, deps) in [
+        ("caller", "api={package='engine',path='../engine'}"),
+        ("engine", "unavailable={path='../unavailable'}"),
+        ("unavailable", ""),
+    ] {
+        fs::write(root.join(name).join("Cargo.toml"),format!("[package]\nname='{name}'\nversion='0.1.0'\nedition='2024'\n[dependencies]\n{deps}\n")).unwrap();
+    }
+    fs::write(
+        root.join("unavailable/src/lib.rs"),
+        "compile_error!(\"unavailable\");",
+    )
+    .unwrap();
+    let library = root.join("engine/src/lib.rs");
+    let caller = root.join("caller/src/main.rs");
+    let child = root.join("engine/src/protocol.rs");
+    let declaration =
+        "mod protocol; pub use crate::protocol::HEADER as FIELD; pub use protocol::valid as check;";
+    fs::write(&library, declaration).unwrap();
+    fs::write(&child,r#"pub const HEADER:&str="agent"; pub fn valid(s:&str)->bool{s=="agent"} pub fn hidden()->bool{true}"#).unwrap();
+    let main = r#"use api::FIELD as NAME; use api::check as valid; fn main(){let a=valid(NAME);let b=api::FIELD;println!("{a} {b}");}"#;
+    fs::write(&caller, main).unwrap();
+    let run = |args: &[&str]| {
+        Command::new(env!("CARGO_BIN_EXE_rust2blood"))
+            .args(args)
+            .current_dir(&root)
+            .output()
+            .unwrap()
+    };
+    let select = [
+        "build",
+        ".",
+        "caller",
+        "./exe",
+        "--modules",
+        "engine",
+        "protocol",
+    ];
+    let reject = |args: &[&str], reason: &str| {
+        let result = run(args);
+        let err = String::from_utf8_lossy(&result.stderr);
+        assert!(
+            !result.status.success()
+                && result.stdout.is_empty()
+                && !root.join("exe").exists()
+                && err.contains(reason),
+            "{args:?}: {err}"
+        );
+    };
+    reject(&["build", ".", "caller", "./exe"], "unavailable");
+    reject(&["libraries", ".", "engine"], "unavailable");
+    reject(&["package", ".", "engine", "demo"], "unavailable");
+    reject(
+        &[
+            "build",
+            ".",
+            "caller",
+            "./exe",
+            "--modules",
+            "engine",
+            "protocol,protocol",
+        ],
+        "duplicate module",
+    );
+    reject(
+        &[
+            "build",
+            ".",
+            "caller",
+            "./exe",
+            "--modules",
+            "caller",
+            "protocol",
+        ],
+        "executable dependency",
+    );
+    for name in ["HEADER", "hidden", "valid"] {
+        fs::write(&caller, format!("use api::{name};fn main(){{}}")).unwrap();
+        reject(&select, "missing public dependency");
+    }
+    fs::write(&caller, "use api::FIELD as x; fn main(){let x=true;}").unwrap();
+    reject(&select, "shadowed constant");
+    fs::write(&caller, main).unwrap();
+    fs::write(&library, format!("#[path=\"other.rs\"] {declaration}")).unwrap();
+    reject(&select, "redirected module");
+    fs::write(
+        &library,
+        format!(r#"compile_error!("stop"); {declaration}"#),
+    )
+    .unwrap();
+    reject(&select, "crate root macro");
+    fs::write(&library, declaration).unwrap();
+    fs::write(root.join("engine/build.rs"), "fn main(){}").unwrap();
+    reject(&select, "build scripts");
+    fs::remove_file(root.join("engine/build.rs")).unwrap();
+    if std::env::var_os("R2B_BLOOD_TEST").is_some() {
+        let linked = run(&select);
+        assert!(
+            linked.status.success(),
+            "{}",
+            String::from_utf8_lossy(&linked.stderr)
+        );
+        assert_eq!(
+            Command::new(root.join("exe")).output().unwrap().stdout,
+            b"true agent\n"
+        );
+        fs::remove_file(root.join("exe")).unwrap();
+    }
+    fs::write(
+        root.join("engine/Cargo.toml"),
+        "[package]\nname='engine'\nversion='0.1.0'\nedition='2024'\n",
+    )
+    .unwrap();
+    for (source, expected) in [
+        ("pub const FIELD: &str = \"alice\";", b"alice\n".as_slice()),
+        (
+            "pub const FIELD: &str = include_str!(\"field.txt\");",
+            b"bob\n".as_slice(),
+        ),
+    ] {
+        fs::write(root.join("engine/src/field.txt"), "bob").unwrap();
+        fs::write(&library, source).unwrap();
+        fs::write(
+            &caller,
+            r#"fn main(){let field=api::FIELD; println!("{field}");}"#,
+        )
+        .unwrap();
+        let result = run(&["package", ".", "caller", "demo"]);
+        assert!(
+            result.status.success(),
+            "{}",
+            String::from_utf8_lossy(&result.stderr)
+        );
+        if std::env::var_os("R2B_BLOOD_TEST").is_some() {
+            let result = run(&["build", ".", "caller", "./exe"]);
+            assert!(
+                result.status.success(),
+                "{}",
+                String::from_utf8_lossy(&result.stderr)
+            );
+            assert_eq!(
+                Command::new(root.join("exe")).output().unwrap().stdout,
+                expected
+            );
+            fs::remove_file(root.join("exe")).unwrap();
+        }
+    }
+    fs::remove_dir_all(root).unwrap();
+}

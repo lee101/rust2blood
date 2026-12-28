@@ -358,6 +358,23 @@ new and its parent must support hard links. Failed builds leave an existing
 output untouched. Run `R2B_BLOOD_TEST=1 cargo test --locked --test workspace`
 to compare status and both streams with a three-crate Rust application.
 The workspace scan still requires support for every production target.
+
+For incremental ports, a caller can explicitly select self-contained modules
+from a dependency that still contains unsupported code.
+
+```sh
+rust2blood build . caller ./caller-blood --modules codex-http-client chatgpt_hosts,openai_headers --no-tls
+```
+
+Use valid Cargo sources and compare the caller with Cargo. This option skips
+unselected code and dependencies of the named library. It does not validate
+the whole crate. Selected files must contain only supported functions and
+constants. The caller can import public items explicitly re-exported by the
+crate root, including aliases. Build scripts, redirected module paths and
+missing exports fail the build. Ordinary supported flat libraries also
+expose translated public constants, including string resources from
+`include_str!`, without this flag.
+
 The translator recognizes a single literal Cargo linker argument guarded by
 a target OS check, such as the Codex CLI's macOS `-ObjC` directive. It can
 omit this script on other systems. On macOS, `build` uses Blood's
