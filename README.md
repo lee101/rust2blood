@@ -1230,5 +1230,13 @@ and passes a monotonic nanosecond clock and lookup callback to
 not reenter the cache. Keys include the full normalized request URL as a
 SHA-256 digest. Proxy decisions can contain credentials and have no Show
 implementation. The module also exposes a separate fingerprint of the
-proxy environment for connection reuse. It does not implement platform
-PAC discovery or replace the full HTTP client.
+proxy environment for connection reuse.
+
+The command also reads `outbound_proxy/macos.rs`, validates CFNetwork
+candidate selection and compiles the PAC timeout. Generated `choose`
+visits candidates in order and invokes a PAC callback only when needed.
+It maps HTTPS tunnel proxies to HTTP, brackets bare IPv6 hosts and treats
+an empty candidate list as direct. An unsupported list returns unavailable.
+The Blood transport supplies native discovery and PAC execution. The
+selection API merges unavailable reason codes into one fallback decision.
+This remains a partial translation of the HTTP client.

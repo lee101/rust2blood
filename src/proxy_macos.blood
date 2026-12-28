@@ -1,0 +1,24 @@
+
+// The host owns Core Foundation objects and performs PAC lookups lazily.
+// CFNetwork's HTTPS entry is a CONNECT tunnel over an HTTP proxy.
+pub enum Candidate { Direct, Http { host: str, port: i32 }, Automatic, Unsupported, Unavailable }
+pub fn pac_timeout_seconds() -> u64 { return @TIMEOUT@ }
+pub fn choose(count: u64, entry: |u64| -> Candidate from {}, pac: |u64| -> Decision from {}) -> Decision {
+    for i in 0..count {
+        match entry(i) {
+            .Direct => { return .Direct },
+            .Http { host,port } => {
+                if host.is_empty() { continue }
+                let addr = if host.contains(":") && !host.starts_with("[") { "[$host]" } else { host.clone() }
+                if port > 0 { return .Proxy { url: "http://$addr:$port" } }
+                return .Proxy { url: "http://$addr" }
+            },
+            .Automatic => {
+                let selected = pac(i)
+                if !(selected is .Unavailable) { return move selected }
+            },
+            _ => {}
+        }
+    }
+    if count == 0 { .Direct } else { .Unavailable }
+}

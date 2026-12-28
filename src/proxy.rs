@@ -145,16 +145,80 @@ fn emit(text: &str, ns: &str) -> Result<String, String> {
     Ok(format!("namespace {ns}\n\n{body}"))
 }
 
+// CFNetwork returns ordered candidates. Preserve the Rust distinction between
+// an empty list (direct) and one where no supported entry could be resolved.
+fn platform(text: &str) -> Result<(String, u64), String> {
+    let mut file = syn::parse_file(text).map_err(|e| e.to_string())?;
+    file.attrs.retain(|a| !a.path().is_ident("doc"));
+    file.items.retain(|i| match i {
+        Item::Const(c) => c.ident == "PAC_EXECUTION_TIMEOUT",
+        Item::Fn(f) => matches!(
+            f.sig.ident.to_string().as_str(),
+            "proxy_array_decision"
+                | "proxy_entry_decision"
+                | "pac_decision"
+                | "concrete_proxy_entry"
+                | "bracket_ipv6_host"
+        ),
+        Item::Enum(e) => e.ident == "ProxyEntryDecision",
+        _ => false,
+    });
+    let bad = "unsupported PAC timeout";
+    let Some(Item::Const(c)) = file.items.first_mut() else {
+        return Err(bad.into());
+    };
+    let Expr::Call(call) = c.expr.as_mut() else {
+        return Err(bad.into());
+    };
+    let Some(Expr::Lit(l)) = call.args.first_mut() else {
+        return Err(bad.into());
+    };
+    let Lit::Int(n) = &l.lit else {
+        return Err(bad.into());
+    };
+    let seconds = n.base10_parse::<u64>().map_err(|e| e.to_string())?;
+    if !n.suffix().is_empty() || !(1..=60).contains(&seconds) {
+        return Err(bad.into());
+    }
+    l.lit = syn::parse_quote!(1);
+    Ok((file.to_token_stream().to_string(), seconds))
+}
+
+fn macos(text: &str) -> Result<String, String> {
+    let (shape, timeout) = platform(text)?;
+    if shape != platform(include_str!("proxy_macos.rs.in"))?.0 {
+        return Err("unsupported CFNetwork proxy selection semantics".into());
+    }
+    Ok(include_str!("proxy_macos.blood").replace("@TIMEOUT@", &timeout.to_string()))
+}
+
 pub fn translate(root: &Path, ns: &str) -> Result<String, String> {
-    emit(
-        &fs::read_to_string(root.join("outbound_proxy.rs")).map_err(|e| e.to_string())?,
-        ns,
-    )
+    let read = |name: &str| fs::read_to_string(root.join(name)).map_err(|e| format!("{name}: {e}"));
+    let mut body = emit(&read("outbound_proxy.rs")?, ns)?;
+    body.push_str(&macos(&read("outbound_proxy/macos.rs")?)?);
+    Ok(body)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn checks_platform_priority_and_compiles_pac_timeout() {
+        let template = include_str!("proxy_macos.rs.in");
+        assert!(
+            macos(&template.replace("from_secs(5)", "from_secs(8)"))
+                .unwrap()
+                .contains("return 8")
+        );
+        for (from, to) in [
+            ("from_secs(5)", "from_secs(0)"),
+            ("kCFProxyTypeHTTPS", "kCFProxyTypeSOCKS"),
+            ("port > 0", "port >= 0"),
+            ("saw_unsupported = true", "saw_unsupported = false"),
+        ] {
+            assert!(macos(&template.replace(from, to)).is_err(), "{from}");
+        }
+    }
     #[test]
     fn changes_in_limits_and_lookup_order_are_compiled() {
         let text = SOURCE
