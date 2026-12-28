@@ -1126,9 +1126,16 @@ includes the provider header and request body policies from related crates.
 The `client_builder` projection checks the Rust default constructor, selected
 methods and parts extraction, then emits consuming setters from assignments.
 `into_parts` moves defaults and logging into a request client and returns
-transport options separately. Durations are unsigned nanoseconds. This
-does not construct a reqwest transport or implement factory-specific stores,
-redirect observers, reuse keys or platform TLS configuration.
+transport options separately. Durations are unsigned nanoseconds.
+`Arc<AtomicBool>` redirect tracking lowers to a shared Blood atomic. The
+manual route loop marks it after constructing a replayable redirect but
+before checking the scheme, redirect count or destination. Automatic
+transports must invoke `TransportOptions.observe_redirect()` at their
+redirect policy hook. Both the builder policy and the manual store are
+checked against the source. Close unused builders and consumed transport
+options to release their observer handles. This projection does not construct
+a reqwest transport or implement factory-specific stores, reuse keys or
+platform TLS configuration.
 
 Consumers supply the Blood `http` and `tls` dependencies for cookie storage
 and trust anchor import. The response reader accepts a process stream and

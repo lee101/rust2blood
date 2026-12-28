@@ -26,20 +26,31 @@ priv fn mode(p: Policy) -> BuildMode {
 priv struct Entry<V> { route: @PARENT@.tls_fallback.Route, value: V }
 pub struct Pool<V> {
     priv policy: Policy
+    priv observer: Option<std.sync.Shared<std.sync.Atomic<bool>>>
     priv clients: std.sync.Shared<std.sync.Mutex<Vec<Entry<V>>>>
     priv build: std.sync.Shared<std.sync.Mutex<Option<SocketIdentity>>>
     priv tls: @PARENT@.tls_fallback.RustlsClientCache<V>
 }
 pub struct Selected<V> { pub route: @PARENT@.tls_fallback.Route, pub client: V, pub backend: @PARENT@.tls_fallback.Backend }
 pub fn Pool.new<V: std.Portable + std.Storable>(policy: Policy) -> Pool<V> {
+    make_pool<V>(policy,.None)
+}
+priv fn make_pool<V: std.Portable + std.Storable>(policy: Policy, move observer: Option<std.sync.Shared<std.sync.Atomic<bool>>>) -> Pool<V> {
     let identity: Option<SocketIdentity> = .None
-    Pool { policy: policy.clone(), clients: std.sync.Shared.new_mutex(Vec.new<Entry<V>>()),
+    Pool { policy: policy.clone(), observer: move observer, clients: std.sync.Shared.new_mutex(Vec.new<Entry<V>>()),
         build: std.sync.Shared.new_mutex(move identity), tls: @PARENT@.tls_fallback.RustlsClientCache.new<V>() }
 }
+pub fn Pool.from_options<V: std.Portable + std.Storable>(policy: Policy, options: @PARENT@.client_builder.TransportOptions) -> Pool<V> {
+    let config = policy.clone()
+    config.redirects = policy.redirects && options.follow_redirects
+    make_pool<V>(config,options.redirect_observer())
+}
 pub fn Pool.share<V: std.Portable + std.Storable>(p: Pool<V>) -> Pool<V> {
-    Pool { policy: p.policy.clone(), clients: p.clients.share(), build: p.build.share(), tls: p.tls.share() }
+    let observer: Option<std.sync.Shared<std.sync.Atomic<bool>>> = if p.observer is .Some(flag) { .Some(flag.share()) } else { .None }
+    Pool { policy: p.policy.clone(), observer: move observer, clients: p.clients.share(), build: p.build.share(), tls: p.tls.share() }
 }
 pub fn Pool.close<V: std.Portable + std.Storable>(move p: Pool<V>) {
+    if move p.observer is .Some(flag) { std.sync.Shared.release_atomic(move flag) }
     std.sync.Shared.release_mutex(move p.clients)
     std.sync.Shared.release_mutex(move p.build)
     @PARENT@.tls_fallback.RustlsClientCache.close(move p.tls)
@@ -175,7 +186,9 @@ pub fn Pool.send_with_fallback<V: std.Portable + std.Storable + std.Clone,
             .Err(e) => return .Err(move e),
             .Ok(reply) => {
                 if manual && reply.location is .Some(location) {
-                    let redirect = @PARENT@.request_draft.Built.redirect(move request,reply.status,location) catch {
+                    let redirect = @PARENT@.request_draft.Built.redirect_observing(move request,reply.status,location,{ =>
+                        if p.observer is .Some(flag) { flag.with { observed => observed.store(true,.Relaxed) } }
+                    }) catch {
                         reason => { return .Err(.Hop(reason)) }
                     }
                     if move redirect is .Some(next) { request = move next; continue }

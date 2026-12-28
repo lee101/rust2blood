@@ -9,6 +9,7 @@ pub struct HttpClientBuilder {
     priv disable_pool_idle_timeout: bool
     priv default_headers: Option<Vec<@HTTP@.redirect.Header>>
     priv follow_redirects: bool
+    priv redirect_observed: Option<std.sync.Shared<std.sync.Atomic<bool>>>
     priv connect_timeout: Option<u64>
     priv chatgpt_cloudflare_cookie_store: bool
     priv request_logging: bool
@@ -19,6 +20,7 @@ pub struct TransportOptions {
     pub keep_alive_ns: Option<(u64,u64)>
     pub disable_pool_idle_timeout: bool
     pub follow_redirects: bool
+    priv redirect_observed: Option<std.sync.Shared<std.sync.Atomic<bool>>>
     pub connect_timeout_ns: Option<u64>
     pub cloudflare_cookies: bool
     pub tls_backend: TlsBackend
@@ -30,15 +32,30 @@ pub struct Parts {
 pub fn HttpClientBuilder.new() -> HttpClientBuilder {
     HttpClientBuilder { http2_prior_knowledge: false, http2_keep_alive: .None,
         disable_pool_idle_timeout: false, default_headers: .None, follow_redirects: true,
-        connect_timeout: .None, chatgpt_cloudflare_cookie_store: false,
+        redirect_observed: .None, connect_timeout: .None, chatgpt_cloudflare_cookie_store: false,
         request_logging: true, tls_backend: .TransportDefault }
+}
+priv fn release_observer(move observer: Option<std.sync.Shared<std.sync.Atomic<bool>>>) {
+    if move observer is .Some(flag) { std.sync.Shared.release_atomic(move flag) }
+}
+pub fn HttpClientBuilder.close(move b: HttpClientBuilder) { release_observer(move b.redirect_observed) }
+pub fn TransportOptions.close(move o: TransportOptions) { release_observer(move o.redirect_observed) }
+// Called by an automatic transport before invoking its default redirect policy.
+pub fn TransportOptions.observe_redirect(o: TransportOptions) {
+    if o.follow_redirects && o.redirect_observed is .Some(flag) {
+        flag.with { observed => observed.store(true,.Relaxed) }
+    }
+}
+pub fn TransportOptions.redirect_observer(o: TransportOptions) -> Option<std.sync.Shared<std.sync.Atomic<bool>>> {
+    if o.follow_redirects && o.redirect_observed is .Some(flag) { return .Some(flag.share()) }
+    .None
 }
 pub fn HttpClientBuilder.follows_redirects(b: HttpClientBuilder) -> bool { b.follow_redirects }
 pub fn HttpClientBuilder.request_logging_enabled(b: HttpClientBuilder) -> bool { b.request_logging }
 pub fn HttpClientBuilder.into_parts(move b: HttpClientBuilder, backend: @HTTP@.request_draft.Backend) -> Parts {
     let options = TransportOptions { prior_knowledge: b.http2_prior_knowledge,
         keep_alive_ns: b.http2_keep_alive, disable_pool_idle_timeout: b.disable_pool_idle_timeout,
-        follow_redirects: b.follow_redirects, connect_timeout_ns: b.connect_timeout,
+        follow_redirects: b.follow_redirects, redirect_observed: move b.redirect_observed, connect_timeout_ns: b.connect_timeout,
         cloudflare_cookies: b.chatgpt_cloudflare_cookie_store, tls_backend: b.tls_backend }
     let headers = move b.default_headers ?? []
     Parts { options: move options, client: @HTTP@.request_draft.HttpClient.from_parts(backend,b.request_logging,move headers) }

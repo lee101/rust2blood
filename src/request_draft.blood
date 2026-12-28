@@ -223,12 +223,16 @@ pub fn Built.prepare_hop(mut b: Built, elapsed_ns: u64, route_changed: bool, uni
 
 // .None means the response must be returned without following it.
 pub fn Built.redirect(move b: Built, status: u64, location: str) -> Option<Built> fails { HopError } {
+    Built.redirect_observing(move b,status,location,{ => })?
+}
+pub fn Built.redirect_observing(move b: Built, status: u64, location: str, observe: || -> () from {}) -> Option<Built> fails { HopError } {
     if !@PARENT@.redirect.is_redirect(status) { return .None }
     let previous = b.request.url.clone()
     let .Some(url) = @PARENT@.redirect.redirect_url(previous,location) else { return .None }
     let replay = !b.prevent_body_redirects()
     let result = @PARENT@.redirect.redirect_request(status,move b.request,replay,url.clone())
     let .Some(next) = move result else { return .None }
+    observe()
     if url.scheme != "http" && url.scheme != "https" { fail .InvalidScheme }
     if b.redirects >= @PARENT@.redirect.max_redirects() { fail .TooManyRedirects }
     if b.same_origin_redirects_only && !@PARENT@.redirect.same_origin(previous,url) { fail .DestinationDenied }

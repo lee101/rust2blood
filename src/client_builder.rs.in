@@ -51,6 +51,10 @@ impl HttpClientBuilder {
         self.follow_redirects = false;
         self
     }
+    pub fn with_redirect_tracking(mut self, redirect_observed: Arc<AtomicBool>) -> Self {
+        self.redirect_observed = Some(redirect_observed);
+        self
+    }
     pub(crate) fn follows_redirects(&self) -> bool {
         self.follow_redirects
     }
@@ -90,6 +94,72 @@ impl HttpClientBuilder {
             request_logging,
             default_headers,
         )
+    }
+    fn base_reqwest_builder(self) -> reqwest::ClientBuilder {
+        let mut builder = reqwest::Client::builder();
+        if self
+            .reuse_key
+            .as_ref()
+            .is_some_and(|key| key.proxy == ProxyRouting::Direct)
+        {
+            builder = builder.no_proxy();
+        }
+        #[cfg(unix)]
+        if let Some(path) = self.unix_socket {
+            builder = builder.unix_socket(path);
+        }
+        #[cfg(windows)]
+        if let Some(path) = self.windows_proxy_pipe_path {
+            builder = builder.windows_named_pipe(path);
+        }
+        if self.disable_pool_idle_timeout {
+            builder = builder.pool_idle_timeout(None);
+        }
+        if self.http2_prior_knowledge {
+            builder = builder.http2_prior_knowledge();
+        }
+        if let Some((interval, timeout)) = self.http2_keep_alive {
+            builder = builder
+                .http2_keep_alive_interval(interval)
+                .http2_keep_alive_timeout(timeout);
+        }
+        match self.tls_backend {
+            #[cfg(target_os = "macos")]
+            TlsBackend::MacosRustls(config) => {
+                builder = builder.use_preconfigured_tls(Arc::unwrap_or_clone(config));
+            }
+            TlsBackend::TransportDefault if self.tls.client_identity.is_none() => {}
+            TlsBackend::Rustls | TlsBackend::TransportDefault => {
+                ensure_rustls_crypto_provider();
+                builder = builder.use_rustls_tls();
+            }
+        }
+        if let Some(certificate) = self.tls.root_certificate {
+            builder = builder
+                .tls_built_in_root_certs(false)
+                .add_root_certificate(certificate.reqwest);
+        }
+        if let Some(identity) = self.tls.client_identity {
+            builder = builder.identity(identity.reqwest).https_only(true);
+        }
+        if !self.follow_redirects {
+            builder = builder.redirect(reqwest::redirect::Policy::none());
+        } else if let Some(redirect_observed) = self.redirect_observed {
+            builder = builder.redirect(reqwest::redirect::Policy::custom(move |attempt| {
+                redirect_observed.store(/*val*/ true, Ordering::Relaxed);
+                reqwest::redirect::Policy::default().redirect(attempt)
+            }));
+        }
+        if let Some(connect_timeout) = self.connect_timeout {
+            builder = builder.connect_timeout(connect_timeout);
+        }
+        if self.chatgpt_cloudflare_cookie_store {
+            builder = match self.chatgpt_cookie_store {
+                Some(store) => builder.cookie_provider(store),
+                None => with_chatgpt_cloudflare_cookie_store(builder),
+            };
+        }
+        builder
     }
 }
 impl Default for HttpClientBuilder {

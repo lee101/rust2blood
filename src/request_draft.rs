@@ -194,6 +194,10 @@ mod tests {
             (".acquire(&current_url)", ".acquire(&original_url)"),
             ("previous_route != &current_route", "false"),
             (
+                "redirect_observed.store(/*val*/ true",
+                "redirect_observed.store(false",
+            ),
+            (
                 "HttpResponse::new(response, permit)",
                 "HttpResponse::unmanaged(response)",
             ),

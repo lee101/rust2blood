@@ -47,6 +47,7 @@ fn value(expr: &Expr) -> Result<String, String> {
             "TlsBackend :: Rustls" => Ok(".Rustls".into()),
             "RequestLogging :: Disabled" => Ok("false".into()),
             "headers" => Ok("move headers".into()),
+            "redirect_observed" => Ok("redirect_observed.share()".into()),
             "interval" | "timeout" => Ok(p.path.segments[0].ident.to_string()),
             _ => Err("unknown builder value".into()),
         },
@@ -95,6 +96,7 @@ pub fn emit(src: &str, package: &str) -> Result<String, String> {
                 args.push(match a.ty.to_token_stream().to_string().as_str() {
                     "HeaderMap" => format!("move {id}: Vec<{package}.redirect.Header>"),
                     "Duration" => format!("{id}: u64"),
+                    "Arc < AtomicBool >" => format!("{id}: std.sync.Shared<std.sync.Atomic<bool>>"),
                     _ => return Err("unsupported builder argument".into()),
                 });
             }
@@ -111,6 +113,9 @@ pub fn emit(src: &str, package: &str) -> Result<String, String> {
                     return Err("expected field".into());
                 };
                 let name = field.member.to_token_stream();
+                if name.to_string() == "redirect_observed" {
+                    code.push_str("    release_observer(move b.redirect_observed)\n");
+                }
                 code.push_str(&format!("    b.{name} = {}\n", value(&assign.right)?));
             }
             code.push_str("    move b\n}\n");
@@ -128,8 +133,12 @@ mod tests {
         assert!(code.contains("b.default_headers = .Some(move headers)"));
         assert!(code.contains("b.http2_keep_alive = .Some((interval, timeout))"));
         assert!(code.contains("sample.redirect.Header"));
+        assert!(code.contains("release_observer(move b.redirect_observed)\n    b.redirect_observed = .Some(redirect_observed.share())"));
         for (from, to) in [
             ("follow_redirects: true", "follow_redirects: false"),
+            ("Some(redirect_observed)", "None"),
+            ("Ordering::Relaxed", "Ordering::Acquire"),
+            ("if !self.follow_redirects", "if self.follow_redirects"),
             (
                 "self.follow_redirects = false",
                 "self.follow_redirects = true",
