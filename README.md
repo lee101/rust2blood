@@ -1079,13 +1079,20 @@ prints the contracts as its first JSON line, followed by replay results.
 ### HTTP network policy
 
 `rust2blood http-library CODEX_RS PACKAGE` emits a deterministic JSON map
-from 17 module names to Blood source. Each module uses a subnamespace of
+from 18 module names to Blood source. Each module uses a subnamespace of
 the supplied package identifier. The compiler checks all inputs before
 writing the map, so a failed translation cannot publish a subset. This
 includes the provider header and request body policies from related crates.
 Consumers supply the Blood `http` and `tls` dependencies for cookie storage
 and trust anchor import. The response reader accepts a process stream and
-network permit.
+network permit. The separate `response` module accepts framed drivers.
+`from_authorized` moves the route pool's final permit into the response.
+`poll_frame` forwards data, trailers and request failures without flattening
+them. `next_frame` runs a pending source's wait under the permit. Drivers
+must use nonblocking polls and cancellation-aware waits that remember
+notifications between poll and wait. Close the response on every path.
+This lowering checks the status and frame policies in `response.rs`; it
+does not implement reqwest's JSON decoder or a wire protocol driver.
 Use `response-limit FILE NS RESPONSE POLICY_NS --transport DRIVER --budget PACKAGE.response_limit`
 to share the same budget with a custom driver generated from the same
 Rust inputs. Native drivers and the complete Cargo package remain outside

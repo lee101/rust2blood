@@ -1,0 +1,79 @@
+namespace @HTTP@.response
+
+@derive(Copy,std.Eq)
+pub struct SizeHint { pub lower: u64, pub upper: Option<u64> }
+pub enum Frame {
+    Data(std.bytes.Bytes),
+    Trailers(@HTTP@.request_ids.CodexHeaderMap),
+    Failed(@HTTP@.http_errors.RequestFailure),
+    Pending, End, Revoked, Cancelled,
+}
+
+// poll is nonblocking. wait_ready must observe task cancellation and retain
+// notifications arriving between Pending and the start of the wait.
+pub trait FrameSource {
+    fn poll(mut source: Self) -> Frame
+    fn wait_ready(source: Self)
+    fn size_hint(source: Self) -> SizeHint
+    fn is_end_stream(source: Self) -> bool
+    fn release(move source: Self)
+}
+
+pub struct Payload<S> { pub headers: @HTTP@.request_ids.CodexHeaderMap, pub source: S }
+pub struct HttpResponse<S> {
+    pub status: u64
+    pub headers: @HTTP@.request_ids.CodexHeaderMap
+    priv source: Option<S>
+    priv permit: @HTTP@.network_policy.NetworkPermit
+}
+pub enum StatusError { Revoked, Status(u64) }
+
+pub fn HttpResponse.new<S: ?Discard + std.Storable + FrameSource>(
+    status: u64, move payload: Payload<S>, move permit: @HTTP@.network_policy.NetworkPermit
+) -> HttpResponse<S> {
+    HttpResponse { status: status, headers: move payload.headers, source: .Some(move payload.source), permit: move permit }
+}
+pub fn from_authorized<S: std.Storable + FrameSource>(
+    move authorized: @HTTP@.route_pool.Authorized<Payload<S>>
+) -> HttpResponse<S> {
+    HttpResponse.new(authorized.reply.status,move authorized.reply.value,move authorized.permit)
+}
+pub fn HttpResponse.error_for_status_ref<S: ?Discard>(r: HttpResponse<S>) fails { StatusError } {
+    r.permit.check() catch { _ => { fail .Revoked } }
+    if r.status >= 400 && r.status < 600 { fail .Status(r.status) }
+}
+pub fn HttpResponse.error_for_status<S: ?Discard + FrameSource>(move r: HttpResponse<S>) -> HttpResponse<S> fails { StatusError } {
+    r.error_for_status_ref() catch { err => { HttpResponse.close(move r); fail err } }
+    move r
+}
+pub fn HttpResponse.close<S: ?Discard + FrameSource>(move r: HttpResponse<S>) {
+    if move r.source is .Some(source) { FrameSource.release(move source) }
+    @HTTP@.network_policy.NetworkPermit.close(move r.permit)
+}
+pub fn HttpResponse.is_end_stream<S: ?Discard + FrameSource>(r: HttpResponse<S>) -> bool {
+    let .Some(source) = r.source else { return true }
+    source.is_end_stream()
+}
+pub fn HttpResponse.size_hint<S: ?Discard + FrameSource>(r: HttpResponse<S>) -> SizeHint {
+    let .Some(source) = r.source else { return SizeHint { lower: 0, upper: .None } }
+    source.size_hint()
+}
+pub fn HttpResponse.poll_frame<S: ?Discard + std.Storable + FrameSource>(mut r: HttpResponse<S>) -> Frame {
+    let .Some(source) = r.source.take() else { return .End }
+    r.permit.check() catch { _ => { FrameSource.release(move source); return .Revoked } }
+    let frame = source.poll()
+    r.permit.check() catch { _ => { FrameSource.release(move source); return .Revoked } }
+    if frame is .Revoked { FrameSource.release(move source); return .Revoked }
+    if move std.mem.replace(mut r.source,.Some(move source)) is .Some(old) { FrameSource.release(move old) }
+    move frame
+}
+pub fn HttpResponse.next_frame<S: ?Discard + std.Storable + FrameSource>(mut r: HttpResponse<S>) -> Frame needs { std.tasks.Tasks } {
+    loop {
+        let frame = r.poll_frame()
+        if !(frame is .Pending) { return move frame }
+        if std.tasks.scope_cancelled() { return .Cancelled }
+        let .Some(source) = r.source else { return .End }
+        let ready = try r.permit.run() { => source.wait_ready() }
+        if ready is .Err(_) { return r.poll_frame() }
+    }
+}

@@ -1,6 +1,9 @@
 //! Assemble the supported HTTP modules without publishing a partial result on error.
 use std::{collections::BTreeMap, fs, path::Path};
 
+#[path = "response_frames.rs"]
+mod frames;
+
 fn read(path: &Path) -> Result<String, String> {
     fs::read_to_string(path).map_err(|e| format!("{}: {e}", path.display()))
 }
@@ -73,12 +76,14 @@ pub fn translate(root: &Path, package: &str) -> Result<BTreeMap<&'static str, St
         "network_policy",
         crate::network_policy::translate(root, &ns("network_policy"))?,
     );
+    let response = read(&dir.join("response.rs"))?;
+    units.insert("response", frames::emit(&response, package)?);
     units.insert(
         "response_limit",
         crate::response_limit::guarded(
             &read(&dir.join("transport.rs"))?,
             &ns("response_limit"),
-            &read(&dir.join("response.rs"))?,
+            &response,
             &ns("network_policy"),
         )?,
     );
