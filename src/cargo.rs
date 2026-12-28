@@ -5,6 +5,8 @@ mod build_script;
 pub use build_script::Link;
 #[path = "build_info.rs"]
 mod build_info;
+#[path = "context_ids.rs"]
+mod context_ids;
 #[path = "install.rs"]
 mod install;
 #[path = "cargo_links.rs"]
@@ -175,6 +177,21 @@ fn translate(
         None
     };
     let entries = array(pkg, "dependencies")?;
+    if !program && pkg["name"] == context_ids::PACKAGE {
+        let source = inside(dir, string(lib, "src_path")?)?;
+        let code = context_ids::translate(root, &source, namespace, entries)?;
+        *backend = links::Backend::ContextIds;
+        for name in ["ThreadContextIds", "RequestIds"] {
+            types.insert(name.into(), format!("{namespace}.{name}"));
+        }
+        return Ok(code);
+    }
+    if !program && pkg["name"] == "codex-thread-context-ids-test-support" {
+        let source = inside(dir, string(lib, "src_path")?)?;
+        let code = context_ids::support(&source, namespace, entries, libs)?;
+        exports.insert("thread_context_ids".into(), 0);
+        return Ok(code);
+    }
     let plugins = !program && crate::plugin_common::accepts(entries);
     let uri = !program && crate::path_links::accepts(entries);
     let extension_items = !program && crate::extensions::accepts(entries);
@@ -960,6 +977,9 @@ fn run_inner(
                 if roots.is_some() {
                     let mut deps = BTreeSet::new();
                     for dep in array(pkg, "dependencies")? {
+                        if context_ids::inline_protocol(pkg, dep) {
+                            continue;
+                        }
                         if let Some(path) = dep["path"].as_str() {
                             let lib: &links::Library =
                                 libs.get(path).ok_or("missing translated path dependency")?;

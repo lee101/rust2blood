@@ -1,0 +1,56 @@
+pub struct ThreadContextIds { priv last: std.sync.Shared<std.sync.Mutex<std.Uuid>> }
+pub struct RequestIds { priv namespace_id: std.Uuid }
+
+pub fn ThreadContextIds.for_thread() -> ThreadContextIds {
+    ThreadContextIds { last: std.sync.Shared.new_mutex(std.Uuid.nil()) }
+}
+pub fn ThreadContextIds.share(ids: ThreadContextIds) -> ThreadContextIds {
+    ThreadContextIds { last: ids.last.share() }
+}
+pub fn ThreadContextIds.close(move ids: ThreadContextIds) {
+    std.sync.Shared.release_mutex(move ids.last)
+}
+
+// Generate randomness outside the lock. Shares of a thread allocator advance
+// the same sequence, including when the wall clock repeats or moves back.
+priv fn fresh(ids: ThreadContextIds) -> std.Uuid needs { std.sys.Clock, std.sys.Random } fails { std.os.Errno } {
+    let candidate = std.Uuid.v7()?
+    ids.last.with_mutex { mut previous =>
+        previous = if std.Ord.cmp(candidate,previous) is .Greater { candidate } else { previous.after() }
+        previous
+    }
+}
+priv fn item(kind: str, id: std.Uuid) -> str {
+    let out = "${kind}_"
+    id.push_text(mut out)
+    move out
+}
+pub fn ThreadContextIds.next_item(ids: ThreadContextIds, kind: str) -> str needs { std.sys.Clock, std.sys.Random } fails { std.os.Errno } {
+    item(kind,fresh(ids)?)
+}
+pub fn ThreadContextIds.next_window(ids: ThreadContextIds) -> str needs { std.sys.Clock, std.sys.Random } fails { std.os.Errno } {
+    fresh(ids)?.text()
+}
+pub fn ThreadContextIds.assign_prefix_ids<T>(ids: ThreadContextIds, mut items: Vec<T>) {}
+
+// UUIDv5 hashes the namespace in network byte order, not its display form.
+priv fn named(parent: std.Uuid, content: [u8]) -> std.Uuid {
+    let bytes = std.bytes.Bytes.with_capacity(16)
+    bytes.push_u64_be(parent.hi)
+    bytes.push_u64_be(parent.lo)
+    let digest = std.crypto.Sha1.new()
+    digest.update(bytes.view_of())
+    digest.update(content)
+    let hash = digest.finish()
+    std.Uuid {
+        hi: (std.bytes.load_u64_be(hash,0) & 0xffffffffffff0fff) | 0x5000,
+        lo: (std.bytes.load_u64_be(hash,8) & std.uuid.LOW_BITS) | std.uuid.VARIANT
+    }
+}
+pub fn ThreadContextIds.request_ids(ids: ThreadContextIds, thread: std.Uuid) -> RequestIds {
+    let oid = std.Uuid { hi: 0x6ba7b8129dad11d1, lo: 0x80b400c04fd430c8 }
+    RequestIds { namespace_id: named(oid,thread.text()) }
+}
+pub fn RequestIds.id_by_content(ids: RequestIds, kind: str, content: [u8]) -> str {
+    item(kind,named(ids.namespace_id,content))
+}

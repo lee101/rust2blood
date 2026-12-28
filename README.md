@@ -996,6 +996,19 @@ for the comparison against the original reqwest helpers.
 
 ### Session identifiers
 
+`rust2blood libraries ROOT codex-thread-context-ids-test-support` emits
+the thread allocator followed by the fixture package. The allocator's
+protocol dependency is specialized to the checked UUID display, text
+window constructor and response-item suffix methods. This does not
+translate the protocol crate or the other allocation variants.
+
+The Blood API uses `std.Uuid` for the thread and returns the wire strings
+constructed by this Rust allocator. `share` and `close` manage handles
+to one monotonic UUIDv7 sequence per allocator, not a process-global
+sequence. Prefix assignment is a no-op for this allocator. Prompt-only
+IDs derive a UUIDv5 namespace once per request, then feed the namespace
+and borrowed content separately to Blood's SHA-1 implementation.
+
 `rust2blood libraries ROOT codex-environment-id` translates the model ID
 library and its environment binding in dependency order. The backend reads
 the record fields, sequence version, decimal pool size, round count and

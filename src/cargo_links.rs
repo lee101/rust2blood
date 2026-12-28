@@ -16,6 +16,7 @@ pub enum Backend {
     PathUtils,
     PathUris,
     ModelIds,
+    ContextIds,
     Home,
     Install,
 }
@@ -65,6 +66,9 @@ pub fn order<'a>(
             return Ok(());
         }
         for d in array(p, "dependencies")? {
+            if super::context_ids::inline_protocol(p, d) {
+                continue;
+            }
             if d["kind"].is_null()
                 && let Some(path) = d["path"].as_str()
                 && let Some(dep) = dirs.get(Path::new(path))
