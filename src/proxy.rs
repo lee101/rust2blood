@@ -194,11 +194,18 @@ fn macos(text: &str) -> Result<String, String> {
 
 pub fn translate(root: &Path, ns: &str) -> Result<String, String> {
     let read = |name: &str| fs::read_to_string(root.join(name)).map_err(|e| format!("{name}: {e}"));
-    let mut body = emit(&read("outbound_proxy.rs")?, ns)?;
-    body.push_str(&macos(&read("outbound_proxy/macos.rs")?)?);
+    let proxy = read("outbound_proxy.rs")?;
+    let mac = read("outbound_proxy/macos.rs")?;
+    let mut body = emit(&proxy, ns)?;
+    body.push_str(&macos(&mac)?);
     body.push_str(&crate::proxy_windows::emit(
-        &read("outbound_proxy.rs")?,
+        &proxy,
         &read("outbound_proxy/windows.rs")?,
+    )?);
+    body.push_str(&crate::reuse::emit(
+        &proxy,
+        &mac,
+        &read("native_roots.rs")?,
     )?);
     Ok(body)
 }

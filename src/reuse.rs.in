@@ -1,0 +1,125 @@
+// Adapted from OpenAI Codex http-client (Apache-2.0).
+#[derive(PartialEq, Eq)]
+pub struct HttpClientReuseKey {
+    #[cfg(target_os = "macos")]
+    trust: crate::native_roots::PlatformTrust,
+    pub(crate) proxy: ProxyRouting,
+    pub(crate) fallback: OnceLock<()>,
+}
+
+#[cfg(target_os = "macos")]
+fn reusable_default_proxy(
+    env: &dyn EnvSource,
+    disabled: fn() -> Option<bool>,
+) -> Option<ProxyRouting> {
+    let configured = |name: &str| proxy_env_value(env, name).is_some();
+    let http = configured("HTTP_PROXY");
+    let https = configured("HTTPS_PROXY");
+    if http && https {
+        return Some(ProxyRouting::TransportDefault);
+    }
+    // Partial overrides can still pick up the missing values from the OS.
+    if http || https || configured("ALL_PROXY") {
+        return None;
+    }
+    disabled()?.then_some(ProxyRouting::Direct)
+}
+impl HttpClientFactory {
+    /// Only the default transport without custom trust can share a pool.
+    /// macOS proxy and certificate lookups can block, even on a cache hit.
+    pub async fn reuse_key(&self) -> Option<HttpClientReuseKey> {
+        if self.outbound_proxy_policy != OutboundProxyPolicy::ReqwestDefault
+            || crate::custom_ca::has_custom_trust()
+        {
+            return None;
+        }
+        // On Windows reqwest can fill missing proxy settings from the OS.
+        #[cfg(windows)]
+        if ["HTTP_PROXY", "HTTPS_PROXY", "NO_PROXY"]
+            .iter()
+            .any(|name| proxy_env_value(&ProcessEnv, name).is_none())
+        {
+            return None;
+        }
+        #[cfg(target_os = "macos")]
+        let (proxy, trust) = tokio::task::spawn_blocking(|| {
+            let proxy = reusable_default_proxy(&ProcessEnv, macos::manual_proxies_disabled)?;
+            Some((proxy, crate::native_roots::platform_trust()?))
+        })
+        .await
+        .ok()??;
+        Some(HttpClientReuseKey {
+            #[cfg(target_os = "macos")]
+            trust,
+            #[cfg(target_os = "macos")]
+            proxy,
+            #[cfg(not(target_os = "macos"))]
+            proxy: ProxyRouting::TransportDefault,
+            fallback: OnceLock::new(),
+        })
+    }
+}
+fn system_proxy_settings() -> Option<CFDictionary<CFString, CFType>> {
+    let store = SCDynamicStoreBuilder::new("Codex").build()?;
+    store.get_proxies()
+}
+
+/// Reqwest's default matcher consults only the top-level HTTP and HTTPS switches.
+pub(super) fn manual_proxies_disabled() -> Option<bool> {
+    let settings = system_proxy_settings()?;
+    Some(
+        ["HTTPEnable", "HTTPSEnable"].into_iter().all(|key| {
+            cf_i32_value(&settings, CFString::new(key).as_concrete_TypeRef()) != Some(1)
+        }),
+    )
+}
+fn cf_i32_value(proxy: &ProxyDictionary, key: CFStringRef) -> Option<i32> {
+    proxy
+        .find(key)
+        .and_then(|value| value.downcast::<CFNumber>())
+        .and_then(|value| value.to_i32())
+}
+#[cfg(target_os = "macos")]
+#[derive(PartialEq, Eq)]
+pub(crate) struct PlatformTrust {
+    user: Box<[u8]>,
+    admin: Box<[u8]>,
+    system: Box<[u8]>,
+}
+
+#[cfg(target_os = "macos")]
+pub(crate) fn platform_trust() -> Option<PlatformTrust> {
+    // SecTrustSettingsDomain values from Security.framework.
+    const USER: u32 = 0;
+    const ADMIN: u32 = 1;
+    const SYSTEM: u32 = 2;
+
+    Some(PlatformTrust {
+        user: trust_settings(USER)?,
+        admin: trust_settings(ADMIN)?,
+        system: trust_settings(SYSTEM)?,
+    })
+}
+
+#[cfg(target_os = "macos")]
+fn trust_settings(domain: u32) -> Option<Box<[u8]>> {
+    use system_configuration::core_foundation::base::TCFType;
+    use system_configuration::core_foundation::data::CFData;
+    use system_configuration::core_foundation::data::CFDataRef;
+
+    #[link(name = "Security", kind = "framework")]
+    unsafe extern "C" {
+        fn SecTrustSettingsCreateExternalRepresentation(domain: u32, data: *mut CFDataRef) -> i32;
+    }
+    let mut data = std::ptr::null();
+    // SAFETY: A successful call returns retained CFData, released by the wrapper.
+    let status = unsafe { SecTrustSettingsCreateExternalRepresentation(domain, &mut data) };
+    match status {
+        0 if !data.is_null() => {
+            let data = unsafe { CFData::wrap_under_create_rule(data) };
+            Some(data.bytes().into())
+        }
+        -25263 => Some(Box::default()), // errSecNoTrustSettings
+        _ => None,
+    }
+}

@@ -1,0 +1,25 @@
+
+pub fn trust_domains() -> Vec<u32> { @DOMAINS@ }
+
+@derive(std.Eq, Copy)
+pub enum PoolRoute { Direct, TransportDefault }
+
+pub fn reusable_default_proxy(env: Map<str,str>, disabled: || -> Option<bool>) -> Option<PoolRoute> {
+    let http = value(env,"HTTP_PROXY") is .Some(_)
+    let https = value(env,"HTTPS_PROXY") is .Some(_)
+    if http && https { return .Some(.TransportDefault) }
+    if http || https || value(env,"ALL_PROXY") is .Some(_) { return .None }
+    if disabled() is .Some(true) { return .Some(.Direct) }
+    .None
+}
+
+pub fn pool_route(env: Map<str,str>, default_policy: bool, custom_trust: bool, windows: bool, mac: bool, disabled: || -> Option<bool>) -> Option<PoolRoute> {
+    if !default_policy || custom_trust { return .None }
+    if windows {
+        for key in ["HTTP_PROXY","HTTPS_PROXY","NO_PROXY"] {
+            if value(env,key) is .None { return .None }
+        }
+    }
+    if mac { return reusable_default_proxy(env,disabled) }
+    .Some(.TransportDefault)
+}

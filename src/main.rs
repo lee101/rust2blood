@@ -53,6 +53,7 @@ mod request_ids;
 mod resources;
 mod response_limit;
 mod retry_after;
+mod reuse;
 mod schema_records;
 mod shapes;
 mod slice;

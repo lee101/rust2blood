@@ -1235,6 +1235,15 @@ limit. The compiler checks the surrounding syntax, including the scheme
 mapping, bypass handling, upper/lower case precedence and cache key prefix.
 Unsupported calls and unrecognized environment variables fail translation.
 
+The compiler also reads `native_roots.rs` and the macOS proxy helpers.
+It checks default pool eligibility, the manual proxy switches, the trust
+read status mapping and the three-domain snapshot shape. It emits the
+source domain IDs in user, admin and system order. Call `pool_route` with
+the default policy flag, custom trust flag, platform flags and a lazy
+manual-proxy lookup. A missing route prevents sharing. A macOS host must
+also read and compare all three trust domains before reuse. Native root
+store loading and coalescing overlapping loads remain separate work.
+
 Supply a parsed URI scheme to `route`. The caller owns platform discovery
 and passes a monotonic nanosecond clock and lookup callback to
 `Cache.resolve`. Cache misses serialize under a mutex. The callback must
