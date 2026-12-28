@@ -1146,6 +1146,18 @@ operations, route selection, asynchronous upload streams, tracing and TLS
 retry dispatch remain outside it. See CIB's `make request-draft-parity`
 for the offline Rust comparison.
 
+### HTTP and WebSocket cookies
+
+`rust2blood cookies "$root/http-client/src" app.cookies` checks both Rust
+cookie modules, extracts the routing names and compiles the infrastructure
+allowlist. It requires Blood's `http` package plus sibling `app.hosts` and
+`app.redirect` modules. The caller owns a process-scoped infrastructure jar
+and supplies configured cookies separately per factory. Pass Unix seconds
+to each operation. Pins hold their own cookie jar and connection UUID.
+The emitted API uses string headers and refuses unsafe URI forms. Cookie
+storage limits and parsing follow Blood's CookieJar. Use the companion
+CLI's `make cookie-parity` for the offline Rust comparison.
+
 ### Route-scoped TLS fallback
 
 `rust2blood tls-fallback "$root/http-client/src" app.tls_fallback`

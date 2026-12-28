@@ -844,7 +844,7 @@ impl Scope {
                 if args.len() != 2 || !matches!(&args[0], Expr::Path(_)) {
                     return Err("unsupported matches! inputs".into());
                 }
-                let target = self.expr(&args[0])?;
+                let target = self.arg(&args[0])?;
                 fn alternatives(e: &Expr, target: &str) -> Result<String> {
                     match e {
                         Expr::Binary(b) if matches!(b.op, BinOp::BitOr(_)) => Ok(format!(

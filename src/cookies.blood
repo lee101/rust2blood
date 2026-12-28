@@ -1,0 +1,110 @@
+
+// One infrastructure store per process, passed explicitly to factories.
+// Pins are captured independently and never read back from that store.
+pub struct Infrastructure { priv jar: http.CookieJar }
+pub struct RoutingPin {
+    priv id: std.Uuid, priv host: str, priv port: Option<u16>, priv path: str,
+    priv jar: http.CookieJar
+}
+
+priv fn cookie_url(uri: str) -> Option<std.url.Url> {
+    if uri.contains("\\") { return .None }
+    let pair = std.text.split_once(uri, "://") catch { _ => { return .None } }
+    if pair.after.starts_with("/") { return .None }
+    for c in uri.chars() { if c < 33 || c > 126 { return .None } }
+    let url = std.url.parse(uri) catch { _ => { return .None } }
+    if (url.scheme != "https" && url.scheme != "wss") || !url.userinfo.is_empty()
+        || url.fragment is .Some(_) || !@PARENT@.hosts.is_allowed_chatgpt_host(url.host) { return .None }
+    .Some(move url)
+}
+
+priv fn visible(s: str) -> bool {
+    for c in s.chars() { if c != 9 && (c < 32 || c > 126) { return false } }
+    true
+}
+priv fn cookie_name(s: str) -> str {
+    let pair = std.text.split_once(s, "=") catch { _ => { return "" } }
+    pair.before.trim().clone()
+}
+
+priv fn sensitive(value: str) -> @PARENT@.redirect.Header {
+    @PARENT@.redirect.Header { name: "cookie", value: std.bytes.of_str(value), sensitive: true }
+}
+
+pub fn Infrastructure.new() -> Infrastructure needs { std.sys.Random } fails { std.sys.IoError } {
+    Infrastructure { jar: http.CookieJar.new()? }
+}
+pub fn Infrastructure.store(mut state: Infrastructure, uri: str, set_cookie: Vec<str>, now: i64) {
+    let .Some(url) = cookie_url(uri) else { return }
+    for raw in set_cookie {
+        if visible(raw) && is_allowed_cloudflare_cookie_name(cookie_name(raw)) {
+            let _ = state.jar.store_set_cookie(url.host, url.path, true, raw, now)
+        }
+    }
+}
+
+priv fn append_part(mut output: str, value: str) {
+    if !output.is_empty() { output.push("; ") }
+    output.push(value)
+}
+
+pub fn Infrastructure.header(state: Infrastructure, uri: str, configured: Vec<str>, now: i64) -> Option<@PARENT@.redirect.Header> {
+    let .Some(url) = cookie_url(uri) else { return .None }
+    let output = ""
+    if state.jar.cookie_header(url.host,url.path,true,now) is .Some(raw) {
+        for part in raw.split(";") {
+            if is_allowed_cloudflare_cookie_name(cookie_name(part)) { append_part(mut output, part.trim()) }
+        }
+    }
+    for value in configured {
+        if !visible(value) { return .None }
+        append_part(mut output, value)
+    }
+    if output.is_empty() { return .None }
+    .Some(sensitive(output))
+}
+
+// An explicit Cookie header always wins. Apply separately for each hop.
+pub fn Infrastructure.apply(state: Infrastructure, mut req: @PARENT@.redirect.Request, configured: Vec<str>, now: i64) {
+    for h in req.headers { if std.text.eq_ignore_ascii_case(h.name, "cookie") { return } }
+    if state.header(req.url.text,configured,now) is .Some(cookie) { req.headers.push(move cookie) }
+}
+
+priv fn pin_names() -> Vec<str> { [@PINS@] }
+
+pub fn RoutingPin.capture(uri: str, set_cookie: Vec<str>, now: i64) -> Option<RoutingPin> needs { std.sys.Random } fails { std.sys.IoError } {
+    let .Some(url) = cookie_url(uri) else { return .None }
+    let jar = http.CookieJar.new(http.CookieJarLimits { max_cookie_bytes: 8192, max_cookies: 2 })?
+    for name in pin_names() {
+        let found = false
+        for raw in set_cookie {
+            if !visible(raw) || cookie_name(raw) != name { continue }
+            if found || raw.len() > 8192 { return .None }
+            found = true
+            let _ = jar.store_set_cookie(url.host,url.path,true,raw,now)
+        }
+    }
+    if jar.cookie_header(url.host,url.path,true,now) is .None { return .None }
+    let id = std.Uuid.v4() catch { std.os.Errno { code } => { fail std.sys.io_of(code,"") } }
+    .Some(RoutingPin { id, host: url.host.clone(), port: url.port, path: url.path.clone(), jar: move jar })
+}
+
+pub fn RoutingPin.same_connection(a: RoutingPin, b: RoutingPin) -> bool { a.id == b.id }
+
+pub fn RoutingPin.header(pin: RoutingPin, uri: str, existing: Option<str>, now: i64) -> Option<@PARENT@.redirect.Header> {
+    let .Some(url) = cookie_url(uri) else { return .None }
+    if url.host != pin.host || url.port != pin.port || url.path != pin.path { return .None }
+    let .Some(value) = pin.jar.cookie_header(pin.host,pin.path,true,now) else { return .None }
+    let output = ""
+    if existing is .Some(raw) && visible(raw) {
+        let names = pin_names()
+        for part in raw.split(";") {
+            let key = cookie_name(part)
+            let skip = false
+            for name in names { if key == name { skip = true; break } }
+            if !skip && !part.trim().is_empty() { append_part(mut output,part.trim()) }
+        }
+    }
+    append_part(mut output, value)
+    .Some(sensitive(output))
+}
