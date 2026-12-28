@@ -1214,3 +1214,21 @@ The application must provide a `ProcessProbe` service for `snapshot`.
 The [Codex Blood host](https://github.com/lee101/codex-infinity-blood)
 implements the service with a native OS query. This lowering does not yet
 translate arbitrary downstream Rust static declarations or implicit drops.
+
+### Outbound proxy selection
+
+`rust2blood outbound-proxy HTTP_SRC NS` reads `outbound_proxy.rs` and
+emits a Blood module next to the generated `tls_fallback` module. It
+compiles ordered Rust `or_else` chains, both cache lifetimes and the entry
+limit. The compiler checks the surrounding syntax, including the scheme
+mapping, bypass handling, upper/lower case precedence and cache key prefix.
+Unsupported calls and unrecognized environment variables fail translation.
+
+Supply a parsed URI scheme to `route`. The caller owns platform discovery
+and passes a monotonic nanosecond clock and lookup callback to
+`Cache.resolve`. Cache misses serialize under a mutex. The callback must
+not reenter the cache. Keys include the full normalized request URL as a
+SHA-256 digest. Proxy decisions can contain credentials and have no Show
+implementation. The module also exposes a separate fingerprint of the
+proxy environment for connection reuse. It does not implement platform
+PAC discovery or replace the full HTTP client.

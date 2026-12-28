@@ -43,6 +43,7 @@ mod plugin_common;
 mod probes;
 mod projection;
 mod provider;
+mod proxy;
 mod redirect;
 mod request_body;
 mod request_draft;
@@ -94,6 +95,7 @@ const HELP: &str = "rust2blood 0.1.0
   rust2blood endpoints HTTP_SRC NS   Translate destination policy, host rules and URL validators
   rust2blood patch-parser APPLY_PATCH_SRC NS   Compile the streaming patch grammar
   rust2blood cookies HTTP_SRC NS   Translate scoped HTTP cookie stores and routing pins
+  rust2blood outbound-proxy HTTP_SRC NS  Compile environment fallback and system decision cache
   rust2blood tls-fallback HTTP_SRC NS   Translate route-scoped TLS retry policy and client cache
   rust2blood request-draft HTTP_SRC NS  Translate buffered HTTP request construction with sibling redirect and provider_headers modules
   rust2blood request-body REQUEST_FILE CLIENT_FILE NS  Translate wire body preparation and compression policy
@@ -316,6 +318,9 @@ fn run() -> Result<(), String> {
         }
         [cmd, path, ns] if cmd == "cookies" && ns.split('.').all(ident) => {
             print!("{}", cookies::translate(Path::new(path), ns)?);
+        }
+        [cmd, path, ns] if cmd == "outbound-proxy" && ns.split('.').all(ident) => {
+            print!("{}", proxy::translate(Path::new(path), ns)?);
         }
         [cmd, path, ns] if cmd == "tls-fallback" && ns.split('.').all(ident) => {
             print!("{}", tls_fallback::translate(Path::new(path), ns)?);

@@ -1,0 +1,87 @@
+// Only pass the scheme of an already parsed request. Keep private URLs out of Show.
+@derive(std.Eq)
+pub enum Decision { Direct, Proxy { url: str }, Unavailable }
+pub fn resolution_url(url: str) -> str {
+    if url.starts_with("wss://") { return "https://${url[6..url.len()]}" }
+    if url.starts_with("ws://") { return "http://${url[5..url.len()]}" }
+    url.clone()
+}
+priv fn value(env: Map<str,str>, name: str) -> Option<str> {
+    if env.get_view(name) is .Some(v) {
+        if v.is_empty() { return .None }
+        return .Some(v.to_owned())
+    }
+    if env.get_view(std.text.ascii_lower_str(name)) is .Some(v) {
+        if !v.is_empty() { return .Some(v.to_owned()) }
+    }
+    .None
+}
+priv fn fallback(env: Map<str,str>, keys: Vec<str>) -> @PARENT@.tls_fallback.Route {
+    for key in keys {
+        if value(env,key) is .Some(url) {
+            return .Proxy { url: url.clone(), no_proxy: value(env,"NO_PROXY") }
+        }
+    }
+    .Direct
+}
+pub fn route(env: Map<str,str>, scheme: str, decision: Decision) -> @PARENT@.tls_fallback.Route {
+    match decision {
+        .Direct => .Direct,
+        .Proxy { url } => .Proxy { url: url.clone(), no_proxy: .None },
+        .Unavailable => {
+            let s = std.text.ascii_lower_str(scheme)
+            if s == "https" { return fallback(env,@K0@) }
+            if s == "wss" { return fallback(env,@K1@) }
+            if s == "http" || s == "ws" { return fallback(env,@K2@) }
+            fallback(env,@K3@)
+        }
+    }
+}
+
+// Include both spellings. A transport may choose a different case precedence.
+// Length prefixes preserve the distinction between empty, absent and concatenated values.
+pub fn environment_names() -> Vec<str> {
+    ["http_proxy","https_proxy","all_proxy","no_proxy","HTTP_PROXY","HTTPS_PROXY","ALL_PROXY","NO_PROXY"]
+}
+pub fn environment_key(env: Map<str,str>) -> [u8; 32] {
+    let data = "cib-proxy-env-v1"
+    for name in environment_names() {
+        if env.get_view(name) is .Some(v) { data.push(":${v.len()}:"); data.push(v) }
+        else { data.push("-") }
+    }
+    std.crypto.sha256(data)
+}
+
+pub fn capacity() -> u64 { return @N2@ }
+pub fn cache_key(url: str) -> [u8; 32] {
+    let key = "system-proxy-cache-v1\u{0}"
+    key.push(url)
+    std.crypto.sha256(key)
+}
+priv struct Entry { key: [u8; 32], decision: Decision, expires: u64 }
+pub struct Cache { priv entries: std.sync.Mutex<Vec<Entry>> }
+pub fn Cache.new() -> Cache { Cache { entries: std.sync.Mutex.new(Vec.new<Entry>()) } }
+pub fn close(move cache: Cache) { let _ = std.sync.Mutex.into_inner(move cache.entries) }
+
+// Serialize platform misses, sampling monotonic time again when the lookup completes.
+pub fn Cache.resolve(cache: Cache, url: str, now_ns: || -> u64, lookup: |str| -> Decision from {}) -> Decision {
+    let normalized = resolution_url(url)
+    let key = cache_key(normalized)
+    cache.entries.with { (mut rows: Vec<Entry>) -> Decision =>
+        let now = now_ns()
+        for row in rows {
+            if row.key == key && row.expires > now { return row.decision.clone() }
+        }
+        let d = lookup(normalized)
+        let end = now_ns()
+        let ttl = if d is .Unavailable { @N1@u64 } else { @N0@u64 }
+        rows.retain { row => row.expires > end }
+        if rows.len() >= capacity() {
+            let oldest: u64 = 0
+            for i in 1..rows.len() { if rows[i].expires < rows[oldest].expires { oldest = i } }
+            let _ = rows.remove(oldest) catch { _ => { return d.clone() } }
+        }
+        rows.push(Entry { key, decision: d.clone(), expires: end + ttl*1000000000 })
+        move d
+    }
+}
