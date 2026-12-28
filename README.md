@@ -1135,10 +1135,18 @@ prints the contracts as its first JSON line, followed by replay results.
 ### HTTP network policy
 
 `rust2blood http-library CODEX_RS PACKAGE` emits a deterministic JSON map
-from 20 module names to Blood source. Each module uses a subnamespace of
+from 21 module names to Blood source. Each module uses a subnamespace of
 the supplied package identifier. The compiler checks all inputs before
 writing the map, so a failed translation cannot publish a subset. This
 includes the provider header and request body policies from related crates.
+The `factory` binding checks the synchronous factory operations in
+`outbound_proxy.rs`, the origin rules and `RouteAwareClientPool::with_builder`.
+It emits the proxy policy variants and uses the existing proxy fallback,
+network policy and cookie implementations. Blood accepts a parsed URL and
+an injected system resolver. The host still owns blocking dispatch, system
+proxy discovery and the cache. This does not lower Tokio's asynchronous
+resolver or the platform-specific reuse-key constructor.
+
 The `client_builder` projection checks the Rust default constructor, selected
 methods and parts extraction, then emits consuming setters from assignments.
 `into_parts` moves defaults and logging into a request client and returns

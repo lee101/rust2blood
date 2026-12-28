@@ -3,6 +3,8 @@ use std::{collections::BTreeMap, fs, path::Path};
 
 #[path = "client_builder.rs"]
 mod client_builder;
+#[path = "http_factory.rs"]
+mod factory;
 #[path = "response_frames.rs"]
 mod frames;
 #[path = "transport_response.rs"]
@@ -26,6 +28,14 @@ pub fn translate(root: &Path, package: &str) -> Result<BTreeMap<&'static str, St
         rust2blood::translate_module(&constants, &ns("headers"))?,
     );
     units.insert("hosts", crate::endpoints::from_dir(&dir, &ns("hosts"))?);
+    units.insert(
+        "factory",
+        factory::emit(
+            &read(&dir.join("outbound_proxy.rs"))?,
+            &read(&dir.join("route_aware_client_pool.rs"))?,
+            package,
+        )?,
+    );
     units.insert(
         "client_builder",
         client_builder::emit(&read(&dir.join("client_builder.rs"))?, package)?,

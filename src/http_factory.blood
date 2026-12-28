@@ -1,0 +1,98 @@
+namespace @HTTP@.factory
+
+@derive(Copy,std.Eq)
+pub enum OutboundProxyPolicy { @POLICY@ }
+
+priv struct CookieStore {
+    configured: Vec<str>
+    jar: @HTTP@.cookies.Infrastructure
+}
+pub struct HttpClientFactory {
+    priv policy: OutboundProxyPolicy
+    priv fallback: bool
+    priv protected: bool
+    priv cookies: Option<std.sync.Shared<std.sync.Mutex<CookieStore>>>
+    priv network: @HTTP@.network_policy.NetworkPolicy
+}
+
+pub fn HttpClientFactory.new(policy: OutboundProxyPolicy) -> HttpClientFactory {
+    HttpClientFactory { policy, fallback:false, protected:false, cookies:.None,
+        network:@HTTP@.network_policy.NetworkPolicy.unmanaged() }
+}
+pub fn HttpClientFactory.share(f: HttpClientFactory) -> HttpClientFactory {
+    let cookies: Option<std.sync.Shared<std.sync.Mutex<CookieStore>>> =
+        if f.cookies is .Some(store) { .Some(store.share()) } else { .None }
+    HttpClientFactory { policy:f.policy, fallback:f.fallback, protected:f.protected,
+        cookies:move cookies, network:f.network.share() }
+}
+priv fn release(move cookies: Option<std.sync.Shared<std.sync.Mutex<CookieStore>>>) {
+    if move cookies is .Some(store) { std.sync.Shared.release_mutex(move store) }
+}
+pub fn HttpClientFactory.close(move f: HttpClientFactory) {
+    release(move f.cookies)
+    @HTTP@.network_policy.NetworkPolicy.close(move f.network)
+}
+
+pub fn HttpClientFactory.with_sensitive_header_protection(move f: HttpClientFactory) -> HttpClientFactory {
+    f.protected = true
+    move f
+}
+pub fn HttpClientFactory.protects_sensitive_headers(f: HttpClientFactory) -> bool { f.protected }
+pub fn HttpClientFactory.with_network_policy(move f: HttpClientFactory, policy: @HTTP@.network_policy.NetworkPolicy) -> HttpClientFactory {
+    @HTTP@.network_policy.NetworkPolicy.close(move f.network)
+    f.network = policy.share()
+    move f
+}
+pub fn HttpClientFactory.network_policy(f: HttpClientFactory) -> @HTTP@.network_policy.NetworkPolicy {
+    f.network.share()
+}
+pub fn HttpClientFactory.with_outbound_proxy_policy(move f: HttpClientFactory, policy: OutboundProxyPolicy) -> HttpClientFactory {
+    f.policy = policy
+    move f
+}
+pub fn HttpClientFactory.outbound_proxy_policy(f: HttpClientFactory) -> OutboundProxyPolicy { f.policy }
+pub fn HttpClientFactory.with_system_proxy_fallback(move f: HttpClientFactory) -> HttpClientFactory {
+    f.fallback = true
+    move f
+}
+pub fn HttpClientFactory.allows_system_proxy_fallback(f: HttpClientFactory) -> bool {
+    f.fallback && f.policy == .ReqwestDefault
+}
+
+// The driver supplies the system resolver and its platform cache. Keep the
+// original scheme for environment fallback after translating a WebSocket URL.
+pub fn HttpClientFactory.resolve_proxy_route(f: HttpClientFactory, url: std.url.Url, env: Map<str,str>,
+    resolve: |str| -> @HTTP@.proxy.Decision from {}) -> @HTTP@.tls_fallback.Route {
+    if f.policy == .ReqwestDefault { return .TransportDefault }
+    if url.host.is_empty() || (url.port is .None && url.scheme != "http" && url.scheme != "https"
+        && url.scheme != "ws" && url.scheme != "wss") { return .Direct }
+    let decision = if url.scheme == "ws" || url.scheme == "wss" {
+        resolve(@HTTP@.proxy.resolution_url(url.text))
+    } else { resolve(url.text) }
+    @HTTP@.proxy.route(env,url.scheme,decision)
+}
+pub fn HttpClientFactory.pool_policy(f: HttpClientFactory, options: @HTTP@.client_builder.TransportOptions) -> @HTTP@.route_pool.Policy {
+    @HTTP@.route_pool.Policy { direct:false, system_proxy:f.policy == .RespectSystemProxy,
+        managed:f.network.is_managed(), protected:f.protected, redirects:options.follow_redirects,
+        fallback:false, unix_socket:false, ca:.Disabled }
+}
+
+// Replacing the configured store does not modify other factory handles.
+pub fn HttpClientFactory.with_chatgpt_cookies(move f: HttpClientFactory, move configured: Vec<str>) -> HttpClientFactory needs { std.sys.Random } fails { std.sys.IoError } {
+    let next: Option<std.sync.Shared<std.sync.Mutex<CookieStore>>> = if configured.is_empty() { .None } else {
+        let jar = @HTTP@.cookies.Infrastructure.new() catch { err => { HttpClientFactory.close(move f); fail err } }
+        .Some(std.sync.Shared.new_mutex(CookieStore { configured:move configured, jar:move jar }))
+    }
+    release(move f.cookies)
+    f.cookies = move next
+    move f
+}
+pub fn HttpClientFactory.store_cookies(f: HttpClientFactory, uri: str, headers: Vec<str>, now: i64) {
+    if f.cookies is .Some(store) {
+        store.with_mutex { mut state => state.jar.store(uri,headers,now) }
+    }
+}
+pub fn HttpClientFactory.cookie_header(f: HttpClientFactory, uri: str, now: i64) -> Option<@HTTP@.redirect.Header> {
+    let .Some(store) = f.cookies else { return .None }
+    store.with_mutex { mut state => state.jar.header(uri,state.configured,now) }
+}

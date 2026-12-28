@@ -1,0 +1,145 @@
+// Adapted from OpenAI Codex http-client (Apache-2.0).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum OutboundProxyPolicy {
+    ReqwestDefault,
+    RespectSystemProxy,
+}
+#[derive(Clone)]
+pub struct HttpClientFactory {
+    outbound_proxy_policy: OutboundProxyPolicy,
+    system_proxy_fallback: bool,
+    protect_sensitive_headers: bool,
+    chatgpt_cookie_store: Option<Arc<ChatGptCookieStore>>,
+    network_policy: NetworkPolicy,
+}
+impl HttpClientFactory {
+    pub const fn new(outbound_proxy_policy: OutboundProxyPolicy) -> Self {
+        Self {
+            outbound_proxy_policy,
+            system_proxy_fallback: false,
+            protect_sensitive_headers: false,
+            chatgpt_cookie_store: None,
+            network_policy: NetworkPolicy::unmanaged(),
+        }
+    }
+
+    pub fn with_sensitive_header_protection(mut self) -> Self {
+        self.protect_sensitive_headers = true;
+        self
+    }
+
+    pub fn protects_sensitive_headers(&self) -> bool {
+        self.protect_sensitive_headers
+    }
+
+    pub fn with_network_policy(mut self, policy: NetworkPolicy) -> Self {
+        self.network_policy = policy;
+        self
+    }
+
+    pub fn network_policy(&self) -> &NetworkPolicy {
+        &self.network_policy
+    }
+
+    pub fn with_outbound_proxy_policy(mut self, policy: OutboundProxyPolicy) -> Self {
+        self.outbound_proxy_policy = policy;
+        self
+    }
+
+    pub fn with_system_proxy_fallback(mut self) -> Self {
+        self.system_proxy_fallback = true;
+        self
+    }
+
+    pub fn allows_system_proxy_fallback(&self) -> bool {
+        self.system_proxy_fallback
+            && self.outbound_proxy_policy == OutboundProxyPolicy::ReqwestDefault
+    }
+
+    pub fn with_chatgpt_cookies(mut self, cookies: impl IntoIterator<Item = HeaderValue>) -> Self {
+        let cookies = cookies.into_iter().collect::<Vec<_>>();
+        self.chatgpt_cookie_store =
+            (!cookies.is_empty()).then(|| Arc::new(ChatGptCookieStore::new(cookies)));
+        self
+    }
+
+    pub(crate) fn chatgpt_cookie_store(&self) -> Option<Arc<ChatGptCookieStore>> {
+        self.chatgpt_cookie_store.clone()
+    }
+
+    pub const fn outbound_proxy_policy(&self) -> OutboundProxyPolicy {
+        self.outbound_proxy_policy
+    }
+
+    pub fn resolve_proxy_route(&self, request_url: &str) -> OutboundProxyRoute {
+        resolve_proxy_route(
+            &ProcessEnv,
+            request_url,
+            self.outbound_proxy_policy,
+            resolve_system_proxy,
+        )
+    }
+}
+fn resolve_proxy_route(
+    env: &dyn EnvSource,
+    request_url: &str,
+    outbound_proxy_policy: OutboundProxyPolicy,
+    resolve_system_proxy: impl FnOnce(&str, &RequestOrigin) -> SystemProxyDecision,
+) -> OutboundProxyRoute {
+    if matches!(outbound_proxy_policy, OutboundProxyPolicy::ReqwestDefault) {
+        return OutboundProxyRoute::TransportDefault;
+    }
+
+    let env_proxy_kind = EnvProxyKind::from_request_url(request_url);
+    let request_url = proxy_resolution_url(request_url);
+    let Some(origin) = RequestOrigin::parse(&request_url) else {
+        return OutboundProxyRoute::Direct;
+    };
+
+    route_from_system_decision(
+        env,
+        env_proxy_kind,
+        resolve_system_proxy(&request_url, &origin),
+    )
+}
+#[derive(Debug, Clone, PartialEq, Eq)]
+#[allow(dead_code)]
+struct RequestOrigin {
+    scheme: String,
+    host: String,
+    port: u16,
+}
+
+impl RequestOrigin {
+    fn parse(request_url: &str) -> Option<Self> {
+        let uri = request_url.parse::<http::Uri>().ok()?;
+        let scheme = uri.scheme_str()?.to_ascii_lowercase();
+        let host = uri.host()?.trim_matches(['[', ']']).to_ascii_lowercase();
+        let port = uri.port_u16().or(match scheme.as_str() {
+            "http" | "ws" => Some(80),
+            "https" | "wss" => Some(443),
+            _ => None,
+        })?;
+        Some(Self { scheme, host, port })
+    }
+}
+impl RouteAwareClientPool {
+    pub fn with_builder(
+        http_client_factory: HttpClientFactory,
+        route_class: ClientRouteClass,
+        mut client_builder: HttpClientBuilder,
+    ) -> Self {
+        let default_headers = client_builder.default_headers.take().unwrap_or_default();
+        Self {
+            http_client_factory,
+            route_class,
+            client_builder,
+            default_headers,
+            custom_ca_fallback: CustomCaFallback::Disabled,
+            direct_proxy: false,
+            clients: Arc::new(Mutex::new(HashMap::new())),
+            client_build: Arc::default(),
+            rustls_clients: None,
+        }
+    }
+}
