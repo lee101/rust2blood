@@ -1004,6 +1004,16 @@ release the host after the last user. Thread IDs use the checked protocol
 UUID representation; cutoff and elapsed values use nanoseconds. Changes to
 the Rust watch policy require a new lowering rather than silently reusing it.
 
+`rust2blood libraries ROOT codex-context-fragments` emits the fragment
+library and its string dependency. The binding reads the recap and side
+conversation instructions, question quote prefix and UTF-8 byte limits
+from the Rust sources. It checks the production modules, protocol message
+shape and text truncation plan before specializing the head/tail edit for
+segmented text. Only the cut parts need UTF-8 rounding. The Blood API
+uses public fields for content access, generic fragment operations for
+trait helpers, and an opaque JSON payload for non-message response items.
+This does not translate the rest of codex-protocol.
+
 `rust2blood libraries ROOT codex-utils-output-truncation` links the
 translated string library and emits the mixed text, image, encrypted
 content and audio budget operations. The binding checks the production

@@ -1,0 +1,640 @@
+mod lib {
+mod answered_question;
+pub use answered_question::AnsweredQuestion;
+mod annotated_content;
+mod fragment;
+mod recap_prompt;
+mod side_conversation;
+
+pub use annotated_content::AnnotatedContent;
+pub use annotated_content::UNAVAILABLE_IMAGE_TEXT;
+pub use annotated_content::message_from_parts;
+pub use annotated_content::replace_unavailable_message_images;
+pub use annotated_content::set_annotated_content;
+pub use annotated_content::to_annotated_content;
+pub use annotated_content::truncate_annotated_text;
+pub use fragment::AttributedFragment;
+pub use fragment::ContextualUserFragment;
+pub use fragment::RenderedFragment;
+
+pub use recap_prompt::RecapPrompt;
+pub use side_conversation::SIDE_BOUNDARY_TITLE;
+pub use side_conversation::SideConversationPolicy;
+pub use side_conversation::side_conversation_boundary;
+
+pub const COMPACTION_SUMMARY_KIND: &str = "";
+}
+mod fragment {
+use crate::AnnotatedContent;
+use crate::message_from_parts;
+use codex_protocol::models::ContentItem;
+use codex_protocol::models::ContentItemKind;
+use codex_protocol::models::ContentItemMetadata;
+use codex_protocol::models::ResponseItem;
+use codex_protocol::models::input_text;
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct RenderedFragment {
+    role: &'static str,
+    content: AnnotatedContent,
+}
+
+impl RenderedFragment {
+    pub fn new(role: &'static str, content: AnnotatedContent) -> Self {
+        Self { role, content }
+    }
+
+    pub fn role(&self) -> &'static str {
+        self.role
+    }
+
+    pub fn annotated_content(&self) -> &AnnotatedContent {
+        &self.content
+    }
+
+    pub fn into_parts(self) -> (&'static str, AnnotatedContent) {
+        (self.role, self.content)
+    }
+}
+
+impl From<RenderedFragment> for ResponseItem {
+    fn from(fragment: RenderedFragment) -> Self {
+        let (role, annotated_content) = fragment.into_parts();
+        message_from_parts(role, vec![annotated_content])
+    }
+}
+
+pub trait ContextualUserFragment {
+    fn role(&self) -> &'static str;
+
+    fn content_metadata(&self) -> ContentItemMetadata {
+        ContentItemMetadata::harness()
+    }
+
+    fn with_metadata(self, metadata: ContentItemMetadata) -> AttributedFragment<Self>
+    where
+        Self: Sized,
+    {
+        AttributedFragment {
+            fragment: self,
+            metadata,
+        }
+    }
+
+    fn content_kind(&self) -> ContentItemKind;
+
+    fn markers(&self) -> (&'static str, &'static str);
+
+    fn body(&self) -> ContentItem;
+
+    fn type_markers() -> (&'static str, &'static str)
+    where
+        Self: Sized;
+
+    fn matches_text(text: &str) -> bool
+    where
+        Self: Sized,
+    {
+        let (start_marker, end_marker) = Self::type_markers();
+        matches_marked_text(start_marker, end_marker, text)
+    }
+
+    fn render(&self) -> ContentItem {
+        let (start_marker, end_marker) = self.markers();
+        let body = self.body();
+        if start_marker.is_empty() && end_marker.is_empty() {
+            return body;
+        }
+
+        match body {
+            ContentItem::InputText { text } => {
+                input_text(format!("{start_marker}{text}{end_marker}"))
+            }
+            content => content,
+        }
+    }
+
+    fn render_fragment(&self) -> RenderedFragment {
+        RenderedFragment::new(
+            self.role(),
+            AnnotatedContent::from_parts(
+                self.render(),
+                self.content_kind(),
+                self.content_metadata(),
+            ),
+        )
+    }
+
+    fn into(self) -> ResponseItem
+    where
+        Self: Sized,
+    {
+        ResponseItem::from(self.render_fragment())
+    }
+
+    fn into_boxed_response_item(self: Box<Self>) -> ResponseItem {
+        ResponseItem::from(self.render_fragment())
+    }
+}
+
+pub struct AttributedFragment<F> {
+    fragment: F,
+    metadata: ContentItemMetadata,
+}
+
+impl<F: ContextualUserFragment> ContextualUserFragment for AttributedFragment<F> {
+    fn role(&self) -> &'static str {
+        self.fragment.role()
+    }
+    fn content_kind(&self) -> ContentItemKind {
+        self.fragment.content_kind()
+    }
+    fn markers(&self) -> (&'static str, &'static str) {
+        self.fragment.markers()
+    }
+    fn type_markers() -> (&'static str, &'static str) {
+        F::type_markers()
+    }
+    fn body(&self) -> ContentItem {
+        self.fragment.body()
+    }
+    fn render(&self) -> ContentItem {
+        self.fragment.render()
+    }
+    fn content_metadata(&self) -> ContentItemMetadata {
+        self.metadata.clone()
+    }
+}
+
+pub(crate) fn matches_marked_text(start_marker: &str, end_marker: &str, text: &str) -> bool {
+    if start_marker.is_empty() || end_marker.is_empty() {
+        return false;
+    }
+
+    let trimmed = text.trim_start();
+    let starts_with_marker = trimmed
+        .get(..start_marker.len())
+        .is_some_and(|candidate| candidate.eq_ignore_ascii_case(start_marker));
+    let trimmed = trimmed.trim_end();
+    let ends_with_marker = trimmed
+        .get(trimmed.len().saturating_sub(end_marker.len())..)
+        .is_some_and(|candidate| candidate.eq_ignore_ascii_case(end_marker));
+    starts_with_marker && ends_with_marker
+}
+}
+mod annotated_content {
+use codex_protocol::models::ContentItem;
+use codex_protocol::models::ContentItemKind;
+use codex_protocol::models::ContentItemMetadata;
+use codex_protocol::models::ImageReference;
+use codex_protocol::models::ResponseItem;
+use codex_protocol::models::input_text;
+use codex_utils_string::plan_token_truncation;
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct AnnotatedContent {
+    content: ContentItem,
+    kind: ContentItemKind,
+    metadata: ContentItemMetadata,
+}
+
+pub const UNAVAILABLE_IMAGE_TEXT: &str = "";
+
+pub fn replace_unavailable_message_images(
+    item: &mut ResponseItem,
+    unavailable: impl Fn(&ImageReference) -> bool,
+) {
+    let missing = |part: &ContentItem| matches!(part, ContentItem::InputImage { image, .. } if unavailable(image));
+    if let ResponseItem::Message { content, .. } = item
+        && content.iter().any(missing)
+        && let Some(mut parts) = to_annotated_content(item)
+    {
+        for part in &mut parts {
+            if missing(part.content()) {
+                *part = AnnotatedContent::text(
+                    UNAVAILABLE_IMAGE_TEXT,
+                    ContentItemKind(String::from("images.unavailable")),
+                    ContentItemMetadata::harness(),
+                );
+            }
+        }
+        set_annotated_content(item, parts);
+    }
+}
+
+pub fn truncate_annotated_text(
+    parts: Vec<AnnotatedContent>,
+    max_tokens: usize,
+) -> Vec<AnnotatedContent> {
+    let text: String = parts
+        .iter()
+        .filter_map(|part| match part.content() {
+            ContentItem::InputText { text } | ContentItem::OutputText { text, .. } => {
+                Some(text.as_str())
+            }
+            ContentItem::InputImage { .. } | ContentItem::InputAudio { .. } => None,
+        })
+        .collect();
+    let Some(truncation) = plan_token_truncation(&text, max_tokens) else {
+        return parts;
+    };
+    let mut notice = Some(AnnotatedContent::text(
+        truncation.marker,
+        ContentItemKind("unknown".to_string()),
+        ContentItemMetadata::harness(),
+    ));
+    let mut result = Vec::with_capacity(parts.len() + 2);
+    let mut offset = 0;
+    for part in parts {
+        let length = match part.content() {
+            ContentItem::InputText { text } | ContentItem::OutputText { text, .. } => text.len(),
+            ContentItem::InputImage { .. } | ContentItem::InputAudio { .. } => {
+                result.push(part);
+                continue;
+            }
+        };
+        let start = offset;
+        offset += length;
+        if offset <= truncation.removed.start || start >= truncation.removed.end {
+            result.push(part);
+            continue;
+        }
+        let prefix_end = truncation.removed.start.saturating_sub(start);
+        let suffix_start = truncation.removed.end.saturating_sub(start).min(length);
+        if prefix_end > 0 {
+            result.push(part.text_slice(0..prefix_end));
+        }
+        if let Some(notice) = notice.take() {
+            result.push(notice);
+        }
+        if suffix_start < length {
+            result.push(part.text_slice(suffix_start..length));
+        }
+    }
+    result
+}
+
+impl AnnotatedContent {
+    pub fn new(content: ContentItem, kind: ContentItemKind) -> Self {
+        Self::from_parts(content, kind, ContentItemMetadata::default())
+    }
+
+    pub fn from_parts(
+        content: ContentItem,
+        kind: ContentItemKind,
+        metadata: ContentItemMetadata,
+    ) -> Self {
+        Self {
+            content,
+            kind,
+            metadata,
+        }
+    }
+
+    pub fn text(
+        text: impl Into<String>,
+        kind: ContentItemKind,
+        metadata: ContentItemMetadata,
+    ) -> Self {
+        Self::from_parts(input_text(text), kind, metadata)
+    }
+
+    pub fn content(&self) -> &ContentItem {
+        &self.content
+    }
+
+    pub fn content_mut(&mut self) -> &mut ContentItem {
+        &mut self.content
+    }
+
+    pub fn kind(&self) -> &ContentItemKind {
+        &self.kind
+    }
+
+    pub fn into_parts(self) -> (ContentItem, ContentItemKind, ContentItemMetadata) {
+        (self.content, self.kind, self.metadata)
+    }
+
+    fn text_slice(&self, range: std::ops::Range<usize>) -> Self {
+        let content = match &self.content {
+            ContentItem::InputText { text } => ContentItem::InputText {
+                text: text[range].to_owned(),
+            },
+            ContentItem::OutputText { text, .. } => ContentItem::OutputText {
+                text: text[range].to_owned(),
+                annotations: None,
+                logprobs: None,
+            },
+            ContentItem::InputImage { .. } | ContentItem::InputAudio { .. } => {
+                unreachable!("only text parts have byte ranges")
+            }
+        };
+        Self {
+            content,
+            kind: self.kind.clone(),
+            metadata: self.metadata.clone(),
+        }
+    }
+}
+
+pub fn message_from_parts(role: impl Into<String>, parts: Vec<AnnotatedContent>) -> ResponseItem {
+    let mut item = ResponseItem::Message {
+        status: None,
+        encrypted_content: None,
+        id: None,
+        role: role.into(),
+        content: Vec::new(),
+        phase: None,
+        internal_chat_message_metadata_passthrough: None,
+    };
+    set_annotated_content(&mut item, parts);
+    item
+}
+
+pub fn to_annotated_content(item: &mut ResponseItem) -> Option<Vec<AnnotatedContent>> {
+    let ResponseItem::Message {
+        content,
+        internal_chat_message_metadata_passthrough,
+        ..
+    } = item
+    else {
+        return None;
+    };
+
+    let kinds = internal_chat_message_metadata_passthrough
+        .as_mut()
+        .and_then(|metadata| metadata.content_item_kinds.take())
+        .unwrap_or_default();
+    let metadata = internal_chat_message_metadata_passthrough
+        .as_mut()
+        .and_then(|metadata| metadata.content_item_metadata.take())
+        .unwrap_or_default();
+
+    Some(
+        std::mem::take(content)
+            .into_iter()
+            .zip(kinds.into_iter().chain(std::iter::repeat_with(|| {
+                ContentItemKind("unknown".to_string())
+            })))
+            .zip(
+                metadata
+                    .into_iter()
+                    .chain(std::iter::repeat_with(ContentItemMetadata::default)),
+            )
+            .map(|((content, kind), metadata)| AnnotatedContent {
+                content,
+                kind,
+                metadata,
+            })
+            .collect(),
+    )
+}
+
+pub fn set_annotated_content(
+    item: &mut ResponseItem,
+    annotated_content: Vec<AnnotatedContent>,
+) -> Option<()> {
+    let ResponseItem::Message {
+        content,
+        internal_chat_message_metadata_passthrough,
+        ..
+    } = item
+    else {
+        return None;
+    };
+
+    let mut updated_content = Vec::with_capacity(annotated_content.len());
+    let mut content_item_kinds = Vec::with_capacity(annotated_content.len());
+    let mut content_item_metadata = Vec::with_capacity(annotated_content.len());
+    for annotated in annotated_content {
+        let (content, kind, metadata) = annotated.into_parts();
+        updated_content.push(content);
+        content_item_kinds.push(kind);
+        content_item_metadata.push(metadata);
+    }
+    *content = updated_content;
+    let metadata = internal_chat_message_metadata_passthrough.get_or_insert_default();
+    metadata.content_item_kinds = Some(content_item_kinds);
+    metadata.content_item_metadata = content_item_metadata
+        .iter()
+        .any(|metadata| metadata != &ContentItemMetadata::default())
+        .then_some(content_item_metadata);
+
+    Some(())
+}
+}
+mod answered_question {
+use super::ContextualUserFragment;
+use codex_protocol::models::ContentItem;
+use codex_protocol::models::ContentItemKind;
+use codex_protocol::models::input_text;
+use codex_protocol::user_input::QUESTION_QUOTE_PREFIX;
+
+pub struct AnsweredQuestion<'a> {
+    question_id: Option<&'a str>,
+    question: String,
+    answer: &'a str,
+}
+
+impl<'a> AnsweredQuestion<'a> {
+    pub fn quoted_question(question: &str) -> String {
+        let mut quoted = if question.contains(['$', '@']) {
+            QUESTION_QUOTE_PREFIX.to_owned()
+        } else {
+            "> ".to_owned()
+        };
+        for (index, line) in question.lines().enumerate() {
+            if index > 0 {
+                quoted.push_str("\n>");
+                if !line.is_empty() {
+                    quoted.push(' ');
+                }
+            }
+            quoted.push_str(line);
+        }
+        quoted
+    }
+
+    fn json_entry(&self, id: &str) -> String {
+        let field = |value: &str| {
+            serde_json::json!(value)
+                .to_string()
+                .replace('$', r"\u0024")
+                .replace('@', r"\u0040")
+        };
+        let question = field(&self.question);
+        let id = field(id);
+        let answer = serde_json::json!(self.answer);
+        format!(r#"{{"answer":{answer},"question":{question},"questionItemId":{id}}}"#)
+    }
+
+    pub fn new(question_id: &'a str, question: &str, answer: &'a str) -> Self {
+        let end = question.floor_char_boundary(question.len().min(512));
+        Self {
+            question_id: (question_id.len() <= 512).then_some(question_id),
+            question: question[..end].replace(['\n', '\r'], " "),
+            answer,
+        }
+    }
+}
+
+impl ContextualUserFragment for AnsweredQuestion<'_> {
+    fn content_kind(&self) -> ContentItemKind {
+        ContentItemKind("user.answered_question".into())
+    }
+    fn role(&self) -> &'static str {
+        "user"
+    }
+    fn markers(&self) -> (&'static str, &'static str) {
+        if self.question_id.is_some() {
+            Self::type_markers()
+        } else {
+            ("", "")
+        }
+    }
+    fn type_markers() -> (&'static str, &'static str) {
+        (
+            "<send_user_message_question_reply>",
+            "</send_user_message_question_reply>",
+        )
+    }
+    fn body(&self) -> ContentItem {
+        let Some(question_id) = self.question_id else {
+            let question = Self::quoted_question(&self.question);
+            return input_text(format!("{question}\n\n{}", self.answer));
+        };
+        let entry = self.json_entry(question_id);
+        input_text(format!("\n[{entry}]\n"))
+    }
+}
+
+#[cfg(test)]
+#[path = "answered_question_tests.rs"]
+mod tests;
+}
+mod recap_prompt {
+use crate::ContextualUserFragment;
+use codex_protocol::models::ContentItem;
+use codex_protocol::models::ContentItemKind;
+use codex_protocol::models::input_text;
+use codex_utils_string::approx_bytes_for_tokens;
+
+const PROMPT_PREFIX: &str = "";
+
+pub struct RecapPrompt<'a> {
+    history: &'a str,
+}
+
+impl<'a> RecapPrompt<'a> {
+    pub const MAX_ESTIMATED_TOKENS: usize = 8_192;
+    pub const MAX_BYTES: usize = approx_bytes_for_tokens(Self::MAX_ESTIMATED_TOKENS);
+    pub const HISTORY_MAX_BYTES: usize = Self::MAX_BYTES - PROMPT_PREFIX.len();
+
+    pub fn new(history: &'a str) -> Self {
+        let end = history.floor_char_boundary(Self::HISTORY_MAX_BYTES.min(history.len()));
+        Self {
+            history: &history[..end],
+        }
+    }
+}
+
+impl ContextualUserFragment for RecapPrompt<'_> {
+    fn role(&self) -> &'static str {
+        "user"
+    }
+
+    fn content_kind(&self) -> ContentItemKind {
+        ContentItemKind("recap.prompt".to_string())
+    }
+
+    fn markers(&self) -> (&'static str, &'static str) {
+        Self::type_markers()
+    }
+
+    fn type_markers() -> (&'static str, &'static str) {
+        ("", "")
+    }
+
+    fn body(&self) -> ContentItem {
+        input_text(format!("{PROMPT_PREFIX}{}", self.history))
+    }
+}
+
+#[cfg(test)]
+#[path = "recap_prompt_tests.rs"]
+mod tests;
+}
+mod side_conversation {
+use crate::ContextualUserFragment;
+use codex_protocol::models::ContentItem;
+use codex_protocol::models::ContentItemKind;
+use codex_protocol::models::ResponseInputItem;
+use codex_protocol::models::ResponseItem;
+use codex_protocol::models::input_text;
+
+pub const SIDE_BOUNDARY_TITLE: &str = "";
+
+const SIDE_BOUNDARY_PROMPT: &str = "";
+
+const SIDE_DEVELOPER_INSTRUCTIONS: &str = "";
+
+pub enum SideConversationPolicy {
+    Attached,
+    Temporary,
+}
+
+impl SideConversationPolicy {
+    pub fn instructions(&self, existing: Option<&str>) -> String {
+        let mut instructions = match existing {
+            Some(existing) if !existing.trim().is_empty() => {
+                format!("{existing}\n\n{SIDE_DEVELOPER_INSTRUCTIONS}")
+            }
+            _ => SIDE_DEVELOPER_INSTRUCTIONS.to_string(),
+        };
+        if matches!(self, Self::Temporary) {
+            instructions.push_str("\n\nThis temporary side chat cannot retain a worktree. Direct requests for a new worktree to the main conversation without calling create_worktree.");
+        }
+        instructions
+    }
+
+    pub fn fork_items(self) -> Vec<ResponseItem> {
+        vec![
+            ContextualUserFragment::into(self),
+            side_conversation_boundary(),
+        ]
+    }
+}
+
+impl ContextualUserFragment for SideConversationPolicy {
+    fn role(&self) -> &'static str {
+        "developer"
+    }
+
+    fn content_kind(&self) -> ContentItemKind {
+        ContentItemKind("side_conversation.policy".to_string())
+    }
+
+    fn markers(&self) -> (&'static str, &'static str) {
+        Self::type_markers()
+    }
+
+    fn type_markers() -> (&'static str, &'static str) {
+        ("<side_conversation>", "</side_conversation>")
+    }
+
+    fn body(&self) -> ContentItem {
+        input_text(self.instructions(/*existing*/ None))
+    }
+}
+
+pub fn side_conversation_boundary() -> ResponseItem {
+    ResponseInputItem::Message {
+        role: "user".to_string(),
+        content: vec![input_text(format!(
+            "{SIDE_BOUNDARY_TITLE}\n\n{SIDE_BOUNDARY_PROMPT}"
+        ))],
+        phase: None,
+    }
+    .into()
+}
+}

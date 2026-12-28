@@ -95,14 +95,11 @@ fn lower(source: &str, ns: &str, text: &str) -> Result<String, String> {
     Ok(format!("namespace {ns}\n\n{body}"))
 }
 
-pub fn translate(
-    root: &Path,
+pub(super) fn bindings<'a>(
     pkg: &Value,
-    src: &Path,
-    ns: &str,
     deps: &[Value],
-    libs: &BTreeMap<String, links::Library>,
-) -> Result<String, String> {
+    libs: &'a BTreeMap<String, links::Library>,
+) -> Result<(std::path::PathBuf, &'a str), String> {
     if deps.len() != 3
         || deps.iter().any(|d| {
             !d["kind"].is_null()
@@ -111,7 +108,7 @@ pub fn translate(
                 || d["uses_default_features"] != true
         })
     {
-        return Err("unsupported truncation dependencies".into());
+        return Err("unsupported protocol/string dependencies".into());
     }
     let dep = deps
         .iter()
@@ -138,6 +135,18 @@ pub fn translate(
         return Err("unsupported JSON binding".into());
     }
     let dir = Path::new(string(dep, "path")?).join("src");
+    Ok((dir, &text.namespace))
+}
+
+pub fn translate(
+    root: &Path,
+    pkg: &Value,
+    src: &Path,
+    ns: &str,
+    deps: &[Value],
+    libs: &BTreeMap<String, links::Library>,
+) -> Result<String, String> {
+    let (dir, text) = bindings(pkg, deps, libs)?;
     let read = |name: &str| {
         let file = inside(
             root,
@@ -149,7 +158,7 @@ pub fn translate(
     lower(
         &fs::read_to_string(src).map_err(|e| e.to_string())?,
         ns,
-        &text.namespace,
+        text,
     )
 }
 

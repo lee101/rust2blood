@@ -9,6 +9,8 @@ pub use build_script::Link;
 mod build_info;
 #[path = "context_ids.rs"]
 mod context_ids;
+#[path = "fragments.rs"]
+mod fragments;
 #[path = "install.rs"]
 mod install;
 #[path = "cargo_links.rs"]
@@ -183,6 +185,21 @@ fn translate(
         None
     };
     let entries = array(pkg, "dependencies")?;
+    if !program && pkg["name"] == fragments::PACKAGE {
+        let source = inside(dir, string(lib, "src_path")?)?;
+        let code = fragments::translate(root, pkg, &source, namespace, entries, libs)?;
+        for name in [
+            "AnsweredQuestion",
+            "RecapPrompt",
+            "SideConversationPolicy",
+            "RenderedFragment",
+            "AnnotatedContent",
+        ] {
+            types.insert(name.into(), format!("{namespace}.{name}"));
+        }
+        exports.insert("side_conversation_boundary".into(), 0);
+        return Ok(code);
+    }
     if !program && pkg["name"] == output::PACKAGE {
         let source = inside(dir, string(lib, "src_path")?)?;
         let code = output::translate(root, pkg, &source, namespace, entries, libs)?;

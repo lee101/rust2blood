@@ -1,0 +1,456 @@
+
+@derive(std.Json, std.Eq)
+@std.Json(tag: "type")
+pub enum ContentItemProvenance {
+    @std.Json(rename: "unknown") Unknown,
+    @std.Json(rename: "developer_instructions") DeveloperInstructions { from_additional_requirements: bool },
+    @std.Json(rename: "skills") Skills,
+    @std.Json(rename: "agents_md") AgentsMd,
+    @std.Json(rename: "harness") Harness { hook: bool },
+    @std.Json(rename: "tool") Tool { @std.Json(rename: "namespace", omit_empty) tool_namespace: Option<str> },
+    @std.Json(rename: "user") User,
+}
+
+@derive(std.Json, std.Eq)
+pub struct ContentItemMetadata { pub provenance: ContentItemProvenance }
+pub fn ContentItemMetadata.default() -> ContentItemMetadata { ContentItemMetadata { provenance: .Unknown } }
+pub fn ContentItemMetadata.harness() -> ContentItemMetadata { ContentItemMetadata { provenance: .Harness { hook: false } } }
+
+pub enum ImageReference { Inline { image_url: str }, File { file_id: str } }
+pub enum AudioReference { Inline { audio_url: str }, File { file_id: str } }
+@derive(std.Json, Copy)
+pub enum ImageDetail {
+    @std.Json(rename: "auto") Auto,
+    @std.Json(rename: "low") Low,
+    @std.Json(rename: "high") High,
+    @std.Json(rename: "original") Original,
+}
+
+pub enum ContentItem {
+    InputText { text: str },
+    OutputText { text: str, annotations: Option<Vec<std.json.Value>>, logprobs: Option<Vec<std.json.Value>> },
+    InputImage { image: ImageReference, detail: Option<ImageDetail> },
+    InputAudio { audio: AudioReference },
+}
+
+pub struct AnnotatedContent {
+    pub content: ContentItem,
+    pub kind: str,
+    pub metadata: ContentItemMetadata,
+}
+pub fn AnnotatedContent.from_parts(move content: ContentItem, move kind: str, move metadata: ContentItemMetadata) -> AnnotatedContent {
+    AnnotatedContent { content: move content, kind: move kind, metadata: move metadata }
+}
+pub fn AnnotatedContent.new(move content: ContentItem, move kind: str) -> AnnotatedContent {
+    AnnotatedContent.from_parts(move content,move kind,ContentItemMetadata.default())
+}
+pub fn AnnotatedContent.text(move text: str, move kind: str, move metadata: ContentItemMetadata) -> AnnotatedContent {
+    AnnotatedContent.from_parts(.InputText { text: move text },move kind,move metadata)
+}
+pub fn AnnotatedContent.into_parts(move part: AnnotatedContent) -> (ContentItem,str,ContentItemMetadata) {
+    (move part.content,move part.kind,move part.metadata)
+}
+
+pub struct MessageMetadata {
+    pub turn_id: Option<str> = .None,
+    pub create_time: Option<std.json.Value> = .None,
+    pub content_token_count: Option<u64> = .None,
+    pub content_item_kinds: Option<Vec<str>> = .None,
+    pub content_item_metadata: Option<Vec<ContentItemMetadata>> = .None,
+    pub cell_id: Option<str> = .None,
+    pub executed_tool_calls: Option<Vec<std.json.Value>> = .None,
+    pub tool_calls_complete: Option<bool> = .None,
+}
+pub struct Message {
+    pub role: str,
+    pub content: Vec<ContentItem>,
+    pub status: Option<str> = .None,
+    pub encrypted_content: Option<str> = .None,
+    pub id: Option<std.json.Value> = .None,
+    pub phase: Option<str> = .None,
+    pub internal_chat_message_metadata_passthrough: Option<MessageMetadata> = .None,
+}
+pub enum ResponseItem { Message(Message), Other(std.json.Value) }
+
+priv fn write_part(mut w: std.json.Writer, part: ContentItem) {
+    w.begin_object()
+    match part {
+        .InputText { text: s } => { w.field_str("type","input_text"); w.field_str("text",s) },
+        .OutputText { text: s, annotations: a, logprobs: l } => {
+            w.field_str("type","output_text")
+            w.field_str("text",s)
+            if a is .Some(v) { w.field("annotations",v) }
+            if l is .Some(v) { w.field("logprobs",v) }
+        },
+        .InputImage { image: image, detail: detail } => {
+            w.field_str("type","input_image")
+            match image {
+                .Inline { image_url: url } => w.field_str("image_url",url),
+                .File { file_id: id } => w.field_str("file_id",id),
+            }
+            if detail is .Some(d) { w.field("detail",d) }
+        },
+        .InputAudio { audio: audio } => {
+            w.field_str("type","input_audio")
+            match audio {
+                .Inline { audio_url: url } => w.field_str("audio_url",url),
+                .File { file_id: id } => w.field_str("file_id",id),
+            }
+        },
+    }
+    w.end_object()
+}
+
+pub fn ResponseItem.to_json(item: ResponseItem) -> str {
+    if item is .Other(value) { return std.json.encode(value) }
+    let w = std.json.Writer.new()
+    if item is .Message(m) {
+        w.begin_object()
+        w.field_str("type","message")
+        if m.encrypted_content is .Some(v) { w.field_str("encrypted_content",v) }
+        if m.status is .Some(v) { w.field_str("status",v) }
+        if m.id is .Some(v) { w.field("id",v) }
+        w.field_str("role",m.role)
+        w.key("content")
+        w.begin_array()
+        for part in m.content { write_part(mut w,part) }
+        w.end_array()
+        if m.phase is .Some(v) { w.field_str("phase",v) }
+        if m.internal_chat_message_metadata_passthrough is .Some(meta) {
+            w.key("internal_chat_message_metadata_passthrough")
+            w.begin_object()
+            if meta.turn_id is .Some(v) { w.field_str("turn_id",v) }
+            if meta.create_time is .Some(v) { w.field("create_time",v) }
+            if meta.content_item_kinds is .Some(v) { w.field("content_item_kinds",v) }
+            if meta.content_item_metadata is .Some(v) { w.field("content_item_metadata",v) }
+            if meta.cell_id is .Some(v) { w.field_str("cell_id",v) }
+            if meta.executed_tool_calls is .Some(v) { w.field("executed_tool_calls",v) }
+            if meta.tool_calls_complete is .Some(v) { w.field_bool("tool_calls_complete",v) }
+            w.end_object()
+        }
+        w.end_object()
+    }
+    std.json.Writer.finish(move w)
+}
+
+pub fn to_annotated_content(mut item: ResponseItem) -> Option<Vec<AnnotatedContent>> {
+    if item is .Other(_) { return .None }
+    let old = std.mem.replace(mut item,.Other(.Null))
+    let .Message(m) = move old else { return .None }
+    let kinds = Vec.new<str>()
+    let sources = Vec.new<ContentItemMetadata>()
+    if move m.internal_chat_message_metadata_passthrough.take() is .Some(meta) {
+        if move meta.content_item_kinds.take() is .Some(k) { kinds = move k }
+        if move meta.content_item_metadata.take() is .Some(data) { sources = move data }
+        m.internal_chat_message_metadata_passthrough = .Some(move meta)
+    }
+    kinds.reverse()
+    sources.reverse()
+    let content = std.mem.replace(mut m.content,[])
+    item = .Message(move m)
+    let out = Vec.with_capacity<AnnotatedContent>(content.len())
+    for part in move content {
+        let kind = kinds.pop() ?? "unknown"
+        let source = sources.pop() ?? ContentItemMetadata.default()
+        out.push(AnnotatedContent.from_parts(move part,move kind,move source))
+    }
+    .Some(move out)
+}
+
+pub fn set_annotated_content(mut item: ResponseItem, move parts: Vec<AnnotatedContent>) -> Option<()> {
+    if item is .Other(_) { return .None }
+    let old = std.mem.replace(mut item,.Other(.Null))
+    let .Message(m) = move old else { return .None }
+    let kinds = Vec.with_capacity<str>(parts.len())
+    let data = Vec.with_capacity<ContentItemMetadata>(parts.len())
+    let content = Vec.with_capacity<ContentItem>(parts.len())
+    let attributed = false
+    for part in move parts {
+        if !(part.metadata.provenance is .Unknown) { attributed = true }
+        content.push(move part.content)
+        kinds.push(move part.kind)
+        data.push(move part.metadata)
+    }
+    m.content = move content
+    let meta = m.internal_chat_message_metadata_passthrough.take() ?? MessageMetadata {}
+    meta.content_item_kinds = .Some(move kinds)
+    meta.content_item_metadata = if attributed { .Some(move data) } else { .None }
+    m.internal_chat_message_metadata_passthrough = .Some(move meta)
+    item = .Message(move m)
+    .Some(())
+}
+
+pub fn message_from_parts(move role: str, move parts: Vec<AnnotatedContent>) -> ResponseItem {
+    let item = ResponseItem.Message(Message { role: move role, content: [] })
+    let _ = set_annotated_content(mut item,move parts)
+    move item
+}
+
+pub fn replace_unavailable_message_images(mut item: ResponseItem, unavailable: (ImageReference) -> bool) {
+    let found = false
+    if item is .Message(m) {
+        for part in m.content {
+            if part is .InputImage { image: im, .. } && unavailable(im) { found = true; break }
+        }
+    }
+    if !found { return }
+    let .Some(parts) = to_annotated_content(mut item) else { return }
+    for i in 0..parts.len() {
+        if parts[i].content is .InputImage { image: im, .. } && unavailable(im) {
+            parts[i] = AnnotatedContent.text(UNAVAILABLE_IMAGE_TEXT.clone(),"images.unavailable",ContentItemMetadata.harness())
+        }
+    }
+    let _ = set_annotated_content(mut item,move parts)
+}
+
+priv fn text_slice(part: AnnotatedContent, text: str, start: u64, end: u64) -> AnnotatedContent {
+    let slice = text[start..end].clone()
+    let content: ContentItem = if part.content is .OutputText { .. } {
+        .OutputText { text: move slice, annotations: .None, logprobs: .None }
+    } else { .InputText { text: move slice } }
+    AnnotatedContent.from_parts(move content,part.kind.clone(),part.metadata.clone())
+}
+
+priv fn retain_edges(part: AnnotatedContent, text: str, start: u64, left: u64, right: u64,
+    mut out: Vec<AnnotatedContent>, mut notice: Option<str>) {
+    if start < left {
+        let end = text.floor_char_boundary(left-start)
+        if end > 0 { out.push(text_slice(part,text,0,end)) }
+    }
+    if move notice.take() is .Some(marker) {
+        out.push(AnnotatedContent.text(move marker,"unknown",ContentItemMetadata.harness()))
+    }
+    if start+text.len() > right {
+        let suffix = right-start
+        while suffix < text.len() && !text.is_char_boundary(suffix) { suffix += 1 }
+        if suffix < text.len() { out.push(text_slice(part,text,suffix,text.len())) }
+    }
+}
+
+pub fn truncate_annotated_text(move parts: Vec<AnnotatedContent>, max_tokens: u64) -> Vec<AnnotatedContent> {
+    let length: u64 = 0
+    for part in parts {
+        match part.content {
+            .InputText { text: s } => { length += s.len() },
+            .OutputText { text: s, .. } => { length += s.len() },
+            _ => {},
+        }
+    }
+    let budget = codex_utils_string.approx_bytes_for_tokens(max_tokens)
+    if length <= budget { return move parts }
+    // Each part starts on a UTF-8 boundary, so only the two cut parts
+    // need rounding. Do not concatenate the discarded middle.
+    let (left,tail) = codex_utils_string.split_budget(budget)
+    let right = length-tail
+    let n = codex_utils_string.approx_tokens_from_byte_count(length-budget)
+    let notice: Option<str> = .Some("…$n tokens truncated…")
+    let out = Vec.with_capacity<AnnotatedContent>(parts.len()+2)
+    let offset: u64 = 0
+    for part in move parts {
+        let length: u64 = match part.content {
+            .InputText { text: s } => s.len(),
+            .OutputText { text: s, .. } => s.len(),
+            _ => { out.push(move part); continue },
+        }
+        let start = offset
+        offset += length
+        if offset <= left || start >= right { out.push(move part); continue }
+        match part.content {
+            .InputText { text: s } => retain_edges(part,s,start,left,right,mut out,mut notice),
+            .OutputText { text: s, .. } => retain_edges(part,s,start,left,right,mut out,mut notice),
+            _ => {},
+        }
+    }
+    move out
+}
+
+pub struct RenderedFragment { pub role: str, pub annotated_content: AnnotatedContent }
+pub fn RenderedFragment.new(move role: str, move content: AnnotatedContent) -> RenderedFragment {
+    RenderedFragment { role: move role, annotated_content: move content }
+}
+pub fn RenderedFragment.into_parts(move f: RenderedFragment) -> (str,AnnotatedContent) {
+    (move f.role, move f.annotated_content)
+}
+pub fn RenderedFragment.into_message(move f: RenderedFragment) -> ResponseItem {
+    message_from_parts(move f.role,[move f.annotated_content])
+}
+
+pub trait ContextualUserFragment {
+    fn role(f: Self) -> str from {}
+    fn content_kind(f: Self) -> str from {}
+    fn content_metadata(f: Self) -> ContentItemMetadata from {}
+    fn markers(f: Self) -> (str,str) from {}
+    fn type_markers() -> (str,str)
+    fn body(f: Self) -> ContentItem from {}
+}
+
+pub struct AttributedFragment<F> { pub fragment: F, pub metadata: ContentItemMetadata }
+pub fn with_metadata<F: ContextualUserFragment>(move f: F, move meta: ContentItemMetadata) -> AttributedFragment<F> {
+    AttributedFragment { fragment: move f, metadata: move meta }
+}
+impl<F: ContextualUserFragment> ContextualUserFragment for AttributedFragment<F> {
+    fn role(f: Self) -> str { ContextualUserFragment.role(f.fragment) }
+    fn content_kind(f: Self) -> str { ContextualUserFragment.content_kind(f.fragment) }
+    fn content_metadata(f: Self) -> ContentItemMetadata { f.metadata.clone() }
+    fn markers(f: Self) -> (str,str) { ContextualUserFragment.markers(f.fragment) }
+    fn type_markers() -> (str,str) { ContextualUserFragment.type_markers<F>() }
+    fn body(f: Self) -> ContentItem { ContextualUserFragment.body(f.fragment) }
+}
+
+priv fn leading_bytes(text: str) -> u64 {
+    let i: u64 = 0
+    while i < text.len() {
+        let ch = std.text.decode_char(text,i)
+        if !std.text.is_whitespace(ch.c) { break }
+        i += ch.len
+    }
+    i
+}
+
+pub fn matches_marked_text(start: str, end: str, text: str) -> bool {
+    if start.is_empty() || end.is_empty() { return false }
+    let left = text[leading_bytes(text)..text.len()]
+    if left.len() < start.len() || !left.is_char_boundary(start.len()) { return false }
+    if !std.text.eq_ignore_ascii_case(left[0..start.len()],start) { return false }
+    let limit = left.len()
+    while limit > 0 {
+        let at = left.floor_char_boundary(limit-1)
+        if !std.text.is_whitespace(std.text.decode_char(left,at).c) { break }
+        limit = at
+    }
+    let s = left[0..limit]
+    if s.len() < end.len() { return false }
+    let offset = s.len()-end.len()
+    s.is_char_boundary(offset) && std.text.eq_ignore_ascii_case(s[offset..s.len()],end)
+}
+
+pub fn matches_text<F: ContextualUserFragment>(s: str) -> bool {
+    let pair = ContextualUserFragment.type_markers<F>()
+    matches_marked_text(pair.0,pair.1,s)
+}
+
+pub fn render<F: ContextualUserFragment>(f: F) -> ContentItem {
+    let pair = ContextualUserFragment.markers(f)
+    let content = ContextualUserFragment.body(f)
+    if pair.0.is_empty() && pair.1.is_empty() { return move content }
+    if content is .InputText { text: s } {
+        let out = pair.0.clone()
+        out.push(s)
+        out.push(pair.1)
+        return .InputText { text: move out }
+    }
+    move content
+}
+pub fn render_fragment<F: ContextualUserFragment>(f: F) -> RenderedFragment {
+    RenderedFragment.new(ContextualUserFragment.role(f),AnnotatedContent.from_parts(
+        render(f),ContextualUserFragment.content_kind(f),ContextualUserFragment.content_metadata(f)))
+}
+pub fn into_response_item<F: ContextualUserFragment>(move f: F) -> ResponseItem {
+    RenderedFragment.into_message(render_fragment(f))
+}
+pub fn into_boxed_response_item<F: ContextualUserFragment + std.Storable>(move f: Box<F>) -> ResponseItem {
+    RenderedFragment.into_message(render_fragment<F>(f.view()))
+}
+
+pub struct AnsweredQuestion { id: Option<str>, question: str, answer: str }
+pub fn AnsweredQuestion.new(id: str, question: str, answer: str) -> AnsweredQuestion {
+    let q = codex_utils_string.take_bytes_at_char_boundary(question,512).to_owned()
+    AnsweredQuestion {
+        id: if id.len() <= 512 { .Some(id.clone()) } else { .None },
+        question: q.replace("\n"," ").replace("\r"," "), answer: answer.clone(),
+    }
+}
+pub fn AnsweredQuestion.quoted_question(s: str) -> str {
+    let out = if s.contains("$$") || s.contains("@") { QUESTION_QUOTE_PREFIX.clone() } else { "> " }
+    let start: u64 = 0
+    while start < s.len() {
+        let next = s.find_from("\n",start) ?? s.len()
+        let end = if next < s.len() && next > start && s.byte(next-1) == 13 { next-1 } else { next }
+        if start != 0 {
+            out.push("\n>")
+            if start != end { out.push(" ") }
+        }
+        out.push(s[start..end])
+        start = next+1
+    }
+    move out
+}
+priv fn field(s: str) -> str {
+    std.json.encode(s).replace("$$","\\u0024").replace("@","\\u0040")
+}
+
+impl ContextualUserFragment for AnsweredQuestion {
+    fn role(f: Self) -> str { "user" }
+    fn content_kind(f: Self) -> str { "user.answered_question" }
+    fn content_metadata(f: Self) -> ContentItemMetadata { ContentItemMetadata.harness() }
+    fn type_markers() -> (str,str) { ("<send_user_message_question_reply>","</send_user_message_question_reply>") }
+    fn markers(f: Self) -> (str,str) {
+        if f.id is .None { return ("","") }
+        ContextualUserFragment.type_markers<AnsweredQuestion>()
+    }
+    fn body(f: Self) -> ContentItem {
+        let .Some(id) = f.id else {
+            let quote = AnsweredQuestion.quoted_question(f.question)
+            quote.push("\n\n")
+            quote.push(f.answer)
+            return .InputText { text: move quote }
+        }
+        let out = "\n[{\"answer\":"
+        out.push(std.json.encode(f.answer))
+        out.push(",\"question\":")
+        out.push(field(f.question))
+        out.push(",\"questionItemId\":")
+        out.push(field(id))
+        out.push("}]\n")
+        .InputText { text: move out }
+    }
+}
+
+pub struct RecapPrompt { history: str }
+pub fn RecapPrompt.new(history: str) -> RecapPrompt {
+    RecapPrompt { history: codex_utils_string.take_bytes_at_char_boundary(history,HISTORY_MAX_BYTES).to_owned() }
+}
+impl ContextualUserFragment for RecapPrompt {
+    fn role(f: Self) -> str { "user" }
+    fn content_kind(f: Self) -> str { "recap.prompt" }
+    fn content_metadata(f: Self) -> ContentItemMetadata { ContentItemMetadata.harness() }
+    fn markers(f: Self) -> (str,str) { ("","") }
+    fn type_markers() -> (str,str) { ("","") }
+    fn body(f: Self) -> ContentItem {
+        let out = PROMPT_PREFIX.clone()
+        out.push(f.history)
+        .InputText { text: move out }
+    }
+}
+
+@derive(Copy)
+pub enum SideConversationPolicy { Attached, Temporary }
+pub fn SideConversationPolicy.instructions(policy: SideConversationPolicy, existing: Option<str>) -> str {
+    let out = ""
+    if existing is .Some(s) && leading_bytes(s) < s.len() {
+        out.push(s)
+        out.push("\n\n")
+    }
+    out.push(SIDE_DEVELOPER_INSTRUCTIONS)
+    if policy is .Temporary {
+        out.push("\n\nThis temporary side chat cannot retain a worktree. Direct requests for a new worktree to the main conversation without calling create_worktree.")
+    }
+    move out
+}
+impl ContextualUserFragment for SideConversationPolicy {
+    fn role(f: Self) -> str { "developer" }
+    fn content_kind(f: Self) -> str { "side_conversation.policy" }
+    fn content_metadata(f: Self) -> ContentItemMetadata { ContentItemMetadata.harness() }
+    fn markers(f: Self) -> (str,str) { ContextualUserFragment.type_markers<SideConversationPolicy>() }
+    fn type_markers() -> (str,str) { ("<side_conversation>","</side_conversation>") }
+    fn body(f: Self) -> ContentItem { .InputText { text: f.instructions(.None) } }
+}
+pub fn side_conversation_boundary() -> ResponseItem {
+    let text = SIDE_BOUNDARY_TITLE.clone()
+    text.push("\n\n")
+    text.push(SIDE_BOUNDARY_PROMPT)
+    .Message(Message { role: "user", content: [.InputText { text: move text }] })
+}
+pub fn SideConversationPolicy.fork_items(policy: SideConversationPolicy) -> Vec<ResponseItem> {
+    [into_response_item(policy),side_conversation_boundary()]
+}
