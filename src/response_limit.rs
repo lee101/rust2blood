@@ -83,7 +83,7 @@ pub fn translate(source: &str, ns: &str) -> Result<String, String> {
 
 const RESPONSE: &str = include_str!("response_policy.rs.in");
 
-fn methods(source: &str) -> Result<BTreeMap<String, String>, String> {
+fn methods(source: &str, names: &[&str]) -> Result<BTreeMap<String, String>, String> {
     let mut found = BTreeMap::new();
     for item in syn::parse_file(source).map_err(|e| e.to_string())?.items {
         let Item::Impl(i) = item else { continue };
@@ -95,7 +95,7 @@ fn methods(source: &str) -> Result<BTreeMap<String, String>, String> {
                 continue;
             };
             let name = f.sig.ident.to_string();
-            if !matches!(name.as_str(), "chunk" | "bytes_stream") {
+            if !names.contains(&name.as_str()) {
                 continue;
             }
             f.attrs.retain(|a| !a.path().is_ident("doc"));
@@ -113,6 +113,22 @@ fn methods(source: &str) -> Result<BTreeMap<String, String>, String> {
     Ok(found)
 }
 
+fn check_methods(source: &str, names: &[&str]) -> Result<(), String> {
+    let expected = methods(RESPONSE, names)?;
+    if expected.len() != names.len() || methods(source, names)? != expected {
+        return Err(format!(
+            "unsupported HttpResponse permit checks: {}",
+            names.join(", ")
+        ));
+    }
+    Ok(())
+}
+
+pub fn frame_readers(source: &str, package: &str) -> Result<String, String> {
+    check_methods(source, &["chunk", "bytes_stream", "bytes", "json"])?;
+    Ok(include_str!("response_readers.blood").replace("@HTTP@", package))
+}
+
 pub fn guarded(source: &str, ns: &str, response: &str, policy: &str) -> Result<String, String> {
     guarded_using(source, ns, response, policy, None)
 }
@@ -124,9 +140,7 @@ fn guarded_using(
     policy: &str,
     budget: Option<&str>,
 ) -> Result<String, String> {
-    if methods(response)? != methods(RESPONSE)? {
-        return Err("unsupported HttpResponse chunk or stream permit checks".into());
-    }
+    check_methods(response, &["chunk", "bytes_stream"])?;
     let mut out = lower(source, ns, "PolicyBody", budget)?;
     out.push_str(&include_str!("response_policy.blood").replace("@POLICY@", policy));
     Ok(out)
@@ -225,6 +239,21 @@ pub fn bounded_response_tail(mut child: {reader}, length: Option<u64>, maximum: 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn reject_unguarded_response_decoders() {
+        let code = frame_readers(RESPONSE, "client").unwrap();
+        assert!(code.contains("client.response_limit.accept_chunk"));
+        for changed in [
+            RESPONSE.replace("self.permit.run(self.inner.json())", "self.inner.json()"),
+            RESPONSE.replace("self.inner.bytes()", "other.bytes()"),
+            RESPONSE.replace("permit.run(body.next())", "body.next()"),
+            RESPONSE.replace("pub async fn chunk", "#[cfg(test)] pub async fn chunk"),
+            RESPONSE.repeat(2),
+        ] {
+            assert!(frame_readers(&changed, "client").is_err());
+        }
+    }
 
     #[test]
     fn require_both_response_guards() {

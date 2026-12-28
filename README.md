@@ -1091,8 +1091,14 @@ network permit. The separate `response` module accepts framed drivers.
 them. `next_frame` runs a pending source's wait under the permit. Drivers
 must use nonblocking polls and cancellation-aware waits that remember
 notifications between poll and wait. Close the response on every path.
-This lowering checks the status and frame policies in `response.rs`; it
-does not implement reqwest's JSON decoder or a wire protocol driver.
+The compiler checks the permit guards on `chunk`, `bytes_stream`, `bytes`
+and `json` in `response.rs`. The byte readers ignore trailers. Use
+`HttpResponse.bounded_stream` for untrusted bodies: it checks exact size
+hints before reading and charges each chunk against the same budget as
+the process reader. `ByteStream.collect` and `ByteStream.json` consume and
+close the stream; manual callers of `next` must close it themselves.
+Typed decoding uses Blood's `std.Json`, not arbitrary serde deserializers.
+Charset-aware text decoding and the wire protocol driver remain separate.
 Use `response-limit FILE NS RESPONSE POLICY_NS --transport DRIVER --budget PACKAGE.response_limit`
 to share the same budget with a custom driver generated from the same
 Rust inputs. Native drivers and the complete Cargo package remain outside

@@ -77,7 +77,9 @@ pub fn translate(root: &Path, package: &str) -> Result<BTreeMap<&'static str, St
         crate::network_policy::translate(root, &ns("network_policy"))?,
     );
     let response = read(&dir.join("response.rs"))?;
-    units.insert("response", frames::emit(&response, package)?);
+    let mut frames = frames::emit(&response, package)?;
+    frames.push_str(&crate::response_limit::frame_readers(&response, package)?);
+    units.insert("response", frames);
     units.insert(
         "response_limit",
         crate::response_limit::guarded(

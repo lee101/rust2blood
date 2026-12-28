@@ -1,0 +1,111 @@
+
+pub enum ReadError {
+    Revoked, Cancelled, InvalidJson,
+    Request(@HTTP@.http_errors.RequestFailure),
+    Transport(@HTTP@.http_errors.TransportError),
+}
+
+// Like reqwest's chunk(), skip metadata but preserve zero-length data frames.
+pub fn HttpResponse.chunk<S: ?Discard + std.Storable + FrameSource>(
+    mut r: HttpResponse<S>
+) -> Option<std.bytes.Bytes> needs { std.tasks.Tasks } fails { ReadError } {
+    loop {
+        let frame = r.next_frame()
+        match move frame {
+            .Data(data) => { return .Some(move data) },
+            .Trailers(_) => {},
+            .End => { return .None },
+            .Failed(err) => { fail .Request(move err) },
+            .Revoked => { fail .Revoked },
+            .Cancelled => { fail .Cancelled },
+            .Pending => {},
+        }
+    }
+}
+
+pub struct ByteStream<S> {
+    priv response: HttpResponse<S>
+    priv budget: Option<@HTTP@.response_limit.Budget>
+    priv maximum: u64
+    priv done: bool
+}
+pub fn HttpResponse.bytes_stream<S: ?Discard>(move r: HttpResponse<S>) -> ByteStream<S> {
+    ByteStream { response: move r, budget: .None, maximum: 0, done: false }
+}
+pub fn HttpResponse.content_length<S: ?Discard + FrameSource>(r: HttpResponse<S>) -> Option<u64> {
+    let hint = r.size_hint()
+    if hint.upper == .Some(hint.lower) { return hint.upper }
+    .None
+}
+pub fn HttpResponse.bounded_stream<S: ?Discard + FrameSource>(
+    move r: HttpResponse<S>, maximum: u64
+) -> ByteStream<S> fails { ReadError } {
+    let budget = @HTTP@.response_limit.bounded_response_stream(r.content_length(),maximum)
+    if budget is .None {
+        HttpResponse.close(move r)
+        fail .Transport(.ResponseTooLarge { max_bytes: maximum })
+    }
+    ByteStream { response: move r, budget: move budget, maximum: maximum, done: false }
+}
+pub fn ByteStream.close<S: ?Discard + FrameSource>(move s: ByteStream<S>) {
+    HttpResponse.close(move s.response)
+}
+pub fn ByteStream.next<S: ?Discard + std.Storable + FrameSource>(
+    mut s: ByteStream<S>
+) -> Option<std.bytes.Bytes> needs { std.tasks.Tasks } fails { ReadError } {
+    if s.done { return .None }
+    let item = s.response.chunk() catch { err => {
+        s.done = true
+        if s.budget is .Some(_) {
+            match move err {
+                .Request(request) => { fail .Transport(@HTTP@.http_errors.map_error(.Request(move request))) },
+                .Revoked => { fail .Transport(.Policy(.Revoked)) },
+                other => { fail other },
+            }
+        }
+        fail err
+    } }
+    let .Some(data) = move item else { s.done = true; return .None }
+    if s.budget.take() is .Some(budget) {
+        if !@HTTP@.response_limit.accept_chunk(mut budget,data.len()) {
+            s.done = true
+            fail .Transport(.ResponseTooLarge { max_bytes: s.maximum })
+        }
+        s.budget = .Some(move budget)
+    }
+    .Some(move data)
+}
+pub fn ByteStream.collect<S: ?Discard + std.Storable + FrameSource>(
+    move s: ByteStream<S>
+) -> std.bytes.Bytes needs { std.tasks.Tasks } fails { ReadError } {
+    defer ByteStream.close(move s)
+    // Take the first buffer instead of duplicating single-frame responses.
+    let .Some(body) = s.next()? else { return std.bytes.Bytes.new() }
+    loop {
+        let .Some(next) = s.next()? else { return move body }
+        body.push_bytes(next.view_of())
+    }
+}
+pub fn HttpResponse.bytes<S: ?Discard + std.Storable + FrameSource>(
+    move r: HttpResponse<S>
+) -> std.bytes.Bytes needs { std.tasks.Tasks } fails { ReadError } {
+    ByteStream.collect(HttpResponse.bytes_stream(move r))?
+}
+pub fn ByteStream.json<T: std.Json, S: ?Discard + std.Storable + FrameSource>(
+    move s: ByteStream<S>
+) -> T needs { std.tasks.Tasks } fails { ReadError } {
+    let permit = s.response.permit.share()
+    defer @HTTP@.network_policy.NetworkPermit.close(move permit)
+    let data = ByteStream.collect(move s)?
+    let decoded = try std.json.decode_bytes<T>(data.view_of())
+    permit.check() catch { _ => { fail .Revoked } }
+    match move decoded {
+        .Ok(value) => move value,
+        .Err(_) => { fail .InvalidJson },
+    }
+}
+pub fn HttpResponse.json<T: std.Json, S: ?Discard + std.Storable + FrameSource>(
+    move r: HttpResponse<S>
+) -> T needs { std.tasks.Tasks } fails { ReadError } {
+    ByteStream.json<T,S>(HttpResponse.bytes_stream(move r))?
+}
