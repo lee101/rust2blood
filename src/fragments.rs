@@ -165,7 +165,10 @@ fn lower(
     for (key, value) in strings {
         let vis = if matches!(
             key.as_str(),
-            "COMPACTION_SUMMARY_KIND" | "UNAVAILABLE_IMAGE_TEXT" | "SIDE_BOUNDARY_TITLE"
+            "COMPACTION_SUMMARY_KIND"
+                | "HOOK_ADDITIONAL_CONTEXT_KIND"
+                | "UNAVAILABLE_IMAGE_TEXT"
+                | "SIDE_BOUNDARY_TITLE"
         ) {
             "pub"
         } else {

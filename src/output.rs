@@ -173,6 +173,8 @@ mod tests {
             ("1.2", "1.1"),
             ("cost <= remaining_budget", "cost < remaining_budget"),
             ("without_auth_challenge", "clone"),
+            ("bytes < link_budget", "bytes <= link_budget"),
+            ("max_bytes / 2", "max_bytes / 3"),
             ("previous.max", "previous.min"),
         ] {
             assert!(lower(&SOURCE.replace(old, new), "p", "s").is_err());

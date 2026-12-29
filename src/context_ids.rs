@@ -115,6 +115,16 @@ pub(super) fn protocol(root: &Path, path: &Path, thread_only: bool) -> Result<()
         }"#,
         ),
         (
+            "response_item_id",
+            "ResponseItemId",
+            "for_admitted_user_input",
+            r#"impl ResponseItemId {
+            pub fn for_admitted_user_input(uuid: uuid::Uuid) -> Self {
+                Self::with_suffix("msg_input", uuid)
+            }
+        }"#,
+        ),
+        (
             "context_window_id",
             "ContextWindowId",
             "new_uuid_v7",
@@ -243,6 +253,7 @@ mod tests {
         for (from, to) in [
             ("NAMESPACE_OID", "NAMESPACE_DNS"),
             ("now_v7", "new_v4"),
+            ("for_admitted_user_input", "for_other_input"),
             ("thread.to_string().as_bytes()", "thread.as_bytes()"),
             ("uuid::Uuid", "other::Uuid"),
         ] {

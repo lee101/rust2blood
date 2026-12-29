@@ -374,14 +374,27 @@ priv fn preview_text(result: CallToolResult) -> str {
 pub fn truncate_mcp_tool_result(move result: CallToolResult, limit: u64) -> CallToolResult {
     if codex_utils_string.serialized_json_bytes(result) <= limit { return move result }
     let text = preview_text(result)
+    let candidate = CallToolResult { content: [.Null],
+        structured_content: .None, is_error: result.is_error, meta: .None }
+    let remaining = limit / 2
+    for block in move result.content {
+        let .Some(kind) = block.get_view("type") else { continue }
+        if kind.as_str_view() != .Some("resource_link") { continue }
+        let .Some(uri) = block.get_view("uri") else { continue }
+        if uri.as_str_view() is .None { continue }
+        let bytes = codex_utils_string.serialized_json_bytes(block)
+        if bytes < remaining {
+            remaining -= bytes + 1
+            candidate.content.push(move block)
+        }
+    }
     let budget = limit
     loop {
         let part = if budget == 0 { "" } else { truncate_text(text,.Bytes(budget)) }
         let obj = std.json.object()
         obj.push("text",.Str { value: move part })
         obj.push("type",.Str { value: "text" })
-        let candidate = CallToolResult { content: [std.json.ObjectBuilder.finish(move obj)],
-            structured_content: .None, is_error: result.is_error, meta: .None }
+        candidate.content[0] = std.json.ObjectBuilder.finish(move obj)
         let size = codex_utils_string.serialized_json_bytes(candidate)
         if size <= limit || budget == 0 { return move candidate }
         let scaled = std.u64.saturating_mul(budget,limit)/size

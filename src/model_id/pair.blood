@@ -12,3 +12,32 @@ impl @IDS@.ModelIdKind for EnvironmentIdPair {
 pub fn EnvironmentIdPair.from_parts(move registered: @IDS@.RegisteredEnvironmentId, model: @IDS@.ModelEnvironmentId) -> EnvironmentIdPair {
     EnvironmentIdPair { registered: move registered, model }
 }
+
+@derive(std.Eq, std.Hash, std.Show)
+pub enum EnvironmentNames { Registered, Assigned(Vec<EnvironmentIdPair>) }
+
+pub fn EnvironmentNames.is_assigned(names: EnvironmentNames) -> bool {
+    names is .Assigned(_)
+}
+pub fn EnvironmentNames.model_id(names: EnvironmentNames, registered: str) -> Option<@IDS@.ModelEnvironmentId> {
+    let .Assigned(pairs) = names else { return .None }
+    for pair in pairs {
+        if pair.registered.as_str() == registered { return .Some(pair.model) }
+    }
+    .None
+}
+pub fn EnvironmentNames.can_name(names: EnvironmentNames, registered: str) -> bool {
+    !names.is_assigned() || names.model_id(registered) is .Some(_)
+}
+pub fn EnvironmentNames.display(names: EnvironmentNames, registered: str) -> Option<str> {
+    if !names.is_assigned() { return .Some(registered.clone()) }
+    let .Some(id) = names.model_id(registered) else { return .None }
+    .Some(std.text.show(id))
+}
+pub fn EnvironmentNames.resolve(names: EnvironmentNames, name: str) -> Option<str> {
+    let .Assigned(pairs) = names else { return .Some(name.clone()) }
+    for pair in pairs {
+        if std.text.show(pair.model) == name { return .Some(pair.registered.as_str().to_owned()) }
+    }
+    .None
+}

@@ -1098,7 +1098,8 @@ failing test and assertion label, not Rust's exact `#[track_caller]` span.
 translated string library and emits the mixed text, image, encrypted
 content and audio budget operations. The binding checks the production
 module, protocol types, budget conversion, plain-text classifier and MCP
-challenge removal. Per-error and cumulative error byte limits come from
+challenge removal. Typed resource links with string URIs share half the
+MCP budget, counting one separator byte per link. Per-error and cumulative error byte limits come from
 the Rust constants. The owned Blood API consumes vectors and MCP results
 instead of returning a Rust Cow. For measured metadata, supply a count,
 an indexed producer and a default-value callback; the producer is called
@@ -1115,7 +1116,9 @@ translator, permission resolver or sandbox implementation.
 `rust2blood libraries ROOT codex-thread-context-ids-test-support` emits
 the thread allocator followed by the fixture package. The allocator's
 protocol dependency is specialized to the checked UUID display, text
-window constructor and response-item suffix methods. This does not
+window constructor, response-item suffix and admitted input methods.
+Display turns get UUIDv7 IDs. The admission UUID is reused for the
+`msg_input_` response ID rather than allocating a second ID. This does not
 translate the protocol crate or the other allocation variants.
 
 The Blood API uses `std.Uuid` for the thread and returns the wire strings
@@ -1131,7 +1134,10 @@ the record fields, sequence version, decimal pool size, round count and
 environment prefix from Rust. It checks the remaining generator, key
 serialization and restore logic against supported syntax before lowering.
 The emitted code uses Blood's standard BLAKE3 implementation. No Rust
-generator or precomputed ID table is required at runtime.
+generator or precomputed ID table is required at runtime. The generated
+`EnvironmentNames` selection keeps assigned names separate from registered
+names, including empty selections. Reverse lookup matches the displayed
+alias exactly; it does not grant access.
 
 The Blood trait carries the namespace prefix. Each concrete binding
 specializes the Rust associated key and alias types in its `from_parts`

@@ -191,6 +191,7 @@ pub fn translate(
 }
 pub fn pair(file: File, ns: &str, dep: &str, types: &mut Types) -> Result<String> {
     check(file, include_str!("pair.rs.in"), &mut Params::default())?;
+    types.insert("EnvironmentNames".into(), format!("{ns}.EnvironmentNames"));
     for name in ["ModelEnvironmentId", "RegisteredEnvironmentId"] {
         types.insert(name.into(), format!("{dep}.{name}"));
     }
@@ -267,6 +268,18 @@ mod tests {
         .unwrap();
         assert_eq!(types["ModelEnvironmentId"], "lib.ids.ModelEnvironmentId");
         assert_eq!(types["EnvironmentIdPair"], "pairs.EnvironmentIdPair");
+        assert_eq!(types["EnvironmentNames"], "pairs.EnvironmentNames");
+        let changed = include_str!("pair.rs.in")
+            .replace("Self::Registered => true", "Self::Registered => false");
+        assert!(
+            pair(
+                syn::parse_file(&changed).unwrap(),
+                "pairs",
+                "lib.ids",
+                &mut types
+            )
+            .is_err()
+        );
         assert!(code.contains("impl lib.ids.ModelIdKind for EnvironmentIdPair"));
     }
 }
