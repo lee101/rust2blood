@@ -1,0 +1,165 @@
+namespace r2b
+
+priv struct Value {
+    code: str
+    ty: str
+}
+
+priv struct Parser {
+    pos: u64
+    remaining: u64 = 512
+    names: Vec<str> = []
+    types: Vec<str> = []
+}
+
+priv fn take(t: Vec<str>, mut p: Parser) -> str fails { Bad } {
+    if p.pos >= t.len() { fail Bad.Input("unexpected end") }
+    p.pos += 1
+    t[p.pos-1].clone()
+}
+
+priv fn eat(t: Vec<str>, mut p: Parser, token: str) -> bool {
+    if p.pos == t.len() || t[p.pos] != token { return false }
+    p.pos += 1
+    true
+}
+
+priv fn expect(t: Vec<str>, mut p: Parser, token: str) fails { Bad } {
+    if !eat(t,mut p,token) { fail Bad.Input("expected $token") }
+}
+
+priv fn parse_type(t: Vec<str>, mut p: Parser) -> str fails { Bad } {
+    if eat(t,mut p,"&") {
+        if eat(t,mut p,"'") { expect(t,mut p,"static")? }
+        expect(t,mut p,"str")?
+        return "str"
+    }
+    let ty = take(t,mut p)?
+    match ty {
+        "bool" => "bool",
+        "usize" | "u64" => "u64",
+        _ => fail Bad.Input("unsupported type $ty"),
+    }
+}
+
+priv fn require(v: Value, ty: str) fails { Bad } {
+    if v.ty != ty { fail Bad.Input("expected $ty") }
+}
+
+priv fn precedence(op: str) -> u64 {
+    match op {
+        "||" => 1,
+        "==" | ">" => 2,
+        "*" => 3,
+        _ => 0,
+    }
+}
+
+priv fn atom(t: Vec<str>, mut p: Parser, depth: u64) -> Value fails { Bad } {
+    let x = take(t,mut p)?
+    if x == "true" || x == "false" { return Value { code: move x, ty: "bool" } }
+    if x == "if" {
+        let cond = expression(t,mut p,1,depth+1)?
+        require(cond,"bool")?
+        expect(t,mut p,"{")?
+        let yes = expression(t,mut p,1,depth+1)?
+        expect(t,mut p,"}")?
+        expect(t,mut p,"else")?
+        expect(t,mut p,"{")?
+        let no = expression(t,mut p,1,depth+1)?
+        expect(t,mut p,"}")?
+        require(no,yes.ty)?
+        return Value { code: "if ${cond.code} {\n    ${yes.code}\n    } else {\n    ${no.code}\n    }", ty: yes.ty.clone() }
+    }
+    if x.byte(0) >= 48 && x.byte(0) <= 57 {
+        let n = std.num.parse_u64(x.replace("_","")) catch { _ => { fail Bad.Input("invalid integer $x") } }
+        return Value { code: "$n", ty: "u64" }
+    }
+    if !ident(x) { fail Bad.Input("unsupported expression $x") }
+    for i in 0..p.names.len() {
+        if p.names[i] == x {
+            let ty = p.types[i].clone()
+            let code = "v_$x"
+            return Value { code: move code, ty: move ty }
+        }
+    }
+    let c = Parser { pos: locate(t,"const",x)?, remaining: p.remaining }
+    expect(t,mut c,":")?
+    let ty = parse_type(t,mut c)?
+    expect(t,mut c,"=")?
+    let v = expression(t,mut c,1,depth+1)?
+    p.remaining = c.remaining
+    require(v,ty)?
+    expect(t,mut c,";")?
+    move v
+}
+
+priv fn expression(t: Vec<str>, mut p: Parser, min_prec: u64, depth: u64) -> Value fails { Bad } {
+    if p.remaining == 0 { fail Bad.Input("expression expansion limit") }
+    p.remaining -= 1
+    if depth > 32 { fail Bad.Input("expression too deep or cyclic") }
+    let v = atom(t,mut p,depth)?
+    while eat(t,mut p,".") {
+        let method = take(t,mut p)?
+        expect(t,mut p,"(")?
+        if method == "len" {
+            require(v,"str")?
+            v = Value { code: "${v.code}.len()", ty: "u64" }
+        } else {
+            require(v,"u64")?
+            let arg = expression(t,mut p,1,depth+1)?
+            require(arg,"u64")?
+            let a = v.code.clone()
+            let b = arg.code.clone()
+            if method == "div_ceil" {
+                if b == "0" || a.len() + b.len() > 32768 { fail Bad.Input("invalid div_ceil") }
+                v.code = "(($a / $b) + (if $a % $b == 0 { 0 } else { 1 }))"
+            } else if method == "saturating_mul" || method == "saturating_sub" || method == "saturating_add" {
+                v.code = "std.u64.${method}($a, $b)"
+            } else { fail Bad.Input("unsupported method $method") }
+        }
+        expect(t,mut p,")")?
+    }
+    if v.ty == "str" && v.code.starts_with("v_") { v.code = "${v.code}.clone()" }
+    while p.pos < t.len() {
+        let op = t[p.pos].clone()
+        let prec = precedence(op)
+        if prec < min_prec { break }
+        p.pos += 1
+        let rhs = expression(t,mut p,prec+1,depth+1)?
+        require(v,if op == "||" { "bool" } else { "u64" })?
+        require(rhs,v.ty)?
+        v.code = "(${v.code} $op ${rhs.code})"
+        if op != "*" { v.ty = "bool" }
+    }
+    move v
+}
+
+fn lower(t: Vec<str>, name: str) -> str fails { Bad } {
+    if !ident(name) { fail Bad.Input("invalid function name") }
+    let p = Parser { pos: locate(t,"fn",name)? }
+    if p.pos >= 3 && (t[p.pos-3] == "unsafe" || t[p.pos-3] == "async" || t[p.pos-3] == "extern" || t[p.pos-3] == "<literal>") {
+        fail Bad.Input("unsupported function qualifier")
+    }
+    expect(t,mut p,"(")?
+    let params = Vec.new<str>()
+    while !eat(t,mut p,")") {
+        let arg = take(t,mut p)?
+        if !ident(arg) { fail Bad.Input("invalid parameter") }
+        for old in p.names { if old == arg { fail Bad.Input("duplicate parameter") } }
+        expect(t,mut p,":")?
+        let ty = parse_type(t,mut p)?
+        params.push("v_$arg: $ty")
+        p.names.push(move arg)
+        p.types.push(move ty)
+        if !eat(t,mut p,",") { expect(t,mut p,")")?; break }
+    }
+    expect(t,mut p,"->")?
+    let ty = parse_type(t,mut p)?
+    expect(t,mut p,"{")?
+    let body = expression(t,mut p,1,0)?
+    require(body,ty)?
+    expect(t,mut p,"}")?
+    let args = std.text.join(params,", ")
+    "pub fn ${name}($args) -> $ty {\n    ${body.code}\n}"
+}

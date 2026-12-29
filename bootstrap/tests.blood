@@ -1,0 +1,35 @@
+namespace r2b
+
+priv fn sample(src: str) -> str {
+    let t = lex(src) catch { _ => { return "" } }
+    lower(t,"example") ?? ""
+}
+
+test "top-level selection skips commented, quoted and nested definitions" {
+    let source = r###"
+        // fn example() -> bool { false }
+        /* /* } */ fn example() -> bool { false } */
+        const DOC: &str = r#"fn example() -> bool { false }"#;
+        mod inner { fn example() -> bool { false } }
+        pub(super) const fn example() -> bool { true }
+    "###
+    assert sample(source) == "pub fn example() -> bool {\n    true\n}"
+}
+
+test "type-directed lowering and constant propagation" {
+    let src = "fn example(s: &str, n: usize) -> bool { s.len() > SIZE || n == 0 } const SIZE: usize = 2 * 1_024;"
+    assert sample(src) == "pub fn example(v_s: str, v_n: u64) -> bool {\n    ((v_s.len() > (2 * 1024)) || (v_n == 0))\n}"
+    let math = sample("fn example(x: u64) -> u64 { x.saturating_mul(9).div_ceil(16) }")
+    assert math.contains("std.u64.saturating_mul(v_x, 9) % 16")
+}
+
+test "reject unsupported or ambiguous inputs without emitting a fragment" {
+    assert sample("fn example() -> bool { 1 }").is_empty()
+    assert sample("fn example() -> u64 { 18446744073709551616 }").is_empty()
+    assert sample("async fn example() -> bool { true }").is_empty()
+    assert sample("fn example() -> bool { true } fn example() -> bool { false }").is_empty()
+    assert sample("fn example() -> u64 { unknown() }").is_empty()
+    assert sample("fn example() -> u64 { A } const A: u64 = A;").is_empty()
+    assert sample("fn example() -> u64 { 4.div_ceil(0) }").is_empty()
+    assert sample("fn example() -> bool { true } /*").is_empty()
+}
