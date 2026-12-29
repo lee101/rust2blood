@@ -5,6 +5,7 @@ mod generic;
 pub use generic::translate as translate_types;
 pub use generic::{translate_with_defaults, translate_with_methods};
 mod iterators;
+pub use iterators::translate_unicode17;
 mod maps;
 mod options;
 mod reductions;
@@ -91,6 +92,7 @@ struct Scope {
     constants: BTreeMap<String, String>,
     renamed: BTreeMap<String, String>,
     char_binding: Option<String>,
+    unicode17: bool,
     field_types: BTreeMap<(String, String), String>,
     local_types: BTreeMap<String, String>,
     locals: BTreeSet<String>,

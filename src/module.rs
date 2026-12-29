@@ -2204,7 +2204,15 @@ pub fn translate_linked(
     binding: Option<&str>,
     imports: &BTreeMap<String, (String, usize)>,
 ) -> Result<String> {
-    translate_unit(file, ns, binding, imports, false, &Effects::default())
+    translate_unit(
+        file,
+        ns,
+        binding,
+        imports,
+        false,
+        &Effects::default(),
+        false,
+    )
 }
 
 pub fn translate_program(
@@ -2212,7 +2220,7 @@ pub fn translate_program(
     ns: &str,
     imports: &BTreeMap<String, (String, usize)>,
 ) -> Result<String> {
-    translate_unit(file, ns, None, imports, true, &Effects::default())
+    translate_unit(file, ns, None, imports, true, &Effects::default(), false)
 }
 
 // Only statically known immutable string lists can be expanded in searches.
@@ -2275,6 +2283,7 @@ pub(super) fn translate_unit(
     imports: &BTreeMap<String, (String, usize)>,
     program: bool,
     effects: &Effects,
+    unicode17: bool,
 ) -> Result<String> {
     if program
         && file
@@ -2363,6 +2372,7 @@ pub(super) fn translate_unit(
         return Err(err);
     }
     let mut sc = scope(file);
+    sc.unicode17 = unicode17;
     sc.imports.clone_from(imports);
     sc.effects.clone_from(effects);
     fn process_import(u: &syn::ItemUse) -> Option<&'static str> {
@@ -2618,6 +2628,10 @@ pub(super) fn translate_unit(
 pub(super) fn assemble(ns: &str, defs: &[String]) -> String {
     let mut out = format!("namespace {ns}\n\n{}\n", defs.join("\n\n"));
     for (symbol, definition) in [
+        (
+            "rust_unicode17_alpha(",
+            include_str!("unicode17_alpha.blood"),
+        ),
         ("rust_from_utf8(", crate::utf8::RUNTIME),
         (
             "rust_sorted_keys",

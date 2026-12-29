@@ -81,6 +81,7 @@ const HELP: &str = "rust2blood 0.1.0
   rust2blood functions|methods|probes|method-probes ROOT --cfg CFG
   rust2blood target-modules ROOT CFG          Scan for one target
   rust2blood module FILE.rs NAMESPACE         Translate a self-contained module
+  rust2blood module FILE.rs NAMESPACE --unicode-17  Pin alphabetic lowercase collection to Rust 1.99
   rust2blood module FILE.rs NAMESPACE --char-binding NAME  Bind one external character mapping
   rust2blood async FILE NS [--types FILE] NAMES...  Lower resumable Boolean decisions
   rust2blood display FILE NS ROOTS...           Include enum Display match arms
@@ -727,6 +728,13 @@ fn run() -> Result<(), String> {
             }
         }
         [cmd, path] if cmd == "audit" => return scan(Path::new(path)),
+        [cmd, path, ns, flag]
+            if cmd == "module" && ns.split('.').all(ident) && flag == "--unicode-17" =>
+        {
+            let src = fs::read_to_string(path).map_err(|e| e.to_string())?;
+            let file = syn::parse_file(&src).map_err(|e| e.to_string())?;
+            println!("{}", rust2blood::translate_unicode17(&file, ns)?);
+        }
         [cmd, path, ns, flag, binding]
             if cmd == "module"
                 && ns.split('.').all(ident)

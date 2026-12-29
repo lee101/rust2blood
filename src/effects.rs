@@ -135,7 +135,7 @@ pub fn translate_effects(
         env: required(&symbols.env)?,
         stdio: required(&symbols.stdio)?,
     };
-    let code = module::translate_unit(file, ns, None, imports, program, &local)?;
+    let code = module::translate_unit(file, ns, None, imports, program, &local, false)?;
     for (export, calls) in [
         (&mut symbols.provider, &local.provider),
         (&mut symbols.env, &local.env),

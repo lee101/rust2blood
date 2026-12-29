@@ -21,6 +21,13 @@ pub fn bytes(v_n: u64) -> u64 {
 
 ## Port a workspace incrementally
 
+For bounded outcome keys, the module compiler lowers
+`s.chars().filter(|c| c.is_alphabetic()).take(n).flat_map(char::to_lowercase).collect::<String>()`.
+The limit counts accepted input scalars rather than output characters.
+Use `rust2blood module FILE NS --unicode-17` with Blood 0.0.24 to match
+Rust 1.99's Unicode 17 alphabetic set instead of the Blood Unicode 18
+default for this chain. This option is not general Unicode version emulation.
+
 ```sh
 rust2blood audit ../codex-infinity/codex-rs > audit.tsv
 rust2blood emit ../codex-infinity/codex-rs/utils/string/src/truncate.rs approx_token_count

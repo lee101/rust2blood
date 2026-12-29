@@ -2,6 +2,18 @@
 use super::*;
 use syn::{ExprMethodCall, RangeLimits};
 
+pub fn translate_unicode17(file: &syn::File, ns: &str) -> Result<String> {
+    module::translate_unit(
+        file,
+        ns,
+        None,
+        &BTreeMap::new(),
+        false,
+        &Effects::default(),
+        true,
+    )
+}
+
 impl Scope {
     fn predicate(&self, expr: &Expr, variable: &str) -> Result<String> {
         let Expr::Closure(c) = expr else {
@@ -31,7 +43,72 @@ impl Scope {
         };
         local.expr(body)
     }
+    // Count accepted scalars before expansion. Whole-string lowercasing
+    // would incorrectly introduce context-dependent Greek final sigma.
+    fn alphabetic_lowercase(&self, collect: &ExprMethodCall) -> Result<Option<String>> {
+        use quote::{ToTokens, quote};
+        if collect.method != "collect" {
+            return Ok(None);
+        }
+        let Expr::MethodCall(flat) = &*collect.receiver else {
+            return Ok(None);
+        };
+        let Expr::MethodCall(take) = &*flat.receiver else {
+            return Ok(None);
+        };
+        let Expr::MethodCall(filter) = &*take.receiver else {
+            return Ok(None);
+        };
+        let Expr::MethodCall(chars) = &*filter.receiver else {
+            return Ok(None);
+        };
+        let Some(Expr::Closure(test)) = filter.args.first() else {
+            return Ok(None);
+        };
+        let Some(Pat::Ident(arg)) = test.inputs.first() else {
+            return Ok(None);
+        };
+        let Some(count) = take.args.first() else {
+            return Ok(None);
+        };
+        let ident = &arg.ident;
+        let input = &chars.receiver;
+        let chain = quote!(#input.chars().filter(|#ident| #ident.is_alphabetic())
+            .take(#count).flat_map(char::to_lowercase));
+        let actual = collect.to_token_stream().to_string();
+        if (actual != quote!(#chain.collect()).to_string()
+            && actual != quote!(#chain.collect::<String>()).to_string())
+            || self.infer(input) != Some("str")
+        {
+            return Ok(None);
+        }
+        let source = self.arg(input)?;
+        let limit = self.expr(count)?;
+        let predicate = if self.unicode17 {
+            "rust_unicode17_alpha"
+        } else {
+            "std.text.is_alphabetic"
+        };
+        // U+0130 is the sole expanding lowercase scalar in Rust Unicode 17.
+        Ok(Some(format!(
+            r#"{{
+    let remaining: u64 = {limit}
+    let lowered = ""
+    for ch in {source}.chars() {{
+        if remaining == 0 {{ break }}
+        if !{predicate}(ch) {{ continue }}
+        remaining -= 1
+        std.text.push_char(mut lowered, std.text.lower_char(ch))
+        if ch == 304 {{ std.text.push_scalar(mut lowered, 775) }}
+    }}
+    lowered
+}}"#
+        )))
+    }
     pub(super) fn iterator_chain(&self, m: &ExprMethodCall) -> Result<Option<String>> {
+        if let Some(code) = self.alphabetic_lowercase(m)? {
+            return Ok(Some(code));
+        }
         if let Some(code) = self.reduction(m)? {
             return Ok(Some(code));
         }
