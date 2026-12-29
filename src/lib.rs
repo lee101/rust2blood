@@ -147,6 +147,13 @@ impl Scope {
                 }
             }
             Expr::Paren(p) => rec(&p.expr),
+            Expr::Unary(u)
+                if !self.full
+                    && matches!(u.op, syn::UnOp::Not(_))
+                    && self.infer(&u.expr) == Some("bool") =>
+            {
+                Ok(format!("!{}", rec(&u.expr)?))
+            }
             Expr::Cast(c)
                 if self.full && matches!(&*c.ty, Type::Path(t) if t.path.is_ident("f64")) =>
             {
@@ -166,10 +173,10 @@ impl Scope {
             }
             Expr::Cast(c) if ty(&c.ty)? == "u64" => {
                 let value = rec(&c.expr)?;
-                if self.full && matches!(self.infer(&c.expr), Some("u8" | "u16" | "u32")) {
-                    Ok(format!("({value}).to_u64()"))
-                } else {
-                    Ok(value)
+                match self.infer(&c.expr) {
+                    Some("bool") => Ok(format!("(if {value} {{ 1u64 }} else {{ 0u64 }})")),
+                    Some("u8" | "u16" | "u32") if self.full => Ok(format!("({value}).to_u64()")),
+                    _ => Ok(value),
                 }
             }
             Expr::Binary(b)
@@ -313,6 +320,9 @@ impl Scope {
                         return Err("let-else or shadowing".into());
                     }
                     lines.push(format!("let v_{k} = {}", self.expr(&init.expr)?));
+                    if self.infer(&init.expr) == Some("bool") {
+                        self.local_types.insert(k.clone(), "bool".into());
+                    }
                     self.locals.insert(k);
                 }
                 Stmt::Expr(e, None) if index + 1 == b.stmts.len() => lines.push(self.expr(e)?),
@@ -351,6 +361,9 @@ impl Scope {
                 return Err("parameter attributes".into());
             }
             let k = name(&a.pat)?;
+            if ty(&a.ty)? == "bool" {
+                self.local_types.insert(k.clone(), "bool".into());
+            }
             if ty(&a.ty)? == "str" {
                 self.borrowed_strings.insert(k.clone());
             }

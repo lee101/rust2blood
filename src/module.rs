@@ -206,6 +206,23 @@ impl Scope {
                 Some("i32")
             }
             Expr::Paren(p) => self.infer(&p.expr),
+            Expr::Lit(l) if matches!(l.lit, Lit::Bool(_)) => Some("bool"),
+            Expr::Unary(u) if matches!(u.op, syn::UnOp::Not(_)) => self.infer(&u.expr),
+            Expr::Binary(b)
+                if matches!(
+                    b.op,
+                    BinOp::Eq(_)
+                        | BinOp::Ne(_)
+                        | BinOp::Lt(_)
+                        | BinOp::Le(_)
+                        | BinOp::Gt(_)
+                        | BinOp::Ge(_)
+                        | BinOp::And(_)
+                        | BinOp::Or(_)
+                ) =>
+            {
+                Some("bool")
+            }
             Expr::Binary(b) => self.infer(&b.left).or_else(|| self.infer(&b.right)),
             Expr::If(i) => match i.then_branch.stmts.last()? {
                 Stmt::Expr(e, None) => self.infer(e),
