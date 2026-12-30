@@ -175,10 +175,12 @@ impl Scope {
             }
             Expr::Cast(c) if ty(&c.ty)? == "u64" => {
                 let value = rec(&c.expr)?;
-                match self.infer(&c.expr) {
-                    Some("bool") => Ok(format!("(if {value} {{ 1u64 }} else {{ 0u64 }})")),
-                    Some("u8" | "u16" | "u32") if self.full => Ok(format!("({value}).to_u64()")),
-                    _ => Ok(value),
+                if self.infer(&c.expr) == Some("bool") {
+                    Ok(format!("(if {value} {{ 1u64 }} else {{ 0u64 }})"))
+                } else if self.full && matches!(self.infer(&c.expr), Some("u8" | "u16" | "u32")) {
+                    Ok(format!("({value}).to_u64()"))
+                } else {
+                    Ok(value)
                 }
             }
             Expr::Binary(b)
@@ -210,6 +212,11 @@ impl Scope {
                     BinOp::Mul(_) => "*",
                     BinOp::Div(_) => "/",
                     BinOp::Rem(_) => "%",
+                    BinOp::BitAnd(_) if self.full => "&",
+                    BinOp::BitOr(_) if self.full => "|",
+                    BinOp::BitXor(_) if self.full => "^",
+                    BinOp::Shl(_) if self.full => "<<",
+                    BinOp::Shr(_) if self.full => ">>",
                     BinOp::Eq(_) => "==",
                     BinOp::Ne(_) => "!=",
                     BinOp::Lt(_) => "<",
@@ -363,13 +370,12 @@ impl Scope {
                 return Err("parameter attributes".into());
             }
             let k = name(&a.pat)?;
-            if ty(&a.ty)? == "bool" {
-                self.local_types.insert(k.clone(), "bool".into());
-            }
-            if ty(&a.ty)? == "str" {
+            let arg_ty = ty(&a.ty)?;
+            if arg_ty == "str" {
                 self.borrowed_strings.insert(k.clone());
             }
-            args.push(format!("v_{k}: {}", ty(&a.ty)?));
+            args.push(format!("v_{k}: {arg_ty}"));
+            self.local_types.insert(k.clone(), arg_ty);
             self.locals.insert(k);
         }
         Ok(format!(

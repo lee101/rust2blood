@@ -38,7 +38,7 @@ pub(super) fn module_type(
                 (PathArguments::None, "Duration") => Ok("std.time.Duration".into()),
                 (PathArguments::None, "char") => Ok("u32".into()),
                 (PathArguments::None, "String") => Ok("str".into()),
-                (PathArguments::None, "i64" | "u32" | "i32" | "u8" | "u16" | "f64") => Ok(n),
+                (PathArguments::None, "i64" | "u32" | "i32" | "u8" | "u16" | "f32" | "f64") => Ok(n),
                 (PathArguments::None, _) if types.contains(&n) => Ok(n),
                 (PathArguments::AngleBracketed(a),"BTreeSet") if a.args.len()==1&&matches!(&a.args[0],GenericArgument::Type(Type::Path(t)) if t.path.is_ident("String"))=>Ok("Map<str, bool>".into()),
                 (PathArguments::AngleBracketed(a), "BTreeMap") if a.args.len()==2 && a.args.iter().all(|a|matches!(a,GenericArgument::Type(Type::Path(t)) if t.path.is_ident("String")))=>Ok("Map<str, str>".into()),
@@ -1623,7 +1623,21 @@ impl Scope {
                         }));
                     }
                 }
-                let a = self.arg(&m.receiver)?;
+                // Immediate string predicates can borrow the trimmed range.
+                let a = if matches!(
+                    (n.as_str(), m.args.len()),
+                    ("is_empty" | "len", 0) | ("starts_with" | "ends_with" | "contains", 1)
+                ) && let Expr::MethodCall(trim) = &*m.receiver
+                    && trim.method == "trim"
+                    && trim.args.is_empty()
+                    && trim.turbofish.is_none()
+                    && trim.attrs.is_empty()
+                    && self.infer(&trim.receiver) == Some("str")
+                {
+                    format!("rust_trim_view({}, true, true)", self.arg(&trim.receiver)?)
+                } else {
+                    self.arg(&m.receiver)?
+                };
                 match (n.as_str(), m.args.len()) {
                     _ if self.infer(&m.receiver).is_some_and(|t| {
                         let method = (t.split('<').next().unwrap().to_owned(), n.clone());
@@ -2730,30 +2744,15 @@ pub(super) fn assemble(ns: &str, defs: &[String]) -> String {
         ),
         (
             "rust_trim_start",
-            r#"priv fn rust_trim_start(s: str) -> str {
-    let start: u64 = 0
-    for c in s.chars() {
-        let space = (c >= 9 && c <= 13) || c == 32 || c == 133 || c == 160 || c == 5760 || (c >= 8192 && c <= 8202) || c == 8232 || c == 8233 || c == 8239 || c == 8287 || c == 12288
-        if !space { break }
-        start += rust_utf8_width(c)
-    }
-    s[start..s.len()].clone()
-}"#,
+            "priv fn rust_trim_start(s: str) -> str { rust_trim_view(s,true,false).clone() }",
         ),
         (
             "rust_trim_space",
-            r#"priv fn rust_trim_space(s: str, both: bool) -> str {
-    let start: u64 = 0
-    let end: u64 = 0
-    let offset: u64 = 0
-    for c in s.chars() {
-        let space = (c >= 9 && c <= 13) || c == 32 || c == 133 || c == 160 || c == 5760 || (c >= 8192 && c <= 8202) || c == 8232 || c == 8233 || c == 8239 || c == 8287 || c == 12288
-        if !space && both && end == 0 { start = offset }
-        offset += rust_utf8_width(c)
-        if !space { end = offset }
-    }
-    s[start..end].clone()
-}"#,
+            "priv fn rust_trim_space(s: str, both: bool) -> str { rust_trim_view(s,both,true).clone() }",
+        ),
+        (
+            "rust_trim_view(",
+            include_str!("trim_view.blood").trim_end(),
         ),
         (
             "rust_min",
@@ -2925,7 +2924,14 @@ mod tests {
         let out=compile("fn outer(s:&str)->String{fn lower(t:&str)->String{t.trim().chars().map(|c|match c{'A'|'B'=>'x',o=>o}).collect::<String>()} lower(s)}").unwrap();
         assert!(out.contains("scalar == 65 || scalar == 66"));
         assert!(out.contains("priv fn rust_trim_space"));
-        assert!(out.contains("priv fn rust_utf8_width"));
+        assert!(out.contains("priv fn rust_trim_view"));
+        assert!(!out.contains("priv fn rust_utf8_width"));
+    }
+    #[test]
+    fn trimmed_predicate_borrows_without_materializing() {
+        let out = compile("fn blank(s:&str)->bool { s.trim().is_empty() }").unwrap();
+        assert!(out.contains("rust_trim_view(v_s, true, true).is_empty()"));
+        assert!(!out.contains(".clone()"));
     }
 }
 

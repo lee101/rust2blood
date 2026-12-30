@@ -1,0 +1,66 @@
+pub struct Instructions { text: str, source: Option<@paths@.AbsolutePathBuf> }
+pub struct LoadedUserInstructions { instructions: Option<Instructions>, warnings: Vec<str> }
+priv struct Snapshot { last: Option<Instructions>, active: Vec<str> }
+pub struct CodexHomeUserInstructionsProvider {
+    priv home: @paths@.AbsolutePathBuf
+    priv state: std.sync.Shared<std.sync.Mutex<Snapshot>>
+}
+
+pub fn CodexHomeUserInstructionsProvider.new(home: @paths@.AbsolutePathBuf) -> CodexHomeUserInstructionsProvider {
+    CodexHomeUserInstructionsProvider { home: home.clone(), state: std.sync.Shared.new_mutex(Snapshot { last: .None, active: [] }) }
+}
+pub fn CodexHomeUserInstructionsProvider.share(p: CodexHomeUserInstructionsProvider) -> CodexHomeUserInstructionsProvider {
+    CodexHomeUserInstructionsProvider { home: p.home.clone(), state: p.state.share() }
+}
+pub fn CodexHomeUserInstructionsProvider.close(move p: CodexHomeUserInstructionsProvider) {
+    std.sync.Shared.release_mutex(move p.state)
+}
+
+@TRIM@
+priv fn candidate(path: str) -> str needs { std.sys.Fs } fails { std.sys.IoError } {
+    let info = std.sys.Fs.stat_follow_os(std.path.OsPath.from_str(path))?
+    if !(info.kind is .File) { return "" }
+    let bytes = std.bytes.Bytes.from_vec(std.sys.Fs.read(path)?)
+    let text = std.bytes.Bytes.into_str_lossy(move bytes)
+    let trimmed = rust_trim_view(text,true,true)
+    if trimmed.len() == text.len() { return move text }
+    trimmed.to_owned()
+}
+
+priv fn refresh(mut state: Snapshot, found: Option<Instructions>, warnings: Vec<str>) -> LoadedUserInstructions {
+    if found is .Some(_) || warnings.is_empty() { state.last = found.clone() }
+    let fresh = Vec.new<str>()
+    for warning in warnings {
+        if !state.active.contains(warning) { fresh.push(warning.clone()) }
+    }
+    state.active = warnings.clone()
+    LoadedUserInstructions { instructions: state.last.clone(), warnings: move fresh }
+}
+
+pub fn CodexHomeUserInstructionsProvider.load_user_instructions(p: CodexHomeUserInstructionsProvider) -> LoadedUserInstructions needs { std.sys.Fs } {
+    let loaded = read_user_instructions(p.home)
+    p.state.with_mutex { mut state => refresh(mut state,loaded.instructions,loaded.warnings) }
+}
+
+// One-shot consumers have no previous snapshot to retain or warnings to suppress.
+pub fn read_user_instructions(home: @paths@.AbsolutePathBuf) -> LoadedUserInstructions needs { std.sys.Fs } {
+    let warnings = Vec.new<str>()
+    let found: Option<Instructions> = .None
+    for name in ["AGENTS.override.md", "AGENTS.md"] {
+        let source = home.join_literal(name)
+        let path = source.display()
+        let text = candidate(path) catch {
+            err => {
+                if !(err.kind is .NotFound) {
+                    warnings.push("Failed to read global AGENTS.md instructions from `$path`: $err")
+                }
+                continue
+            }
+        }
+        if !text.is_empty() {
+            found = .Some(Instructions { text: move text, source: .Some(move source) })
+            break
+        }
+    }
+    LoadedUserInstructions { instructions: move found, warnings: move warnings }
+}

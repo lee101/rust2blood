@@ -56,7 +56,8 @@ fn emit(parser: &str, stream: &str, ns: &str) -> Result<String, String> {
             return Err("unsupported change to Codex patch grammar".into());
         }
     }
-    let mut out = include_str!("patch_parser.blood").to_owned();
+    let mut out = include_str!("patch_parser.blood")
+        .replace("@TRIM@", include_str!("trim_view.blood").trim_end());
     for (key, value) in values {
         let tag = format!("@{key}@");
         if !out.contains(&tag) {

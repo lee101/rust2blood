@@ -119,7 +119,9 @@ pub fn translate(
     ] {
         exports.insert(name.into(), 0);
     }
-    let body = include_str!("terminal.blood").replace("@ALIASES@", aliases.trim_end());
+    let body = include_str!("terminal.blood")
+        .replace("@TRIM@", include_str!("trim_view.blood").trim_end())
+        .replace("@ALIASES@", aliases.trim_end());
     Ok(format!("namespace {ns}\n\n{body}"))
 }
 

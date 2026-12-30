@@ -3,6 +3,11 @@ fn emit(src: &str) -> Result<String, String> {
     translate(&syn::parse_file(src).unwrap(), &[])
 }
 #[test]
+fn bool_index_cast() {
+    let out = emit("fn index(p: usize, inter: bool) -> usize { p * 2 + inter as usize }").unwrap();
+    assert!(out.contains("(if v_inter { 1u64 } else { 0u64 })"));
+}
+#[test]
 fn integer_and_constant() {
     assert_eq!(
         emit("const K: usize=4; pub const fn budget(n:usize)->usize{n.saturating_mul(K)}").unwrap(),

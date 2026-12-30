@@ -20,6 +20,24 @@ pub trait FrameSource {
 }
 
 pub struct Payload<S> { pub headers: @HTTP@.request_ids.CodexHeaderMap, pub source: S }
+pub struct Buffered { priv body: Option<std.bytes.Bytes> }
+impl FrameSource for Buffered {
+    fn poll(mut source: Self) -> Frame {
+        let .Some(bytes) = source.body.take() else { return .End }
+        .Data(move bytes)
+    }
+    fn wait_ready(source: Self) {}
+    fn size_hint(source: Self) -> SizeHint {
+        let n = if source.body is .Some(bytes) { bytes.len() } else { 0u64 }
+        SizeHint { lower: n, upper: .Some(n) }
+    }
+    fn is_end_stream(source: Self) -> bool { source.body is .None }
+    fn release(move source: Self) {}
+}
+pub fn buffered(move headers: @HTTP@.request_ids.CodexHeaderMap, move bytes: std.bytes.Bytes) -> Payload<Buffered> {
+    let body: Option<std.bytes.Bytes> = if bytes.len() == 0 { .None } else { .Some(move bytes) }
+    Payload { headers: move headers, source: Buffered { body: move body } }
+}
 pub struct HttpResponse<S> {
     pub status: u64
     pub headers: @HTTP@.request_ids.CodexHeaderMap
@@ -38,6 +56,20 @@ pub fn from_authorized<S: std.Storable + FrameSource>(
 ) -> HttpResponse<S> {
     HttpResponse.new(authorized.reply.status,move authorized.reply.value,move authorized.permit)
 }
+// Only for responses obtained outside a managed route. Routed replies must
+// retain their original permit through from_authorized.
+pub fn direct_permit(url: std.url.Url) -> @HTTP@.network_policy.NetworkPermit fails { @HTTP@.network_policy.NetworkPolicyDenied } {
+    let policy = @HTTP@.network_policy.NetworkPolicy.unmanaged()
+    defer @HTTP@.network_policy.NetworkPolicy.close(move policy)
+    policy.acquire(url)?
+}
+pub fn from_direct<S: ?Discard + std.Storable + FrameSource>(
+    url: std.url.Url, status: u64, move payload: Payload<S>
+) -> HttpResponse<S> fails { @HTTP@.network_policy.NetworkPolicyDenied } {
+    let permit = direct_permit(url) catch { e => { FrameSource.release(move payload.source); fail e } }
+    HttpResponse.new(status,move payload,move permit)
+}
+pub fn HttpResponse.codex_headers<S: ?Discard>(r: HttpResponse<S>) -> view @HTTP@.request_ids.CodexHeaderMap { r.headers }
 pub fn HttpResponse.error_for_status_ref<S: ?Discard>(r: HttpResponse<S>) fails { StatusError } {
     r.permit.check() catch { _ => { fail .Revoked } }
     if r.status >= 400 && r.status < 600 { fail .Status(r.status) }

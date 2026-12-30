@@ -19,7 +19,8 @@ fn shape(text: &str) -> Result<String, String> {
             true
         }
         Item::Impl(i) => matches!(&*i.self_ty, Type::Path(p)
-            if p.path.segments.last().is_some_and(|s| s.ident == "PolicyBody")),
+            if p.path.segments.last().is_some_and(|s| s.ident == "PolicyBody")
+                || p.path.is_ident("HttpResponse")),
         _ => true,
     });
     StripDocs.visit_file_mut(&mut file);
@@ -48,6 +49,9 @@ mod tests {
             ("body.permit.check().is_err()", "false"),
             ("self.inner.headers()", "other.headers()"),
             ("http_body::Body::size_hint", "wrong_hint"),
+            ("acquire(inner.url())", "acquire(other.url())"),
+            ("reqwest::Response::from(response)", "other(response)"),
+            ("&self.inner", "&other.inner"),
         ] {
             assert!(emit(&MODEL.replace(old, new), "client").is_err(), "{old}");
         }

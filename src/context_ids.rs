@@ -10,7 +10,9 @@ const SOURCE: &str = include_str!("context_ids.rs.in");
 const SUPPORT: &str = include_str!("context_support.rs.in");
 
 pub fn inline_protocol(pkg: &Value, dep: &Value) -> bool {
-    let binding = if pkg["name"] == super::plugins::PACKAGE {
+    let binding = if pkg["name"] == super::instructions::PACKAGE {
+        dep["name"] == "codex-extension-api"
+    } else if pkg["name"] == super::plugins::PACKAGE {
         dep["name"] == "codex-exec-server-protocol"
     } else {
         (pkg["name"] == PACKAGE

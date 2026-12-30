@@ -71,7 +71,7 @@ priv fn process(mut p: Parser, raw: str, final_line: bool) fails { ParseError } 
     let number = p.number
     let count = p.hunks.len()
     let updating = count > 0 && p.hunks[count-1].kind == Kind.Update
-    let line = rust_trim_space(raw, !updating)
+    let line = rust_trim_view(raw,!updating,true)
     if number == 1 {
         if line != @BEGIN_PATCH_MARKER@ { fail ParseError { line: number } }
         return
@@ -81,12 +81,12 @@ priv fn process(mut p: Parser, raw: str, final_line: bool) fails { ParseError } 
         return
     }
     if count == 0 && line.starts_with(@ENVIRONMENT_ID_MARKER@) {
-        let id = rust_trim_space(line[@ENVIRONMENT_ID_MARKER@.len()..line.len()], true)
+        let id = rust_trim_view(line[@ENVIRONMENT_ID_MARKER@.len()..line.len()],true,true)
         if id.is_empty() || p.environment_id is .Some(_) { fail ParseError { line: number } }
-        p.environment_id = .Some(id)
+        p.environment_id = .Some(id.to_owned())
         return
     }
-    let end = line == @END_PATCH_MARKER@ || (final_line && rust_trim_space(raw, true) == @END_PATCH_MARKER@)
+    let end = line == @END_PATCH_MARKER@ || (final_line && rust_trim_view(raw,true,true) == @END_PATCH_MARKER@)
     let add = line.starts_with(@ADD_FILE_MARKER@)
     let del = line.starts_with(@DELETE_FILE_MARKER@)
     if end || add || del || line.starts_with(@UPDATE_FILE_MARKER@) {
@@ -133,7 +133,7 @@ pub fn finish(mut p: Parser) fails { ParseError } {
     if !p.ended { fail ParseError { line: p.number } }
 }
 pub fn parse_patch(input: str) -> Parser fails { ParseError } {
-    let lines = std.text.lines(rust_trim_space(input, true))
+    let lines = std.text.lines(rust_trim_view(input,true,true))
     if lines.len() < 2 { fail ParseError { line: 1 } }
     let start: u64 = 0
     let end = lines.len()-1
@@ -141,24 +141,10 @@ pub fn parse_patch(input: str) -> Parser fails { ParseError } {
         start += 1
         end -= 1
     }
-    if rust_trim_space(lines[start], true) != @BEGIN_PATCH_MARKER@ || rust_trim_space(lines[end], true) != @END_PATCH_MARKER@ { fail ParseError { line: 1 } }
+    if rust_trim_view(lines[start],true,true) != @BEGIN_PATCH_MARKER@ || rust_trim_view(lines[end],true,true) != @END_PATCH_MARKER@ { fail ParseError { line: 1 } }
     let p = new()
     for i in start..end+1 { process(mut p, lines[i], i == end)? }
     finish(mut p)?
     p
 }
-priv fn rust_trim_space(s: str, both: bool) -> str {
-    let start: u64 = 0
-    let end: u64 = 0
-    let offset: u64 = 0
-    for c in s.chars() {
-        let space = (c >= 9 && c <= 13) || c == 32 || c == 133 || c == 160 || c == 5760 || (c >= 8192 && c <= 8202) || c == 8232 || c == 8233 || c == 8239 || c == 8287 || c == 12288
-        if !space && both && end == 0 { start = offset }
-        offset += rust_utf8_width(c)
-        if !space { end = offset }
-    }
-    s[start..end].clone()
-}
-priv fn rust_utf8_width(c: u32) -> u64 {
-    if c < 128 { 1 } else if c < 2048 { 2 } else if c < 65536 { 3 } else { 4 }
-}
+@TRIM@

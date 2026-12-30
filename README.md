@@ -49,6 +49,12 @@ The companion project **codex-infinity-blood** contains an example manifest, a n
 
 ## Whole modules and migration reports
 
+Generated string trims scan only the requested edges, stopping at the
+first non-whitespace scalar on each side. They use Unicode whitespace,
+not Blood's ASCII-only default trim. For example, `s.trim().is_empty()`
+on a known string borrows the resulting range without allocating a string.
+An owned result still copies the retained bytes.
+
 `rust2blood module FILE.rs NAMESPACE` translates a restricted synchronous Rust module, including named structs, inherent methods, selected string operations, ranges, Option patterns and formatting. The emitter rejects unsupported declarations and excludes conventional cfg(test) test modules. Validate each output with Blood and compare behavior against Rust. This is a syntax-based compiler without Rust type inference, macro expansion or Cargo feature resolution.
 
 The following commands use tracked Rust files under ROOT.
@@ -835,6 +841,12 @@ logical symlinks establishes a sandbox boundary.
 
 ### Separate Blood libraries
 
+`rust2blood libraries "$root" codex-home` checks the provider and the
+extension API instruction declarations against the supported Rust source.
+The Blood adapter uses synchronous filesystem reads. Its shared handles
+retain the last good snapshot across read errors; one-shot callers can
+use `read_user_instructions` to avoid allocating a cache or mutex.
+
 ```sh
 rust2blood libraries "$root" codex-utils-home-dir codex-utils-string > graph.json
 ```
@@ -1253,6 +1265,11 @@ Consumers supply the Blood `http` and `tls` dependencies for cookie storage
 and trust anchor import. The response reader accepts a process stream and
 network permit. The separate `response` module accepts framed drivers.
 `from_authorized` moves the route pool's final permit into the response.
+`from_direct` wraps unmanaged replies only. The compiler checks the Rust
+`From` implementations for both reqwest and http responses, including the
+unmanaged policy acquisition. Use `buffered(headers, bytes)` to construct
+a payload for either path without implementing a frame driver. It reports
+the exact remaining size and transfers the buffer at most once.
 `poll_frame` forwards data, trailers and request failures without flattening
 them. `next_frame` runs a pending source's wait under the permit. Drivers
 must use nonblocking polls and cancellation-aware waits that remember

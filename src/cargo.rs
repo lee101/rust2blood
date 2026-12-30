@@ -11,6 +11,8 @@ mod build_info;
 mod cargo_bin;
 #[path = "content_support.rs"]
 mod content_support;
+#[path = "instructions.rs"]
+mod instructions;
 #[path = "context_ids.rs"]
 mod context_ids;
 #[path = "execpolicy/mod.rs"]
@@ -295,6 +297,13 @@ fn translate(
         for name in ["UnixListener", "UnixStream"] {
             types.insert(name.into(), format!("{namespace}.{name}"));
         }
+        return Ok(code);
+    }
+    if !program && pkg["name"] == instructions::PACKAGE {
+        let source = inside(dir, string(lib, "src_path")?)?;
+        let code = instructions::translate(root, pkg, &source, namespace, entries, libs)?;
+        let name = "CodexHomeUserInstructionsProvider";
+        types.insert(name.into(), format!("{namespace}.{name}"));
         return Ok(code);
     }
     if !program && pkg["name"] == content_support::PACKAGE {
