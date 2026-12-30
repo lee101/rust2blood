@@ -66,15 +66,76 @@ struct Mode {
     decode_only: bool,
     std_map: bool,
 }
-fn ty(t: &Type, local: &BTreeSet<String>, mode: Mode) -> Option<String> {
-    let Type::Path(p) = t else { return None };
-    if mode.decode_only
-        && p.qself.is_none()
+// Resolve explicit file-level imports before generating both the Blood type
+// and the isolated Rust oracle. A bare Value might come from TOML or elsewhere.
+pub fn qualify_json_values(file: &mut syn::File) {
+    use syn::visit_mut::VisitMut;
+    struct Qualify(BTreeSet<String>);
+    impl VisitMut for Qualify {
+        fn visit_type_mut(&mut self, ty: &mut Type) {
+            if let Type::Path(p) = ty
+                && p.qself.is_none()
+                && let Some(id) = p.path.get_ident()
+                && self.0.contains(&id.to_string())
+            {
+                *ty = syn::parse_quote!(serde_json::Value);
+            } else {
+                syn::visit_mut::visit_type_mut(self, ty);
+            }
+        }
+    }
+    let mut names = BTreeSet::new();
+    for item in &file.items {
+        let Item::Use(u) = item else { continue };
+        if attrs(&u.attrs).is_none() {
+            continue;
+        }
+        let syn::UseTree::Path(path) = &u.tree else {
+            continue;
+        };
+        if path.ident != "serde_json" {
+            continue;
+        }
+        match &*path.tree {
+            syn::UseTree::Name(n) if n.ident == "Value" => {
+                names.insert(n.ident.to_string());
+            }
+            syn::UseTree::Rename(n) if n.ident == "Value" => {
+                names.insert(n.rename.to_string());
+            }
+            _ => {}
+        }
+    }
+    if names.is_empty() {
+        return;
+    }
+    let mut visitor = Qualify(names);
+    for item in &mut file.items {
+        match item {
+            Item::Struct(s) if s.generics.params.is_empty() => {
+                visitor.visit_fields_mut(&mut s.fields)
+            }
+            Item::Enum(e) if e.generics.params.is_empty() => {
+                for v in &mut e.variants {
+                    visitor.visit_fields_mut(&mut v.fields);
+                }
+            }
+            _ => {}
+        }
+    }
+}
+
+fn json_value(p: &syn::TypePath) -> bool {
+    p.qself.is_none()
         && p.path.segments.len() == 2
         && p.path.segments[0].ident == "serde_json"
         && p.path.segments[1].ident == "Value"
         && p.path.segments.iter().all(|s| s.arguments.is_empty())
-    {
+}
+
+fn ty(t: &Type, local: &BTreeSet<String>, mode: Mode) -> Option<String> {
+    let Type::Path(p) = t else { return None };
+    if json_value(p) {
         return Some("std.json.Value".into());
     }
     if p.qself.is_some() || p.path.segments.len() != 1 {
@@ -344,6 +405,13 @@ fn lower(item: &Item, local: &BTreeSet<String>, mode: Mode) -> Option<(String, S
 // inputs. Omit application code, custom derives and unrelated attribute macros.
 fn sample(t: &Type, present: bool, local: &BTreeMap<String, usize>) -> String {
     let Type::Path(p) = t else { unreachable!() };
+    if json_value(p) {
+        return if present {
+            r#"serde_json::json!({"a":[true,17,null,"猫"],"z":{"nested":false}})"#.into()
+        } else {
+            "serde_json::Value::Null".into()
+        };
+    }
     let seg = &p.path.segments[0];
     match seg.ident.to_string().as_str() {
         "String" if !present => "String::new()".into(),
@@ -453,9 +521,15 @@ fn fixture(item: &Item, local: &BTreeMap<String, usize>) -> (String, String, Vec
 pub struct Schema<'a> {
     pub name: String,
     pub code: String,
+    root_start: usize,
     items: Vec<&'a Item>,
 }
 impl Schema<'_> {
+    /// Only the root declaration; a module emits its local dependencies once.
+    pub fn root_code(&self) -> &str {
+        &self.code[self.root_start..]
+    }
+
     pub fn probe_all(&self, file: &syn::File, ns: &str) -> Result<String, String> {
         let mut src = PRELUDE.to_string();
         let mut main = String::from("fn main(){\n");
@@ -552,6 +626,7 @@ fn build_schema<'a>(file: &'a syn::File, root: &'a Item, mode: Mode) -> Option<S
         return Some(Schema {
             name,
             code,
+            root_start: 0,
             items: vec![root],
         });
     }
@@ -616,6 +691,7 @@ fn build_schema<'a>(file: &'a syn::File, root: &'a Item, mode: Mode) -> Option<S
             }
         }
         let (_, decl) = lower(item, local, mode)?;
+        schema.root_start = schema.code.len();
         schema.code += &decl;
         schema.items.push(item);
         visiting.remove(&name);
@@ -625,6 +701,7 @@ fn build_schema<'a>(file: &'a syn::File, root: &'a Item, mode: Mode) -> Option<S
     let mut result = Schema {
         name,
         code: String::new(),
+        root_start: 0,
         items: vec![],
     };
     visit(
@@ -672,6 +749,31 @@ mod tests {
 }
 
 #[test]
+fn json_values_require_the_serde_json_import() {
+    for (import, accepted) in [
+        ("use serde_json::Value as Data;", true),
+        ("use toml::Value as Data;", false),
+        (
+            "#[cfg(feature=\"json\")] use serde_json::Value as Data;",
+            false,
+        ),
+        ("", false),
+    ] {
+        let mut file = syn::parse_file(&format!(
+            "{import} #[derive(Serialize, Deserialize)] struct Record {{ data: Option<Vec<Data>> }}"
+        ))
+        .unwrap();
+        qualify_json_values(&mut file);
+        let result = schema(&file, file.items.last().unwrap());
+        assert_eq!(result.is_some(), accepted);
+        if let Some(s) = result {
+            assert!(s.code.contains("Option<Vec<std.json.Value>>"));
+            assert!(s.probe("test", 0).contains("serde_json::json!"));
+        }
+    }
+}
+
+#[test]
 fn nested_schema_checks_the_whole_closure() {
     let derive = "#[derive(Serialize,Deserialize)]";
     for (dep, ok) in [
@@ -688,6 +790,11 @@ fn nested_schema_checks_the_whole_closure() {
         assert_eq!(result.is_some(), ok);
         if let Some(s) = result {
             assert_eq!(s.code.matches("pub enum Leaf").count(), 1);
+            assert!(s.root_code().contains("pub struct Root"));
+            assert!(!s.root_code().contains("pub enum Leaf"));
+            let leaf = schema(&file, &file.items[1]).unwrap();
+            assert_eq!(leaf.root_code(), leaf.code);
+            assert_eq!(format!("{}{}", leaf.root_code(), s.root_code()), s.code);
             assert!(s.probe("demo", 0).contains("make_0(true)"));
         }
     }

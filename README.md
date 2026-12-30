@@ -120,6 +120,19 @@ The shapes pass follows conventional library module paths and explicit imports a
 
 ### Serde wire types
 
+`rust2blood wire-catalog ROOT` emits JSON Lines for packaging. Each row
+contains the Rust source path (`file`), type name (`name`), matching
+`wire-probes` key (`reference`) and Blood declaration (`source`). Group
+declarations from the same file in the same namespace: each local type
+is emitted once rather than repeated for every record that uses it.
+Use `wire-types` instead for independent, self-contained declarations.
+
+Wire codecs support `serde_json::Value` and explicit file-level imports
+such as `use serde_json::Value as JsonValue;`. Unresolved names are not
+assumed to be JSON. The generated probes include nested data and nulls.
+The catalog covers data representations only; it does not certify the
+enclosing Cargo package's runtime behavior.
+
 `rust2blood wire FILE NS TYPE` generates a Blood JSON codec for a selected standalone record, transparent scalar wrapper or unit-variant enum deriving both Serialize and Deserialize. It supports a subset of serde attributes including explicit names, case conversion, aliases, scalar defaults and rejection of unknown fields. Other data types, custom codecs and unmodeled attributes still need work.
 
 `wire-types ROOT` emits supported file-level declarations in isolated namespaces. `wire-probes ROOT` emits reference Rust that retains the data declarations and serde attributes and samples nonempty and empty fields and every supported enum variant. Use the companion project's `make wire-parity` on trusted input.
