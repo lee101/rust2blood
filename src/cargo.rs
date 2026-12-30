@@ -27,6 +27,8 @@ mod headers_helper;
 mod install;
 #[path = "cargo_links.rs"]
 mod links;
+#[path = "memories_read.rs"]
+mod memories_read;
 #[path = "milestones.rs"]
 mod milestones;
 #[path = "output.rs"]
@@ -35,6 +37,8 @@ mod output;
 mod plugins;
 #[path = "process_hardening.rs"]
 mod process_hardening;
+#[path = "sandbox_summary.rs"]
+mod sandbox_summary;
 #[path = "sleep_inhibitor.rs"]
 mod sleep_inhibitor;
 #[path = "cargo_modules.rs"]
@@ -326,6 +330,52 @@ fn translate(
         let code = sleep_inhibitor::translate(&source, target, namespace, entries)?;
         for name in ["SleepPlatform", "SleepInhibitor"] {
             types.insert(name.into(), format!("{namespace}.{name}"));
+        }
+        return Ok(code);
+    }
+    if !program && pkg["name"] == sandbox_summary::PACKAGE {
+        let source = inside(dir, string(lib, "src_path")?)?;
+        let code = sandbox_summary::translate(pkg, &source, target, namespace, entries, libs)?;
+        for name in [
+            "NetworkSandboxPolicy",
+            "FileSystemAccessMode",
+            "FileSystemSpecialPath",
+            "FileSystemPath",
+            "FileSystemSandboxEntry",
+            "FileSystemSandboxPolicy",
+            "PermissionProfile",
+        ] {
+            types.insert(name.into(), format!("{namespace}.{name}"));
+        }
+        for name in [
+            "summarize_permission_profile",
+            "summarize_permission_profile_category",
+        ] {
+            exports.insert(name.into(), 3);
+        }
+        return Ok(code);
+    }
+    if !program && pkg["name"] == memories_read::PACKAGE {
+        let source = inside(dir, string(lib, "src_path")?)?;
+        let code = memories_read::translate(pkg, &source, target, namespace, entries, libs)?;
+        for name in [
+            "MemoryCitationEntry",
+            "MemoryCitation",
+            "MemoryVersion",
+            "MemoriesUsageKind",
+            "MemoryUsageItem",
+        ] {
+            types.insert(name.into(), format!("{namespace}.{name}"));
+        }
+        for name in [
+            "memory_root",
+            "build_memory_tool_developer_instructions",
+            "parse_memory_citation",
+            "thread_ids_from_memory_citation",
+            "classify_memory_path",
+            "memories_usage_from_command",
+        ] {
+            exports.insert(name.into(), 1);
         }
         return Ok(code);
     }

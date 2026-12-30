@@ -14,13 +14,16 @@ pub fn inline_protocol(pkg: &Value, dep: &Value) -> bool {
         dep["name"] == "codex-extension-api"
     } else if pkg["name"] == super::plugins::PACKAGE {
         dep["name"] == "codex-exec-server-protocol"
+    } else if pkg["name"] == super::memories_read::PACKAGE {
+        dep["name"] == "codex-protocol" || dep["name"] == "codex-shell-command"
     } else {
         (pkg["name"] == PACKAGE
             || pkg["name"] == super::milestones::PACKAGE
             || pkg["name"] == super::output::PACKAGE
             || pkg["name"] == super::fragments::PACKAGE
             || pkg["name"] == super::content_support::PACKAGE
-            || pkg["name"] == super::approval::PACKAGE)
+            || pkg["name"] == super::approval::PACKAGE
+            || pkg["name"] == super::sandbox_summary::PACKAGE)
             && dep["name"] == "codex-protocol"
     };
     binding

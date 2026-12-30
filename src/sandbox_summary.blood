@@ -1,0 +1,293 @@
+@derive(Copy, std.Eq)
+pub enum NetworkSandboxPolicy {
+    Restricted,
+    Enabled,
+}
+
+pub fn NetworkSandboxPolicy.is_enabled(p: NetworkSandboxPolicy) -> bool {
+    p == .Enabled
+}
+
+@derive(Copy, std.Eq)
+pub enum FileSystemAccessMode {
+    Read,
+    Write,
+    None,
+}
+
+pub fn FileSystemAccessMode.can_write(m: FileSystemAccessMode) -> bool {
+    m == .Write
+}
+
+pub enum FileSystemSpecialPath {
+    Root,
+    Minimal,
+    ProjectRoots(Option<str>),
+    Tmpdir,
+    SlashTmp,
+    InheritedMetadata,
+    Unknown,
+}
+
+pub enum FileSystemPath {
+    Path(@uris@.PathUri),
+    Special(FileSystemSpecialPath),
+    GlobPattern(str),
+}
+
+pub struct FileSystemSandboxEntry {
+    pub path: FileSystemPath,
+    pub access: FileSystemAccessMode,
+}
+
+pub struct FileSystemSandboxPolicy {
+    pub entries: Vec<FileSystemSandboxEntry>,
+}
+
+pub fn FileSystemSandboxPolicy.read_only() -> FileSystemSandboxPolicy {
+    FileSystemSandboxPolicy { entries: Vec.new<FileSystemSandboxEntry>() }
+}
+
+pub fn FileSystemSandboxPolicy.restricted(move entries: Vec<FileSystemSandboxEntry>) -> FileSystemSandboxPolicy {
+    FileSystemSandboxPolicy { entries: move entries }
+}
+
+priv fn uri_text(p: @uris@.PathUri) -> str {
+    p.to_url().text.clone()
+}
+
+pub fn FileSystemSandboxPolicy.has_full_disk_write_access(p: FileSystemSandboxPolicy) -> bool {
+    let best_root_write = false
+    let i: u64 = 0
+    while i < p.entries.len() {
+        if p.entries[i].path is .Special(.Root) {
+            best_root_write = p.entries[i].access.can_write()
+        }
+        i += 1
+    }
+    best_root_write
+}
+
+pub fn FileSystemSandboxPolicy.can_write_path(
+    p: FileSystemSandboxPolicy,
+    target: @uris@.PathUri,
+    cwd: @uris@.PathUri,
+    workspace_roots: [@uris@.PathUri],
+) -> bool {
+    let best_depth: u64 = 0
+    let has_match = false
+    let allowed = false
+    let i: u64 = 0
+    while i < p.entries.len() {
+        let entry_access = p.entries[i].access
+        match p.entries[i].path {
+            .Path(base) => {
+                if target.starts_with(base) {
+                    let depth = base.lexical_depth() ?? 0
+                    if !has_match || depth >= best_depth {
+                        has_match = true
+                        best_depth = depth
+                        allowed = entry_access.can_write()
+                    }
+                }
+            }
+            .Special(.Root) => {
+                if !has_match || 0 >= best_depth {
+                    has_match = true
+                    best_depth = 0
+                    allowed = entry_access.can_write()
+                }
+            }
+            .Special(.ProjectRoots(subpath)) => {
+                if subpath is .None {
+                    if target.starts_with(cwd) {
+                        let depth = cwd.lexical_depth() ?? 0
+                        if !has_match || depth >= best_depth {
+                            has_match = true
+                            best_depth = depth
+                            allowed = entry_access.can_write()
+                        }
+                    }
+                    let r: u64 = 0
+                    while r < workspace_roots.len() {
+                        if target.starts_with(workspace_roots[r]) {
+                            let depth = workspace_roots[r].lexical_depth() ?? 0
+                            if !has_match || depth >= best_depth {
+                                has_match = true
+                                best_depth = depth
+                                allowed = entry_access.can_write()
+                            }
+                        }
+                        r += 1
+                    }
+                }
+            }
+            _ => {}
+        }
+        i += 1
+    }
+    allowed
+}
+
+pub enum PermissionProfile {
+    Disabled,
+    External(NetworkSandboxPolicy),
+    Managed(FileSystemSandboxPolicy, NetworkSandboxPolicy),
+}
+
+pub fn PermissionProfile.from_runtime_permissions(
+    move fs: FileSystemSandboxPolicy,
+    network: NetworkSandboxPolicy,
+) -> PermissionProfile {
+    .Managed(move fs, network)
+}
+
+pub fn PermissionProfile.workspace_write_with_path_uris(
+    extra_roots: [@uris@.PathUri],
+    network: NetworkSandboxPolicy,
+    exclude_tmpdir_env_var: bool,
+    exclude_slash_tmp: bool,
+) -> PermissionProfile {
+    let entries = Vec.new<FileSystemSandboxEntry>()
+    entries.push(FileSystemSandboxEntry {
+        path: .Special(.ProjectRoots(.None)),
+        access: .Write,
+    })
+    if !exclude_slash_tmp {
+        entries.push(FileSystemSandboxEntry {
+            path: .Special(.SlashTmp),
+            access: .Write,
+        })
+    }
+    if !exclude_tmpdir_env_var {
+        entries.push(FileSystemSandboxEntry {
+            path: .Special(.Tmpdir),
+            access: .Write,
+        })
+    }
+    let i: u64 = 0
+    while i < extra_roots.len() {
+        let parsed = @uris@.PathUri.parse(uri_text(extra_roots[i])) catch { _ => { i += 1; continue } }
+        entries.push(FileSystemSandboxEntry {
+            path: .Path(move parsed),
+            access: .Write,
+        })
+        i += 1
+    }
+    .Managed(FileSystemSandboxPolicy.restricted(move entries), network)
+}
+
+pub fn PermissionProfile.network_sandbox_policy(p: PermissionProfile) -> NetworkSandboxPolicy {
+    match p {
+        .Disabled => .Enabled,
+        .External(net) => net,
+        .Managed(_, net) => net,
+    }
+}
+
+priv enum SummaryDetail {
+    CategoryOnly,
+    IncludeWritableRoots,
+}
+
+pub fn summarize_permission_profile(
+    permission_profile: PermissionProfile,
+    cwd: @uris@.PathUri,
+    workspace_roots: [@uris@.PathUri],
+) -> str {
+    summarize_with_detail(permission_profile, cwd, workspace_roots, .IncludeWritableRoots)
+}
+
+pub fn summarize_permission_profile_category(
+    permission_profile: PermissionProfile,
+    cwd: @uris@.PathUri,
+    workspace_roots: [@uris@.PathUri],
+) -> str {
+    summarize_with_detail(permission_profile, cwd, workspace_roots, .CategoryOnly)
+}
+
+priv fn summarize_with_detail(
+    permission_profile: PermissionProfile,
+    cwd: @uris@.PathUri,
+    workspace_roots: [@uris@.PathUri],
+    detail: SummaryDetail,
+) -> str {
+    let network_access = permission_profile.network_sandbox_policy().is_enabled()
+    let summary = ""
+    match permission_profile {
+        .Disabled => { return "danger-full-access" }
+        .External(_) => { summary = "external-sandbox" }
+        .Managed(policy, _) => {
+            if policy.has_full_disk_write_access() {
+                if network_access { return "danger-full-access" }
+                return "external-sandbox"
+            }
+            let workspace_writable = false
+            let other_writes = false
+            let tmpdir_writable = false
+            let slash_tmp_writable = false
+            let cwd_str = uri_text(cwd)
+            let i: u64 = 0
+            while i < policy.entries.len() {
+                if policy.entries[i].access.can_write() {
+                    match policy.entries[i].path {
+                        .Path(path) => {
+                            if uri_text(path) == cwd_str {
+                                workspace_writable = true
+                            } else {
+                                other_writes = true
+                            }
+                        }
+                        .Special(.ProjectRoots(.None)) => { workspace_writable = true }
+                        .Special(.ProjectRoots(.Some(_))) => { other_writes = true }
+                        .Special(.Root) => { other_writes = true }
+                        .Special(.Tmpdir) => { tmpdir_writable = true }
+                        .Special(.SlashTmp) => { slash_tmp_writable = true }
+                        _ => {}
+                    }
+                }
+                i += 1
+            }
+
+            let is_posix = if cwd.infer_path_convention() is .Some(conv) {
+                conv == @uris@.PathConvention.Posix
+            } else {
+                false
+            }
+            if workspace_writable && (cwd.is_opaque() || policy.can_write_path(cwd, cwd, workspace_roots)) {
+                match detail {
+                    .CategoryOnly => { summary = "workspace-write" }
+                    .IncludeWritableRoots => {
+                        let out = "workspace-write [workdir"
+                        if slash_tmp_writable { out.push(", /tmp") }
+                        if tmpdir_writable { out.push(", $$TMPDIR") }
+                        let r: u64 = 0
+                        while r < workspace_roots.len() {
+                            if uri_text(workspace_roots[r]) != cwd_str
+                                && policy.can_write_path(workspace_roots[r], cwd, workspace_roots)
+                            {
+                                out.push(", ")
+                                out.push(workspace_roots[r].inferred_native_path_string())
+                            }
+                            r += 1
+                        }
+                        out.push("]")
+                        summary = move out
+                    }
+                }
+            } else if workspace_writable
+                || other_writes
+                || tmpdir_writable
+                || (is_posix && slash_tmp_writable)
+            {
+                summary = "custom permissions"
+            } else {
+                summary = "read-only"
+            }
+        }
+    }
+    if network_access {
+        summary.push(" (network access enabled)")
+    }
+    move summary
+}

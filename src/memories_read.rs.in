@@ -1,0 +1,193 @@
+pub mod citations;
+mod metrics;
+mod prompts;
+pub mod usage;
+
+use codex_utils_absolute_path::AbsolutePathBuf;
+
+pub use prompts::build_memory_tool_developer_instructions;
+
+const MEMORY_TOOL_DEVELOPER_INSTRUCTIONS_SUMMARY_TOKEN_LIMIT: usize = 5_000;
+
+pub fn memory_root(codex_home: &AbsolutePathBuf) -> AbsolutePathBuf {
+    codex_home.join("memories")
+}
+// ---
+pub const MEMORIES_USAGE_METRIC: &str = "codex.memories.usage";
+// ---
+use crate::MEMORY_TOOL_DEVELOPER_INSTRUCTIONS_SUMMARY_TOKEN_LIMIT;
+use codex_utils_absolute_path::AbsolutePathBuf;
+
+pub async fn build_memory_tool_developer_instructions(
+    codex_home: &AbsolutePathBuf,
+) -> Option<String> {
+    let base_path = codex_home.join("memories");
+    let memory_summary_path = base_path.join("memory_summary.md");
+    let mut memory_summary = std::fs::read_to_string(&memory_summary_path).ok()?;
+    memory_summary = memory_summary.trim().to_string();
+    if memory_summary.is_empty() {
+        return None;
+    }
+    if memory_summary.len() > MEMORY_TOOL_DEVELOPER_INSTRUCTIONS_SUMMARY_TOKEN_LIMIT * 4 {
+        memory_summary.truncate(MEMORY_TOOL_DEVELOPER_INSTRUCTIONS_SUMMARY_TOKEN_LIMIT * 4);
+    }
+
+    Some(format!(
+        "Memory files are stored under `{}`.\n- {}/memory_summary.md (already provided below; do NOT open again)\n\n========= MEMORY_SUMMARY BEGINS =========\n{}\n========= MEMORY_SUMMARY ENDS =========",
+        base_path.display(),
+        base_path.display(),
+        memory_summary
+    ))
+}
+// ---
+use codex_protocol::ThreadId;
+use codex_protocol::memory_citation::MemoryCitation;
+use codex_protocol::memory_citation::MemoryCitationEntry;
+use std::collections::HashSet;
+
+pub fn parse_memory_citation(citations: Vec<String>) -> Option<MemoryCitation> {
+    let mut entries = Vec::new();
+    let mut rollout_ids = Vec::new();
+    let mut seen_rollout_ids = HashSet::new();
+
+    for citation in citations {
+        if let Some(entries_block) =
+            extract_block(&citation, "<citation_entries>", "</citation_entries>")
+        {
+            entries.extend(
+                entries_block
+                    .lines()
+                    .filter_map(parse_memory_citation_entry),
+            );
+        }
+
+        if let Some(ids_block) = extract_ids_block(&citation) {
+            for id in ids_block
+                .lines()
+                .map(str::trim)
+                .filter(|line| !line.is_empty())
+            {
+                if seen_rollout_ids.insert(id.to_string()) {
+                    rollout_ids.push(id.to_string());
+                }
+            }
+        }
+    }
+
+    if entries.is_empty() && rollout_ids.is_empty() {
+        None
+    } else {
+        Some(MemoryCitation {
+            entries,
+            rollout_ids,
+        })
+    }
+}
+
+pub fn thread_ids_from_memory_citation(memory_citation: &MemoryCitation) -> Vec<ThreadId> {
+    memory_citation
+        .rollout_ids
+        .iter()
+        .filter_map(|id| ThreadId::try_from(id.as_str()).ok())
+        .collect()
+}
+
+fn parse_memory_citation_entry(line: &str) -> Option<MemoryCitationEntry> {
+    let line = line.trim();
+    if line.is_empty() {
+        return None;
+    }
+
+    let (location, note) = line.rsplit_once("|note=[")?;
+    let note = note.strip_suffix(']')?.trim().to_string();
+    let (path, line_range) = location.rsplit_once(':')?;
+    let (line_start, line_end) = line_range.split_once('-')?;
+
+    Some(MemoryCitationEntry {
+        path: path.trim().to_string(),
+        line_start: line_start.trim().parse().ok()?,
+        line_end: line_end.trim().parse().ok()?,
+        note,
+    })
+}
+
+fn extract_block<'a>(text: &'a str, open: &str, close: &str) -> Option<&'a str> {
+    let (_, rest) = text.split_once(open)?;
+    let (body, _) = rest.split_once(close)?;
+    Some(body)
+}
+
+fn extract_ids_block(text: &str) -> Option<&str> {
+    extract_block(text, "<rollout_ids>", "</rollout_ids>")
+        .or_else(|| extract_block(text, "<thread_ids>", "</thread_ids>"))
+}
+// ---
+use codex_protocol::MemoryVersion;
+use codex_protocol::parse_command::ParsedCommand;
+use codex_shell_command::parse_command::parse_shell_script;
+
+pub use crate::metrics::MEMORIES_USAGE_METRIC;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub enum MemoriesUsageKind {
+    MemoryMd,
+    MemorySummary,
+    RawMemories,
+    RolloutSummaries,
+    Skills,
+}
+
+impl MemoriesUsageKind {
+    pub fn as_tag(self) -> &'static str {
+        match self {
+            Self::MemoryMd => "memory_md",
+            Self::MemorySummary => "memory_summary",
+            Self::RawMemories => "raw_memories",
+            Self::RolloutSummaries => "rollout_summaries",
+            Self::Skills => "skills",
+        }
+    }
+}
+
+pub fn memories_usage_from_command(command: &str) -> Vec<(MemoriesUsageKind, MemoryVersion)> {
+    let commands = parse_shell_script(command);
+    if commands
+        .iter()
+        .any(|command| matches!(command, ParsedCommand::Unknown { .. }))
+    {
+        return Vec::new();
+    }
+
+    commands
+        .into_iter()
+        .filter_map(|command| match command {
+            ParsedCommand::Read { path, .. } => get_memory_usage(path.display().to_string()),
+            ParsedCommand::Search { path, .. } => path.and_then(get_memory_usage),
+            ParsedCommand::ListFiles { .. } | ParsedCommand::Unknown { .. } => None,
+        })
+        .collect()
+}
+
+fn get_memory_usage(path: String) -> Option<(MemoriesUsageKind, MemoryVersion)> {
+    let path = path.replace('\\', "/");
+    let version = if path.contains("memories_v2/") {
+        MemoryVersion::V2
+    } else {
+        MemoryVersion::V1
+    };
+    let path = path.replace("memories_v2/", "memories/");
+    let kind = if path.contains("memories/MEMORY.md") {
+        MemoriesUsageKind::MemoryMd
+    } else if path.contains("memories/memory_summary.md") {
+        MemoriesUsageKind::MemorySummary
+    } else if path.contains("memories/raw_memories.md") {
+        MemoriesUsageKind::RawMemories
+    } else if path.contains("memories/rollout_summaries/") {
+        MemoriesUsageKind::RolloutSummaries
+    } else if path.contains("memories/skills/") {
+        MemoriesUsageKind::Skills
+    } else {
+        return None;
+    };
+    Some((kind, version))
+}

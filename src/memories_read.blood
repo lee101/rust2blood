@@ -1,0 +1,352 @@
+pub const MEMORY_TOOL_DEVELOPER_INSTRUCTIONS_SUMMARY_TOKEN_LIMIT: u64 = 5000
+pub const MEMORIES_USAGE_METRIC: str = "codex.memories.usage"
+
+pub fn memory_root(codex_home: @paths@.AbsolutePathBuf) -> @paths@.AbsolutePathBuf {
+    codex_home.join_literal("memories")
+}
+
+pub fn build_memory_tool_developer_instructions(
+    codex_home: @paths@.AbsolutePathBuf,
+) -> Option<str> needs { std.sys.Fs } {
+    let base_path = codex_home.join_literal("memories")
+    let summary_path = base_path.join_literal("memory_summary.md")
+    let raw = std.sys.Fs.read_text(summary_path.display()) catch { _ => { return .None } }
+    let trimmed = raw.trim().clone()
+    if trimmed.is_empty() { return .None }
+    let max_bytes = MEMORY_TOOL_DEVELOPER_INSTRUCTIONS_SUMMARY_TOKEN_LIMIT * 4
+    let body = if trimmed.len() > max_bytes {
+        let end = max_bytes
+        while end > 0 && !trimmed.is_char_boundary(end) { end -= 1 }
+        trimmed[0..end].clone()
+    } else {
+        move trimmed
+    }
+    let display = base_path.display()
+    .Some("Memory files are stored under `$display`.\n- $display/memory_summary.md (already provided below; do NOT open again)\n\n========= MEMORY_SUMMARY BEGINS =========\n$body\n========= MEMORY_SUMMARY ENDS =========")
+}
+
+@derive(std.Eq)
+pub struct MemoryCitationEntry {
+    pub path: str,
+    pub line_start: u32,
+    pub line_end: u32,
+    pub note: str,
+}
+
+@derive(std.Eq)
+pub struct MemoryCitation {
+    pub entries: Vec<MemoryCitationEntry>,
+    pub rollout_ids: Vec<str>,
+}
+
+priv fn extract_block(text: str, open: str, close: str) -> Option<str> {
+    let start = text.find(open) catch { _ => { return .None } }
+    let after = start + open.len()
+    let rest = text[after..text.len()]
+    let end = rest.find(close) catch { _ => { return .None } }
+    .Some(rest[0..end].clone())
+}
+
+priv fn extract_ids_block(text: str) -> Option<str> {
+    if extract_block(text, "<rollout_ids>", "</rollout_ids>") is .Some(b) {
+        return .Some(move b)
+    }
+    extract_block(text, "<thread_ids>", "</thread_ids>")
+}
+
+priv fn rfind_str(haystack: str, needle: str) -> Option<u64> {
+    if needle.is_empty() || needle.len() > haystack.len() { return .None }
+    let pos = haystack.len() - needle.len()
+    while true {
+        if haystack[pos..pos + needle.len()] == needle { return .Some(pos) }
+        if pos == 0 { break }
+        pos -= 1
+    }
+    .None
+}
+
+priv fn parse_u32_decimal(text: str) -> Option<u32> {
+    let s = text.trim()
+    if s.is_empty() { return .None }
+    let val: u64 = 0
+    let i: u64 = 0
+    while i < s.len() {
+        let b = s.byte(i)
+        if b < 48 || b > 57 { return .None }
+        val = val * 10 + (b - 48).to_u64()
+        if val > 4294967295 { return .None }
+        i += 1
+    }
+    .Some(val.to_u32())
+}
+
+priv fn parse_memory_citation_entry(line: str) -> Option<MemoryCitationEntry> {
+    let s = line.trim()
+    if s.is_empty() { return .None }
+    let .Some(note_pos) = rfind_str(s, "|note=[") else { return .None }
+    let location = s[0..note_pos]
+    let note_raw = s[note_pos + 7..s.len()]
+    if !note_raw.ends_with("]") { return .None }
+    let note = note_raw[0..note_raw.len() - 1].trim().clone()
+    let .Some(colon_pos) = rfind_str(location, ":") else { return .None }
+    let path = location[0..colon_pos].trim().clone()
+    let line_range = location[colon_pos + 1..location.len()]
+    let dash_pos = line_range.find("-") catch { _ => { return .None } }
+    let .Some(line_start) = parse_u32_decimal(line_range[0..dash_pos]) else { return .None }
+    let .Some(line_end) = parse_u32_decimal(line_range[dash_pos + 1..line_range.len()]) else { return .None }
+    .Some(MemoryCitationEntry { path: move path, line_start, line_end, note: move note })
+}
+
+priv fn contains_str(xs: [str], target: str) -> bool {
+    let i: u64 = 0
+    while i < xs.len() {
+        if xs[i] == target { return true }
+        i += 1
+    }
+    false
+}
+
+pub fn parse_memory_citation(citations: [str]) -> Option<MemoryCitation> {
+    let entries = Vec.new<MemoryCitationEntry>()
+    let rollout_ids = Vec.new<str>()
+    let i: u64 = 0
+    while i < citations.len() {
+        let citation = citations[i]
+        if extract_block(citation, "<citation_entries>", "</citation_entries>") is .Some(block) {
+            for line in block.split("\n") {
+                if parse_memory_citation_entry(line) is .Some(entry) {
+                    entries.push(move entry)
+                }
+            }
+        }
+        if extract_ids_block(citation) is .Some(block) {
+            for raw_line in block.split("\n") {
+                let id = raw_line.trim()
+                if !id.is_empty() && !contains_str(rollout_ids.view_of(), id) {
+                    rollout_ids.push(id.clone())
+                }
+            }
+        }
+        i += 1
+    }
+    if entries.is_empty() && rollout_ids.is_empty() {
+        .None
+    } else {
+        .Some(MemoryCitation { entries: move entries, rollout_ids: move rollout_ids })
+    }
+}
+
+priv fn is_hex(b: u8) -> bool {
+    (b >= 48 && b <= 57) || (b >= 65 && b <= 70) || (b >= 97 && b <= 102)
+}
+
+priv fn is_uuid(s: str) -> bool {
+    if s.len() != 36 { return false }
+    let i: u64 = 0
+    while i < 36 {
+        let b = s.byte(i)
+        if i == 8 || i == 13 || i == 18 || i == 23 {
+            if b != 45 { return false }
+        } else if !is_hex(b) {
+            return false
+        }
+        i += 1
+    }
+    true
+}
+
+pub fn thread_ids_from_memory_citation(citation: MemoryCitation) -> Vec<str> {
+    let out = Vec.new<str>()
+    let i: u64 = 0
+    while i < citation.rollout_ids.len() {
+        if is_uuid(citation.rollout_ids[i]) {
+            out.push(citation.rollout_ids[i].clone())
+        }
+        i += 1
+    }
+    move out
+}
+
+@derive(Copy, std.Eq)
+pub enum MemoryVersion {
+    V1,
+    V2,
+}
+
+pub fn MemoryVersion.directory_name(v: MemoryVersion) -> str {
+    match v {
+        .V1 => "memories",
+        .V2 => "memories_v2",
+    }
+}
+
+@derive(Copy, std.Eq)
+pub enum MemoriesUsageKind {
+    MemoryMd,
+    MemorySummary,
+    RawMemories,
+    RolloutSummaries,
+    Skills,
+}
+
+pub fn MemoriesUsageKind.as_tag(k: MemoriesUsageKind) -> str {
+    match k {
+        .MemoryMd => "memory_md",
+        .MemorySummary => "memory_summary",
+        .RawMemories => "raw_memories",
+        .RolloutSummaries => "rollout_summaries",
+        .Skills => "skills",
+    }
+}
+
+@derive(Copy, std.Eq)
+pub struct MemoryUsageItem {
+    pub kind: MemoriesUsageKind,
+    pub version: MemoryVersion,
+}
+
+priv fn normalize_slashes(path: str) -> str {
+    let out = ""
+    let i: u64 = 0
+    while i < path.len() {
+        if path.byte(i) == 92 {
+            out.push("/")
+        } else {
+            out.push(path[i..i + 1])
+        }
+        i += 1
+    }
+    move out
+}
+
+pub fn classify_memory_path(path: str) -> Option<MemoryUsageItem> {
+    let norm = normalize_slashes(path)
+    let version = if norm.contains("memories_v2/") { MemoryVersion.V2 } else { MemoryVersion.V1 }
+    let unified = if norm.contains("memories_v2/") {
+        let pos = norm.find("memories_v2/") catch { _ => { return .None } }
+        "${norm[0..pos]}memories/${norm[pos + 12..norm.len()]}"
+    } else {
+        move norm
+    }
+    let kind = if unified.contains("memories/MEMORY.md") {
+        MemoriesUsageKind.MemoryMd
+    } else if unified.contains("memories/memory_summary.md") {
+        MemoriesUsageKind.MemorySummary
+    } else if unified.contains("memories/raw_memories.md") {
+        MemoriesUsageKind.RawMemories
+    } else if unified.contains("memories/rollout_summaries/") {
+        MemoriesUsageKind.RolloutSummaries
+    } else if unified.contains("memories/skills/") {
+        MemoriesUsageKind.Skills
+    } else {
+        return .None
+    }
+    .Some(MemoryUsageItem { kind, version })
+}
+
+priv fn split_shell_tokens(segment: str) -> Vec<str> {
+    let tokens = Vec.new<str>()
+    let cur = ""
+    let in_single = false
+    let in_double = false
+    let has_token = false
+    let i: u64 = 0
+    while i < segment.len() {
+        let b = segment.byte(i)
+        if b == 39 && !in_double {
+            in_single = !in_single
+            has_token = true
+        } else if b == 34 && !in_single {
+            in_double = !in_double
+            has_token = true
+        } else if !in_single && !in_double && (b == 32 || b == 9 || b == 10 || b == 13) {
+            if has_token {
+                tokens.push(move cur)
+                cur = ""
+                has_token = false
+            }
+        } else {
+            cur.push(segment[i..i + 1])
+            has_token = true
+        }
+        i += 1
+    }
+    if has_token { tokens.push(move cur) }
+    move tokens
+}
+
+priv fn split_shell_segments(command: str) -> Vec<str> {
+    let segs = Vec.new<str>()
+    let start: u64 = 0
+    let in_single = false
+    let in_double = false
+    let i: u64 = 0
+    while i < command.len() {
+        let b = command.byte(i)
+        if b == 39 && !in_double {
+            in_single = !in_single
+        } else if b == 34 && !in_single {
+            in_double = !in_double
+        } else if !in_single && !in_double {
+            if (b == 38 && i + 1 < command.len() && command.byte(i + 1) == 38)
+                || (b == 124 && i + 1 < command.len() && command.byte(i + 1) == 124)
+            {
+                let part = command[start..i].trim()
+                if !part.is_empty() { segs.push(part.clone()) }
+                i += 2
+                start = i
+                continue
+            } else if b == 59 {
+                let part = command[start..i].trim()
+                if !part.is_empty() { segs.push(part.clone()) }
+                i += 1
+                start = i
+                continue
+            }
+        }
+        i += 1
+    }
+    let tail = command[start..command.len()].trim()
+    if !tail.is_empty() { segs.push(tail.clone()) }
+    move segs
+}
+
+pub fn memories_usage_from_command(command: str) -> Vec<MemoryUsageItem> {
+    let segs = split_shell_segments(command)
+    let out = Vec.new<MemoryUsageItem>()
+    let s: u64 = 0
+    while s < segs.len() {
+        let toks = split_shell_tokens(segs[s])
+        if toks.is_empty() { s += 1; continue }
+        let cmd = toks[0]
+        if cmd == "cat" || cmd == "Get-Content" || cmd == "head" || cmd == "tail" || cmd == "nl" {
+            let t: u64 = 1
+            while t < toks.len() {
+                if !toks[t].starts_with("-") {
+                    if classify_memory_path(toks[t]) is .Some(item) { out.push(item) }
+                }
+                t += 1
+            }
+        } else if cmd == "sed" {
+            if toks.len() >= 2 {
+                let last = toks[toks.len() - 1]
+                if !last.starts_with("-") {
+                    if classify_memory_path(last) is .Some(item) { out.push(item) }
+                }
+            }
+        } else if cmd == "rg" || cmd == "grep" {
+            if toks.len() >= 3 {
+                let last = toks[toks.len() - 1]
+                if !last.starts_with("-") {
+                    if classify_memory_path(last) is .Some(item) { out.push(item) }
+                }
+            }
+        } else if cmd == "ls" || cmd == "find" {
+            // ListFiles: recognized, emits no usage item.
+        } else {
+            return Vec.new<MemoryUsageItem>()
+        }
+        s += 1
+    }
+    move out
+}
