@@ -33,6 +33,10 @@ mod milestones;
 mod output;
 #[path = "plugins.rs"]
 mod plugins;
+#[path = "process_hardening.rs"]
+mod process_hardening;
+#[path = "sleep_inhibitor.rs"]
+mod sleep_inhibitor;
 #[path = "cargo_modules.rs"]
 mod selected_modules;
 #[path = "uds.rs"]
@@ -295,6 +299,32 @@ fn translate(
         let source = inside(dir, string(lib, "src_path")?)?;
         let code = uds::translate(&source, target, namespace, entries)?;
         for name in ["UnixListener", "UnixStream"] {
+            types.insert(name.into(), format!("{namespace}.{name}"));
+        }
+        return Ok(code);
+    }
+    if !program && pkg["name"] == process_hardening::PACKAGE {
+        let source = inside(dir, string(lib, "src_path")?)?;
+        let code = process_hardening::translate(&source, target, namespace, entries)?;
+        for name in ["EnvPair", "HardeningPlatform"] {
+            types.insert(name.into(), format!("{namespace}.{name}"));
+        }
+        for name in [
+            "pre_main_hardening",
+            "pre_main_hardening_macos",
+            "pre_main_hardening_linux",
+            "pre_main_hardening_bsd",
+            "pre_main_hardening_windows",
+            "disable_process_dumping",
+        ] {
+            exports.insert(name.into(), 0);
+        }
+        return Ok(code);
+    }
+    if !program && pkg["name"] == sleep_inhibitor::PACKAGE {
+        let source = inside(dir, string(lib, "src_path")?)?;
+        let code = sleep_inhibitor::translate(&source, target, namespace, entries)?;
+        for name in ["SleepPlatform", "SleepInhibitor"] {
             types.insert(name.into(), format!("{namespace}.{name}"));
         }
         return Ok(code);

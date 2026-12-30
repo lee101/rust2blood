@@ -1,0 +1,105 @@
+pub const PRCTL_FAILED_EXIT_CODE: i32 = 5
+pub const PTRACE_DENY_ATTACH_FAILED_EXIT_CODE: i32 = 6
+pub const SET_RLIMIT_CORE_FAILED_EXIT_CODE: i32 = 7
+
+pub struct EnvPair {
+    pub key: std.bytes.Bytes,
+    pub value: std.bytes.Bytes,
+}
+
+// The host application provides the platform hardening primitives at its FFI boundary.
+pub service HardeningPlatform {
+    fn prctl_set_dumpable_zero() fails { std.sys.IoError }
+    fn ptrace_deny_attach() fails { std.sys.IoError }
+    fn set_rlimit_core_zero() fails { std.sys.IoError }
+    fn env_entries() -> Vec<EnvPair>
+    fn remove_env_var(key: [u8])
+    fn write_error(msg: str)
+    fn exit_process(code: i32)
+}
+
+priv fn starts_with_bytes(haystack: std.bytes.Bytes, prefix: [u8]) -> bool {
+    if haystack.len() < prefix.len() { return false }
+    let i: u64 = 0
+    while i < prefix.len() {
+        if haystack.byte(i) != prefix[i] { return false }
+        i += 1
+    }
+    true
+}
+
+priv fn clone_bytes(src: std.bytes.Bytes) -> std.bytes.Bytes {
+    let out = std.bytes.Bytes.new()
+    let i: u64 = 0
+    while i < src.len() {
+        out.push_byte(src.byte(i))
+        i += 1
+    }
+    move out
+}
+
+pub fn env_keys_with_prefix(vars: [EnvPair], prefix: [u8]) -> Vec<std.bytes.Bytes> {
+    let out = Vec.new<std.bytes.Bytes>()
+    let i: u64 = 0
+    while i < vars.len() {
+        if starts_with_bytes(vars[i].key, prefix) {
+            out.push(clone_bytes(vars[i].key))
+        }
+        i += 1
+    }
+    move out
+}
+
+priv fn remove_env_vars_with_prefix(prefix: [u8]) needs { HardeningPlatform } {
+    let vars = HardeningPlatform.env_entries()
+    let keys = env_keys_with_prefix(vars.view_of(), prefix)
+    let i: u64 = 0
+    while i < keys.len() {
+        HardeningPlatform.remove_env_var(keys[i].view_of())
+        i += 1
+    }
+}
+
+priv fn set_core_file_size_limit_to_zero() -> bool needs { HardeningPlatform } {
+    HardeningPlatform.set_rlimit_core_zero() catch { e => {
+        HardeningPlatform.write_error("ERROR: setrlimit(RLIMIT_CORE) failed: ${e.path}\n")
+        HardeningPlatform.exit_process(SET_RLIMIT_CORE_FAILED_EXIT_CODE)
+        return false
+    } }
+    true
+}
+
+pub fn pre_main_hardening_linux() needs { HardeningPlatform } {
+    HardeningPlatform.prctl_set_dumpable_zero() catch { e => {
+        HardeningPlatform.write_error("ERROR: prctl(PR_SET_DUMPABLE, 0) failed: ${e.path}\n")
+        HardeningPlatform.exit_process(PRCTL_FAILED_EXIT_CODE)
+        return
+    } }
+    if !set_core_file_size_limit_to_zero() { return }
+    remove_env_vars_with_prefix([76u8, 68u8, 95u8])
+}
+
+pub fn disable_process_dumping() needs { HardeningPlatform } fails { std.sys.IoError } {
+    HardeningPlatform.prctl_set_dumpable_zero()?
+}
+
+pub fn pre_main_hardening_bsd() needs { HardeningPlatform } {
+    if !set_core_file_size_limit_to_zero() { return }
+    remove_env_vars_with_prefix([76u8, 68u8, 95u8])
+}
+
+pub fn pre_main_hardening_macos() needs { HardeningPlatform } {
+    HardeningPlatform.ptrace_deny_attach() catch { e => {
+        HardeningPlatform.write_error("ERROR: ptrace(PT_DENY_ATTACH) failed: ${e.path}\n")
+        HardeningPlatform.exit_process(PTRACE_DENY_ATTACH_FAILED_EXIT_CODE)
+        return
+    } }
+    if !set_core_file_size_limit_to_zero() { return }
+    remove_env_vars_with_prefix([68u8, 89u8, 76u8, 68u8, 95u8])
+}
+
+pub fn pre_main_hardening_windows() {}
+
+pub fn pre_main_hardening() needs { HardeningPlatform } {
+    @TARGET_CALL@
+}

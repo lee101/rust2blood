@@ -1,0 +1,68 @@
+pub const ASSERTION_REASON: str = "Codex is running an active turn"
+pub const ASSERTION_TYPE_PREVENT_USER_IDLE_SYSTEM_SLEEP: str = "PreventUserIdleSystemSleep"
+pub const APP_ID: str = "codex"
+pub const BLOCKER_SLEEP_SECONDS: str = "2147483647"
+
+// The host application supplies the platform sleep-assertion backend at its FFI boundary.
+pub service SleepPlatform {
+    fn acquire(reason: str) -> Option<u64>
+    fn release(token: u64)
+    fn is_alive(token: u64) -> bool
+}
+
+pub struct SleepInhibitor {
+    priv enabled: bool,
+    priv turn_running: bool,
+    priv active_token: Option<u64>,
+}
+
+pub fn SleepInhibitor.new(enabled: bool) -> SleepInhibitor {
+    SleepInhibitor {
+        enabled,
+        turn_running: false,
+        active_token: .None,
+    }
+}
+
+pub fn SleepInhibitor.set_turn_running(mut s: SleepInhibitor, turn_running: bool) needs { SleepPlatform } {
+    s.turn_running = turn_running
+    if !s.enabled {
+        s.release()
+        return
+    }
+    if turn_running {
+        s.acquire()
+    } else {
+        s.release()
+    }
+}
+
+pub fn SleepInhibitor.acquire(mut s: SleepInhibitor) needs { SleepPlatform } {
+    if s.active_token is .Some(token) {
+        if SleepPlatform.is_alive(token) {
+            return
+        }
+        s.active_token = .None
+    }
+    s.active_token = SleepPlatform.acquire(ASSERTION_REASON)
+}
+
+pub fn SleepInhibitor.release(mut s: SleepInhibitor) needs { SleepPlatform } {
+    if s.active_token is .Some(token) {
+        s.active_token = .None
+        SleepPlatform.release(token)
+    }
+}
+
+pub fn SleepInhibitor.is_turn_running(s: SleepInhibitor) -> bool {
+    s.turn_running
+}
+
+pub fn SleepInhibitor.is_active(s: SleepInhibitor) -> bool {
+    s.active_token is .Some(_)
+}
+
+pub fn SleepInhibitor.close(move s: SleepInhibitor) needs { SleepPlatform } {
+    let owned = move s
+    owned.release()
+}
