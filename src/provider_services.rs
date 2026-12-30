@@ -7,10 +7,18 @@ use serde_json::Value;
 use std::{collections::BTreeMap, fs, path::Path};
 
 pub const OSS: &str = "codex-utils-oss";
+pub const RESPONSE: &str = "codex-response-debug-context";
 const CONNECTORS: &str = "codex-connectors-extension";
 
 fn deps(pkg: &Value) -> &'static [&'static str] {
     match pkg["name"].as_str() {
+        Some(RESPONSE) => &[
+            "base64",
+            "codex-api",
+            "codex-http-client",
+            "http",
+            "serde_json",
+        ],
         Some(OSS) => &[
             "codex-http-client",
             "codex-lmstudio",
@@ -64,6 +72,26 @@ fn check(target: &Target, source: &str, expected: &str) -> Result<(), String> {
     Ok(())
 }
 
+// The projected errors drop unobserved fields (notably raw response bodies).
+// Require the complete upstream variants so additions cannot silently disappear.
+fn check_error(source: &str, expected: &str) -> Result<(), String> {
+    let contract = parse(expected)?;
+    let [syn::Item::Enum(reference)] = contract.items.as_slice() else {
+        return Err("expected a single error enum".into());
+    };
+    for item in parse(source)?.items {
+        if let syn::Item::Enum(mut error) = item
+            && error.ident == reference.ident
+        {
+            error.attrs.retain(|a| !a.path().is_ident("derive"));
+            if error.into_token_stream().to_string() == reference.to_token_stream().to_string() {
+                return Ok(());
+            }
+        }
+    }
+    Err(format!("unsupported {} projection", reference.ident))
+}
+
 fn verify_constant(source: &str, name: &str, value: &str) -> Result<(), String> {
     let reference: syn::Item = syn::parse_str(&format!("pub const {name}: &str = {value:?};"))
         .map_err(|e| e.to_string())?;
@@ -99,6 +127,27 @@ pub fn translate(
     }
     let dependency = |name: &str, file: &str| read(Path::new(string(paths[name], "path")?), file);
     let root = fs::read_to_string(source).map_err(|e| e.to_string())?;
+    if pkg["name"] == RESPONSE {
+        check(target, &root, include_str!("response_debug.rs.in"))?;
+        check_error(
+            &dependency("codex-api", "src/error.rs")?,
+            include_str!("api_error.rs.in"),
+        )?;
+        check_error(
+            &dependency("codex-http-client", "src/error.rs")?,
+            include_str!("transport_error.rs.in"),
+        )?;
+        let headers = dependency("codex-http-client", "src/header_map.rs")?;
+        let file = syn::parse_file(&headers).map_err(|e| e.to_string())?;
+        let bindings = crate::request_ids::translate(&file, ns)?;
+        if !bindings.contains("pub struct CodexHeaderMap ") {
+            return Err("typed HTTP headers required for response diagnostics".into());
+        }
+        return Ok(format!(
+            "{bindings}\n{}",
+            include_str!("response_debug.blood")
+        ));
+    }
     let body = if pkg["name"] == OSS {
         check(target, &root, include_str!("oss.rs.in"))?;
         let ids = dependency("codex-model-provider-info", "src/lib.rs")?;
@@ -143,12 +192,25 @@ mod tests {
         )
         .unwrap();
         for (source, token) in [
+            (include_str!("response_debug.rs.in"), "auth_error_code"),
             (include_str!("oss.rs.in"), "ensure_responses_supported"),
             (include_str!("plugin_app.rs.in"), "read_file_text"),
             (include_str!("plugin_config.rs.in"), "trim"),
         ] {
             check(&target, source, source).unwrap();
             assert!(check(&target, &source.replace(token, "changed"), source).is_err());
+        }
+    }
+
+    #[test]
+    fn rejects_debug_error_drift() {
+        for expected in [
+            include_str!("api_error.rs.in"),
+            include_str!("transport_error.rs.in"),
+        ] {
+            check_error(expected, expected).unwrap();
+            assert!(check_error(&expected.replace("StatusCode", "u16"), expected).is_err());
+            assert!(check_error(&expected.replacen('{', "{ Unexpected,", 1), expected).is_err());
         }
     }
 

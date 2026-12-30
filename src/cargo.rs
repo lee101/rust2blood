@@ -360,7 +360,18 @@ fn translate(
     if !program && provider_services::supports(pkg) {
         let source = inside(dir, string(lib, "src_path")?)?;
         let code = provider_services::translate(pkg, &source, target, namespace, entries)?;
-        let names: &[&str] = if pkg["name"] == provider_services::OSS {
+        let names: &[&str] = if pkg["name"] == provider_services::RESPONSE {
+            for name in [
+                "extract_response_debug_context",
+                "extract_response_debug_context_from_headers",
+                "extract_response_debug_context_from_api_error",
+                "telemetry_transport_error_message",
+                "telemetry_api_error_message",
+            ] {
+                exports.insert(name.into(), 1);
+            }
+            &["ApiError", "TransportError", "ResponseDebugContext", "CodexHeaderMap", "Header"]
+        } else if pkg["name"] == provider_services::OSS {
             exports.insert("get_default_model_for_oss_provider".into(), 1);
             &["ProviderInfo", "ErrorKind", "ProviderError", "ProviderSetup"]
         } else {

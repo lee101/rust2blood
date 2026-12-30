@@ -2,7 +2,7 @@
 
 A small Rust-to-[Blood](https://github.com/anomalyco/blood) source compiler for incremental ports. It parses files with `syn`, selects top-level functions, inlines supported constants, and emits Blood source. The Blood compiler checks ownership and types and produces the native binary.
 
-## Provider and connector libraries
+## Provider, connector and response libraries
 
 `rust2blood libraries ../codex-infinity/codex-rs codex-utils-oss codex-connectors-extension`
 emits two Blood packages as JSON. Their production Rust sources are checked
@@ -13,6 +13,12 @@ The caller supplies the resolved environment path and a `PluginFiles` layer
 for plugin reads, or a `ProviderSetup` layer for provider I/O. The generated
 packages handle parsing, ordering, model defaults and setup errors. They do
 not implement the underlying HTTP, filesystem or model clients.
+
+`rust2blood libraries ../codex-infinity/codex-rs codex-response-debug-context`
+generates response diagnostics with the same typed header bindings as the
+HTTP library. Error projections preserve the fields used by diagnostics,
+not raw HTTP response bodies. The compiler checks the upstream API and
+transport error variants before emitting the projection.
 
 ## Try it
 
