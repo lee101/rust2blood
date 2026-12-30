@@ -1,0 +1,66 @@
+@TRIM@
+
+@derive(std.Eq)
+pub struct AppDeclaration {
+    pub name: str
+    pub connector_id: str
+    pub category: Option<str>
+}
+
+pub enum PluginAppProviderError {
+    ReadConfig { plugin_id: str, path: str, source: str },
+    ParseConfig { plugin_id: str, path: str, source: std.json.Bad }
+}
+
+pub service PluginFiles {
+    fn read_file_text(path: str) -> Result<str, str>
+}
+
+@derive(std.Json)
+priv struct Config { id: str, category: Option<str> }
+
+pub fn parse_plugin_app_config(contents: str) -> Vec<AppDeclaration> fails { std.json.Bad } {
+    let root = std.json.Cursor.new(contents)
+    let result = Vec.new<AppDeclaration>()
+    let positions = Map.new<str, u64>()
+    let seen = false
+    loop {
+        let .Some(field) = root.next_field()? else { break }
+        if !field.key_eq("apps") { continue }
+        if seen { fail std.json.Bad { at: root.offset(), expected: "unique apps", found: .Other } }
+        seen = true
+        let apps = field.value
+        loop {
+            let .Some(entry) = apps.next_field()? else { break }
+            let name = entry.key_str()?
+            let config = entry.value.decode<Config>()?
+            let category: Option<str> = .None
+            if config.category is .Some(value) {
+                let clean = rust_trim_view(value, true, true)
+                if !clean.is_empty() { category = .Some(clean.to_owned()) }
+            }
+            let app = AppDeclaration { name: name.clone(), connector_id: move config.id, category: move category }
+            if positions.get_view(name) is .Some(index) {
+                result[index] = move app
+            } else {
+                positions.insert(move name, result.len())
+                result.push(move app)
+            }
+        }
+    }
+    if !root.at_end() { fail std.json.Bad { at: root.offset(), expected: "end", found: .Other } }
+    move result
+}
+
+// The caller resolves the selected plugin's Environment locator; other locators have no file.
+pub fn load(plugin_id: str, environment_path: Option<str>) -> Result<Vec<AppDeclaration>, PluginAppProviderError> needs { PluginFiles } {
+    let .Some(path) = environment_path else { return .Ok([]) }
+    let contents = match PluginFiles.read_file_text(path) {
+        .Ok(text) => move text,
+        .Err(e) => { return .Err(.ReadConfig { plugin_id: plugin_id.clone(), path: path.clone(), source: move e }) }
+    }
+    let apps = parse_plugin_app_config(contents) catch {
+        e => { return .Err(.ParseConfig { plugin_id: plugin_id.clone(), path: path.clone(), source: move e }) }
+    }
+    .Ok(move apps)
+}
