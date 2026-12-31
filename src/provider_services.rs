@@ -9,9 +9,18 @@ use std::{collections::BTreeMap, fs, path::Path};
 pub const OSS: &str = "codex-utils-oss";
 pub const RESPONSE: &str = "codex-response-debug-context";
 const CONNECTORS: &str = "codex-connectors-extension";
+pub const COPY_FILE: &str = "codex-multi-env-copy-file";
 
 fn deps(pkg: &Value) -> &'static [&'static str] {
     match pkg["name"].as_str() {
+        Some(COPY_FILE) => &[
+            "codex-extension-api",
+            "codex-tools",
+            "codex-utils-path-uri",
+            "futures",
+            "serde",
+            "serde_json",
+        ],
         Some(RESPONSE) => &[
             "base64",
             "codex-api",
@@ -44,6 +53,12 @@ pub fn supports(pkg: &Value) -> bool {
 }
 
 pub fn bound(pkg: &Value, dep: &Value) -> bool {
+    let copy = pkg["name"] == COPY_FILE;
+    let features: &[&str] = if copy && dep["name"] == "serde" {
+        &["rc"]
+    } else {
+        &[]
+    };
     dep["name"]
         .as_str()
         .is_some_and(|name| deps(pkg).contains(&name))
@@ -51,8 +66,8 @@ pub fn bound(pkg: &Value, dep: &Value) -> bool {
         && dep["rename"].is_null()
         && dep["target"].is_null()
         && dep["optional"] == false
-        && dep["uses_default_features"] == true
-        && dep["features"].as_array().is_some_and(Vec::is_empty)
+        && dep["uses_default_features"] == !(copy && dep["name"] == "futures")
+        && dep["features"] == serde_json::json!(features)
 }
 
 fn read(dir: &Path, name: &str) -> Result<String, String> {
@@ -148,7 +163,21 @@ pub fn translate(
             include_str!("response_debug.blood")
         ));
     }
-    let body = if pkg["name"] == OSS {
+    let body = if pkg["name"] == COPY_FILE {
+        let dir = source.parent().ok_or("missing module directory")?;
+        check(target, &root, include_str!("copy_file.rs.in"))?;
+        check(
+            target,
+            &read(dir, "extension.rs")?,
+            include_str!("copy_extension.rs.in"),
+        )?;
+        check(
+            target,
+            &read(dir, "tool.rs")?,
+            include_str!("copy_tool.rs.in"),
+        )?;
+        include_str!("copy_file.blood").to_owned()
+    } else if pkg["name"] == OSS {
         check(target, &root, include_str!("oss.rs.in"))?;
         let ids = dependency("codex-model-provider-info", "src/lib.rs")?;
         verify_constant(&ids, "OLLAMA_OSS_PROVIDER_ID", "ollama")?;
@@ -192,6 +221,8 @@ mod tests {
         )
         .unwrap();
         for (source, token) in [
+            (include_str!("copy_tool.rs.in"), "read_file_stream"),
+            (include_str!("copy_extension.rs.in"), "tool_contributor"),
             (include_str!("response_debug.rs.in"), "auth_error_code"),
             (include_str!("oss.rs.in"), "ensure_responses_supported"),
             (include_str!("plugin_app.rs.in"), "read_file_text"),

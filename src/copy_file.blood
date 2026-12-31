@@ -1,0 +1,127 @@
+pub struct CopyFileTool {}
+
+pub service Registry {
+    fn tool_contributor(tool: CopyFileTool)
+}
+
+pub fn install() needs { Registry } {
+    Registry.tool_contributor(CopyFileTool {})
+}
+
+pub fn CopyFileTool.tool_name(tool: CopyFileTool) -> str { "multi_env_copy_file" }
+
+pub fn CopyFileTool.spec(tool: CopyFileTool) -> str {
+    r#"{"type":"function","name":"multi_env_copy_file","description":"Copy a file between two different environments without loading it into context. Returns bytes copied after completion. Interrupted copies may leave files partially written.","strict":false,"parameters":{"type":"object","properties":{"source_environment_id":{"type":"string","description":"Source environment ID from <environment_context>."},"source_path":{"type":"string","description":"Absolute file path in the source environment. Parent directories must exist."},"target_environment_id":{"type":"string","description":"Target environment ID from <environment_context>."},"target_path":{"type":"string","description":"Absolute file path in the target environment. Parent directories must exist."}},"required":["source_environment_id","source_path","target_environment_id","target_path"],"additionalProperties":false}}"#
+}
+
+pub struct CopyFileArgs {
+    pub source_environment_id: str
+    pub source_path: str
+    pub target_environment_id: str
+    pub target_path: str
+}
+
+@derive(std.Eq)
+pub enum CopyError { Fatal(str), RespondToModel(str) }
+
+priv fn invalid() -> CopyError { .RespondToModel("invalid copy arguments") }
+
+priv fn parse(raw: str) -> CopyFileArgs fails { std.json.Bad, CopyError } {
+    let root = std.json.Cursor.new(raw)
+    let source: Option<str> = .None
+    let target: Option<str> = .None
+    let from_path: Option<str> = .None
+    let to_path: Option<str> = .None
+    loop {
+        let .Some(field) = root.next_field()? else { break }
+        let value = field.value.decode<str>()?
+        if field.key_eq("source_environment_id") && source is .None { source = .Some(move value) }
+        else if field.key_eq("target_environment_id") && target is .None { target = .Some(move value) }
+        else if field.key_eq("source_path") && from_path is .None { from_path = .Some(move value) }
+        else if field.key_eq("target_path") && to_path is .None { to_path = .Some(move value) }
+        else { fail invalid() }
+    }
+    if !root.at_end() { fail invalid() }
+    let .Some(a) = source else { fail invalid() }
+    let .Some(b) = target else { fail invalid() }
+    let .Some(x) = from_path else { fail invalid() }
+    let .Some(y) = to_path else { fail invalid() }
+    if a == b {
+        fail CopyError.RespondToModel("source and target environment IDs must differ. To copy within one environment, use a shell command.")
+    }
+    CopyFileArgs { source_environment_id: move a, target_environment_id: move b, source_path: move x, target_path: move y }
+}
+
+pub fn CopyFileTool.environment_arguments(tool: CopyFileTool, payload: Option<str>) -> CopyFileArgs fails { CopyError } {
+    let .Some(raw) = payload else { fail CopyError.Fatal("expected copy arguments") }
+    parse(raw) catch {
+        std.json.Bad { .. } => { fail invalid() },
+        e => { fail move e }
+    }
+}
+
+// A fresh layer owns both permission-scoped endpoints for one invocation.
+// Resolve both paths before opening either. Never accept arbitrary executor
+// diagnostics here: they can contain signed connection URLs.
+@derive(Copy)
+pub enum IoKind { NotFound, PermissionDenied, InvalidInput, StorageFull, Interrupted, Other }
+
+pub service CopyEndpoints {
+    fn resolve_absolute_paths(args: CopyFileArgs) -> Result<(), CopyError>
+    fn open_source() -> Result<(), IoKind>
+    fn open_target() -> Result<(), IoKind>
+    fn next_chunk() -> Result<Option<Vec<u8>>, IoKind>
+    fn write_all(bytes: [u8]) -> Result<(), IoKind>
+    fn finish_target() -> Result<(), IoKind>
+    fn abort_target()
+    fn close_source()
+}
+
+priv fn reason(kind: IoKind) -> str {
+    match kind {
+        .NotFound => "entity not found",
+        .PermissionDenied => "permission denied",
+        .InvalidInput => "invalid input parameter",
+        .StorageFull => "no storage space",
+        .Interrupted => "operation interrupted",
+        .Other => "other error",
+    }
+}
+
+priv fn pump() -> Result<u64, IoKind> needs { CopyEndpoints } {
+    let count: u64 = 0
+    loop {
+        let chunk = CopyEndpoints.next_chunk()?
+        let .Some(bytes) = chunk else { break }
+        if bytes.len() > std.u64.MAX - count { return .Err(.InvalidInput) }
+        CopyEndpoints.write_all(bytes)?
+        count += bytes.len()
+    }
+    CopyEndpoints.finish_target()?
+    .Ok(count)
+}
+
+@derive(std.Json)
+priv struct Output { bytes_copied: u64 }
+
+pub fn CopyFileTool.handle(tool: CopyFileTool, payload: Option<str>, environment_count: u64) -> Result<str, CopyError> needs { CopyEndpoints } {
+    let args = tool.environment_arguments(payload) catch { e => { return .Err(move e) } }
+    if environment_count != 2 { return .Err(.Fatal("copy requires a source and a target environment")) }
+    CopyEndpoints.resolve_absolute_paths(args)?
+    if CopyEndpoints.open_source() is .Err(kind) {
+        return .Err(.RespondToModel("could not open copy source: ${reason(kind)}"))
+    }
+    let result: Result<u64, IoKind> = match CopyEndpoints.open_target() {
+        .Err(kind) => .Err(kind),
+        .Ok(_) => {
+            let copied = pump()
+            if copied is .Err(_) { CopyEndpoints.abort_target() }
+            move copied
+        }
+    }
+    CopyEndpoints.close_source()
+    match result {
+        .Ok(n) => .Ok(std.json.encode(Output { bytes_copied: n })),
+        .Err(kind) => .Err(.RespondToModel("copy failed; target may be truncated or partially written: ${reason(kind)}")),
+    }
+}

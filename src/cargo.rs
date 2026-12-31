@@ -415,6 +415,9 @@ fn translate(
                 exports.insert(name.into(), 1);
             }
             &["ApiError", "TransportError", "ResponseDebugContext", "CodexHeaderMap", "Header"]
+        } else if pkg["name"] == provider_services::COPY_FILE {
+            exports.insert("install".into(), 0);
+            &["CopyFileTool", "CopyFileArgs", "CopyEndpoints", "CopyError", "IoKind", "Registry"]
         } else if pkg["name"] == provider_services::OSS {
             exports.insert("get_default_model_for_oss_provider".into(), 1);
             &["ProviderInfo", "ErrorKind", "ProviderError", "ProviderSetup"]
