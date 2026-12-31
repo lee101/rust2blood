@@ -30,6 +30,17 @@ listeners are restricted to IPv4 loopback, even though Rust accepts other
 listen addresses. The binding does not translate arbitrary Axum routers.
 Run `make trace-bridge-parity` in codex-infinity-blood for live comparisons.
 
+## Linux user input
+
+`rust2blood libraries ../codex-infinity/codex-rs codex-user-input` emits
+the attachment and message library with its path URI and image dependencies.
+The translator checks the selected Rust implementation, dependency metadata,
+protocol declarations and filesystem interface before applying the binding.
+It does not translate the whole protocol or filesystem crate. The caller
+supplies an authorized stream through `EnvironmentAccess`; this is a pull
+interface, not a Tokio runtime. Run `make user-input-parity` in
+codex-infinity-blood to compare client snapshots and messages against Rust.
+
 ## Linux Git-root discovery
 
 `rust2blood libraries ../codex-infinity/codex-rs codex-utils-git-discovery`

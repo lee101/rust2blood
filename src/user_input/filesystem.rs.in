@@ -1,0 +1,55 @@
+mod environment_accessor;
+
+pub use environment_accessor::EnvironmentAccess;
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct GetMetadataOptions {
+    pub follow_symlinks: bool,
+}
+
+impl Default for GetMetadataOptions {
+    fn default() -> Self {
+        Self {
+            follow_symlinks: true,
+        }
+    }
+}
+
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct FileMetadata {
+    pub is_directory: bool,
+    pub is_file: bool,
+    pub is_symlink: bool,
+    /// Size in bytes.
+    pub size: u64,
+    pub created_at_ms: i64,
+    pub modified_at_ms: i64,
+}
+
+pub type FileSystemResult<T> = io::Result<T>;
+
+pub type ExecutorFileSystemFuture<'a, T> =
+    Pin<Box<dyn Future<Output = FileSystemResult<T>> + Send + 'a>>;
+
+/// Stream of immutable chunks read from an [`ExecutorFileSystem`].
+pub struct FileSystemReadStream {
+    inner: Pin<Box<dyn Stream<Item = FileSystemResult<Bytes>> + Send + 'static>>,
+}
+
+impl FileSystemReadStream {
+    /// Wraps a filesystem byte stream.
+    pub fn new(stream: impl Stream<Item = FileSystemResult<Bytes>> + Send + 'static) -> Self {
+        Self {
+            inner: Box::pin(stream),
+        }
+    }
+}
+
+impl Stream for FileSystemReadStream {
+    type Item = FileSystemResult<Bytes>;
+
+    fn poll_next(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Option<Self::Item>> {
+        self.inner.as_mut().poll_next(cx)
+    }
+}

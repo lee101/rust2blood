@@ -1,0 +1,373 @@
+pub enum Reference { Inline(str), File(str) }
+pub enum UserInput {
+    Text { text:str, text_elements:Vec<std.json.Value> },
+    Image { image:Reference, detail:Option<str> },
+    LocalImage { path:str, detail:Option<str> },
+    Audio(Reference),
+    LocalAudio(str),
+    Skill { name:str, path:str },
+    Mention { name:str, path:str }
+}
+
+@derive(Copy)
+pub enum LocalImagePreparation { Process, Defer }
+
+pub enum ResolvedUserInput {
+    Text { text:str, text_elements:Vec<std.json.Value> },
+    ReviewPrompt(str),
+    Image { image:Reference, detail:Option<str> },
+    LocalImage { path:str, detail:Option<str>, bytes:Result<Vec<u8>,str> },
+    Audio(Reference),
+    LocalAudio { path:str, audio_url:Result<str,str> },
+    Skill { name:str, path:str },
+    Mention { name:str, path:str }
+}
+
+pub fn ResolvedUserInput.text(text:str) -> ResolvedUserInput {
+    .Text { text:text.clone(), text_elements:[] }
+}
+pub fn ResolvedUserInput.to_user_input(item:ResolvedUserInput) -> UserInput {
+    match item {
+        .Text { text, text_elements } => .Text { text:text.clone(), text_elements:text_elements.clone() },
+        .ReviewPrompt(s) => .Text { text:s.clone(), text_elements:[] },
+        .Image { image, detail } => .Image { image:image.clone(), detail:detail.clone() },
+        .LocalImage { path, detail, .. } => .LocalImage { path:path.clone(), detail:detail.clone() },
+        .Audio(a) => .Audio(a.clone()),
+        .LocalAudio { path, .. } => .LocalAudio(path.clone()),
+        .Skill { name, path } => .Skill { name:name.clone(), path:path.clone() },
+        .Mention { name, path } => .Mention { name:name.clone(), path:path.clone() }
+    }
+}
+pub fn ResolvedUserInput.as_text(item:ResolvedUserInput) -> Option<view str> from { item } {
+    match item {
+        .Text { text, .. } => .Some(text),
+        .ReviewPrompt(s) => .Some(s),
+        _ => .None
+    }
+}
+pub fn ResolvedUserInput.is_uploaded_audio_file(item:ResolvedUserInput) -> bool {
+    item is .Audio(.File(_))
+}
+pub fn ResolvedUserInput.is_image(item:ResolvedUserInput) -> bool {
+    item is .Image { .. } || item is .LocalImage { .. }
+}
+
+priv fn ready(input:UserInput) -> Option<ResolvedUserInput> {
+    match input {
+        .Text { text, text_elements } => .Some(.Text { text:text.clone(), text_elements:text_elements.clone() }),
+        .Image { image, detail } => .Some(.Image { image:image.clone(), detail:detail.clone() }),
+        .Audio(a) => .Some(.Audio(a.clone())),
+        .Skill { name, path } => .Some(.Skill { name:name.clone(), path:path.clone() }),
+        .Mention { name, path } => .Some(.Mention { name:name.clone(), path:path.clone() }),
+        .LocalImage { .. } => .None,
+        .LocalAudio(_) => .None
+    }
+}
+
+priv fn read_failure(kind:str,path:str,reason:str) -> str {
+    let s = "Codex could not read the local "
+    s.push(kind); s.push(" at `"); s.push(path); s.push("`: "); s.push(reason)
+    s
+}
+
+pub fn from_client(input:UserInput) -> ResolvedUserInput needs { std.sys.Fs } {
+    if ready(input) is .Some(value) { return value }
+    if input is .LocalImage { path, detail } {
+        let bytes = read_local_media(path,false) catch {
+            e => { return .LocalImage { path:path.clone(), detail:detail.clone(), bytes:.Err(read_failure("image",path,e.message)) } }
+        }
+        return .LocalImage { path:path.clone(), detail:detail.clone(), bytes:.Ok(move bytes) }
+    }
+    if input is .LocalAudio(path) {
+        let url = read_local_audio_url(path) catch {
+            e => {
+                if audio_mime_for_path(path) is .None {
+                    let s = "Codex cannot attach audio at `"
+                    s.push(path); s.push("`: unsupported audio format; use wav, mp3, m4a, webm, or ogg.")
+                    return .LocalAudio { path:path.clone(), audio_url:.Err(move s) }
+                }
+                return .LocalAudio { path:path.clone(), audio_url:.Err(read_failure("audio",path,e.message)) }
+            }
+        }
+        return .LocalAudio { path:path.clone(), audio_url:.Ok(move url) }
+    }
+    ResolvedUserInput.text("Codex cannot prepare this input type.")
+}
+
+// The caller supplies the sender's authorized stream, never an ambient host path.
+pub trait EnvironmentAccess {
+    fn cwd(mut fs:Self) -> @URI@.PathUri fails { MediaError };
+    fn size(mut fs:Self,uri:@URI@.PathUri) -> u64 fails { MediaError };
+    fn open_stream(mut fs:Self,uri:@URI@.PathUri) fails { MediaError };
+    fn next_chunk(mut fs:Self) -> Option<Vec<u8>> fails { MediaError };
+    fn close_stream(mut fs:Self);
+}
+
+priv fn fs_error(kind:str,uri:@URI@.PathUri,e:MediaError) -> MediaError {
+    let s = "failed to read local "
+    s.push(kind); s.push(" at "); s.push(uri.to_url().text); s.push(": "); s.push(e.message)
+    MediaError { message:move s }
+}
+priv fn over_limit(kind:str,limit:u64) -> MediaError {
+    let s = kind.clone()
+    s.push(" input exceeds "); s.push(std.text.show(limit)); s.push(" bytes")
+    MediaError { message:move s }
+}
+pub fn resolve_in_executor<F:EnvironmentAccess>(input:UserInput,mut fs:F) -> ResolvedUserInput fails { MediaError } {
+    if ready(input) is .Some(value) { return value }
+    let path = match input {
+        .LocalImage { path, .. } => path.clone(),
+        .LocalAudio(p) => p.clone(),
+        _ => { fail MediaError { message:"Codex cannot prepare this input type." } }
+    }
+    let base = fs.cwd()?
+    let uri = base.join_native_no_dotdot(std.bytes.of_str(path)) catch {
+        e => { let s = "local media "; s.push(e.reason); fail MediaError { message:move s } }
+    }
+    let audio = input is .LocalAudio(_)
+    let kind = if audio { "audio" } else { "image" }
+    let limit = if audio { MAX_PROMPT_AUDIO_INPUT_BYTES } else { @IMAGE@.MAX_PROMPT_IMAGE_INPUT_BYTES }
+    let mime = "application/octet-stream"
+    if audio {
+        let name = uri.basename() ?? ""
+        if audio_mime_for_path(name) is .Some(m) { mime = m.clone() }
+        else {
+            let s = "unsupported audio format: "; s.push(uri.to_url().text)
+            fail MediaError { message:move s }
+        }
+    }
+    let size = fs.size(uri) catch { e => { fail fs_error(kind,uri,e) } }
+    if size > limit { fail over_limit(kind,limit) }
+    fs.open_stream(uri) catch { e => { fail fs_error(kind,uri,e) } }
+    defer fs.close_stream()
+    let bytes:Vec<u8> = []
+    loop {
+        let chunk = fs.next_chunk() catch { e => { fail fs_error(kind,uri,e) } }
+        if chunk is .Some(data) {
+            if data.len() > limit - bytes.len() { fail over_limit(kind,limit) }
+            bytes.append_copy(data)
+        } else { break }
+    }
+    if input is .LocalImage { detail, .. } {
+        return .LocalImage { path:move path, detail:detail.clone(), bytes:.Ok(move bytes) }
+    }
+    .LocalAudio { path:move path, audio_url:.Ok(@IMAGE@.data_url_from_bytes(mime,bytes)) }
+}
+
+pub const MAX_PROMPT_AUDIO_INPUT_BYTES:u64 = 52428800
+pub struct MediaError { pub message:str }
+
+pub fn audio_mime_for_path(path:str) -> Option<str> {
+    let ext = std.path.extension(path) catch { _ => { return .None } }
+    match std.text.ascii_lower_str(ext) {
+        "wav" => .Some("audio/wav"),
+        "mp3" => .Some("audio/mpeg"),
+        "m4a" => .Some("audio/mp4"),
+        "webm" => .Some("audio/webm"),
+        "ogg" => .Some("audio/ogg"),
+        _ => .None
+    }
+}
+
+priv fn media_io_error(e:std.sys.IoError) -> MediaError {
+    let message = match e.kind {
+        .NotFound => "No such file or directory (os error 2)",
+        .Denied => "Permission denied (os error 13)",
+        .NotDir => "Not a directory (os error 20)",
+        .IsDir => "Is a directory (os error 21)",
+        .Invalid => "Invalid argument (os error 22)",
+        .Other { code } => "I/O error (os error $code)",
+        _ => "I/O error"
+    }
+    MediaError { message:move message }
+}
+
+priv fn image_error(path:str,e:@IMAGE@.ImageProcessingError) -> str {
+    match e {
+        .Read { source, .. } => "failed to read image at $path: ${media_io_error(source).message}",
+        .Decode { .. } => "failed to decode image at $path: malformed image",
+        .Encode { .. } => "failed to encode image",
+        .UnsupportedImageFormat { mime } => "unsupported image `$mime`",
+        .InvalidDataUrl { reason } => "invalid image data URL: $reason",
+        .ImageTooManyPixels { pixels,max } => "image has too many decoded pixels ($pixels; max $max)",
+        .ImageTooLarge { representation,size,max } => "image $representation is too large ($size bytes; max $max bytes)"
+    }
+}
+
+priv fn close_media(move fd:std.os.Fd) needs { std.sys.Fs } {
+    std.sys.Fs.close(move fd) catch { _ => {} }
+}
+priv fn read_local_media(path:str,audio:bool) -> Vec<u8> needs { std.sys.Fs } fails { MediaError } {
+    let limit = if audio { MAX_PROMPT_AUDIO_INPUT_BYTES } else { @IMAGE@.MAX_PROMPT_IMAGE_INPUT_BYTES }
+    let kind = if audio { "audio" } else { "image" }
+    let fd = std.sys.Fs.open(path,.Read) catch { e => { fail media_io_error(e) } }
+    defer close_media(move fd)
+    let info = std.sys.Fs.stat_fd(fd) catch { e => { fail media_io_error(e) } }
+    if info.len > limit { fail MediaError { message:"$kind input exceeds $limit bytes" } }
+    // File size is only a hint for streams or a file growing after stat.
+    let bytes = std.bytes.Bytes.new()
+    loop {
+        let remaining = limit + 1 - bytes.len()
+        let n = std.sys.Fs.read_some_max(fd,mut bytes,remaining) catch { e => { fail media_io_error(e) } }
+        if n == 0 { break }
+        if bytes.len() > limit { fail MediaError { message:"$kind input exceeds $limit bytes" } }
+    }
+    std.bytes.Bytes.into_vec(move bytes)
+}
+priv fn read_local_audio_url(path:str) -> str needs { std.sys.Fs } fails { MediaError } {
+    let .Some(mime) = audio_mime_for_path(path) else { fail MediaError { message:"unsupported audio format" } }
+    let bytes = read_local_media(path,true)?
+    @IMAGE@.data_url_from_bytes(mime,bytes.view_of())
+}
+pub fn snapshot_local_user_input(mut input:UserInput) needs { std.sys.Fs } fails { MediaError } {
+    match input {
+        .LocalImage { path,detail } => {
+            let mode:@IMAGE@.PromptImageMode = if detail == .Some("original") { .Original } else { .ResizeToFit }
+            let bytes = read_local_media(path,false)?
+            let cache = @IMAGE@.ImageCache.new()
+            defer @IMAGE@.ImageCache.close(move cache)
+            let img = @IMAGE@.load_for_prompt_bytes(mut cache,path,move bytes,mode) catch {
+                e => { fail MediaError { message:image_error(path,e) } }
+            }
+            let url = @IMAGE@.EncodedImage.into_data_url(move img)
+            input = .Image { image:.Inline(move url),detail:detail.clone() }
+        },
+        .LocalAudio(path) => {
+            let url = read_local_audio_url(path)?
+            input = .Audio(.Inline(move url))
+        },
+        _ => {}
+    }
+}
+
+@derive(std.Json)
+pub struct ResponseInputItem {
+    @std.Json(rename:"type") pub tag:str
+    pub role:str
+    pub content:Vec<std.json.Value>
+}
+@derive(std.Json)
+pub struct ContentItemMetadata { pub provenance:std.json.Value }
+pub struct UserInputMapping {
+    pub image_positions:Map<u64,u64>
+    pub kinds:Vec<str>
+    pub sources:Vec<ContentItemMetadata>
+}
+priv fn part(mut mapping:UserInputMapping,kind:str,source:str) {
+    mapping.kinds.push(kind.clone())
+    let p = std.json.object()
+    p.push("type",.Str { value:source.clone() })
+    if source == "harness" { p.push("hook",.Bool { value:false }) }
+    mapping.sources.push(ContentItemMetadata { provenance:std.json.ObjectBuilder.finish(move p) })
+}
+priv fn add_text(mut msg:ResponseInputItem,mut mapping:UserInputMapping,text:str,kind:str) {
+    let obj = std.json.object()
+    obj.push("type",.Str { value:"input_text" })
+    obj.push("text",.Str { value:text.clone() })
+    msg.content.push(std.json.ObjectBuilder.finish(move obj))
+    part(mut mapping,kind,if kind == "user.text" { "user" } else { "harness" })
+}
+priv fn add_media(mut msg:ResponseInputItem,mut mapping:UserInputMapping,index:u64,media:Reference,detail:Option<str>) {
+    let obj = std.json.object()
+    let key = "audio_url"
+    if detail is .Some(d) {
+        key = "image_url"
+        mapping.image_positions.insert(index,msg.content.len())
+        part(mut mapping,"user.image","user")
+        obj.push("type",.Str { value:"input_image" })
+        obj.push("detail",.Str { value:d.clone() })
+    } else {
+        part(mut mapping,"user.audio","user")
+        obj.push("type",.Str { value:"input_audio" })
+    }
+    match media {
+        .Inline(url) => obj.push(key,.Str { value:url.clone() }),
+        .File(id) => obj.push("file_id",.Str { value:id.clone() })
+    }
+    msg.content.push(std.json.ObjectBuilder.finish(move obj))
+}
+
+priv fn image_url(mut cache:@IMAGE@.ImageCache,path:str,bytes:Vec<u8>,detail:str,images:LocalImagePreparation) -> str fails { MediaError } {
+    if images is .Defer { return @IMAGE@.data_url_from_bytes("application/octet-stream",bytes.view_of()) }
+    let mode:@IMAGE@.PromptImageMode = if detail == "original" { .Original } else { .ResizeToFit }
+    let img = @IMAGE@.load_for_prompt_bytes(mut cache,path,bytes.clone(),mode) catch {
+        e => {
+            if e is .UnsupportedImageFormat { mime } {
+                fail MediaError { message:"Codex cannot attach image at `$path`: unsupported image `$mime`." }
+            }
+            let reason = image_error(path,e)
+            if e.is_invalid_image() { fail MediaError { message:"Image located at `$path` is invalid: $reason" } }
+            fail MediaError { message:read_failure("image",path,reason) }
+        }
+    }
+    @IMAGE@.EncodedImage.into_data_url(move img)
+}
+
+pub fn into_message(items:[ResolvedUserInput],images:LocalImagePreparation) -> (ResponseInputItem,UserInputMapping) {
+    let msg = ResponseInputItem { tag:"message", role:"user", content:[] }
+    let mapping = UserInputMapping { image_positions:Map.new<u64,u64>(), kinds:[], sources:[] }
+    let image_no:u64 = 0
+    let audio_no:u64 = 0
+    let cache = @IMAGE@.ImageCache.new()
+    defer @IMAGE@.ImageCache.close(move cache)
+    for i in 0..items.len {
+        match items[i] {
+            .Text { text, .. } => add_text(mut msg,mut mapping,text,"user.text"),
+            .ReviewPrompt(text) => add_text(mut msg,mut mapping,text,"review.prompt"),
+            .Image { image,detail } => {
+                image_no += 1
+                add_media(mut msg,mut mapping,i,image,.Some(detail.clone() ?? "high"))
+            },
+            .Audio(a) => {
+                audio_no += 1
+                add_media(mut msg,mut mapping,i,a,.None)
+            },
+            .LocalImage { path,detail,bytes } => {
+                image_no += 1
+                let d = detail.clone() ?? "high"
+                match bytes {
+                    .Err(s) => add_text(mut msg,mut mapping,s,"user.image_preparation_error"),
+                    .Ok(data) => {
+                        let url = image_url(mut cache,path,data,d,images) catch {
+                            e => { add_text(mut msg,mut mapping,e.message,"user.image_preparation_error"); continue }
+                        }
+                        add_text(mut msg,mut mapping,"<image name=[Image #$image_no] path=\"$path\">","images.wrapper")
+                        add_media(mut msg,mut mapping,i,.Inline(move url),.Some(move d))
+                        add_text(mut msg,mut mapping,"</image>","images.wrapper")
+                    }
+                }
+            },
+            .LocalAudio { path,audio_url } => {
+                audio_no += 1
+                match audio_url {
+                    .Err(s) => add_text(mut msg,mut mapping,s,"user.audio_preparation_error"),
+                    .Ok(url) => {
+                        add_text(mut msg,mut mapping,"<audio name=[Audio #$audio_no] path=\"$path\">","audio.wrapper")
+                        add_media(mut msg,mut mapping,i,.Inline(url.clone()),.None)
+                        add_text(mut msg,mut mapping,"</audio>","audio.wrapper")
+                    }
+                }
+            },
+            .Skill { .. } => {},
+            .Mention { .. } => {}
+        }
+    }
+    (move msg,move mapping)
+}
+
+pub fn render_json(items:[ResolvedUserInput],images:LocalImagePreparation) -> str {
+    let (msg,mapping) = into_message(items,images)
+    let positions = std.json.object()
+    for i in 0..items.len {
+        if mapping.image_positions.get_cloned(i) is .Some(pos) {
+            positions.push(std.text.show(i),std.json.Value.from_u64(pos))
+        }
+    }
+    let out = "{\"message\":"
+    out.push(std.json.encode(msg))
+    out.push(",\"image_positions\":"); out.push(std.json.ObjectBuilder.finish(move positions).encode())
+    out.push(",\"kinds\":"); out.push(std.json.encode(mapping.kinds))
+    out.push(",\"sources\":"); out.push(std.json.encode(mapping.sources))
+    out.push("}")
+    out
+}

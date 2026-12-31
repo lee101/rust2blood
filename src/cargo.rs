@@ -59,6 +59,8 @@ mod selected_modules;
 mod trace_bridge;
 #[path = "uds.rs"]
 mod uds;
+#[path = "user_input.rs"]
+mod user_input;
 #[path = "verification.rs"]
 mod verification;
 use serde_json::Value;
@@ -232,6 +234,32 @@ fn translate(
         types.insert("TraceWebSocket".into(), format!("{namespace}.TraceWebSocket"));
         return Ok(code);
     }
+    if !program && pkg["name"] == user_input::PACKAGE {
+        let code = user_input::translate(root, namespace, target, pkg, members, libs)?;
+        for name in [
+            "UserInput",
+            "Reference",
+            "MediaError",
+            "ResponseInputItem",
+            "UserInputMapping",
+            "LocalImagePreparation",
+            "ResolvedUserInput",
+            "EnvironmentAccess",
+        ] {
+            types.insert(name.into(), format!("{namespace}.{name}"));
+        }
+        for name in [
+            "audio_mime_for_path",
+            "snapshot_local_user_input",
+            "from_client",
+        ] {
+            exports.insert(name.into(), 1);
+        }
+        for name in ["render_json", "resolve_in_executor", "into_message"] {
+            exports.insert(name.into(), 2);
+        }
+        return Ok(code);
+    }
     if !program && pkg["name"] == git_discovery::PACKAGE {
         let code = git_discovery::translate(root, namespace, target, pkg, members, libs)?;
         types.insert(
@@ -293,6 +321,7 @@ fn translate(
     if !program && pkg["name"] == prompt_image::PACKAGE {
         let source = inside(dir, string(lib, "src_path")?)?;
         let code = prompt_image::translate(&source, namespace, entries, libs)?;
+        *backend = links::Backend::PromptImage;
         for name in [
             "PromptImageMode",
             "PromptImageDecoder",
@@ -1413,6 +1442,7 @@ fn run_inner(
                     for dep in array(pkg, "dependencies")? {
                         if agent_graph::bound(pkg, dep)
                             || git_discovery::bound(pkg, dep)
+                            || user_input::bound(pkg, dep)
                             || provider_services::bound(pkg, dep)
                             || context_ids::inline_protocol(pkg, dep)
                             || headers_helper::group_dep(pkg, dep)

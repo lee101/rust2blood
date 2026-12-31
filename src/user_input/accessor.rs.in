@@ -1,0 +1,85 @@
+pub trait EnvironmentAccess: Send + Sync {
+    /// Identifies the filesystem and captured permissions without granting access to either.
+    fn cache_key(&self) -> EnvironmentAccessKey;
+
+    /// Registers an owned watch for these fixed paths, or returns `None` when unsupported.
+    /// Implementations must preserve captured read permissions when checking the observation.
+    fn watch_missing(
+        &self,
+        _missing: Vec<PathUri>,
+        _present: Option<PathUri>,
+    ) -> ExecutorFileSystemFuture<'static, Option<tokio::sync::oneshot::Receiver<()>>> {
+        Box::pin(async { Ok(None) })
+    }
+
+    fn canonicalize<'a>(&'a self, path: &'a PathUri) -> ExecutorFileSystemFuture<'a, PathUri>;
+
+    fn read_file<'a>(
+        &'a self,
+        path: &'a PathUri,
+        options: ReadFileOptions,
+    ) -> ExecutorFileSystemFuture<'a, Vec<u8>>;
+
+    /// Opens an owned stream; subsequent reads do not borrow or reauthorize through the accessor.
+    fn read_file_stream<'a>(
+        &'a self,
+        path: &'a PathUri,
+    ) -> ExecutorFileSystemFuture<'a, FileSystemReadStream>;
+
+    /// Replaces a file through [`ExecutorFileSystem::write_file_stream`] with captured permissions.
+    fn write_file_stream<'a>(
+        &'a self,
+        path: &'a PathUri,
+        contents: BoxStream<'a, FileSystemResult<Bytes>>,
+    ) -> ExecutorFileSystemFuture<'a, u64>;
+
+    fn write_file<'a>(
+        &'a self,
+        path: &'a PathUri,
+        contents: Vec<u8>,
+        options: WriteFileOptions,
+    ) -> ExecutorFileSystemFuture<'a, ()>;
+
+    fn create_directory<'a>(
+        &'a self,
+        path: &'a PathUri,
+        options: CreateDirectoryOptions,
+    ) -> ExecutorFileSystemFuture<'a, ()>;
+
+    fn get_metadata<'a>(
+        &'a self,
+        path: &'a PathUri,
+        options: GetMetadataOptions,
+    ) -> ExecutorFileSystemFuture<'a, FileMetadata>;
+
+    /// Get one metadata result per path using this accessor's captured permissions.
+    fn get_metadata_batch<'a>(
+        &'a self,
+        paths: &'a [PathUri],
+        options: GetMetadataOptions,
+    ) -> ExecutorFileSystemFuture<'a, Vec<FileSystemResult<FileMetadata>>>;
+
+    fn read_directory<'a>(
+        &'a self,
+        path: &'a PathUri,
+    ) -> ExecutorFileSystemFuture<'a, Vec<ReadDirectoryEntry>>;
+
+    fn walk<'a>(
+        &'a self,
+        path: &'a PathUri,
+        options: WalkOptions,
+    ) -> ExecutorFileSystemFuture<'a, WalkOutcome>;
+
+    fn remove<'a>(
+        &'a self,
+        path: &'a PathUri,
+        options: RemoveOptions,
+    ) -> ExecutorFileSystemFuture<'a, ()>;
+
+    fn copy<'a>(
+        &'a self,
+        source_path: &'a PathUri,
+        destination_path: &'a PathUri,
+        options: CopyOptions,
+    ) -> ExecutorFileSystemFuture<'a, ()>;
+}
