@@ -20,6 +20,19 @@ HTTP library. Error projections preserve the fields used by diagnostics,
 not raw HTTP response bodies. The compiler checks the upstream API and
 transport error variants before emitting the projection.
 
+## Prompt images
+
+`rust2blood libraries ../codex-infinity/codex-rs codex-utils-image`
+checks the Rust library, error and sanitizer source contracts, the codec
+dependency declarations and the translated cache backend. The generated
+package needs Blood's `image` package (tested at v0.0.24) and the emitted
+`codex_utils_cache`. Pass a mutable `ImageCache` to cached loads and close
+it when done; the port does not reproduce the process-global Rust cache.
+
+Run `make image-parity` in codex-infinity-blood to compare with Rust.
+Re-encoding, resampling and color management are codec-dependent. The
+port handles RGB matrix profiles, not arbitrary ICC lookup tables.
+
 ## WebSocket upgrade policy
 
 `rust2blood libraries ../codex-infinity/codex-rs codex-websocket-auth`

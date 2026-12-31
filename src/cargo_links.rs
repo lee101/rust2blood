@@ -12,6 +12,7 @@ use syn::{Item, UseTree, Visibility};
 pub enum Backend {
     #[default]
     Generic,
+    Cache,
     AbsolutePaths,
     PathUtils,
     PathUris,

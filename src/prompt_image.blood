@@ -1,0 +1,656 @@
+pub const PROMPT_IMAGE_PATCH_SIZE: u32 = 32
+pub const MAX_DIMENSION: u32 = 2048
+pub const MAX_PROMPT_IMAGE_INPUT_BYTES: u64 = 1073741824
+pub const MAX_SANITIZED_IMAGE_BYTES: u64 = 82837504
+priv const MAX_DECODED_PIXELS: u64 = 10240000
+priv const MAX_IMAGE_CACHE_BYTES: u64 = 67108864
+priv const IMAGE_HEADER_BYTES: u64 = 98304
+
+@derive(Copy,std.Eq)
+pub enum ColorType { Rgba8, Rgb8 }
+
+pub struct EncodedImage {
+    pub bytes: Vec<u8>
+    pub mime: str
+    pub source_width: u32
+    pub source_height: u32
+    pub width: u32
+    pub height: u32
+    pub sanitized_color: Option<ColorType> = .None
+}
+
+@derive(Copy,std.Eq)
+pub struct PromptImageResizeLimits { pub max_dimension: u32, pub max_patches: u64 }
+@derive(Copy,std.Eq)
+pub enum PromptImageMode { ResizeToFit, Original, ResizeWithLimits(PromptImageResizeLimits) }
+@derive(Copy,std.Eq)
+pub enum PromptImageDecoder { Legacy, Sanitizer }
+
+pub fn PromptImageMode.high_detail() -> PromptImageMode {
+    .ResizeWithLimits(PromptImageResizeLimits { max_dimension:2048, max_patches:2500 })
+}
+pub fn PromptImageMode.original_detail() -> PromptImageMode {
+    .ResizeWithLimits(PromptImageResizeLimits { max_dimension:6000, max_patches:10000 })
+}
+pub fn PromptImageDecoder.default() -> PromptImageDecoder { .Legacy }
+
+pub enum ImageProcessingError {
+    Read { path:str, source:std.sys.IoError },
+    Decode { path:str, source:image.Error },
+    Encode { format:image.Format, source:image.Error },
+    UnsupportedImageFormat { mime:str },
+    InvalidDataUrl { reason:str },
+    ImageTooManyPixels { pixels:u64, max:u64 },
+    ImageTooLarge { representation:str, size:u64, max:u64 }
+}
+pub fn ImageProcessingError.is_invalid_image(e: ImageProcessingError) -> bool {
+    e is .Decode { .. }
+}
+pub fn ImageProcessingError.decode_error(path:str, source:image.Error) -> ImageProcessingError {
+    if source is .Malformed { return .Decode { path:path.clone(), source } }
+    let name = std.text.ascii_lower_str(path).clone()
+    let mime = if name.ends_with(".png") { "image/png" }
+        else if name.ends_with(".jpg") || name.ends_with(".jpeg") { "image/jpeg" }
+        else if name.ends_with(".webp") { "image/webp" }
+        else if name.ends_with(".gif") { "image/gif" }
+        else if name.ends_with(".bmp") { "image/bmp" }
+        else { "unknown" }
+    .UnsupportedImageFormat { mime:move mime }
+}
+
+pub fn data_url_from_bytes(mime:str, bytes:[u8]) -> str {
+    "data:$mime;base64,${std.enc.base64_str(bytes,.Standard)}"
+}
+pub fn EncodedImage.into_data_url(move img:EncodedImage) -> str {
+    data_url_from_bytes(img.mime,img.bytes.view_of())
+}
+
+priv fn payload_start(url:str) -> u64 fails { ImageProcessingError } {
+    if url.len() < 5 || url.floor_char_boundary(5) != 5 || std.text.ascii_lower_str(url[0..5].clone()) != "data:" {
+        fail .InvalidDataUrl { reason:"missing data: prefix" }
+    }
+    let comma = url.find(",") catch { _ => { fail .InvalidDataUrl { reason:"missing comma separator" } } }
+    let start = 5u64
+    for i in 5..comma+1 {
+        if i == comma || url.byte(i) == 59 {
+            if i-start == 6 && std.text.ascii_lower_str(url[start..i].clone()) == "base64" { return comma+1 }
+            start = i+1
+        }
+    }
+    fail .InvalidDataUrl { reason:"only base64 data URLs are supported" }
+}
+pub fn parse_base64_image_data_url(url:str) -> Option<str> {
+    let start = payload_start(url) catch { _ => { return .None } }
+    if start <= 11 || url.floor_char_boundary(11) != 11 || std.text.ascii_lower_str(url[5..11].clone()) != "image/" { return .None }
+    .Some(url[start..url.len()].clone())
+}
+priv fn check_size(what:str,n:u64,limit:u64) fails { ImageProcessingError } {
+    if n > limit { fail .ImageTooLarge { representation:what.clone(), size:n, max:limit } }
+}
+priv fn decode_url(url:str,decoder:PromptImageDecoder) -> Vec<u8> fails { ImageProcessingError } {
+    let start = payload_start(url)?
+    let sanitized = decoder == .Sanitizer
+    let limit = if sanitized { MAX_SANITIZED_IMAGE_BYTES } else { MAX_PROMPT_IMAGE_INPUT_BYTES }
+    check_size("base64 payload",url.len()-start,if sanitized { ((limit+2)/3)*4 } else { limit })?
+    let data = std.enc.base64_decode_vec_with(url[start..url.len()],.Standard,.Strict) catch {
+        _ => { fail .InvalidDataUrl { reason:"invalid base64 payload" } }
+    }
+    check_size("decoded input",data.len(),limit)?
+    move data
+}
+
+priv fn allowed(f:image.Format) -> bool {
+    f == .Png || f == .Jpeg || f == .Webp || f == .Gif
+}
+priv fn header_size(b:[u8]) -> Option<(image.Format,u32,u32)> {
+    // A large IDAT or RIFF payload may extend past the 96 KiB header window.
+    if b.len >= 33 && std.bytes.eq(b[0..8],b"\x89PNG\r\n\x1a\n") && std.bytes.eq(b[12..16],b"IHDR") {
+        let chunk = image.png_chunk(b,8) catch { _ => { return .None } }
+        chunk.check_crc(b) catch { _ => { return .None } }
+        return .Some((.Png,std.bytes.load_u32_be(b,16),std.bytes.load_u32_be(b,20)))
+    }
+    if b.len >= 30 && std.bytes.eq(b[0..4],b"RIFF") && std.bytes.eq(b[8..12],b"WEBP") {
+        if std.bytes.eq(b[12..16],b"VP8X") {
+            return .Some((.Webp,1+(std.bytes.load_u32_le(b,24)&0xffffff),1+(std.bytes.load_u32_le(b,26)>>8)))
+        }
+        if std.bytes.eq(b[12..16],b"VP8L") && b[20] == 47 {
+            let bits = std.bytes.load_u32_le(b,21)
+            return .Some((.Webp,1+(bits&16383),1+((bits>>14)&16383)))
+        }
+        if std.bytes.eq(b[12..16],b"VP8 ") && std.bytes.eq(b[23..26],b"\x9d\x01\x2a") {
+            let bits = std.bytes.load_u32_le(b,26)
+            return .Some((.Webp,bits&16383,(bits>>16)&16383))
+        }
+    }
+    let .Some(h) = image.probe(b,image.Caps { max_pixels:std.u64.MAX }) else { return .None }
+    if !allowed(h.format) { return .None }
+    .Some((h.format,h.w,h.h))
+}
+pub fn image_dimensions(bytes:[u8]) -> Option<[u32;2]> {
+    let head = bytes[0..std.num.min(bytes.len,IMAGE_HEADER_BYTES)]
+    let .Some((format,w,h)) = header_size(head) else { return .None }
+    if w == 0 || h == 0 { return .None }
+    let tag = orientation(head,format)
+    if tag >= 5 && tag <= 8 { return .Some([h,w]) }
+    .Some([w,h])
+}
+pub fn encoded_dimensions(encoded:str) -> Option<[u32;2]> {
+    let end = std.num.min(encoded.len(),IMAGE_HEADER_BYTES/3*4)
+    if encoded.floor_char_boundary(end) != end { return .None }
+    let bytes = std.enc.base64_decode_vec_with(encoded[0..end],.Standard,.Strict) catch { _ => { return .None } }
+    image_dimensions(bytes.view_of())
+}
+
+priv fn fits(w:u32,h:u32,limits:PromptImageResizeLimits) -> bool {
+    let patch = PROMPT_IMAGE_PATCH_SIZE.to_u64()
+    w <= limits.max_dimension && h <= limits.max_dimension &&
+        ((w.to_u64()+patch-1)/patch)*((h.to_u64()+patch-1)/patch) <= limits.max_patches
+}
+pub fn output_dimensions(width:u32,height:u32,mode:PromptImageMode) -> (u32,u32) {
+    if mode == .Original { return (width,height) }
+    let limits = match mode {
+        .ResizeWithLimits(l) => l,
+        _ => PromptImageResizeLimits { max_dimension:MAX_DIMENSION, max_patches:std.u64.MAX },
+    }
+    let w = std.num.max(width,1u32)
+    let h = std.num.max(height,1u32)
+    if fits(w,h,limits) { return (w,h) }
+    let ratio = std.f64.min(1.0,limits.max_dimension.to_f64()/std.num.max(w,h).to_f64())
+    w = std.num.max(1u32,(w.to_f64()*ratio).round().to_u32())
+    h = std.num.max(1u32,(h.to_f64()*ratio).round().to_u32())
+    if fits(w,h,limits) { return (w,h) }
+    if limits.max_patches == 0 { return (1,1) }
+    let patch = PROMPT_IMAGE_PATCH_SIZE.to_f64()
+    let scale = (patch*patch*limits.max_patches.to_f64()/w.to_f64()/h.to_f64()).sqrt()
+    let x = w.to_f64()*scale/patch
+    let y = h.to_f64()*scale/patch
+    scale *= std.f64.min(x.floor()/x,y.floor()/y)
+    (std.num.max(1u32,(w.to_f64()*scale).floor().to_u32()),std.num.max(1u32,(h.to_f64()*scale).floor().to_u32()))
+}
+
+priv fn encode(pixels:image.Image,format:image.Format,sanitized:bool) -> Vec<u8> fails { image.Error } {
+    match format {
+        .Jpeg => image.jpeg_encode(pixels,if sanitized { 90 } else { 85 })?,
+        .Webp => image.webp_encode(pixels)?,
+        _ => image.png_encode(pixels)?,
+    }
+}
+
+priv fn prepare(path:str,move bytes:Vec<u8>,mode:PromptImageMode,decoder:PromptImageDecoder) -> EncodedImage fails { ImageProcessingError } {
+    let sanitized = decoder == .Sanitizer
+    if sanitized { check_size("input",bytes.len(),MAX_SANITIZED_IMAGE_BYTES)? }
+    let max = if sanitized { MAX_DECODED_PIXELS } else { image.MAX_RASTER_PIXELS }
+    let caps = image.Caps { max_pixels:max }
+    // PNG decoder setup reports short reads as I/O errors, not invalid pixels.
+    if bytes.len() < 33 && bytes.len() >= 8 && bytes[0..8].eq(b"\x89PNG\r\n\x1a\n") {
+        fail ImageProcessingError.decode_error(path,.Unsupported)
+    }
+    let header = image.inspect(bytes.view_of(),caps) catch {
+        image.Error.PixelLimit { w,h } => { fail .ImageTooManyPixels { pixels:w.to_u64()*h.to_u64(), max } },
+        e => { fail ImageProcessingError.decode_error(path,e) }
+    }
+    let format = header.format
+    if !allowed(format) { fail .UnsupportedImageFormat { mime:format.mime() } }
+    // A readable header alone must never authorize forwarding unvalidated bytes.
+    let pixels = image.decode(bytes.view_of(),caps) catch { e => { fail ImageProcessingError.decode_error(path,e) } }
+    if sanitized && format == .Jpeg {
+        pixels = orient(move pixels,orientation(bytes.view_of(),format))
+    }
+    let w = pixels.w
+    let h = pixels.h
+    let (tw,th) = output_dimensions(w,h,mode)
+    if !sanitized && format != .Gif && tw == w && th == h {
+        return EncodedImage { bytes:move bytes,mime:format.mime(),source_width:w,source_height:h,width:w,height:h }
+    }
+    let target = if format == .Gif { image.Format.Png }
+        else if sanitized && format == .Webp { image.Format.Jpeg } else { format }
+    if sanitized && format == .Webp {
+        for i in 0..pixels.pixels.len()/4 { pixels.pixels[4*i+3] = 255 }
+    }
+    if tw != w || th != h {
+        pixels = image.resample(pixels,tw,th,.Bilinear) catch { e => { fail .Encode { format:target,source:e } } }
+    }
+    if sanitized && rgb_profile(bytes.view_of(),format) is .Some(profile) {
+        convert_profile(mut pixels,profile.view_of())
+    }
+    let output = encode(pixels,target,sanitized) catch { e => { fail .Encode { format:target,source:e } } }
+    let color: Option<ColorType> = .None
+    if sanitized {
+        check_size("sanitized output",output.len(),MAX_SANITIZED_IMAGE_BYTES)?
+        color = if target == .Jpeg { .Some(.Rgb8) } else { .Some(.Rgba8) }
+    } else if format != .Gif {
+        output = preserve_metadata(bytes.view_of(),move output,format)
+    }
+    EncodedImage { bytes:move output,mime:target.mime(),source_width:w,source_height:h,width:tw,height:th,sanitized_color:color }
+}
+
+@derive(Copy,std.Eq)
+priv struct CacheKey { digest:[u8;32], mode:PromptImageMode, decoder:PromptImageDecoder }
+impl std.Hash for CacheKey {
+    fn hash(key:Self) -> u64 { std.hash.fnv1a(key.digest) }
+}
+priv struct Cached { result:EncodedImage, cost:u64, source:bool }
+pub struct ImageCache {
+    priv entries:@cache@.BlockingLruCache<CacheKey,Cached>
+    priv used:u64
+}
+pub fn ImageCache.new() -> ImageCache {
+    ImageCache { entries:@cache@.BlockingLruCache.new<CacheKey,Cached>(32), used:0 }
+}
+pub fn ImageCache.close(move cache:ImageCache) {
+    @cache@.BlockingLruCache.close(move cache.entries)
+}
+pub fn ImageCache.cost(cache:ImageCache) -> u64 { cache.used }
+
+priv fn cached(mut cache:ImageCache,path:str,move bytes:Vec<u8>,mode:PromptImageMode,decoder:PromptImageDecoder) -> EncodedImage fails { ImageProcessingError } {
+    let key = CacheKey { digest:std.hash.blake3(bytes.view_of()),mode,decoder }
+    if cache.entries.get(.Active,key) is .Some(hit) {
+        let img = hit.result.clone()
+        if hit.source { img.bytes = move bytes }
+        return move img
+    }
+    let length = bytes.len()
+    let result = prepare(path,move bytes,mode,decoder)?
+    let source = decoder == .Legacy && result.width == result.source_width && result.height == result.source_height
+        && result.bytes.len() == length && std.hash.blake3(result.bytes.view_of()) == key.digest
+    let cost = if source { length } else { result.bytes.cap() }
+    if cost <= MAX_IMAGE_CACHE_BYTES {
+        // Source hits reuse the caller's buffer. Do not retain an extra encoded copy.
+        let saved = EncodedImage { bytes:if source { [] } else { result.bytes.clone() },
+            mime:result.mime.clone(), source_width:result.source_width, source_height:result.source_height,
+            width:result.width,height:result.height,sanitized_color:result.sanitized_color }
+        let used = cache.used
+        cache.entries.with_mut(.Active,{ mut lru =>
+            while lru.len() >= 32 || used+cost > MAX_IMAGE_CACHE_BYTES {
+                let .Some((_,entry)) = lru.pop_lru() else { break }
+                used -= entry.cost
+            }
+        })
+        let _ = cache.entries.insert(.Active,key,Cached { result:move saved,cost,source })
+        cache.used = used+cost
+    }
+    move result
+}
+
+pub fn load_for_prompt_bytes(mut cache:ImageCache,path:str,move bytes:Vec<u8>,mode:PromptImageMode) -> EncodedImage fails { ImageProcessingError } {
+    cached(mut cache,path,move bytes,mode,.Legacy)?
+}
+pub fn load_data_url_for_prompt(mut cache:ImageCache,url:str,mode:PromptImageMode,decoder:PromptImageDecoder) -> EncodedImage fails { ImageProcessingError } {
+    cached(mut cache,"<data-url-image>",decode_url(url,decoder)?,mode,decoder)?
+}
+pub fn load_data_url_for_prompt_uncached(url:str,mode:PromptImageMode,decoder:PromptImageDecoder) -> EncodedImage fails { ImageProcessingError } {
+    prepare("<data-url-image>",decode_url(url,decoder)?,mode,decoder)?
+}
+
+// Limit ancillary data independently of the pixel budget, including inflated iCCP.
+priv const METADATA_LIMIT: u64 = 16777216
+
+priv fn jpeg_metadata(data: [u8], icc: bool) -> Option<Vec<u8>> {
+    if data.len < 2 || !data[..2].eq(b"\xff\xd8") { return .None }
+    let at = 2u64
+    let count = 0u64
+    let total = 0u64
+    let parts = Vec.new<Vec<u8>>()
+    while at + 4 <= data.len && data[at] == 255 {
+        at += 1
+        if data[at] == 255 { continue }
+        let marker = data[at]
+        if marker == 0xda || marker == 0xd9 { break }
+        at += 1
+        if marker == 1 || (marker >= 0xd0 && marker <= 0xd7) { continue }
+        let len = std.bytes.load_u16_be(data,at).to_u64()
+        if len < 2 || len > data.len - at { return .None }
+        let payload = data[at+2..at+len]
+        at += len
+        if !icc && marker == 0xe1 && payload.len >= 6 && payload[..6].eq(b"Exif\x00\x00") {
+            return .Some(payload[6..].to_vec())
+        }
+        if !icc || marker != 0xe2 || payload.len <= 14 || !payload[..12].eq(b"ICC_PROFILE\x00") { continue }
+        let number = payload[12].to_u64()
+        let n = payload[13].to_u64()
+        if number == 0 || number > n { return .None }
+        if parts.is_empty() { for _ in 0..n { parts.push([]) } }
+        if parts.len() != n || !parts[number-1].is_empty() { return .None }
+        total += payload.len - 14
+        if total > METADATA_LIMIT { return .None }
+        parts[number-1] = payload[14..].to_vec()
+        count += 1
+    }
+    if count == 0 || count != parts.len() { return .None }
+    let out = std.bytes.Bytes.with_capacity(total)
+    for part in parts { out.push_bytes(part) }
+    .Some(std.bytes.Bytes.into_vec(move out))
+}
+
+priv fn image_metadata(data: [u8], format: image.Format, icc: bool) -> Option<Vec<u8>> {
+    if format == .Jpeg { return jpeg_metadata(data,icc) }
+    let png = format == .Png
+    if !png && format != .Webp { return .None }
+    let at = if png { 8u64 } else { 12u64 }
+    let end = data.len
+    if png {
+        if end < 8 || !data[..8].eq(b"\x89PNG\r\n\x1a\n") { return .None }
+    } else {
+        if end < 12 || !data[..4].eq(b"RIFF") || !data[8..12].eq(b"WEBP") { return .None }
+        end = std.num.min(end,8 + std.bytes.load_u32_le(data,4).to_u64())
+    }
+    while at + 8 <= end {
+        let header = at
+        let kind = if png { data[at+4..at+8] } else { data[at..at+4] }
+        if png && kind.eq(b"IEND") { break }
+        let n = if png { std.bytes.load_u32_be(data,at) } else { std.bytes.load_u32_le(data,at+4) }
+        let start = at + 8
+        let stop = start + n.to_u64()
+        at = stop + (if png { 4u64 } else { n.to_u64()%2 })
+        if at > end { return .None }
+        if png {
+            if !(if icc { kind.eq(b"iCCP") } else { kind.eq(b"eXIf") }) { continue }
+            let chunk = image.png_chunk(data,header) catch { _ => { return .None } }
+            if n.to_u64() > METADATA_LIMIT || (try chunk.check_crc(data)) is .Err(_) { return .None }
+            if icc {
+                let sep = data.find_byte(start,stop,0)
+                if sep == start || sep-start > 79 || sep+2 >= stop || data[sep+1] != 0 { return .None }
+                let profile = std.compress.deflate.inflate_zlib(data[sep+2..stop],
+                    std.compress.deflate.Options { max_out: METADATA_LIMIT }) catch { _ => { return .None } }
+                return .Some(move profile)
+            }
+        } else {
+            if !(if icc { kind.eq(b"ICCP") } else { kind.eq(b"EXIF") }) { continue }
+            if n.to_u64() > METADATA_LIMIT { return .None }
+        }
+        return .Some(data[start..stop].to_vec())
+    }
+    .None
+}
+
+priv fn rgb_profile(source: [u8], format: image.Format) -> Option<Vec<u8>> {
+    let .Some(profile) = image_metadata(source,format,true) else { return .None }
+    if profile.len() < 20 || !profile[16..20].eq(b"RGB ") { return .None }
+    .Some(move profile)
+}
+
+priv fn tiff16(d: [u8], i: u64, le: bool) -> u64 {
+    if le { return std.bytes.load_u16_le(d,i).to_u64() }
+    std.bytes.load_u16_be(d,i).to_u64()
+}
+priv fn tiff32(d: [u8], i: u64, le: bool) -> u64 {
+    if le { return std.bytes.load_u32_le(d,i).to_u64() }
+    std.bytes.load_u32_be(d,i).to_u64()
+}
+
+priv fn orientation(bytes: [u8], format: image.Format) -> u8 {
+    let .Some(exif) = image_metadata(bytes,format,false) else { return 1 }
+    let start = if exif.len() >= 6 && exif[..6].eq(b"Exif\x00\x00") { 6u64 } else { 0u64 }
+    let d = exif[start..]
+    if d.len < 8 { return 1 }
+    let le = d[..2].eq(b"II")
+    if (!le && !d[..2].eq(b"MM")) || tiff16(d,2,le) != 42 { return 1 }
+    let at = tiff32(d,4,le)
+    if at < 8 || at+2 > d.len { return 1 }
+    let count = tiff16(d,at,le)
+    at += 2
+    for _ in 0..count {
+        if at+12 > d.len { break }
+        if tiff16(d,at,le) == 0x112 && tiff16(d,at+2,le) == 3 && tiff32(d,at+4,le) == 1 {
+            let tag = tiff16(d,at+8,le)
+            if tag >= 1 && tag <= 8 { return tag.to_u8() }
+        }
+        at += 12
+    }
+    1
+}
+
+priv fn orient(move pixels: image.Image, tag: u8) -> image.Image {
+    if tag < 2 || tag > 8 { return move pixels }
+    let w = pixels.w.to_u64()
+    let h = pixels.h.to_u64()
+    let stride = if tag >= 5 { h } else { w }
+    let dst = Vec.filled<u8>(pixels.pixels.len(),0)
+    for y in 0..h {
+        for x in 0..w {
+            let u = if tag == 2 || tag == 3 || tag == 7 || tag == 8 { w-1-x } else { x }
+            let v = if tag == 3 || tag == 4 || tag == 6 || tag == 7 { h-1-y } else { y }
+            let pos = if tag >= 5 { u*stride+v } else { v*stride+u }
+            dst.put_u32_le(pos*4,std.bytes.load_u32_le(pixels.pixels,(y*w+x)*4))
+        }
+    }
+    image.Image { w: stride.to_u32(), h: if tag >= 5 { pixels.w } else { pixels.h }, pixels: move dst }
+}
+
+priv fn metadata_png_chunk(mut out: std.bytes.Bytes, kind: [u8], payload: [u8]) {
+    out.push_u32_be(payload.len.to_u32())
+    let start = out.len()
+    out.push_bytes(kind)
+    out.push_bytes(payload)
+    let crc = std.hash.crc32(out.view_range(start,out.len()))
+    out.push_u32_be(crc)
+}
+
+priv fn metadata_webp_chunk(mut out: std.bytes.Bytes, kind: [u8], payload: [u8]) {
+    out.push_bytes(kind)
+    out.push_u32_le(payload.len.to_u32())
+    out.push_bytes(payload)
+    if payload.len%2 != 0 { out.push_byte(0) }
+}
+
+// The pinned encoders produce bare VP8L, PNG with IHDR first, and JPEG with optional JFIF.
+priv fn write_image_metadata(move output: Vec<u8>, format: image.Format, exif: [u8], profile: [u8]) -> Vec<u8> {
+    if profile.len == 0 && exif.len == 0 { return move output }
+    let out = std.bytes.Bytes.with_capacity(output.len()+profile.len+exif.len+128)
+    if format == .Webp && output.len() >= 25 && output[12..16].eq(b"VP8L") {
+        let bits = std.bytes.load_u32_le(output,21)
+        let flags = if (bits & 0x10000000) != 0 { 16u8 } else { 0u8 }
+        if profile.len != 0 { flags |= 32 }
+        if exif.len != 0 { flags |= 8 }
+        out.push_bytes(output[..12])
+        out.push_bytes(b"VP8X\x0a\x00\x00\x00")
+        out.push_u32_le(flags.to_u32())
+        out.push_u24_le(bits & 0x3fff)
+        out.push_u24_le((bits >> 14) & 0x3fff)
+        if profile.len != 0 { metadata_webp_chunk(mut out,b"ICCP",profile) }
+        out.push_bytes(output[12..])
+        if exif.len != 0 { metadata_webp_chunk(mut out,b"EXIF",exif) }
+        let size = (out.len()-8).to_u32()
+        out.put_u32_le(4,size)
+    } else if format == .Png && output.len() >= 33 && output[12..16].eq(b"IHDR") {
+        out.push_bytes(output[..33])
+        if profile.len != 0 {
+            let payload = std.bytes.Bytes.new()
+            payload.push_bytes(b"ICC\x00\x00")
+            payload.push_bytes(std.compress.deflate.deflate_zlib(profile))
+            metadata_png_chunk(mut out,b"iCCP",payload)
+        }
+        if exif.len != 0 { metadata_png_chunk(mut out,b"eXIf",exif) }
+        out.push_bytes(output[33..])
+    } else if format == .Jpeg && output.len() >= 6 && output[..2].eq(b"\xff\xd8") {
+        let offset = 2u64
+        if output[2..4].eq(b"\xff\xe0") { offset = 4 + std.bytes.load_u16_be(output,4).to_u64() }
+        if offset > output.len() { return move output }
+        out.push_bytes(output[..offset])
+        if exif.len != 0 && exif.len <= 65527 {
+            out.push_bytes(b"\xff\xe1")
+            out.push_u16_be((exif.len+8).to_u16())
+            out.push_bytes(b"Exif\x00\x00")
+            out.push_bytes(exif)
+        }
+        let parts = (profile.len + 65518)/65519
+        if parts <= 255 {
+            for i in 0..parts {
+                let start = i*65519
+                let stop = std.num.min(start+65519,profile.len)
+                out.push_bytes(b"\xff\xe2")
+                out.push_u16_be((stop-start+16).to_u16())
+                out.push_bytes(b"ICC_PROFILE\x00")
+                out.push_byte((i+1).to_u8())
+                out.push_byte(parts.to_u8())
+                out.push_bytes(profile[start..stop])
+            }
+        }
+        out.push_bytes(output[offset..])
+    } else { return move output }
+    std.bytes.Bytes.into_vec(move out)
+}
+
+priv fn preserve_metadata(source: [u8], move output: Vec<u8>, format: image.Format) -> Vec<u8> {
+    let exif = image_metadata(source,format,false) ?? []
+    let profile = rgb_profile(source,format) ?? []
+    write_image_metadata(move output,format,exif,profile)
+}
+
+// Only RGB matrix/shaper profiles with an XYZ connection space are supported.
+// Shared TRC data is common; reject partial overlaps and competing LUTs.
+priv fn icc_directory(p: [u8]) -> bool {
+    if p.len < 132 || p.len > 16777216 || std.bytes.load_u32_be(p,0).to_u64() != p.len { return false }
+    if (p[8] != 2 && p[8] != 4) || !p[36..40].eq(b"acsp") || !p[16..24].eq(b"RGB XYZ ") { return false }
+    if !p[12..16].eq(b"mntr") && !p[12..16].eq(b"scnr") && !p[12..16].eq(b"spac") { return false }
+    if std.bytes.load_u32_be(p,64) > 3 { return false }
+    let n = std.bytes.load_u32_be(p,128).to_u64()
+    if n < 7 || n > 128 || 132 + 12*n > p.len { return false }
+    for i in 0..n {
+        let row = 132 + 12*i
+        let sig = p[row..row+4]
+        if sig[..3].eq(b"A2B") || sig[..3].eq(b"D2B") { return false }
+        let off = std.bytes.load_u32_be(p,row+4).to_u64()
+        let len = std.bytes.load_u32_be(p,row+8).to_u64()
+        if off < 132+12*n || off%4 != 0 || len < 8 || off+len > p.len { return false }
+        if std.bytes.load_u32_be(p,off+4) != 0 { return false }
+        for j in 0..i {
+            let prev = 132 + 12*j
+            if sig.eq(p[prev..prev+4]) { return false }
+            let at = std.bytes.load_u32_be(p,prev+4).to_u64()
+            let size = std.bytes.load_u32_be(p,prev+8).to_u64()
+            if off < at+size && at < off+len && (at != off || size != len) { return false }
+        }
+    }
+    true
+}
+
+priv fn icc_entry(p: [u8], sig: [u8]) -> u64 {
+    for i in 0..std.bytes.load_u32_be(p,128).to_u64() {
+        let row = 132 + 12*i
+        if p[row..row+4].eq(sig) { return row }
+    }
+    0
+}
+
+priv fn icc_fixed(p: [u8], at: u64) -> f64 {
+    std.bytes.load_i32_be(p,at).to_f64() / 65536.0
+}
+
+priv struct IccTriple { x: f64, y: f64, z: f64 }
+
+priv fn icc_xyz(p: [u8], sig: [u8]) -> Option<IccTriple> {
+    let row = icc_entry(p,sig)
+    if row == 0 || std.bytes.load_u32_be(p,row+8) != 20 { return .None }
+    let at = std.bytes.load_u32_be(p,row+4).to_u64()
+    if !p[at..at+4].eq(b"XYZ ") { return .None }
+    let x = icc_fixed(p,at+8)
+    let y = icc_fixed(p,at+12)
+    let z = icc_fixed(p,at+16)
+    if x.abs() > 4.0 || y.abs() > 4.0 || z.abs() > 4.0 { return .None }
+    .Some(IccTriple { x: x, y: y, z: z })
+}
+
+// Decode ICC curveType (identity, u8Fixed8 gamma, sampled) or
+// parametricCurveType 0..4 to a bounded 8-bit input table.
+priv fn icc_trc(p: [u8], sig: [u8]) -> Option<Vec<f64>> {
+    let row = icc_entry(p,sig)
+    if row == 0 { return .None }
+    let at = std.bytes.load_u32_be(p,row+4).to_u64()
+    let size = std.bytes.load_u32_be(p,row+8).to_u64()
+    if size < 12 { return .None }
+    let t = p[at..at+size]
+    let out = Vec.new<f64>()
+    let g = 1.0
+    let a = 1.0
+    let b = 0.0
+    let c = 0.0
+    let d = 0.0
+    let e = 0.0
+    let f = 0.0
+    if t[..4].eq(b"curv") {
+        let n = std.bytes.load_u32_be(t,8).to_u64()
+        if n > 65536 || 12+2*n > size || size > 15+2*n { return .None }
+        if n > 1 {
+            for i in 1..n {
+                if std.bytes.load_u16_be(t,12+2*i) < std.bytes.load_u16_be(t,10+2*i) { return .None }
+            }
+            for i in 0..256u64 {
+                let pos = i*(n-1)
+                let left = pos/255
+                let right = std.num.min(left+1,n-1)
+                let lo = std.bytes.load_u16_be(t,12+2*left).to_f64()
+                let hi = std.bytes.load_u16_be(t,12+2*right).to_f64()
+                out.push((lo + (hi-lo)*(pos%255).to_f64()/255.0)/65535.0)
+            }
+            return .Some(move out)
+        }
+        if n == 1 { g = std.bytes.load_u16_be(t,12).to_f64()/256.0 }
+    } else {
+        if !t[..4].eq(b"para") || std.bytes.load_u16_be(t,10) != 0 { return .None }
+        let kind = std.bytes.load_u16_be(t,8).to_u64()
+        if kind > 4 || size != [16u64,24,28,32,40][kind] { return .None }
+        g = icc_fixed(t,12)
+        if kind > 0 {
+            a = icc_fixed(t,16)
+            b = icc_fixed(t,20)
+            if a <= 0.0 { return .None }
+            d = -b/a
+        }
+        if kind == 2 { e = icc_fixed(t,24); f = e }
+        if kind >= 3 { c = icc_fixed(t,24); d = icc_fixed(t,28) }
+        if kind == 4 { e = icc_fixed(t,32); f = icc_fixed(t,36) }
+    }
+    if g <= 0.0 || g > 16.0 || c < 0.0 { return .None }
+    for i in 0..256u64 {
+        let x = i.to_f64()/255.0
+        if x >= d && a*x+b < 0.0 { return .None }
+        let y = if x < d { c*x+f } else { (a*x+b).pow(g)+e }
+        if !y.is_finite() || y < -0.001 || y > 1.001 || (i > 0 && y+0.001 < out[i-1]) { return .None }
+        out.push(y.clamp(0.0,1.0))
+    }
+    .Some(move out)
+}
+
+// Inverse Bradford-adapted sRGB colorants for D50 PCS.
+priv fn icc_srgb(v: IccTriple) -> IccTriple {
+    IccTriple {
+        x: 3.1338561*v.x - 1.6168667*v.y - 0.4906146*v.z,
+        y: -0.9787684*v.x + 1.9161415*v.y + 0.0334540*v.z,
+        z: 0.0719453*v.x - 0.2289914*v.y + 1.4052427*v.z,
+    }
+}
+
+priv fn icc_index(value: f64) -> u64 { (value.clamp(0.0,1.0)*4095.0).round().to_u64() }
+
+priv fn convert_profile(mut pixels: image.Image, profile: [u8]) {
+    if !icc_directory(profile) || pixels.pixels.len()%4 != 0 { return }
+    let .Some(white) = icc_xyz(profile,b"wtpt") else { return }
+    if white.x <= 0.0 || white.y <= 0.0 || white.z <= 0.0 { return }
+    let .Some(red) = icc_xyz(profile,b"rXYZ") else { return }
+    let .Some(green) = icc_xyz(profile,b"gXYZ") else { return }
+    let .Some(blue) = icc_xyz(profile,b"bXYZ") else { return }
+    let r = icc_srgb(red)
+    let g = icc_srgb(green)
+    let b = icc_srgb(blue)
+    let det = r.x*(g.y*b.z-g.z*b.y) - g.x*(r.y*b.z-r.z*b.y) + b.x*(r.y*g.z-r.z*g.y)
+    if det.abs() < 0.000001 { return }
+    let .Some(rt) = icc_trc(profile,b"rTRC") else { return }
+    let .Some(gt) = icc_trc(profile,b"gTRC") else { return }
+    let .Some(bt) = icc_trc(profile,b"bTRC") else { return }
+    let lut = Vec.new<u8>()
+    for i in 0..4096u64 {
+        let x = i.to_f64()/4095.0
+        let value = if x <= 0.0031308 { 12.92*x } else { 1.055*x.pow(1.0/2.4)-0.055 }
+        lut.push((value*255.0).round().to_u8())
+    }
+    for i in 0..pixels.pixels.len()/4 {
+        let at = 4*i
+        let rr = rt[pixels.pixels[at].to_u64()]
+        let gg = gt[pixels.pixels[at+1].to_u64()]
+        let bb = bt[pixels.pixels[at+2].to_u64()]
+        pixels.pixels[at] = lut[icc_index(r.x*rr+g.x*gg+b.x*bb)]
+        pixels.pixels[at+1] = lut[icc_index(r.y*rr+g.y*gg+b.y*bb)]
+        pixels.pixels[at+2] = lut[icc_index(r.z*rr+g.z*gg+b.z*bb)]
+    }
+}

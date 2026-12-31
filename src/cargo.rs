@@ -41,6 +41,8 @@ mod output;
 mod plugins;
 #[path = "process_hardening.rs"]
 mod process_hardening;
+#[path = "prompt_image.rs"]
+mod prompt_image;
 #[path = "sandbox_summary.rs"]
 mod sandbox_summary;
 #[path = "sleep_inhibitor.rs"]
@@ -213,6 +215,29 @@ fn translate(
         None
     };
     let entries = array(pkg, "dependencies")?;
+    if !program && pkg["name"] == prompt_image::PACKAGE {
+        let source = inside(dir, string(lib, "src_path")?)?;
+        let code = prompt_image::translate(&source, namespace, entries, libs)?;
+        for name in [
+            "PromptImageMode",
+            "PromptImageDecoder",
+            "PromptImageResizeLimits",
+            "EncodedImage",
+            "ImageProcessingError",
+            "ImageCache",
+        ] {
+            types.insert(name.into(), format!("{namespace}.{name}"));
+        }
+        exports.insert("data_url_from_bytes".into(), 2);
+        for name in [
+            "image_dimensions",
+            "encoded_dimensions",
+            "parse_base64_image_data_url",
+        ] {
+            exports.insert(name.into(), 1);
+        }
+        return Ok(code);
+    }
     if !program && pkg["name"] == websocket_auth::PACKAGE {
         let source = inside(dir, string(lib, "src_path")?)?;
         let code = websocket_auth::translate(&source, namespace, target, entries, libs)?;
@@ -622,6 +647,7 @@ fn translate(
         return crate::cached_str::translate(file, namespace, types);
     }
     if cache {
+        *backend = links::Backend::Cache;
         return crate::cache::translate(file, namespace, types, exports);
     }
     if attachments {
