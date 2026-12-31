@@ -20,6 +20,16 @@ HTTP library. Error projections preserve the fields used by diagnostics,
 not raw HTTP response bodies. The compiler checks the upstream API and
 transport error variants before emitting the projection.
 
+## Terminal Mermaid
+
+`rust2blood libraries ../codex-infinity/codex-rs codex-mermaid` checks
+all eight production modules against the reviewed Rust syntax and the
+Cargo dependency declaration. It emits a standalone Blood library, not a
+Rust renderer binding. At translation time the compiler derives scalar
+width ranges and ligature flags from unicode-width 0.2.1, matching the
+reference lockfile. Review the width tables and run `make mermaid-parity`
+in codex-infinity-blood before changing that version.
+
 ## Prompt images
 
 `rust2blood libraries ../codex-infinity/codex-rs codex-utils-image`

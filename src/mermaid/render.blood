@@ -1,0 +1,1133 @@
+priv const MAX_SOURCE: u64 = 16384
+priv const MAX_NODES: u64 = 16
+priv const MAX_EDGES: u64 = 24
+priv const MAX_LABEL: u64 = 40
+priv const MAX_CELLS: u64 = 65536
+
+@derive(Copy,std.Eq)
+pub enum RenderError { Unsupported, Limit, TooWide }
+@derive(Copy,std.Eq)
+pub enum Role { Node, Edge, Text }
+@derive(std.Eq)
+pub struct Span { pub text:str, pub role:Role }
+@derive(Copy,std.Eq)
+priv enum Direction { Down, Up, Right, Left }
+@derive(Copy,std.Eq)
+priv enum Shape { Rectangle, Decision, Stadium }
+priv struct Node { id:str, label:str, shape:Shape = .Rectangle, declared:bool = false, members:Vec<str> = [] }
+priv struct Edge { src:u64, dst:u64, label:str, target_label:str = "", source_tip:u32 = 9472, target_tip:u32 = 9668, dashed:bool = false }
+priv struct Subgraph { id:str, label:str, nodes:Vec<u64> = [] }
+priv struct Graph { direction:Direction = .Down, nodes:Vec<Node> = [], edges:Vec<Edge> = [], subgraphs:Vec<Subgraph> = [] }
+@derive(Copy)
+priv struct Cell { symbol:u32, role:Role }
+priv fn Cell.edge(ch:u32) -> Cell { Cell { symbol:ch, role:.Edge } }
+priv fn Cell.node(ch:u32) -> Cell { Cell { symbol:ch, role:.Node } }
+priv fn Graph.new() -> Graph { Graph {} }
+priv fn Graph.node(mut graph:Graph,id:str) -> u64 fails { RenderError } {
+    for i in 0..graph.nodes.len() { if graph.nodes[i].id == id { return i } }
+    if graph.nodes.len() == MAX_NODES { fail .Limit }
+    graph.nodes.push(Node { id:id.clone(), label:id.clone() })
+    graph.nodes.len()-1
+}
+priv fn Edge.directed(src:u64,dst:u64,label:str) -> Edge { Edge { src,dst,label:label.clone() } }
+priv fn direction(text:str) -> Direction fails { RenderError } {
+    if text == "TD" || text == "TB" { return .Down }
+    if text == "BT" { return .Up }
+    if text == "LR" { return .Right }
+    if text == "RL" { return .Left }
+    fail .Unsupported
+}
+priv fn space(c:u32) -> bool {
+    (c >= 9 && c <= 13) || c == 32 || c == 133 || c == 160 || c == 5760 || (c >= 8192 && c <= 8202)
+        || c == 8232 || c == 8233 || c == 8239 || c == 8287 || c == 12288
+}
+priv fn trim_range(s:str,left:bool,right:bool) -> str {
+    let start = 0u64
+    let end = 0u64
+    let pos = 0u64
+    for c in s.chars() {
+        pos += if c < 128 { 1 } else if c < 2048 { 2 } else if c < 65536 { 3 } else { 4 }
+        if !space(c) { end = pos } else if left && end == 0 { start = pos }
+    }
+    if !right { end = s.len() }
+    if start >= end { return "" }
+    s[start..end].clone()
+}
+priv fn trim(s:str) -> str { trim_range(s,true,true) }
+priv fn trim_start(s:str) -> str { trim_range(s,true,false) }
+priv fn trim_end(s:str) -> str { trim_range(s,false,true) }
+priv fn width(text:str) -> u64 {
+    let n = 0u64
+    for c in text.chars() { n += scalar_width(c) }
+    n
+}
+priv fn put_text(mut row:Vec<Cell>,column:u64,text:str) fails { RenderError } {
+    let x = column
+    for c in text.chars() {
+        let w = scalar_width(c)
+        if w == 0 || x+w > row.len() { fail .Unsupported }
+        row[x] = Cell { symbol:c,role:.Text }
+        for i in x+1..x+w { row[i] = Cell { symbol:0,role:.Text } }
+        x += w
+    }
+}
+priv fn finish(rows:Vec<Vec<Cell>>) -> Vec<Vec<Span>> {
+    let output = Vec.new<Vec<Span>>()
+    for row in rows {
+        let spans = Vec.new<Span>()
+        let end = row.len()
+        while end > 0 && (row[end-1].symbol == 0 || space(row[end-1].symbol)) { end -= 1 }
+        for i in 0..end {
+            let cell = row[i]
+            if cell.symbol == 0 { continue }
+            if spans.is_empty() || spans[spans.len()-1].role != cell.role {
+                spans.push(Span { text:"",role:cell.role })
+            }
+            let last = spans.len()-1
+            std.text.push_scalar(mut spans[last].text,cell.symbol)
+        }
+        output.push(move spans)
+    }
+    move output
+}
+priv fn alpha(b:u8) -> bool { (b>=65 && b<=90) || (b>=97 && b<=122) }
+priv fn id_byte(b:u8) -> bool { alpha(b) || (b>=48 && b<=57) || b==95 }
+priv fn identifier(mut rest:str) -> str fails { RenderError } {
+    rest = trim_start(rest)
+    if rest.is_empty() || !alpha(rest.byte(0)) { fail .Unsupported }
+    let n = 1u64
+    while n < rest.len() && id_byte(rest.byte(n)) { n += 1 }
+    if n > MAX_LABEL { fail .Unsupported }
+    let id = rest[0..n].clone()
+    rest = rest[n..rest.len()].clone()
+    move id
+}
+priv fn check_label(text:str) fails { RenderError } {
+    if trim(text).is_empty() { fail .Unsupported }
+    check_label_content(text)?
+}
+priv fn delimited_label(text:str,close:str) -> (str,str) fails { RenderError } {
+    let end = 0u64
+    if text.starts_with("\"") {
+        let pos = text[1..text.len()].find("\"") catch { _ => { fail .Unsupported } }
+        end = pos+2
+        if !text[end..text.len()].starts_with(close) { fail .Unsupported }
+    } else {
+        let pos = text.find(close) catch { _ => { fail .Unsupported } }
+        end = pos
+    }
+    (text[0..end].clone(),text[end+close.len()..text.len()].clone())
+}
+
+// Each seven-digit record is a run start and a width/ligature class.
+priv const WIDTHS: str = "@WIDTHS@"
+priv fn hex_digit(pos:u64) -> u32 {
+    let b = WIDTHS.byte(pos).to_u32()
+    if b <= 57 { b-48 } else { b-87 }
+}
+priv fn width_class(c:u32) -> u32 {
+    if c < 128 { return if c < 32 || c == 127 { 0 } else { 1 } }
+    let lo = 0u64
+    let hi = WIDTHS.len()/7
+    while lo+1 < hi {
+        let mid = (lo+hi)/2
+        let start = 0u32
+        for i in mid*7..mid*7+6 { start = start*16+hex_digit(i) }
+        if start > c { hi = mid } else { lo = mid }
+    }
+    hex_digit(lo*7+6)
+}
+priv fn scalar_width(c:u32) -> u64 { (width_class(c)%4).to_u64() }
+
+priv fn tifinagh(c:u32) -> bool { (c >= 0x2d31 && c <= 0x2d65) || c == 0x2d6f }
+priv fn lam(c:u32) -> bool {
+    c == 0x644 || (c >= 0x6b5 && c <= 0x6b8) || c == 0x76a || c == 0x8a6 || c == 0x8c7
+}
+
+// The renderer places individual scalars. Reject non-additive labels before
+// allocating any cells. Zero-width joiners and variation selectors already fail.
+priv fn check_label_content(text:str) fails { RenderError } {
+    for i in 0..text.len() {
+        if text.byte(i) == 60 && i+1 < text.len() {
+            let b = text.byte(i+1)
+            if alpha(b) || b == 47 || b == 33 || b == 63 { fail .Unsupported }
+        }
+    }
+    let size = 0u64
+    let prev = 0u32
+    let prev2 = 0u32
+    let modifier_base = false
+    for c in text.chars() {
+        let k = width_class(c)
+        if k == 0 || c == 9484 || c == 9488 || c == 9492 || c == 9496 || c == 9500 || c == 9508 || c == 9578 || c == 9668 { fail .Unsupported }
+        if (lam(prev) && k == 5)
+            || (modifier_base && c >= 0x1f3fb && c <= 0x1f3ff)
+            || (prev >= 0xa4f8 && prev <= 0xa4fb && (c == 0xa4fc || c == 0xa4fd))
+            || (prev == 0x2d7f && tifinagh(prev2) && tifinagh(c))
+            || (c == 0x16d67 && (prev == 0x16d63 || prev == 0x16d67 || prev == 0x16d69))
+            || (c == 0x16d68 && prev == 0x16d63) { fail .Unsupported }
+        modifier_base = k >= 8
+        prev2 = prev
+        prev = c+0u32
+        size += (k%4).to_u64()
+    }
+    if size > MAX_LABEL { fail .Limit }
+}
+
+priv fn contains_entity(text:str) -> bool {
+    for i in 0..text.len() {
+        if text.byte(i) != 35 && text.byte(i) != 38 { continue }
+        let j = i+1
+        while j < text.len() && id_byte(text.byte(j)) { j += 1 }
+        if j > i+1 && j < text.len() && text.byte(j) == 59 { return true }
+    }
+    false
+}
+priv fn flow_header(header:str) -> bool {
+    let word = ""
+    for c in header.chars() {
+        if space(c) { break }
+        std.text.push_scalar(mut word,c)
+    }
+    word == "flowchart" || word == "graph"
+}
+priv fn statements(source:str) -> Vec<str> fails { RenderError } {
+    let items = Vec.new<str>()
+    let class_body = false
+    for line in source.split("\n") {
+        let rest = trim(line)
+        if rest.starts_with("%%{") { fail .Unsupported }
+        if rest.starts_with("%%") { continue }
+        while !rest.is_empty() {
+            let header = if items.is_empty() { "" } else { items[0].clone() }
+            if header == "classDiagram" && (class_body || (rest.starts_with("class ")
+                    && (rest.find("{") ?? rest.len()) < (rest.find(";") ?? rest.len()))) {
+                if contains_entity(rest) { fail .Unsupported }
+                class_body = rest != "}"
+                items.push(rest.clone())
+                break
+            }
+            let colon = header == "classDiagram" || header == "stateDiagram" || header == "stateDiagram-v2"
+            let flow = flow_header(header)
+            if flow && (rest.starts_with("style ") || rest.starts_with("style\t")) {
+                if rest.contains("\r") || (!rest.contains(":#") && contains_entity(rest)) { fail .Unsupported }
+                if rest.ends_with(";") { rest = trim_end(rest[0..rest.len()-1]) }
+                items.push(rest.clone())
+                break
+            }
+            let close = 0u8
+            let quoted = false
+            let literal = header == "sequenceDiagram"
+            let end = rest.len()
+            for i in 0..rest.len() {
+                let b = rest.byte(i)
+                if b == 34 && !literal { quoted = !quoted }
+                else if b == 58 && colon && !quoted { literal = true }
+                else if b == 59 && !quoted && close == 0 { end = i; break }
+                else if flow && !quoted {
+                    if close != 0 && b == close { close = 0 }
+                    else if close == 0 {
+                        if b == 91 { close = 93 }
+                        else if b == 123 { close = 125 }
+                        else if b == 124 { close = 124 }
+                    }
+                }
+            }
+            let next = if end == rest.len() { end } else { end+1 }
+            if contains_entity(rest[0..next]) { fail .Unsupported }
+            let part = trim(rest[0..end])
+            if !part.is_empty() { items.push(move part) }
+            rest = trim(rest[next..rest.len()])
+        }
+    }
+    move items
+}
+impl std.Show for RenderError {
+    fn show(e:Self,mut out:str) {
+        match e {
+            .Unsupported => out.push("unsupported Mermaid syntax or label"),
+            .Limit => out.push("diagram exceeds prototype limits"),
+            .TooWide => out.push("diagram exceeds available display width"),
+        }
+    }
+}
+pub fn render_spans(source:str,max_width:u64) -> Vec<Vec<Span>> fails { RenderError } {
+    if source.len() > MAX_SOURCE { fail .Limit }
+    let items = statements(source)?
+    if items.is_empty() { fail .Unsupported }
+    let header = items[0]
+    let body = items.view_of()[1..items.len()]
+    if header == "sequenceDiagram" { return sequence(body,max_width)? }
+    if header == "classDiagram" || header == "stateDiagram" || header == "stateDiagram-v2" || header == "erDiagram" {
+        return draw(parse_relations(header,body)?,max_width)?
+    }
+    draw(parse_flow(header,body)?,max_width)?
+}
+pub fn render(source:str,max_width:u64) -> str fails { RenderError } {
+    let rows = render_spans(source,max_width)?
+    let result = ""
+    for i in 0..rows.len() {
+        if i > 0 { result.push("\n") }
+        for span in rows[i] { result.push(span.text) }
+    }
+    move result
+}
+
+priv fn flow_label(raw: str) -> str fails { RenderError } {
+    let text = raw.clone()
+    if raw.starts_with("\"") {
+        if raw.len() < 2 || raw.starts_with("\"`") || !raw.ends_with("\"") { fail .Unsupported }
+        text = raw[1..raw.len()-1].clone()
+    } else {
+        for delimiter in ["[","]","{","}","|"] {
+            if raw.contains(delimiter) { fail .Unsupported }
+        }
+    }
+    if text.contains("\"") { fail .Unsupported }
+    move text
+}
+
+priv fn flow_multiline(raw: str) -> str fails { RenderError } {
+    let text = flow_label(raw)?.replace("<br>","\n").replace("<br/>","\n").replace("<br />","\n")
+    if trim(text).is_empty() { fail .Unsupported }
+    let lines: Vec<str> = []
+    for line in text.split("\n") {
+        check_label_content(line)?
+        if trim(line).is_empty() { lines.push("") } else { lines.push(line.clone()) }
+    }
+    std.text.join(lines,"\n")
+}
+
+priv fn flow_subgraph(mut graph: Graph, raw: str) -> u64 fails { RenderError } {
+    let index = graph.subgraphs.len()
+    if index == MAX_NODES { fail .Limit }
+    let text = trim(raw)
+    let id = ""
+    let label = ""
+    let at = text.find("[") ?? text.len()
+    if !text.starts_with("\"") && at < text.len() {
+        let rest = trim(text[0..at])
+        id = identifier(mut rest)?
+        if !rest.is_empty() { fail .Unsupported }
+        let (title,tail) = delimited_label(text[at+1..text.len()],"]")?
+        if !trim(tail).is_empty() { fail .Unsupported }
+        label = flow_label(title)?
+    } else {
+        if !text.starts_with("\"") {
+            for op in ["--","==","-.",".-","~~~"] {
+                if text.contains(op) { fail .Unsupported }
+            }
+        }
+        label = flow_label(text)?
+        id = label.clone()
+        for ch in label.chars() {
+            if space(ch) { id = "subGraph$index"; break }
+        }
+    }
+    check_label(label)?
+    if id.is_empty() { fail .Unsupported }
+    for group in graph.subgraphs { if group.id == id { fail .Unsupported } }
+    graph.subgraphs.push(Subgraph { id:move id, label:move label, nodes:[] })
+    index
+}
+
+priv fn flow_id(mut rest: str) -> str fails { RenderError } {
+    let id = identifier(mut rest)?
+    for word in ["end","subgraph","direction","style","class","classDef","linkStyle","click"] {
+        if id == word { fail .Unsupported }
+    }
+    move id
+}
+
+priv fn flow_style(mut graph: Graph, raw: str) fails { RenderError } {
+    let style = trim_start(raw)
+    if style.len() != raw.len() { fail .Unsupported }
+    let id = flow_id(mut style)?
+    for word in ["graph","flowchart","interpolate","href","call"] {
+        if id == word { fail .Unsupported }
+    }
+    // Mermaid reserves generated edge IDs before resolving a style as a node.
+    if id.starts_with("L_") {
+        for i in 0..graph.edges.len() {
+            let edge = graph.edges[i]
+            let prior: u64 = 0
+            for j in 0..i {
+                if graph.edges[j].src == edge.src && graph.edges[j].dst == edge.dst { prior += 1 }
+            }
+            let counter = if prior == 0 { 0 } else { prior+1 }
+            if id == "L_${graph.nodes[edge.src].id}_${graph.nodes[edge.dst].id}_$counter" { fail .Unsupported }
+        }
+    }
+    let _ = Graph.node(mut graph,id)?
+    if !style.starts_with(" ") && !style.starts_with("\t") { fail .Unsupported }
+    for property in style.split(",") {
+        let pair = std.text.split_once(property,":") catch { _ => { fail .Unsupported } }
+        let name = trim(pair.before)
+        let value = trim(pair.after)
+        if name != "fill" && name != "stroke" && name != "color" { fail .Unsupported }
+        if !value.starts_with("#") { fail .Unsupported }
+        let n = value.len()-1
+        if n != 3 && n != 4 && n != 6 && n != 8 { fail .Unsupported }
+        for k in 1..value.len() {
+            if std.enc.hex_nibble(value.byte(k)) is .None { fail .Unsupported }
+        }
+    }
+}
+
+priv fn flow_node(mut rest: str, mut graph: Graph, block: Option<u64>) -> u64 fails { RenderError } {
+    let id = flow_id(mut rest)?
+    for open in ["[(","[[","[/","[\\","{{"] {
+        if rest.starts_with(open) { fail .Unsupported }
+    }
+    let index = Graph.node(mut graph,id)?
+    if block is .Some(group) {
+        let claimed = false
+        for existing in graph.subgraphs {
+            if existing.nodes.contains(index) { claimed = true; break }
+        }
+        if !claimed { graph.subgraphs[group].nodes.push(index) }
+    }
+    let shape: Shape = .Rectangle
+    let close = "]"
+    let skip: u64 = 1
+    if rest.starts_with("{") { shape = .Decision; close = "}" }
+    else if rest.starts_with("([") { shape = .Stadium; close = "])"; skip = 2 }
+    else if !rest.starts_with("[") { return index }
+    let (raw,tail) = delimited_label(rest[skip..rest.len()],close)?
+    let label = flow_multiline(raw)?
+    rest = move tail
+    if graph.nodes[index].declared && (graph.nodes[index].label != label || graph.nodes[index].shape != shape) {
+        fail .Unsupported
+    }
+    graph.nodes[index].label = move label
+    graph.nodes[index].shape = shape
+    graph.nodes[index].declared = true
+    index
+}
+
+priv fn flow_nodes(mut rest: str, mut graph: Graph, block: Option<u64>) -> Vec<u64> fails { RenderError } {
+    let indices: Vec<u64> = []
+    loop {
+        if indices.len() == MAX_EDGES { fail .Limit }
+        indices.push(flow_node(mut rest,mut graph,block)?)
+        rest = trim_start(rest)
+        if !rest.starts_with("&") { break }
+        rest = rest[1..rest.len()].clone()
+    }
+    move indices
+}
+
+priv fn flow_edge(mut rest: str) -> Edge fails { RenderError } {
+    let edge = Edge.directed(0,0,"")
+    for token in ["<-.->","<-->","-.->","-.-","-->","---"] {
+        if !rest.starts_with(token) { continue }
+        if token.starts_with("<") { edge.source_tip = 0x25c4 }
+        edge.dashed = token.contains(".")
+        rest = rest[token.len()..rest.len()].clone()
+        if !token.ends_with(">") {
+            if rest.starts_with("o") || rest.starts_with("x") { fail .Unsupported }
+            edge.target_tip = 0x2500
+        }
+        rest = trim_start(rest)
+        if rest.starts_with("|") {
+            let (raw,tail) = delimited_label(rest[1..rest.len()],"|")?
+            edge.label = flow_multiline(raw)?
+            rest = move tail
+        }
+        return move edge
+    }
+    if !rest.starts_with("--") && !rest.starts_with("-.") { fail .Unsupported }
+    edge.dashed = rest.starts_with("-.")
+    let stem = if edge.dashed { ".-" } else { "--" }
+    let after = rest[2..rest.len()].clone()
+    let pair = std.text.split_once(after,stem) catch { _ => { fail .Unsupported } }
+    if trim_start(pair.before).len() == pair.before.len() || trim_end(pair.before).len() == pair.before.len()
+        || !pair.after.starts_with(">") { fail .Unsupported }
+    edge.label = flow_multiline(trim(pair.before))?
+    rest = pair.after[1..pair.after.len()].clone()
+    move edge
+}
+
+priv fn parse_flow(header: str, body: [str]) -> Graph fails { RenderError } {
+    // Blood's split_whitespace is ASCII-only; Mermaid accepts Unicode separators.
+    let line = ""
+    for ch in header.chars() { std.text.push_scalar(mut line,if space(ch) { 32 } else { ch }) }
+    let tokens = line.split_whitespace()
+    if tokens.is_empty() || tokens.len() > 2 || (tokens[0] != "graph" && tokens[0] != "flowchart") { fail .Unsupported }
+    let graph = Graph.new()
+    if tokens.len() == 2 { graph.direction = direction(tokens[1])? }
+    let block: Option<u64> = .None
+    for statement in body {
+        if statement.starts_with("subgraph ") || statement.starts_with("subgraph\t") {
+            if block.is_some() { fail .Unsupported }
+            block = .Some(flow_subgraph(mut graph,statement[9..statement.len()])?)
+            continue
+        }
+        if statement == "end" {
+            let .Some(index) = block else { fail .Unsupported }
+            if graph.subgraphs[index].nodes.is_empty() { fail .Unsupported }
+            block = .None
+            continue
+        }
+        if statement.starts_with("style ") || statement.starts_with("style\t") {
+            flow_style(mut graph,statement[6..statement.len()])?
+            continue
+        }
+        let rest = statement.clone()
+        let sources = flow_nodes(mut rest,mut graph,block)?
+        while !rest.is_empty() {
+            let edge = flow_edge(mut rest)?
+            let targets = flow_nodes(mut rest,mut graph,block)?
+            if sources.len()*targets.len() > MAX_EDGES-graph.edges.len() { fail .Limit }
+            for src in sources {
+                for dst in targets {
+                    graph.edges.push(Edge { src, dst, label:edge.label.clone(), target_label:"",
+                        source_tip:edge.source_tip, target_tip:edge.target_tip, dashed:edge.dashed })
+                }
+            }
+            sources = move targets
+        }
+    }
+    if block.is_some() || graph.nodes.is_empty() { fail .Unsupported }
+    for group in graph.subgraphs {
+        if group.nodes.is_empty() { fail .Unsupported }
+        for node in graph.nodes { if node.id == group.id { fail .Unsupported } }
+    }
+    move graph
+}
+
+priv fn relation_member(mut node: Node, text: str) fails { RenderError } {
+    if node.members.len() == 16 { fail .Limit }
+    node.members.push(text.clone())
+}
+
+priv fn describe_state(mut node: Node, text: str) fails { RenderError } {
+    if node.declared { relation_member(mut node,text)? }
+    else {
+        node.label = text.clone()
+        node.declared = true
+    }
+}
+
+priv fn relation_label(rest: str, er: bool) -> str fails { RenderError } {
+    if !er && rest.is_empty() { return "" }
+    if !rest.starts_with(":") || rest.starts_with(":::") || (er && rest.contains("\"")) { fail .Unsupported }
+    let text = trim(rest[1..])
+    check_label(text)?
+    text.clone()
+}
+
+priv fn parse_states(body: [str]) -> Graph fails { RenderError } {
+    let g = Graph.new()
+    let directed = false
+    for line in body {
+        if line == "state" || line == "direction" || line == "note" || line == "end" || line == "hide" {
+            fail .Unsupported
+        }
+        if line.starts_with("direction ") {
+            if directed { fail .Unsupported }
+            g.direction = direction(trim(line[10..]))?
+            directed = true
+            continue
+        }
+        let rest = line.clone()
+        if line.starts_with("state \"") {
+            let pair = std.text.split_once(line[7..],"\"") catch { _ => { fail .Unsupported } }
+            check_label(pair.before)?
+            let alias = trim_start(pair.after)
+            if !alias.starts_with("as ") { fail .Unsupported }
+            rest = alias[3..].clone()
+            let i = g.node(identifier(mut rest)?)?
+            if !trim(rest).is_empty() { fail .Unsupported }
+            describe_state(mut g.nodes[i],pair.before)?
+            continue
+        }
+        let initial = line.starts_with("[*]")
+        let src = 0u64
+        if initial {
+            rest = line[3..].clone()
+            src = g.node("[initial]")?
+            g.nodes[src].label = "● initial"
+        } else {
+            let name = identifier(mut rest)?
+            if (std.text.eq_ignore_ascii_case(name,"accTitle") || std.text.eq_ignore_ascii_case(name,"accDescr"))
+                && trim_start(rest).starts_with(":") { fail .Unsupported }
+            src = g.node(name)?
+        }
+        rest = trim(rest).clone()
+        if rest.is_empty() && !initial { continue }
+        if rest.starts_with(":") && !initial {
+            let text = relation_label(rest,false)?
+            describe_state(mut g.nodes[src],text)?
+            continue
+        }
+        if !rest.starts_with("-->") { fail .Unsupported }
+        rest = trim_start(rest[3..]).clone()
+        let dst = 0u64
+        if rest.starts_with("[*]") {
+            rest = rest[3..].clone()
+            dst = g.node("[final]")?
+            g.nodes[dst].label = "◎ final"
+        } else { dst = g.node(identifier(mut rest)?)? }
+        let label = relation_label(trim(rest),false)?
+        if g.edges.len() == MAX_EDGES { fail .Limit }
+        g.edges.push(Edge.directed(src,dst,label))
+    }
+    if g.nodes.is_empty() { fail .Unsupported }
+    move g
+}
+
+priv fn class_card(mut rest: str) -> str fails { RenderError } {
+    rest = trim_start(rest).clone()
+    if !rest.starts_with("\"") { return "" }
+    let pair = std.text.split_once(rest[1..],"\"") catch { _ => { fail .Unsupported } }
+    check_label(pair.before)?
+    let value = pair.before.clone()
+    rest = pair.after.clone()
+    move value
+}
+
+priv fn er_attribute(line: str) -> str fails { RenderError } {
+    let rest = line.clone()
+    let kind = identifier(mut rest)?
+    if trim_start(rest).len() == rest.len() { fail .Unsupported }
+    let name = identifier(mut rest)?
+    let text = trim(rest)
+    let keys = text.clone()
+    let comment = ""
+    let i = text.find("\"") ?? text.len()
+    if i < text.len() {
+        if i+1 >= text.len() || !text.ends_with("\"") { fail .Unsupported }
+        comment = text[i+1..text.len()-1].clone()
+        if comment.contains("\"") { fail .Unsupported }
+        check_label(comment)?
+        keys = trim(text[..i]).clone()
+    }
+    let result = "$kind $name"
+    if !keys.is_empty() {
+        for key in keys.split(",") {
+            let k = trim(key)
+            if k != "PK" && k != "FK" && k != "UK" { fail .Unsupported }
+        }
+        result.push(" $keys")
+    }
+    if !comment.is_empty() { result.push(" — $comment") }
+    check_label(result)?
+    move result
+}
+
+priv fn class_edge(mut g: Graph, src: u64, move rest: str, er: bool) fails { RenderError } {
+    let source_card = ""
+    let target_card = ""
+    if !er { source_card = class_card(mut rest)? }
+    rest = trim_start(rest).clone()
+    let split = std.num.min(rest.find("--") ?? 3u64,rest.find("..") ?? 3u64)
+    if split > 2 { fail .Unsupported }
+    let left = rest[..split].clone()
+    let dashed = rest.byte(split) == 46
+    rest = rest[split+2..].clone()
+    let source_tip: u32 = '─'
+    let target_tip: u32 = '─'
+    if er {
+        if left == "||" { source_card = "1" }
+        else if left == "|o" { source_card = "0..1" }
+        else if left == "}|" { source_card = "1..many" }
+        else if left == "}o" { source_card = "0..many" }
+        else { fail .Unsupported }
+        if rest.starts_with("||") { target_card = "1" }
+        else if rest.starts_with("o|") { target_card = "0..1" }
+        else if rest.starts_with("|{") { target_card = "1..many" }
+        else if rest.starts_with("o{") { target_card = "0..many" }
+        else { fail .Unsupported }
+        rest = rest[2..].clone()
+    } else {
+        if left == "<" { source_tip = '◄' }
+        else if left == "<|" { source_tip = '◁' }
+        else if left == "*" { source_tip = '◆' }
+        else if left == "o" { source_tip = '◇' }
+        else if !left.is_empty() { fail .Unsupported }
+        if rest.starts_with("|>") { target_tip = '◁'; rest = rest[2..].clone() }
+        else if rest.starts_with(">") { target_tip = '◄'; rest = rest[1..].clone() }
+        else if rest.starts_with("*") { target_tip = '◆'; rest = rest[1..].clone() }
+        else if rest.starts_with("o") {
+            let b = if rest.len() > 1 { rest.byte(1) } else { 0u8 }
+            if !id_byte(b) {
+                target_tip = '◇'
+                rest = rest[1..].clone()
+            }
+        }
+        target_card = class_card(mut rest)?
+    }
+    let dst = g.node(identifier(mut rest)?)?
+    let label = relation_label(trim(rest),er)?
+    if g.edges.len() == MAX_EDGES { fail .Limit }
+    if !source_card.is_empty() {
+        label = if label.is_empty() { "($source_card)" } else { "($source_card) $label" }
+    }
+    let target_label = if target_card.is_empty() { "" } else { "($target_card)" }
+    g.edges.push(Edge { src,dst,label:move label,target_label:move target_label,source_tip,target_tip,dashed })
+}
+
+priv fn parse_relations(header: str, body: [str]) -> Graph fails { RenderError } {
+    if header == "stateDiagram" || header == "stateDiagram-v2" { return parse_states(body)? }
+    let er = header == "erDiagram"
+    let g = Graph.new()
+    let block: Option<u64> = .None
+    let directed = false
+    for line in body {
+        if block is .Some(i) {
+            if line == "}" { block = .None; continue }
+            if er { relation_member(mut g.nodes[i],er_attribute(line)?)? }
+            else {
+                if line.contains("{") || line.contains("}") { fail .Unsupported }
+                check_label(line)?
+                relation_member(mut g.nodes[i],line)?
+            }
+            continue
+        }
+        if line.starts_with("direction ") {
+            if directed { fail .Unsupported }
+            g.direction = direction(trim(line[10..]))?
+            directed = true
+            continue
+        }
+        let declaration = !er && line.starts_with("class ")
+        let rest = if declaration { line[6..].clone() } else { line.clone() }
+        let id = identifier(mut rest)?
+        rest = trim_start(rest).clone()
+        let title = id == "accTitle" || (er && std.text.eq_ignore_ascii_case(id,"accTitle"))
+        let desc = id == "accDescr" || (er && std.text.eq_ignore_ascii_case(id,"accDescr"))
+        if !declaration && ((title && rest.starts_with(":")) || (desc && (rest.starts_with(":") || rest.starts_with("{")))) {
+            fail .Unsupported
+        }
+        let src = g.node(id)?
+        if rest == "{" && (er || declaration) { block = .Some(src); continue }
+        if declaration || (er && rest.is_empty()) {
+            if !rest.is_empty() { fail .Unsupported }
+            continue
+        }
+        if !er && rest.starts_with(":") {
+            let member = relation_label(rest,false)?
+            relation_member(mut g.nodes[src],member)?
+            continue
+        }
+        class_edge(mut g,src,move rest,er)?
+    }
+    if block is .Some(_) || g.nodes.is_empty() { fail .Unsupported }
+    move g
+}
+
+priv struct Participant { id:str, label:str, declared:bool = false }
+@derive(Copy,std.Eq)
+priv enum EventKind { Message, Note, Open, Branch, Close }
+priv struct SequenceEvent {
+    kind:EventKind, text:str = "", src:u64 = 0, dst:u64 = 0, dashed:bool = false, arrow:u32 = 0
+}
+
+priv fn participant(mut people: Vec<Participant>, id:str) -> u64 fails { RenderError } {
+    for i in 0..people.len() { if people[i].id == id { return i } }
+    if people.len() == 8 { fail .Limit }
+    people.push(Participant { id:id.clone(),label:id.clone() })
+    people.len()-1
+}
+
+priv fn declare_participant(mut people: Vec<Participant>, line:str) fails { RenderError } {
+    let actor = line.starts_with("actor ")
+    let rest = if actor { line[6..].clone() } else { line[12..].clone() }
+    let id = identifier(mut rest)?
+    rest = trim_start(rest)
+    let label = id.clone()
+    if rest.starts_with("as ") {
+        label = rest[3..].clone()
+        check_label(label)?
+    } else if !rest.is_empty() { fail .Unsupported }
+    let i = participant(mut people,id)?
+    if people[i].declared { fail .Unsupported }
+    if actor { label.push(" (actor)") }
+    people[i].label = move label
+    people[i].declared = true
+}
+
+// The stack bit denotes an alt block that has not yet consumed its one else.
+priv fn sequence_event(mut people:Vec<Participant>, mut blocks:Vec<bool>, line:str) -> SequenceEvent fails { RenderError } {
+    if line == "end" {
+        let _ = blocks.pop() catch { _ => { fail .Unsupported } }
+        return SequenceEvent { kind:.Close }
+    }
+    if line.starts_with("else ") {
+        if blocks.is_empty() || !blocks[blocks.len()-1] { fail .Unsupported }
+        let top = blocks.len()-1
+        blocks[top] = false
+        check_label(line[5..])?
+        return SequenceEvent { kind:.Branch,text:line.clone() }
+    }
+    let pos = line.find(" ") ?? line.len()
+    let kind = line[..pos]
+    if pos < line.len() && (kind == "loop" || kind == "alt" || kind == "opt" || kind == "critical" || kind == "break") {
+        check_label(line[pos+1..])?
+        if blocks.len() == 4 { fail .Limit }
+        blocks.push(kind == "alt")
+        return SequenceEvent { kind:.Open,text:line.clone() }
+    }
+    let note = line.starts_with("Note over ") || line.starts_with("note over ")
+    let rest = if note { line[10..].clone() } else { line.clone() }
+    let src = participant(mut people,identifier(mut rest)?)?
+    rest = trim_start(rest)
+    let dst = src
+    let arrow:u32 = 0
+    let dashed = false
+    if note {
+        if rest.starts_with(",") {
+            rest = rest[1..].clone()
+            dst = participant(mut people,identifier(mut rest)?)?
+        }
+    } else {
+        dashed = rest.starts_with("--")
+        if !rest.starts_with("-") { fail .Unsupported }
+        rest = rest[(if dashed { 2u64 } else { 1u64 })..].clone()
+        if rest.starts_with(">>") { arrow = '▶'; rest = rest[2..].clone() }
+        else if rest.starts_with(">") { arrow = if dashed { '┄' } else { '─' }; rest = rest[1..].clone() }
+        else if rest.starts_with("x") { arrow = 'x'; rest = rest[1..].clone() }
+        else { fail .Unsupported }
+        dst = participant(mut people,identifier(mut rest)?)?
+    }
+    rest = trim_start(rest)
+    if !rest.starts_with(":") { fail .Unsupported }
+    let text = trim(rest[1..])
+    check_label(text)?
+    if note { return SequenceEvent { kind:.Note,src,dst,text:"Note: $text" } }
+    SequenceEvent { kind:.Message,src,dst,text:move text,dashed,arrow }
+}
+
+priv fn sequence_box(mut rows:Vec<Vec<Cell>>, top:u64, left:u64, right:u64, label:str, note:bool) fails { RenderError } {
+    for x in left+1..right {
+        rows[top][x] = Cell.node('─')
+        rows[top+2][x] = Cell.node('─')
+        if note { rows[top+1][x] = Cell.node(' ') }
+    }
+    rows[top][left] = Cell.node('┌')
+    rows[top][right] = Cell.node('┐')
+    rows[top+2][left] = Cell.node('└')
+    rows[top+2][right] = Cell.node('┘')
+    rows[top+1][left] = Cell.node('│')
+    rows[top+1][right] = Cell.node('│')
+    put_text(mut rows[top+1],left+2,label)?
+}
+
+priv fn sequence_message(mut rows:Vec<Vec<Cell>>, top:u64, centers:Vec<u64>, event:SequenceEvent) fails { RenderError } {
+    let a = centers[event.src]
+    let b = centers[event.dst]
+    let arrow = if a >= b && event.arrow == '▶' { '◀' } else { event.arrow }
+    let stroke:u32 = if event.dashed { '┄' } else { '─' }
+    let left = std.num.min(a,b)
+    let right = std.num.max(a,b)
+    put_text(mut rows[top],left+2,event.text)?
+    if a == b {
+        for x in a+1..a+4 {
+            rows[top+1][x] = Cell.edge(stroke)
+            rows[top+2][x] = Cell.edge(stroke)
+        }
+        rows[top+1][a] = Cell.edge('├')
+        rows[top+1][a+4] = Cell.edge('┐')
+        rows[top+2][a+4] = Cell.edge('┘')
+        rows[top+2][a] = Cell.edge(arrow)
+    } else {
+        for x in left+1..right { rows[top+1][x] = Cell.edge(stroke) }
+        for x in centers {
+            if x > left && x < right { rows[top+1][x] = Cell.edge('┼') }
+        }
+        rows[top+1][a] = Cell.edge(if a < b { '├' } else { '┤' })
+        rows[top+1][b] = Cell.edge(arrow)
+    }
+}
+
+priv fn sequence(body:[str], max_width:u64) -> Vec<Vec<Span>> fails { RenderError } {
+    let people = Vec.new<Participant>()
+    let events = Vec.new<SequenceEvent>()
+    let blocks = Vec.new<bool>()
+    let text_width = 0u64
+    for line in body {
+        if line.starts_with("participant ") || line.starts_with("actor ") {
+            declare_participant(mut people,line)?
+            continue
+        }
+        let event = sequence_event(mut people,mut blocks,line)?
+        if events.len() == 64 { fail .Limit }
+        text_width = std.num.max(text_width,width(event.text))
+        events.push(move event)
+    }
+    if !blocks.is_empty() || people.is_empty() { fail .Unsupported }
+    let box_width = 0u64
+    for p in people { box_width = std.num.max(box_width,width(p.label)+4) }
+    let stride = std.num.max(box_width+2,text_width+4)
+    let centers = Vec.new<u64>()
+    for i in 0..people.len() { centers.push(10+box_width/2+stride*i) }
+    let last = centers[people.len()-1]
+    let cols = std.num.max(last+box_width-box_width/2+10,last+text_width+14)
+    if cols*(3+4*events.len()) > MAX_CELLS { fail .Limit }
+    let rows = Vec.new<Vec<Cell>>()
+    for _ in 0..3 { rows.push(Vec.filled<Cell>(cols,Cell.edge(' '))) }
+    for i in 0..people.len() {
+        let left = centers[i]-box_width/2
+        sequence_box(mut rows,0,left,left+box_width-1,people[i].label,false)?
+    }
+    let depth = 0u64
+    for event in events {
+        let count = if event.kind == .Message && event.src == event.dst { 4u64 } else { 3u64 }
+        let top = rows.len()
+        for _ in 0..count {
+            let row = Vec.filled<Cell>(cols,Cell.edge(' '))
+            for x in centers { row[x] = Cell.edge('│') }
+            for level in 0..depth {
+                row[level*2] = Cell.node('│')
+                row[cols-1-level*2] = Cell.node('│')
+            }
+            rows.push(move row)
+        }
+        if event.kind == .Message { sequence_message(mut rows,top,centers,event)? }
+        else if event.kind == .Note {
+            let left = std.num.min(centers[event.src],centers[event.dst])
+            let right = std.num.max(std.num.max(centers[event.src],centers[event.dst]),left+width(event.text)+3)
+            sequence_box(mut rows,top,left,right,event.text,true)?
+        } else {
+            let close = event.kind == .Close
+            let opening = event.kind == .Open
+            if opening { depth += 1 }
+            let left = (depth-1)*2
+            let right = cols-1-left
+            for x in left+1..right { rows[top][x] = Cell.node('─') }
+            rows[top][left] = Cell.node(if close { '└' } else if opening { '┌' } else { '├' })
+            rows[top][right] = Cell.node(if close { '┘' } else if opening { '┐' } else { '┤' })
+            if close { depth -= 1 }
+            else { put_text(mut rows[top],left+2,event.text)? }
+            for i in top+1..top+3 {
+                rows[i][left] = Cell.node(if close { ' ' } else { '│' })
+                rows[i][right] = Cell.node(if close { ' ' } else { '│' })
+            }
+        }
+    }
+    if max_width < cols {
+        for row in rows {
+            for i in max_width..cols { if row[i].symbol != ' ' { fail .TooWide } }
+        }
+    }
+    finish(rows)
+}
+
+// Adapted from OpenAI Codex mermaid/src/draw.rs (Apache-2.0).
+priv fn transpose(ch: u32) -> u32 {
+    match ch {
+        0x2500 => 0x2502, 0x2502 => 0x2500, // ─ │
+        0x2504 => 0x2506, 0x2506 => 0x2504, // ┄ ┆
+        0x2510 => 0x2514, 0x2514 => 0x2510, // ┐ └
+        0x256e => 0x2570, 0x2570 => 0x256e, // ╮ ╰
+        0x251c => 0x252c, 0x252c => 0x251c, // ├ ┬
+        0x25c4 => 0x25b2, 0x25b2 => 0x25c4, // ◄ ▲
+        0x25c1 => 0x25b3, 0x25b3 => 0x25c1, // ◁ △
+        _ => ch,
+    }
+}
+
+priv struct DrawCanvas {
+    cells: Vec<Vec<Cell>>,
+    horizontal: bool,
+}
+
+priv fn DrawCanvas.paint(mut c: DrawCanvas, across: u64, along: u64, cell: Cell) {
+    if c.horizontal {
+        c.cells[across][along] = Cell { symbol: transpose(cell.symbol), role: cell.role }
+    } else {
+        c.cells[along][across] = Cell { symbol: cell.symbol, role: cell.role }
+    }
+}
+
+priv fn DrawCanvas.read(c: DrawCanvas, across: u64, along: u64) -> u32 {
+    if c.horizontal { transpose(c.cells[across][along].symbol) } else { c.cells[along][across].symbol }
+}
+
+priv fn DrawCanvas.frame(mut c: DrawCanvas, left: u64, right: u64, top: u64, bottom: u64, stadium: bool) {
+    c.paint(left,top,Cell.node(if stadium { 0x256d } else { 0x250c }))
+    c.paint(right,top,Cell.node(if stadium { 0x256e } else { 0x2510 }))
+    c.paint(left,bottom,Cell.node(if stadium { 0x2570 } else { 0x2514 }))
+    c.paint(right,bottom,Cell.node(if stadium { 0x256f } else { 0x2518 }))
+    for x in left+1..right {
+        c.paint(x,top,Cell.node(0x2500))
+        c.paint(x,bottom,Cell.node(0x2500))
+    }
+    for y in top+1..bottom {
+        c.paint(left,y,Cell.node(0x2502))
+        c.paint(right,y,Cell.node(0x2502))
+    }
+}
+
+priv fn draw_labels(node: Node) -> Vec<str> {
+    let lines = node.label.split("\n")
+    if node.shape == .Decision {
+        let first = "◇ "
+        first.push(lines[0])
+        lines[0] = move first
+    }
+    if !node.members.is_empty() {
+        let divider = ""
+        for _ in 0..width(node.label) { divider.push("─") }
+        lines.push(move divider)
+        for member in node.members { lines.push(member.clone()) }
+    }
+    move lines
+}
+
+priv fn draw(graph: Graph, max_width: u64) -> Vec<Vec<Span>> fails { RenderError } {
+    let horizontal = graph.direction == .Right || graph.direction == .Left
+    let n = graph.nodes.len()
+    if n == 0 { fail RenderError.Unsupported }
+    let counts = Vec.filled(n,0u64)
+    let sources = Vec.new<u64>()
+    let targets = Vec.new<u64>()
+    let label_width = 0u64
+    let label_height = 1u64
+    // Reserve separate ports even when source and target are the same node.
+    for edge in graph.edges {
+        let a = edge.label.split("\n")
+        let b = edge.target_label.split("\n")
+        for s in a { label_width = std.num.max(label_width,width(s)) }
+        for s in b { label_width = std.num.max(label_width,width(s)) }
+        label_height = std.num.max(label_height,std.num.max(a.len(),b.len()))
+        sources.push(counts[edge.src])
+        counts[edge.src] += if horizontal { 1u64 } else { a.len() }
+        targets.push(counts[edge.dst])
+        counts[edge.dst] += if horizontal { 1u64 } else { b.len() }
+    }
+    let stride = if horizontal { label_width + 2 } else { 1u64 }
+    let labels = Vec.new<Vec<str>>()
+    let sizes = Vec.new<u64>()
+    let box_cross = 0u64
+    for i in 0..n {
+        let lines = draw_labels(graph.nodes[i])
+        let widest = 0u64
+        for line in lines { widest = std.num.max(widest,width(line)) }
+        if horizontal {
+            box_cross = std.num.max(box_cross,lines.len()+2)
+            sizes.push(std.num.max(widest+4,counts[i]*stride+2))
+        } else {
+            box_cross = std.num.max(box_cross,widest+4)
+            sizes.push(lines.len()+counts[i]+2)
+        }
+        labels.push(move lines)
+    }
+
+    // The past-the-end group index denotes an ungrouped node.
+    let groups = graph.subgraphs.len()
+    let inset = if groups > 0 { 2u64 } else { 0u64 }
+    let membership = Vec.filled(n,groups)
+    for i in 0..groups {
+        for node in graph.subgraphs[i].nodes { membership[node] = i }
+    }
+    let order = Vec.new<u64>()
+    for i in 0..n {
+        if order.contains(i) { continue }
+        let group = membership[i]
+        if group == groups { order.push(i) } else {
+            for j in i..n { if membership[j] == group { order.push(j) } }
+        }
+    }
+    if graph.direction == .Up || graph.direction == .Left { order.reverse() }
+    let starts = Vec.filled(n,0u64)
+    let frame_starts = Vec.filled(groups,0u64)
+    let frame_ends = Vec.filled(groups,0u64)
+    let along = 0u64
+    for i in 0..n {
+        let node = order[i]
+        let group = membership[node]
+        if group != groups && (i == 0 || membership[order[i-1]] != group) {
+            frame_starts[group] = along
+            along += 2
+        }
+        starts[node] = along
+        along += sizes[node]+2
+        if group != groups && (i+1 == n || membership[order[i+1]] != group) {
+            if horizontal { along = std.num.max(along,frame_starts[group]+width(graph.subgraphs[group].label)+4) }
+            frame_ends[group] = along-1
+            along += 2
+        }
+    }
+    let side = inset+box_cross
+    let first_lane = side + (if horizontal { label_height+3 } else { label_width+5 })
+    let lanes = Vec.new<u64>()
+    let internal_end = first_lane
+    for edge in graph.edges {
+        if membership[edge.src] != groups && membership[edge.src] == membership[edge.dst] {
+            lanes.push(internal_end)
+            internal_end += 2
+        } else {
+            lanes.push(0)
+        }
+    }
+    let frame_cross = side+2
+    if !graph.edges.is_empty() { frame_cross = std.num.max(frame_cross,internal_end+1) }
+    if !horizontal {
+        for group in graph.subgraphs { frame_cross = std.num.max(frame_cross,width(group.label)+4) }
+    }
+    let external = if groups > 0 { frame_cross+2 } else { first_lane }
+    let across = if groups > 0 { frame_cross } else { side }
+    for i in 0..lanes.len() {
+        if lanes[i] == 0 { lanes[i] = external; external += 2 }
+        across = std.num.max(across,lanes[i]+1)
+    }
+    let cols = if horizontal { along-2 } else { across }
+    let rows = if horizontal { across } else { along-2 }
+    if cols > max_width { fail RenderError.TooWide }
+    if cols*rows > MAX_CELLS { fail RenderError.Limit }
+    let canvas = DrawCanvas { cells: [], horizontal: horizontal }
+    for _ in 0..rows { canvas.cells.push(Vec.filled(cols,Cell.edge(32))) }
+    for i in 0..groups {
+        let start = frame_starts[i]
+        canvas.frame(0,frame_cross-1,start,frame_ends[i],false)
+        let x = if horizontal { start+2 } else { 2u64 }
+        let y = if horizontal { 0u64 } else { start }
+        put_text(mut canvas.cells[y],x,graph.subgraphs[i].label)?
+    }
+    for i in 0..n {
+        let start = starts[i]
+        canvas.frame(inset,side-1,start,start+sizes[i]-1,graph.nodes[i].shape == .Stadium)
+        let x = if horizontal { start+2 } else { inset+2 }
+        let y = if horizontal { inset+1 } else { start+1 }
+        for j in 0..labels[i].len() { put_text(mut canvas.cells[y+j],x,labels[i][j])? }
+    }
+    // Paint lanes before their branches so crossings are independent of edge order.
+    for i in 0..graph.edges.len() {
+        let src = graph.edges[i].src
+        let dst = graph.edges[i].dst
+        sources[i] = starts[src]+1+sources[i]*stride+(if horizontal { 0u64 } else { labels[src].len() })
+        targets[i] = starts[dst]+1+targets[i]*stride+(if horizontal { 0u64 } else { labels[dst].len() })
+        let lo = std.num.min(sources[i],targets[i])
+        let hi = std.num.max(sources[i],targets[i])
+        for y in lo+1..hi {
+            canvas.paint(lanes[i],y,Cell.edge(if graph.edges[i].dashed { 0x2506 } else { 0x2502 }))
+        }
+    }
+    for i in 0..graph.edges.len() {
+        let lane = lanes[i]
+        for src in [true,false] {
+            let port = if src { sources[i] } else { targets[i] }
+            let node = if src { graph.edges[i].src } else { graph.edges[i].dst }
+            for x in side..lane {
+                let old = canvas.read(x,port)
+                let ch = if x == frame_cross-1 && membership[node] != groups {
+                    0x253cu32
+                } else if old == 0x2502 || old == 0x2506 {
+                    0x256au32
+                } else if graph.edges[i].dashed { 0x2504u32 } else { 0x2500u32 }
+                canvas.paint(x,port,Cell.edge(ch))
+            }
+            canvas.paint(side-1,port,Cell.node(0x251c))
+            let tip = if src { graph.edges[i].source_tip } else { graph.edges[i].target_tip }
+            canvas.paint(side,port,Cell.edge(tip))
+            canvas.paint(lane,port,Cell.edge(if src == (sources[i] < targets[i]) { 0x2510 } else { 0x2518 }))
+            let x = if horizontal { port+1 } else { side+2 }
+            let y = if horizontal { side+1 } else { port }
+            let lines = if src { graph.edges[i].label.split("\n") } else { graph.edges[i].target_label.split("\n") }
+            for j in 0..lines.len() { put_text(mut canvas.cells[y+j],x,lines[j])? }
+        }
+    }
+    finish(canvas.cells)
+}

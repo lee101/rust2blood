@@ -43,6 +43,8 @@ mod plugins;
 mod process_hardening;
 #[path = "prompt_image.rs"]
 mod prompt_image;
+#[path = "mermaid.rs"]
+mod mermaid;
 #[path = "sandbox_summary.rs"]
 mod sandbox_summary;
 #[path = "sleep_inhibitor.rs"]
@@ -215,6 +217,16 @@ fn translate(
         None
     };
     let entries = array(pkg, "dependencies")?;
+    if !program && pkg["name"] == "codex-mermaid" {
+        let source = inside(dir, string(lib, "src_path")?)?;
+        let code = mermaid::translate(&source, namespace, entries)?;
+        for name in ["RenderError", "Role", "Span"] {
+            types.insert(name.into(), format!("{namespace}.{name}"));
+        }
+        exports.insert("render".into(), 2);
+        exports.insert("render_spans".into(), 2);
+        return Ok(code);
+    }
     if !program && pkg["name"] == prompt_image::PACKAGE {
         let source = inside(dir, string(lib, "src_path")?)?;
         let code = prompt_image::translate(&source, namespace, entries, libs)?;
