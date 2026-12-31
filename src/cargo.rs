@@ -15,6 +15,8 @@ mod content_support;
 mod instructions;
 #[path = "context_ids.rs"]
 mod context_ids;
+#[path = "provider_services.rs"]
+mod provider_services;
 #[path = "execpolicy/mod.rs"]
 mod execpolicy;
 #[path = "experimental.rs"]
@@ -352,6 +354,31 @@ fn translate(
             "summarize_permission_profile_category",
         ] {
             exports.insert(name.into(), 3);
+        }
+        return Ok(code);
+    }
+    if !program && provider_services::supports(pkg) {
+        let source = inside(dir, string(lib, "src_path")?)?;
+        let code = provider_services::translate(pkg, &source, target, namespace, entries)?;
+        let names: &[&str] = if pkg["name"] == provider_services::RESPONSE {
+            for name in [
+                "extract_response_debug_context",
+                "extract_response_debug_context_from_headers",
+                "extract_response_debug_context_from_api_error",
+                "telemetry_transport_error_message",
+                "telemetry_api_error_message",
+            ] {
+                exports.insert(name.into(), 1);
+            }
+            &["ApiError", "TransportError", "ResponseDebugContext", "CodexHeaderMap", "Header"]
+        } else if pkg["name"] == provider_services::OSS {
+            exports.insert("get_default_model_for_oss_provider".into(), 1);
+            &["ProviderInfo", "ErrorKind", "ProviderError", "ProviderSetup"]
+        } else {
+            &["AppDeclaration", "PluginAppProviderError", "PluginFiles"]
+        };
+        for &name in names {
+            types.insert(name.into(), format!("{namespace}.{name}"));
         }
         return Ok(code);
     }
@@ -1257,7 +1284,8 @@ fn run_inner(
                         );
                     }
                     for dep in array(pkg, "dependencies")? {
-                        if context_ids::inline_protocol(pkg, dep)
+                        if provider_services::bound(pkg, dep)
+                            || context_ids::inline_protocol(pkg, dep)
                             || headers_helper::group_dep(pkg, dep)
                         {
                             continue;

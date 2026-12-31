@@ -1,0 +1,100 @@
+// Keep only fields consulted by the Rust telemetry functions. Never retain response bodies.
+pub enum TransportError {
+    Http { status: u16, headers: Option<CodexHeaderMap> },
+    RetryLimit, ResponseTooLarge, Timeout, Connection(str), Network(str), Build(str), Policy(str)
+}
+
+pub enum ApiError {
+    Transport(TransportError), Api(u16), Stream(str), WebsocketMessageTooLarge,
+    ContentFilter, ResponseIncomplete, ContextWindowExceeded, SpendLimitExceeded,
+    QuotaExceeded, UsageNotIncluded, SessionBudgetExceeded, Retryable, RateLimitExceeded,
+    RateLimit, ModelNotFound, AccessProgramNotEnabled, StrongSessionRequired,
+    ContentPolicyViolation, InvalidRequest, InvalidAudioInput, InvalidPrompt,
+    CyberPolicy, InferenceHookDenied, BioPolicy, MisalignmentPolicyViolation,
+    ServerOverloaded, PolicyCapacityUnavailable, FlexUnavailable
+}
+
+@derive(std.Eq)
+pub struct ResponseDebugContext {
+    pub request_id: Option<str> = .None
+    pub cf_ray: Option<str> = .None
+    pub auth_error: Option<str> = .None
+    pub auth_error_code: Option<str> = .None
+}
+
+priv fn error_code(headers: CodexHeaderMap) -> Option<str> {
+    let .Some(encoded) = headers.encoded_error_json() else { return .None }
+    let bytes = std.enc.base64_decode_vec_with(encoded, .Standard, .Strict) catch { _ => { return .None } }
+    let text = std.text.from_utf8_slice(bytes) catch { _ => { return .None } }
+    let parsed = std.json.Value.parse(text) catch { _ => { return .None } }
+    let error = parsed.get("error") catch { _ => { return .None } }
+    let code = error.get("code") catch { _ => { return .None } }
+    code.as_str()
+}
+
+pub fn extract_response_debug_context_from_headers(headers: CodexHeaderMap) -> ResponseDebugContext {
+    ResponseDebugContext {
+        request_id: headers.preferred_request_id(),
+        cf_ray: headers.cf_ray(),
+        auth_error: headers.authorization_error(),
+        auth_error_code: error_code(headers),
+    }
+}
+
+pub fn extract_response_debug_context(error: TransportError) -> ResponseDebugContext {
+    if error is .Http { status: _, headers } {
+        if headers is .Some(h) { return extract_response_debug_context_from_headers(h) }
+    }
+    ResponseDebugContext {}
+}
+
+pub fn extract_response_debug_context_from_api_error(error: ApiError) -> ResponseDebugContext {
+    if error is .Transport(t) { return extract_response_debug_context(t) }
+    ResponseDebugContext {}
+}
+
+pub fn telemetry_transport_error_message(error: TransportError) -> str {
+    match error {
+        .Http { status, .. } => "http $status",
+        .RetryLimit => "retry limit reached",
+        .ResponseTooLarge => "response body too large",
+        .Timeout => "timeout",
+        .Connection(e) => e.clone(),
+        .Network(e) => e.clone(),
+        .Build(e) => e.clone(),
+        .Policy(e) => e.clone(),
+    }
+}
+
+pub fn telemetry_api_error_message(error: ApiError) -> str {
+    match error {
+        .Transport(t) => telemetry_transport_error_message(t),
+        .Api(status) => "api error $status",
+        .Stream(e) => e.clone(),
+        .WebsocketMessageTooLarge => "websocket request exceeds the peer's message size limit",
+        .ContentFilter => "Incomplete response returned, reason: content_filter",
+        .ResponseIncomplete => "incomplete response",
+        .ContextWindowExceeded => "context window exceeded",
+        .SpendLimitExceeded => "quota exceeded",
+        .QuotaExceeded => "quota exceeded",
+        .UsageNotIncluded => "usage not included",
+        .SessionBudgetExceeded => "session budget exceeded",
+        .Retryable => "retryable error",
+        .RateLimitExceeded => "rate limit exceeded",
+        .RateLimit => "rate limit",
+        .ModelNotFound => "model not found",
+        .AccessProgramNotEnabled => "access program not enabled",
+        .StrongSessionRequired => "stronger sign-in required",
+        .ContentPolicyViolation => "content policy violation",
+        .InvalidRequest => "invalid request",
+        .InvalidAudioInput => "invalid request",
+        .InvalidPrompt => "invalid request",
+        .CyberPolicy => "cyber policy",
+        .InferenceHookDenied => "inference hook denied",
+        .BioPolicy => "bio policy",
+        .MisalignmentPolicyViolation => "misalignment policy violation",
+        .ServerOverloaded => "server overloaded",
+        .PolicyCapacityUnavailable => "policy-restricted capacity unavailable",
+        .FlexUnavailable => "flex capacity unavailable",
+    }
+}

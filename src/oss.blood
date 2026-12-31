@@ -1,0 +1,46 @@
+pub struct ProviderInfo { pub base_url: Option<str> }
+@derive(std.Eq, Copy)
+pub enum ErrorKind { NotFound, InvalidData, Other, Transport(std.sys.IoKind) }
+pub struct ProviderError { pub kind: ErrorKind, pub message: str }
+
+// A layer owns the HTTP factory and the Ollama client for one readiness check.
+pub service ProviderSetup {
+    fn lmstudio(url: str, model: Option<str>) fails { ProviderError }
+    fn connect_ollama(url: str) fails { ProviderError }
+    fn check_responses() fails { ProviderError }
+    fn prepare_ollama(model: Option<str>) fails { ProviderError }
+}
+
+pub fn get_default_model_for_oss_provider(id: str) -> Option<str> {
+    match id {
+        "lmstudio" => .Some("openai/gpt-oss-20b"),
+        "ollama" => .Some("gpt-oss:20b"),
+        _ => .None,
+    }
+}
+
+priv fn setup_error(e: ProviderError) -> ProviderError {
+    ProviderError { kind: .Other, message: "OSS setup failed: ${e.message}" }
+}
+
+priv fn base_url(id: str, provider: Option<ProviderInfo>) -> str fails { ProviderError } {
+    let .Some(info) = provider else {
+        fail ProviderError { kind: .NotFound, message: "Built-in provider $id not found" }
+    }
+    let .Some(url) = info.base_url else {
+        fail ProviderError { kind: .InvalidData, message: "oss provider must have a base_url" }
+    }
+    url.clone()
+}
+
+pub fn ensure_oss_provider_ready(id: str, provider: Option<ProviderInfo>, model: Option<str>) needs { ProviderSetup } fails { ProviderError } {
+    if id == "lmstudio" {
+        let url = base_url(id, provider) catch { e => { fail setup_error(e) } }
+        ProviderSetup.lmstudio(url, model) catch { e => { fail setup_error(e) } }
+    } else if id == "ollama" {
+        // Upstream propagates connection and version errors without a setup prefix.
+        ProviderSetup.connect_ollama(base_url(id, provider)?)?
+        ProviderSetup.check_responses()?
+        ProviderSetup.prepare_ollama(model) catch { e => { fail setup_error(e) } }
+    }
+}

@@ -122,12 +122,30 @@ pub fn inventory(
         if !namespaces.insert(ns.clone()) {
             return Err(format!("namespace collision: {file}"));
         }
+        if matches!(mode, "wire-types" | "wire-catalog" | "wire-probes") {
+            crate::wire::qualify_json_values(&mut parsed);
+        }
         if mode == "wire-probes" {
             for (i, item) in parsed.items.iter().enumerate() {
                 if let Some(schema) = crate::wire::schema(&parsed, item) {
                     generated.push_str(&schema.probe(&format!("{ns}.wire_{i}"), id));
                     calls.push_str(&format!("r{id}::probe();\n"));
                     id += 1;
+                }
+            }
+            continue;
+        }
+        if mode == "wire-catalog" {
+            for (i, item) in parsed.items.iter().enumerate() {
+                if let Some(schema) = crate::wire::schema(&parsed, item) {
+                    let row = serde_json::json!({
+                        "file": file,
+                        "name": schema.name,
+                        "reference": format!("{ns}.wire_{i}"),
+                        "source": schema.root_code(),
+                    });
+                    generated.push_str(&row.to_string());
+                    generated.push('\n');
                 }
             }
             continue;

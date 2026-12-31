@@ -2,6 +2,24 @@
 
 A small Rust-to-[Blood](https://github.com/anomalyco/blood) source compiler for incremental ports. It parses files with `syn`, selects top-level functions, inlines supported constants, and emits Blood source. The Blood compiler checks ownership and types and produces the native binary.
 
+## Provider, connector and response libraries
+
+`rust2blood libraries ../codex-infinity/codex-rs codex-utils-oss codex-connectors-extension`
+emits two Blood packages as JSON. Their production Rust sources are checked
+against token contracts, including the plugin config parser and provider
+constants. Changes to those contracts require reviewing the lowering.
+
+The caller supplies the resolved environment path and a `PluginFiles` layer
+for plugin reads, or a `ProviderSetup` layer for provider I/O. The generated
+packages handle parsing, ordering, model defaults and setup errors. They do
+not implement the underlying HTTP, filesystem or model clients.
+
+`rust2blood libraries ../codex-infinity/codex-rs codex-response-debug-context`
+generates response diagnostics with the same typed header bindings as the
+HTTP library. Error projections preserve the fields used by diagnostics,
+not raw HTTP response bodies. The compiler checks the upstream API and
+transport error variants before emitting the projection.
+
 ## Try it
 
 Use Rust 1.99 or newer on a 64-bit host. The companion CLI targets Blood 0.0.24.
@@ -101,6 +119,19 @@ Unrecognized grammar changes stop generation.
 The shapes pass follows conventional library module paths and explicit imports and re-exports within a crate. It materializes immutable borrowed data as owned snapshots. It skips unresolved names and ambiguous modules. It does not preserve pointer identity, lifetimes, mutation through references or collection iteration order.
 
 ### Serde wire types
+
+`rust2blood wire-catalog ROOT` emits JSON Lines for packaging. Each row
+contains the Rust source path (`file`), type name (`name`), matching
+`wire-probes` key (`reference`) and Blood declaration (`source`). Group
+declarations from the same file in the same namespace: each local type
+is emitted once rather than repeated for every record that uses it.
+Use `wire-types` instead for independent, self-contained declarations.
+
+Wire codecs support `serde_json::Value` and explicit file-level imports
+such as `use serde_json::Value as JsonValue;`. Unresolved names are not
+assumed to be JSON. The generated probes include nested data and nulls.
+The catalog covers data representations only; it does not certify the
+enclosing Cargo package's runtime behavior.
 
 `rust2blood wire FILE NS TYPE` generates a Blood JSON codec for a selected standalone record, transparent scalar wrapper or unit-variant enum deriving both Serialize and Deserialize. It supports a subset of serde attributes including explicit names, case conversion, aliases, scalar defaults and rejection of unknown fields. Other data types, custom codecs and unmodeled attributes still need work.
 

@@ -117,6 +117,7 @@ const HELP: &str = "rust2blood 0.1.0
   rust2blood wire-probe FILE NS TYPE [--import PATH SOURCE]  Emit a codec reference
   rust2blood wire-probes ROOT                Emit a Rust Serde reference program
   rust2blood wire-types ROOT                 Scan supported Serde records
+  rust2blood wire-catalog ROOT               Emit one JSON line per supported Serde declaration
   rust2blood method FILE NS TYPE NAME            Translate a receiver query
   rust2blood methods ROOT                       Translate isolated receiver queries
   rust2blood method-probes ROOT                 Emit Rust reference queries
@@ -506,6 +507,7 @@ fn run() -> Result<(), String> {
                     | "functions"
                     | "probes"
                     | "wire-types"
+                    | "wire-catalog"
                     | "wire-probes"
             ) =>
         {
@@ -701,6 +703,7 @@ fn run() -> Result<(), String> {
                     &syn::parse_file(&text).map_err(|e| e.to_string())?,
                 )?;
             }
+            wire::qualify_json_values(&mut file);
             let mut defs = file
                 .items
                 .iter()
