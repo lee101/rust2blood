@@ -1,0 +1,178 @@
+@derive(Copy, std.Eq)
+pub enum UserVerificationUnavailableReason { CredentialMissing, BiometricsUnavailable, ProviderUnavailable }
+@derive(Copy, std.Eq)
+pub enum UserVerificationCancellationReason { UserCancelled, Interrupted }
+@derive(Copy, std.Eq)
+pub enum UserVerificationFailureReason { AuthenticationFailed, Timeout, ProviderError }
+@derive(Copy, std.Eq)
+pub enum UserVerificationBiometricType { Fingerprint }
+@derive(std.Eq)
+pub enum UserVerificationError {
+    Unavailable { reason:UserVerificationUnavailableReason, message:str },
+    Cancelled { reason:UserVerificationCancellationReason, message:str },
+    Failed { reason:UserVerificationFailureReason, message:str },
+}
+impl std.Show for UserVerificationError {
+    fn show(e:Self, mut out:str) {
+        match e {
+            .Unavailable { message, .. } => out.push("user verification is unavailable: $message"),
+            .Cancelled { message, .. } => out.push("user verification was cancelled: $message"),
+            .Failed { message, .. } => out.push("user verification failed: $message"),
+        }
+    }
+}
+
+pub struct UserVerificationRequest { pub challenge:Vec<u8>, pub title:str, pub description:str }
+@derive(std.Eq)
+pub struct UserVerificationKeyInfo { pub credential_id:str, pub algorithm:str, pub public_key:str }
+@derive(std.Eq)
+pub struct UserVerificationKeyCreation { pub created:bool, pub credential:UserVerificationKeyInfo }
+@derive(std.Eq)
+pub struct UserVerificationKeyDeletion { pub deleted_credential_id:Option<str> }
+@derive(std.Eq)
+pub struct UserVerificationStatus {
+    pub credential:Option<UserVerificationKeyInfo>
+    pub unavailable_reason:Option<UserVerificationUnavailableReason>
+    pub unavailable_message:Option<str>
+}
+@derive(std.Eq)
+pub struct UserVerificationProof {
+    pub credential_id:str
+    pub signature:str
+    pub biometric_type:Option<UserVerificationBiometricType>
+}
+impl std.Show for UserVerificationProof {
+    fn show(p:Self, mut out:str) {
+        out.push("UserVerificationProof { credential_id: \"[REDACTED]\", signature: \"[REDACTED]\" }")
+    }
+}
+
+@derive(std.Eq)
+pub struct UserVerificationKeyNamespace { priv label:str }
+pub fn UserVerificationKeyNamespace.new(account_user_id:str) -> UserVerificationKeyNamespace {
+    let identity = std.enc.base64_str(std.crypto.sha256(account_user_id),.UrlNoPad)
+    UserVerificationKeyNamespace { label:"com.openai.codex.user-verification.plugin-service.v1.$identity" }
+}
+
+priv fn invalid_key() -> UserVerificationError {
+    .Failed { reason:.ProviderError, message:"could not encode the user-verification public key" }
+}
+
+// id-ecPublicKey with named curve prime256v1. OpenSSL checks the point and
+// expands compressed inputs before either public identifier is computed.
+priv fn spki_header(compressed:bool) -> Vec<u8> {
+    if compressed { return b"\x30\x39\x30\x13\x06\x07\x2a\x86\x48\xce\x3d\x02\x01\x06\x08\x2a\x86\x48\xce\x3d\x03\x01\x07\x03\x22\x00" }
+    b"\x30\x59\x30\x13\x06\x07\x2a\x86\x48\xce\x3d\x02\x01\x06\x08\x2a\x86\x48\xce\x3d\x03\x01\x07\x03\x42\x00"
+}
+
+priv fn checked_spki(bytes:[u8]) -> Vec<u8> needs { std.sys.Process } fails { std.sys.IoError, UserVerificationError } {
+    let compressed = bytes.len() == 33 && (bytes[0] == 2 || bytes[0] == 3)
+    if !compressed && !(bytes.len() == 65 && bytes[0] == 4) { fail invalid_key() }
+    let input = std.bytes.Bytes.new()
+    input.push_bytes(spki_header(compressed))
+    input.push_bytes(bytes)
+    let cmd = std.sys.argv_command(["/usr/bin/openssl","pkey","-pubin","-inform","DER","-pubcheck","-outform","DER","-ec_conv_form","uncompressed"])
+    cmd.env = .Some(["OPENSSL_CONF=/dev/null"])
+    let options = std.sys.SpawnOptions { stdin:.Pipe, stdout:.Capture, stderr:.Null, own_group:true, reset_sigpipe:true }
+    let child = std.sys.spawn_io(cmd,options)?
+    defer std.sys.IoChild.abort(move child)
+    child.write_all(input)?
+    child.close_stdin()
+    let output = std.bytes.Bytes.new()
+    loop {
+        let n = child.read_stdout_within(mut output,5000000000)?
+        if output.len() > 256 { fail invalid_key() }
+        if n == 0 { break }
+    }
+    if !(child.wait_within(5000000000)? is .Some(.Code { code:0 })) { fail invalid_key() }
+    // Some OpenSSL 3 versions prefix stdout with a successful check message.
+    let raw = std.bytes.Bytes.into_vec(move output)
+    if raw.len() < 91 { fail invalid_key() }
+    let der = raw[raw.len()-91..raw.len()]
+    if !der[0..26].eq(spki_header(false)) || der[26] != 4 { fail invalid_key() }
+    der.to_vec()
+}
+
+pub fn UserVerificationKeyInfo.from_sec1_public_key(bytes:[u8]) -> UserVerificationKeyInfo needs { std.sys.Process } fails { UserVerificationError } {
+    let der = checked_spki(bytes) catch { _ => { fail invalid_key() } }
+    UserVerificationKeyInfo {
+        credential_id:std.enc.base64_str(std.crypto.sha256(der),.UrlNoPad),
+        algorithm:"ecdsaP256Sha256X962",
+        public_key:std.enc.base64_str(der,.UrlNoPad),
+    }
+}
+
+pub trait ActivityCheck {
+    fn active(check:Self) -> bool
+    fn release(move check:Self)
+}
+pub struct AlwaysActive {}
+impl ActivityCheck for AlwaysActive {
+    fn active(check:Self) -> bool { true }
+    fn release(move check:Self) {}
+}
+priv struct GuardState<A> { cancelled:std.sync.Atomic<bool>, activity:A }
+pub struct UserVerificationRequestGuard<A> { priv state:std.sync.Shared<GuardState<A>> }
+pub fn UserVerificationRequestGuard.with_activity_check<A: ?Discard + std.Portable + std.Shareable + ActivityCheck>(move activity:A) -> UserVerificationRequestGuard<A> {
+    let state = GuardState { cancelled:std.sync.Atomic.new(false), activity:move activity }
+    UserVerificationRequestGuard { state:std.sync.Shared.new(move state) }
+}
+pub fn UserVerificationRequestGuard.default() -> UserVerificationRequestGuard<AlwaysActive> {
+    UserVerificationRequestGuard.with_activity_check(AlwaysActive {})
+}
+pub fn UserVerificationRequestGuard.share<A: ?Discard + std.Portable + std.Shareable + ActivityCheck>(g:UserVerificationRequestGuard<A>) -> UserVerificationRequestGuard<A> {
+    UserVerificationRequestGuard { state:g.state.share() }
+}
+pub fn UserVerificationRequestGuard.close<A: ?Discard + std.Portable + std.Shareable + ActivityCheck>(move g:UserVerificationRequestGuard<A>) {
+    std.sync.Shared.release_with(move g.state) { move s =>
+        let _ = std.sync.Atomic.into_inner(move s.cancelled)
+        ActivityCheck.release(move s.activity)
+    }
+}
+pub fn UserVerificationRequestGuard.cancel<A: ?Discard + std.Portable + std.Shareable + ActivityCheck>(g:UserVerificationRequestGuard<A>) {
+    g.state.with { s => s.cancelled.store(true,.Release) }
+}
+pub fn UserVerificationRequestGuard.is_active<A: ?Discard + std.Portable + std.Shareable + ActivityCheck>(g:UserVerificationRequestGuard<A>) -> bool {
+    g.state.with { s =>
+        if !s.activity.active() { s.cancelled.store(true,.Release) }
+        !s.cancelled.load(.Acquire)
+    }
+}
+pub fn UserVerificationRequestGuard.check<A: ?Discard + std.Portable + std.Shareable + ActivityCheck>(g:UserVerificationRequestGuard<A>) -> Result<(),UserVerificationError> {
+    if g.is_active() { return .Ok(()) }
+    .Err(.Cancelled { reason:.Interrupted, message:"the verification operation is no longer active" })
+}
+
+pub fn platform_supported() -> bool { false }
+pub fn device_supported() -> bool { false }
+pub struct UnsupportedProvider {}
+pub fn platform_provider(scope:UserVerificationKeyNamespace) -> UnsupportedProvider { UnsupportedProvider {} }
+priv const UNAVAILABLE:str = "this platform does not support user verification"
+priv fn unavailable() -> UserVerificationError {
+    .Unavailable { reason:.ProviderUnavailable, message:UNAVAILABLE }
+}
+
+pub trait UserVerificationProvider<A: ?Discard> {
+    fn status(provider:Self, guard:UserVerificationRequestGuard<A>) -> Result<UserVerificationStatus,UserVerificationError> from {}
+    fn ensure_key(provider:Self, guard:UserVerificationRequestGuard<A>) -> Result<UserVerificationKeyCreation,UserVerificationError> from {}
+    fn delete(provider:Self, guard:UserVerificationRequestGuard<A>) -> Result<UserVerificationKeyDeletion,UserVerificationError> from {}
+    fn verify(provider:Self, request:UserVerificationRequest, guard:UserVerificationRequestGuard<A>) -> Result<UserVerificationProof,UserVerificationError> from {}
+}
+impl<A: ?Discard + std.Portable + std.Shareable + ActivityCheck> UserVerificationProvider<A> for UnsupportedProvider {
+    fn status(provider:Self, guard:UserVerificationRequestGuard<A>) -> Result<UserVerificationStatus,UserVerificationError> {
+        if guard.check() is .Err(e) { return .Err(e.clone()) }
+        .Ok(UserVerificationStatus { credential:.None, unavailable_reason:.Some(.ProviderUnavailable), unavailable_message:.Some(UNAVAILABLE) })
+    }
+    fn ensure_key(provider:Self, guard:UserVerificationRequestGuard<A>) -> Result<UserVerificationKeyCreation,UserVerificationError> {
+        if guard.check() is .Err(e) { return .Err(e.clone()) }
+        .Err(unavailable())
+    }
+    fn delete(provider:Self, guard:UserVerificationRequestGuard<A>) -> Result<UserVerificationKeyDeletion,UserVerificationError> {
+        if guard.check() is .Err(e) { return .Err(e.clone()) }
+        .Err(unavailable())
+    }
+    fn verify(provider:Self, request:UserVerificationRequest, guard:UserVerificationRequestGuard<A>) -> Result<UserVerificationProof,UserVerificationError> {
+        if guard.check() is .Err(e) { return .Err(e.clone()) }
+        .Err(unavailable())
+    }
+}

@@ -20,6 +20,16 @@ HTTP library. Error projections preserve the fields used by diagnostics,
 not raw HTTP response bodies. The compiler checks the upstream API and
 transport error variants before emitting the projection.
 
+## Linux user verification
+
+`rust2blood libraries ../codex-infinity/codex-rs codex-user-verification`
+checks the six active modules and dependency metadata before emitting the
+Linux provider. It checks shared cancellation before reporting that native
+verification is unavailable. Other targets are rejected, not silently
+mapped to this provider. The public-key constructor needs `std.sys.Process`
+and `/usr/bin/openssl` (OpenSSL 3) for P-256 point validation and expansion.
+It does not handle private keys or implement signing.
+
 ## Agent graph storage
 
 `rust2blood libraries ../codex-infinity/codex-rs codex-agent-graph-store`

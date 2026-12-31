@@ -55,6 +55,8 @@ mod sleep_inhibitor;
 mod selected_modules;
 #[path = "uds.rs"]
 mod uds;
+#[path = "verification.rs"]
+mod verification;
 use serde_json::Value;
 use std::collections::BTreeMap;
 use std::{collections::BTreeSet, fs, path::Path, process::Command};
@@ -221,6 +223,34 @@ fn translate(
         None
     };
     let entries = array(pkg, "dependencies")?;
+    if !program && pkg["name"] == verification::PACKAGE {
+        let source = inside(dir, string(lib, "src_path")?)?;
+        let code = verification::translate(&source, namespace, target, entries)?;
+        for name in [
+            "UserVerificationBiometricType",
+            "UserVerificationKeyCreation",
+            "UserVerificationKeyDeletion",
+            "UserVerificationKeyInfo",
+            "UserVerificationProof",
+            "UserVerificationRequest",
+            "UserVerificationStatus",
+            "UserVerificationCancellationReason",
+            "UserVerificationError",
+            "UserVerificationFailureReason",
+            "UserVerificationUnavailableReason",
+            "UserVerificationKeyNamespace",
+        ] {
+            types.insert(name.into(), format!("{namespace}.{name}"));
+        }
+        types.insert(
+            "UserVerificationRequestGuard".into(),
+            format!("{namespace}.UserVerificationRequestGuard<{namespace}.AlwaysActive>"),
+        );
+        exports.insert("platform_supported".into(), 0);
+        exports.insert("device_supported".into(), 0);
+        exports.insert("platform_provider".into(), 1);
+        return Ok(code);
+    }
     if !program && pkg["name"] == agent_graph::PACKAGE {
         let source = inside(dir, string(lib, "src_path")?)?;
         let code = agent_graph::translate(root, &source, namespace, target, pkg, members)?;
