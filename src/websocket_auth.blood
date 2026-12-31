@@ -1,0 +1,247 @@
+@derive(Copy,std.Eq,Show)
+pub enum WebsocketAuthCliMode { CapabilityToken, SignedBearerToken }
+
+pub struct WebsocketAuthArgs {
+    pub ws_auth: Option<WebsocketAuthCliMode> = .None
+    pub ws_token_file: Option<str> = .None
+    pub ws_token_sha256: Option<str> = .None
+    pub ws_shared_secret_file: Option<str> = .None
+    pub ws_issuer: Option<str> = .None
+    pub ws_audience: Option<str> = .None
+    pub ws_max_clock_skew_seconds: Option<u64> = .None
+}
+
+@derive(Copy,std.Eq,Show)
+pub enum ConfigError {
+    MissingMode, WrongMode, MissingSource, MultipleSources, InvalidPath, InvalidDigest,
+    MissingSecret, ReadSecret, EmptySecret, ShortSecret, InvalidSkew
+}
+
+pub enum WebsocketCapabilityTokenSource {
+    TokenFile { token_file: @paths@.AbsolutePathBuf },
+    TokenSha256 { token_sha256: [u8; 32] }
+}
+
+pub enum WebsocketAuthConfig {
+    CapabilityToken { source: WebsocketCapabilityTokenSource },
+    SignedBearerToken {
+        shared_secret_file: @paths@.AbsolutePathBuf,
+        issuer: Option<str>,
+        audience: Option<str>,
+        max_clock_skew_seconds: u64
+    }
+}
+
+pub struct WebsocketAuthSettings {
+    pub config: Option<WebsocketAuthConfig> = .None
+}
+
+// Match Rust's Unicode trim before hashing file contents or comparing claims.
+priv fn trimmed(raw: str) -> str {
+    let start: u64 = 0
+    let end = raw.len()
+    while start < end {
+        let ch = std.text.decode_char(raw,start)
+        if !std.text.is_whitespace(ch.c) { break }
+        start += ch.len
+    }
+    while end > start {
+        let at = raw.floor_char_boundary(end-1)
+        if !std.text.is_whitespace(std.text.decode_char(raw,at).c) { break }
+        end = at
+    }
+    raw[start..end].clone()
+}
+
+priv fn normalized(value: Option<str>) -> Option<str> {
+    if value is .Some(s) {
+        let v = trimmed(s)
+        if !v.is_empty() { return .Some(move v) }
+    }
+    .None
+}
+
+priv fn absolute(path: str) -> @paths@.AbsolutePathBuf needs { std.sys.Env, std.sys.Fs } fails { ConfigError } {
+    @paths@.AbsolutePathBuf.try_from(path) catch { _ => { fail .InvalidPath } }
+}
+
+pub fn WebsocketAuthArgs.try_into_settings(a: WebsocketAuthArgs) -> WebsocketAuthSettings needs { std.sys.Env, std.sys.Fs } fails { ConfigError } {
+    let capability = a.ws_token_file.is_some() || a.ws_token_sha256.is_some()
+    let signed = a.ws_shared_secret_file.is_some() || a.ws_issuer.is_some()
+        || a.ws_audience.is_some() || a.ws_max_clock_skew_seconds.is_some()
+    if a.ws_auth is .None {
+        if signed || capability { fail .MissingMode }
+        return WebsocketAuthSettings {}
+    }
+    if a.ws_auth is .Some(.CapabilityToken) {
+        if signed { fail .WrongMode }
+        if a.ws_token_file is .Some(path) {
+            if a.ws_token_sha256.is_some() { fail .MultipleSources }
+            return WebsocketAuthSettings { config: .Some(.CapabilityToken {
+                source: .TokenFile { token_file: absolute(path)? }
+            }) }
+        }
+        let .Some(hash) = a.ws_token_sha256 else { fail .MissingSource }
+        let hex = trimmed(hash)
+        if hex.len() != 64 { fail .InvalidDigest }
+        let bytes = std.enc.hex_decode_vec(hex) catch { _ => { fail .InvalidDigest } }
+        let digest: [u8; 32] = [0; 32]
+        for i in 0..32 { digest[i] = bytes[i] }
+        return WebsocketAuthSettings { config: .Some(.CapabilityToken {
+            source: .TokenSha256 { token_sha256: digest }
+        }) }
+    }
+    if capability { fail .WrongMode }
+    let .Some(path) = a.ws_shared_secret_file else { fail .MissingSecret }
+    WebsocketAuthSettings { config: .Some(.SignedBearerToken {
+        shared_secret_file: absolute(path)?, issuer: normalized(a.ws_issuer),
+        audience: normalized(a.ws_audience), max_clock_skew_seconds: a.ws_max_clock_skew_seconds ?? @skew@
+    }) }
+}
+
+pub struct WebsocketAuthPolicy {
+    priv mode: Option<WebsocketAuthCliMode>
+    priv credential: str
+    priv issuer: Option<str>
+    priv audience: Option<str>
+    priv skew: i64
+}
+
+impl std.Show for WebsocketAuthPolicy { fn show(p: Self, mut s: str) { s.push("<redacted>") } }
+
+priv fn read_secret(path: @paths@.AbsolutePathBuf) -> str needs { std.sys.Fs } fails { ConfigError } {
+    let raw = std.sys.Fs.read_text(path.display()) catch { _ => { fail .ReadSecret } }
+    let value = trimmed(raw)
+    if value.is_empty() { fail .EmptySecret }
+    move value
+}
+
+pub fn policy_from_settings(s: WebsocketAuthSettings) -> WebsocketAuthPolicy needs { std.sys.Fs } fails { ConfigError } {
+    let p = WebsocketAuthPolicy { mode:.None, credential:"", issuer:.None, audience:.None, skew:0 }
+    if s.config is .Some(config) {
+        match config {
+            .CapabilityToken { source } => {
+                p.mode = .Some(.CapabilityToken)
+                match source {
+                    .TokenFile { token_file } => { p.credential = std.enc.hex_32(std.crypto.sha256(read_secret(token_file)?)) },
+                    .TokenSha256 { token_sha256 } => { p.credential = std.enc.hex_32(token_sha256) },
+                }
+            },
+            .SignedBearerToken { shared_secret_file, issuer, audience, max_clock_skew_seconds } => {
+                let value = read_secret(shared_secret_file)?
+                if value.len() < @minimum@ { fail .ShortSecret }
+                if max_clock_skew_seconds > 9223372036854775807 { fail .InvalidSkew }
+                p.mode = .Some(.SignedBearerToken)
+                p.credential = move value
+                p.issuer = issuer.clone()
+                p.audience = audience.clone()
+                p.skew = max_clock_skew_seconds.to_i64()
+            },
+        }
+    }
+    move p
+}
+
+// Caller supplies the loopback classification of the parsed socket address.
+pub fn is_unauthenticated_non_loopback_listener(is_loopback: bool, p: WebsocketAuthPolicy) -> bool {
+    !is_loopback && p.mode.is_none()
+}
+
+@derive(std.Eq,Show)
+pub struct WebsocketAuthError { pub status_code: u16, pub message: str }
+pub fn WebsocketAuthError.message(e: WebsocketAuthError) -> str { e.message.clone() }
+pub fn WebsocketAuthError.status_code(e: WebsocketAuthError) -> u16 { e.status_code }
+
+priv fn unauthorized(message: str) -> WebsocketAuthError {
+    WebsocketAuthError { status_code:401, message:message.clone() }
+}
+
+priv fn bearer(header: Option<str>) -> str fails { WebsocketAuthError } {
+    let .Some(h) = header else { fail unauthorized("missing websocket bearer token") }
+    for c in h.chars() {
+        if (c < 32 && c != 9) || c > 126 { fail unauthorized("invalid authorization header") }
+    }
+    if h.len() < 8 || std.text.ascii_lower_str(h[0..7].clone()) != "bearer " {
+        fail unauthorized("invalid authorization header")
+    }
+    let token = h[7..h.len()].trim()
+    if token.is_empty() { fail unauthorized("invalid authorization header") }
+    move token
+}
+
+pub fn authorize_upgrade_at(authorization: Option<str>, p: WebsocketAuthPolicy, now: i64) fails { WebsocketAuthError } {
+    if p.mode.is_none() { return }
+    let token = bearer(authorization)?
+    if p.mode is .Some(.CapabilityToken) {
+        if !std.crypto.ct_eq(p.credential,std.enc.hex_32(std.crypto.sha256(token))) {
+            fail unauthorized("invalid websocket bearer token")
+        }
+        return
+    }
+    verify_jwt(token,p,now)?
+}
+
+pub fn authorize_upgrade(authorization: Option<str>, p: WebsocketAuthPolicy) needs { std.sys.Clock } fails { WebsocketAuthError } {
+    authorize_upgrade_at(authorization,p,std.sys.Clock.wall().ns / 1000000000)?
+}
+
+priv fn invalid() -> WebsocketAuthError { unauthorized("invalid websocket jwt") }
+
+priv fn decode_segment(text: str) -> Vec<u8> fails { WebsocketAuthError } {
+    let bytes = std.enc.base64_decode_vec_with(text,.UrlNoPad,.Strict) catch { _ => { fail invalid() } }
+    if std.enc.base64_str(bytes,.UrlNoPad) != text { fail invalid() }
+    move bytes
+}
+
+priv fn unique_object(bytes: [u8]) -> bool fails { std.json.Bad } {
+    let cursor = std.json.Cursor.new(bytes)
+    let keys = Set.new<str>()
+    loop {
+        let .Some(field) = cursor.next_field()? else { break }
+        if !keys.insert(field.key_str()?) { return false }
+    }
+    cursor.at_end()
+}
+
+priv struct Claims {
+    exp: i64
+    nbf: Option<i64>
+    issuer: Option<str>
+    audiences: Vec<str>
+}
+
+priv fn parse_claims(header: [u8], payload: [u8]) -> Option<Claims> fails { std.json.Bad } {
+    if !unique_object(header)? || !unique_object(payload)? { return .None }
+    let h = std.json.Cursor.new(header)
+    if h.field("alg")?.as_str()? != "HS256" { return .None }
+    let c = std.json.Cursor.new(payload)
+    let audiences: Vec<str> = []
+    if c.opt_field("aud")? is .Some(aud) {
+        if (try aud.as_str()) is .Ok(value) {
+            audiences.push(value.clone())
+        } else {
+            let values = aud.decode<Vec<str>>()?
+            audiences = move values
+        }
+    }
+    .Some(Claims { exp:c.field("exp")?.as_i64()?, nbf:c.opt_i64("nbf")?,
+        issuer:c.opt_str("iss")?, audiences:move audiences })
+}
+
+priv fn verify_jwt(token: str, p: WebsocketAuthPolicy, now: i64) fails { WebsocketAuthError } {
+    let fields = token.split(".")
+    if fields.len() != 3 { fail invalid() }
+    let tag = decode_segment(fields[2])?
+    let signed = token[0..fields[0].len()+1+fields[1].len()]
+    if tag.len() != 32 || !std.crypto.hmac_sha256_verify(p.credential,signed,tag) { fail invalid() }
+    let result = parse_claims(decode_segment(fields[0])?, decode_segment(fields[1])?) catch { _ => { fail invalid() } }
+    let .Some(c) = result else { fail invalid() }
+    if c.exp <= std.i64.MAX - p.skew && now > c.exp + p.skew { fail unauthorized("expired websocket jwt") }
+    if c.nbf is .Some(start) {
+        if start >= std.i64.MIN + p.skew && now < start - p.skew { fail unauthorized("websocket jwt is not valid yet") }
+    }
+    if p.issuer.is_some() && p.issuer != c.issuer { fail unauthorized("websocket jwt issuer mismatch") }
+    if p.audience is .Some(expected) {
+        if !c.audiences.contains(expected) { fail unauthorized("websocket jwt audience mismatch") }
+    }
+}

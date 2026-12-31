@@ -17,6 +17,8 @@ mod instructions;
 mod context_ids;
 #[path = "provider_services.rs"]
 mod provider_services;
+#[path = "websocket_auth.rs"]
+mod websocket_auth;
 #[path = "execpolicy/mod.rs"]
 mod execpolicy;
 #[path = "experimental.rs"]
@@ -211,6 +213,23 @@ fn translate(
         None
     };
     let entries = array(pkg, "dependencies")?;
+    if !program && pkg["name"] == websocket_auth::PACKAGE {
+        let source = inside(dir, string(lib, "src_path")?)?;
+        let code = websocket_auth::translate(&source, namespace, target, entries, libs)?;
+        for name in [
+            "WebsocketAuthArgs",
+            "WebsocketAuthCliMode",
+            "WebsocketAuthSettings",
+            "WebsocketAuthConfig",
+            "WebsocketCapabilityTokenSource",
+            "WebsocketAuthPolicy",
+            "WebsocketAuthError",
+        ] {
+            types.insert(name.into(), format!("{namespace}.{name}"));
+        }
+        exports.insert("is_unauthenticated_non_loopback_listener".into(), 2);
+        return Ok(code);
+    }
     if !program && pkg["name"] == execpolicy::PACKAGE {
         let source = inside(dir, string(lib, "src_path")?)?;
         let code = execpolicy::translate(&source, namespace, target, entries, libs)?;

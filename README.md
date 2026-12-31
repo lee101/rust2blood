@@ -20,6 +20,20 @@ HTTP library. Error projections preserve the fields used by diagnostics,
 not raw HTTP response bodies. The compiler checks the upstream API and
 transport error variants before emitting the projection.
 
+## WebSocket upgrade policy
+
+`rust2blood libraries ../codex-infinity/codex-rs codex-websocket-auth`
+emits the Linux/macOS policy and its absolute-path dependency. The binding
+checks Cargo dependency sources and features and compares the production
+syntax tree with the reviewed contract. The default clock skew and minimum
+secret length come from Rust integer literals. Other policy changes require
+review; this is not a general translation of clap, serde or jsonwebtoken.
+
+The caller supplies parsed arguments, the first Authorization header and
+the socket's loopback classification. Blood provides filesystem, environment,
+clock and cryptographic operations. The companion project's
+`make websocket-auth-parity` compares decisions with the Rust crate on Linux.
+
 ## Try it
 
 Use Rust 1.99 or newer on a 64-bit host. The companion CLI targets Blood 0.0.24.
