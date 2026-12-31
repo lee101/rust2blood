@@ -26,11 +26,15 @@ fn strips_unicode_affixes_and_respects_lazy_fallback() {
         fn remove_suffix(value:&str) -> &str { value.strip_suffix('海').unwrap_or(value) }
         fn remove_prefix(value:&str) -> &str { value.strip_prefix("山").unwrap_or(value) }
         fn optional_name(name: Option<&str>) -> &str { name.unwrap_or("") }
+        fn has_name(name: Option<&str>) -> bool { name.is_some() }
+        fn prefixed(name: &str) -> bool { name.strip_prefix("山").is_some() }
         fn empty_prefix(value:&str) -> &str { value.strip_prefix("").unwrap_or("fallback") }
     "#;
     let code = rust2blood::translate_module(&syn::parse_file(src).unwrap(), "fixture").unwrap();
     assert!(code.contains("rust_strip_affix"));
     assert!(code.contains("else { rust_strip_affix"));
+    assert!(code.contains("(!(v_name is .None))"));
+    assert!(code.contains("(!(rust_strip_affix(v_name, \"山\", true) is .None))"));
     for bad in [
         "s.strip_prefix(test)",
         "s.strip_prefix(|c| c=='a')",
@@ -79,6 +83,10 @@ test "stripping is optional and preserves Unicode boundaries" {
     assert remove_prefix("") == ""
     assert optional_name(.Some("name")) == "name"
     assert optional_name(.None) == ""
+    assert has_name(.Some(""))
+    assert !has_name(.None)
+    assert prefixed("山")
+    assert !prefixed("海")
     assert empty_prefix("山海") == "山海"
 }
 "#,
@@ -95,6 +103,18 @@ test "stripping is optional and preserves Unicode boundaries" {
         );
     }
     fs::remove_dir_all(d).unwrap();
+}
+
+#[test]
+fn rejects_invalid_option_predicates() {
+    for bad in ["s.is_some()", "name.is_some(true)", "name.is_some::<u8>()"] {
+        let parsed =
+            syn::parse_file(&format!("fn bad(s:&str, name:Option<&str>)->bool{{{bad}}}")).unwrap();
+        assert!(
+            rust2blood::translate_module(&parsed, "fixture").is_err(),
+            "{bad}"
+        );
+    }
 }
 
 #[test]

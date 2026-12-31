@@ -1762,12 +1762,17 @@ impl Scope {
                     ("trim_start", 0) if self.infer(&m.receiver) == Some("str") => {
                         Ok(format!("rust_trim_start({a})"))
                     }
-                    ("is_none", 0)
+                    ("is_none" | "is_some", 0)
                         if self
                             .infer(&m.receiver)
                             .is_some_and(|t| t.starts_with("Option<")) =>
                     {
-                        Ok(format!("({a} is .None)"))
+                        let absent = format!("({a} is .None)");
+                        if n == "is_some" {
+                            Ok(format!("(!{absent})"))
+                        } else {
+                            Ok(absent)
+                        }
                     }
                     ("trim" | "trim_end", 0) => {
                         Ok(format!("rust_trim_space({a}, {})", n == "trim"))
