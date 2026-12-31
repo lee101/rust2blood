@@ -12,6 +12,22 @@ pub fn Request.new(method: str, url: str) -> Request {
     Request { method: method.clone(), url: url.clone(), headers: [], body: @HTTP@.request_body.absent(),
         compression: .None, timeout_ns: .None, response_body_limit_bytes: .None }
 }
+// Freeze wire bytes before signing or retrying. A prepared JSON body keeps
+// its privacy marker even though compression has already been consumed.
+pub fn Request.into_prepared(move req: Request, trace: bool = false) -> Result<Request,str> {
+    let wire = @HTTP@.request_body.into_prepared(move req.body,move req.headers,req.compression,trace)
+    match move wire {
+        .Err(message) => .Err(move message),
+        .Ok(prepared) => .Ok(Request {
+            method: move req.method, url: move req.url, headers: move prepared.headers,
+            body: move prepared.body, compression: .None, timeout_ns: req.timeout_ns,
+            response_body_limit_bytes: req.response_body_limit_bytes
+        }),
+    }
+}
+pub fn Request.prepare_body_for_send(req: Request) -> Result<@HTTP@.request_body.Prepared,str> {
+    @HTTP@.request_body.prepare_body_for_send(req.body,req.headers,req.compression)
+}
 pub struct Received<S> {
     priv response: @HTTP@.response.HttpResponse<S>
     priv url: str
@@ -42,9 +58,7 @@ pub fn send<S: std.Storable + @HTTP@.response.FrameSource>(
     routed: |move @HTTP@.request_draft.Built,move Vec<@HTTP@.redirect.Header>,bool,Option<u64>| ->
         Result<@HTTP@.route_pool.Authorized<@HTTP@.response.Payload<S>>,@HTTP@.route_pool.SendError<@HTTP@.http_errors.RouteAwareRequestError>> from {}
 ) -> Received<S> fails { @HTTP@.http_errors.TransportError } {
-    let private = req.body.has_private_body()
-    let wire = @HTTP@.request_body.into_prepared(move req.body,move req.headers,req.compression,false)
-    let prepared = match move wire {
+    let req = match move Request.into_prepared(move req) {
         .Ok(value) => move value,
         .Err(message) => { fail .Build(move message) },
     }
@@ -53,13 +67,13 @@ pub fn send<S: std.Storable + @HTTP@.response.FrameSource>(
     if @HTTP@.provider_headers.canonical_name(req.method) is .None { fail .Build("invalid HTTP method") }
     let builder = client.request(req.method,move url)
     let headers = Vec.new<@HTTP@.redirect.Header>()
-    for h in move prepared.headers {
+    for h in move req.headers {
         headers.push(@HTTP@.redirect.Header { name: move h.name, value: move h.value, sensitive: h.sensitive })
     }
     builder.draft.headers(move headers)
     if req.timeout_ns is .Some(ns) { builder.draft.timeout(ns) }
-    if private { builder.draft.mark_private() }
-    if prepared.body.present() { builder.draft.body(@HTTP@.request_body.Body.into_bytes(move prepared.body)) }
+    if req.body.has_private_body() { builder.draft.mark_private() }
+    if req.body.present() { builder.draft.body(@HTTP@.request_body.Body.into_bytes(move req.body)) }
     let sent = @HTTP@.request_draft.RequestBuilder.send<Result<@HTTP@.route_pool.Authorized<@HTTP@.response.Payload<S>>,@HTTP@.http_errors.TransportError>>(
         move builder,
         { move built, logging =>

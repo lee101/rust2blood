@@ -1041,7 +1041,11 @@ The caller supplies the feature, authentication and provider observations.
 This adapter handles owned buffers, private JSON, redaction and Zstandard
 frames. It does not translate arbitrary HTTP clients. Blood's encoder can
 produce different valid frames than Rust's level-3 encoder. Sign and retry
-the prepared bytes from the same request. The CIB repository's
+the prepared bytes from the same request. The generated HTTP library exposes
+`transport.Request.into_prepared` and the nonmutating
+`Request.prepare_body_for_send` preview. Private JSON rejects the preview.
+The optional trace flag on consuming preparation retains the uncompressed
+public JSON for that preparation only. The CIB repository's
 `make request-body-parity` compares against the original Rust module offline.
 
 ### Critical path timing
