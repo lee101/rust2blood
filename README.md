@@ -20,6 +20,22 @@ HTTP library. Error projections preserve the fields used by diagnostics,
 not raw HTTP response bodies. The compiler checks the upstream API and
 transport error variants before emitting the projection.
 
+## Linux Git-root discovery
+
+`rust2blood libraries ../codex-infinity/codex-rs codex-utils-git-discovery`
+emits discovery and its absolute-path dependency. The compiler checks
+the active discovery module, dependency metadata and the two functions
+behind the `get_git_repo_root` re-export. This does not translate the
+rest of `codex-git-utils`.
+
+The Blood implementation shares up to eight live probes per instance.
+It uses `std.sys.Process` and a fixed `/bin/sh` worker for filesystem tests,
+with the path passed as a separate argument. No Git executable is needed.
+Waiters use cancellable task sleeps instead of Tokio notifications. After
+all waiters cancel, the next lookup reaps finished workers before reuse;
+closing the final handle aborts outstanding children. Run
+`make git-discovery-parity` in codex-infinity-blood for differential tests.
+
 ## Linux user verification
 
 `rust2blood libraries ../codex-infinity/codex-rs codex-user-verification`

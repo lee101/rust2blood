@@ -69,6 +69,7 @@ pub fn order<'a>(
         }
         for d in array(p, "dependencies")? {
             if super::agent_graph::bound(p, d)
+                || super::git_discovery::bound(p, d)
                 || super::provider_services::bound(p, d)
                 || super::headers_helper::group_dep(p, d)
             {

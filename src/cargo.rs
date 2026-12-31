@@ -27,6 +27,8 @@ mod execpolicy;
 pub mod experimental;
 #[path = "fragments.rs"]
 mod fragments;
+#[path = "git_discovery.rs"]
+mod git_discovery;
 #[path = "headers_helper.rs"]
 mod headers_helper;
 #[path = "install.rs"]
@@ -223,6 +225,14 @@ fn translate(
         None
     };
     let entries = array(pkg, "dependencies")?;
+    if !program && pkg["name"] == git_discovery::PACKAGE {
+        let code = git_discovery::translate(root, namespace, target, pkg, members, libs)?;
+        types.insert(
+            "GitRootDiscovery".into(),
+            format!("{namespace}.GitRootDiscovery"),
+        );
+        return Ok(code);
+    }
     if !program && pkg["name"] == verification::PACKAGE {
         let source = inside(dir, string(lib, "src_path")?)?;
         let code = verification::translate(&source, namespace, target, entries)?;
@@ -1395,6 +1405,7 @@ fn run_inner(
                     }
                     for dep in array(pkg, "dependencies")? {
                         if agent_graph::bound(pkg, dep)
+                            || git_discovery::bound(pkg, dep)
                             || provider_services::bound(pkg, dep)
                             || context_ids::inline_protocol(pkg, dep)
                             || headers_helper::group_dep(pkg, dep)

@@ -1,0 +1,111 @@
+priv struct Probe {
+    cwd:str
+    child:std.sys.IoChild
+    result:std.sync.Shared<std.sync.Mutex<Option<Option<str>>>>
+}
+pub struct GitRootDiscovery { priv slots:std.sync.Shared<std.sync.Mutex<Vec<Probe>>> }
+
+pub fn GitRootDiscovery.default() -> GitRootDiscovery {
+    GitRootDiscovery { slots:std.sync.Shared.new_mutex(Vec.new_linear<Probe>()) }
+}
+pub fn GitRootDiscovery.share(d:GitRootDiscovery) -> GitRootDiscovery {
+    GitRootDiscovery { slots:d.slots.share() }
+}
+pub fn GitRootDiscovery.close(move d:GitRootDiscovery) needs { std.sys.Process } {
+    std.sync.Shared.release_mutex_with(move d.slots) { move slots =>
+        Vec.drain_with(move slots) { move p =>
+            std.sys.IoChild.abort(move p.child)
+            std.sync.Shared.release_mutex(move p.result)
+        }
+    }
+}
+
+// A separate process keeps blocking stat calls off the task pool. The path
+// is a positional argument, never part of the script. Return a byte count
+// rather than a line of path text (newlines are legal; pipe space is finite).
+priv const FIND_ROOT:str = r#"d=$1
+while :; do
+    if [ -d "$d" ] && [ -e "$d/.git" ] &&
+       { [ ! -d "$d/.git" ] || [ -e "$d/.git/HEAD" ]; }; then
+        printf '%s' "${#d}"
+        exit 0
+    fi
+    [ "$d" != / ] || exit 1
+    d=${d%/*}
+    [ -n "$d" ] || d=/
+done"#
+
+priv struct Ticket { result:std.sync.Shared<std.sync.Mutex<Option<Option<str>>>> }
+priv fn Ticket.close(move ticket:Ticket) { std.sync.Shared.release_mutex(move ticket.result) }
+
+priv fn start(cwd:str) -> std.sys.IoChild needs { std.sys.Process } fails { std.sys.IoError } {
+    let cmd = std.sys.argv_command(["/bin/sh","-c",FIND_ROOT,"git-root",cwd.clone()])
+    cmd.env = .Some(["LC_ALL=C"])
+    std.sys.spawn_io(cmd,std.sys.SpawnOptions {
+        stdin:.Null, stdout:.Capture, stderr:.Null, own_group:true, reset_sigpipe:true
+    })?
+}
+
+priv fn finish(move child:std.sys.IoChild, cwd:str) -> Option<str> needs { std.sys.Process } {
+    let output = std.sys.IoChild.close(move child) catch { _ => { return .None } }
+    if !(output.status is .Code { code:0 }) { return .None }
+    decode_root(cwd,output.stdout)
+}
+
+priv fn decode_root(cwd:str, length:str) -> Option<str> {
+    let n = std.num.parse_u64(length) ?? 0
+    if n == 0 || n > cwd.len() || (n != 1 && n < cwd.len() && cwd.byte(n) != 47) { return .None }
+    .Some(cwd[0..n].clone())
+}
+
+// Reap before looking up a key. Existing waiters keep only the result cell;
+// the next request after completion must always get a fresh probe.
+priv fn reap(mut slots:Vec<Probe>) needs { std.sys.Process } {
+    let i:u64 = 0
+    while i < slots.len() {
+        let status = slots[i].child.try_wait() catch { _ => { .Some(.Unknown) } }
+        if status is .None { i += 1; continue }
+        let p = slots.swap_remove(i) catch { _ => { break } }
+        let value = if status is .Some(.Unknown) {
+            std.sys.IoChild.abort(move p.child)
+            Option.None<str>
+        } else { finish(move p.child,p.cwd) }
+        p.result.with_mutex { mut result => result = .Some(value.clone()) }
+        std.sync.Shared.release_mutex(move p.result)
+    }
+}
+
+priv fn acquire(mut slots:Vec<Probe>, cwd:str) -> Option<Ticket> needs { std.sys.Process } {
+    reap(mut slots)
+    for p in slots {
+        if p.cwd == cwd { return .Some(Ticket { result:p.result.share() }) }
+    }
+    if slots.len() >= 8 { return .None }
+    let pending:Option<Option<str>> = .None
+    let ticket = Ticket { result:std.sync.Shared.new_mutex(pending) }
+    let child = start(cwd) catch { _ => {
+        ticket.result.with_mutex { mut result => result = .Some(.None) }
+        return .Some(move ticket)
+    } }
+    slots.push_linear(Probe { cwd:cwd.clone(), child:move child, result:ticket.result.share() })
+    .Some(move ticket)
+}
+
+pub fn GitRootDiscovery.discover(d:GitRootDiscovery, cwd:@PATH@.AbsolutePathBuf) -> Option<str>
+    needs { std.sys.Process, std.tasks.Tasks } fails { std.tasks.Cancelled } {
+    let path = cwd.to_path_buf()
+    loop {
+        if std.tasks.scope_cancelled() { fail std.tasks.Cancelled {} }
+        let slot = d.slots.with_mutex { mut slots => acquire(mut slots,path) }
+        if move slot is .Some(ticket) {
+            defer Ticket.close(move ticket)
+            loop {
+                d.slots.with_mutex { mut slots => reap(mut slots) }
+                let result = ticket.result.with_mutex { mut value => value.clone() }
+                if move result is .Some(root) { return move root }
+                std.tasks.sleep(std.time.millis(1))?
+            }
+        }
+        std.tasks.sleep(std.time.millis(1))?
+    }
+}
