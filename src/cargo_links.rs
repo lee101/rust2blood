@@ -73,7 +73,7 @@ pub fn order<'a>(
         for d in array(p, "dependencies")? {
             if super::agent_graph::bound(p, d)
                 || super::git_discovery::bound(p, d)
-                || super::lmstudio::bound(p, d)
+                || super::oss_http::bound(p, d)
                 || super::plugin::bound(p, d)
                 || super::user_input::bound(p, d)
                 || super::provider_services::bound(p, d)

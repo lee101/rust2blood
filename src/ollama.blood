@@ -1,0 +1,348 @@
+pub const DEFAULT_OSS_MODEL:str = "gpt-oss:20b"
+pub fn default_oss_model() -> str { DEFAULT_OSS_MODEL }
+priv const CONNECTION_ERROR:str = "No running Ollama server detected. Start it with: `ollama serve` (after installing). Install instructions: https://github.com/ollama/ollama?tab=readme-ov-file#ollama"
+
+pub struct Error { pub message:str, pub route:bool = false }
+pub struct Request {
+    pub url:str
+    pub method:str = "GET"
+    pub body:Option<str> = .None
+    pub content_type:Option<str> = .None
+    pub connect_timeout_ms:u64 = 5000
+    pub legacy_custom_ca_fallback:bool = true
+    pub stream:bool = false
+    pub read_body:bool = false
+}
+pub struct Response {
+    pub status:u64
+    pub reason:str
+    pub body:str = ""
+    pub handle:u64 = 0
+}
+
+// Bind one Other-route pool per client. Only streaming requests
+// return a live handle; close releases it on EOF, terminal event or cancellation.
+pub service HttpTransport {
+    fn send(request:Request) -> Response fails { Error }
+    fn read_chunk(handle:u64) -> Option<Vec<u8>> fails { Error }
+    fn close(handle:u64)
+}
+pub struct OllamaClient { priv root:str }
+priv fn ok(r:Response) -> bool { r.status >= 200 && r.status < 300 }
+
+pub fn OllamaClient.connect(base_url:str) -> OllamaClient needs { HttpTransport } fails { Error } {
+    let end = base_url.len()
+    while end > 0 && base_url.byte(end-1) == 47 { end -= 1 }
+    let compat = base_url[0..end].ends_with("/v1")
+    while base_url[0..end].ends_with("/v1") { end -= 3 }
+    while end > 0 && base_url.byte(end-1) == 47 { end -= 1 }
+    let root = base_url[0..end].clone()
+    let suffix = if compat { "/v1/models" } else { "/api/tags" }
+    let response = HttpTransport.send(Request { url:"$root$suffix" }) catch {
+        e => {
+            if e.route { fail move e }
+            fail Error { message:CONNECTION_ERROR }
+        }
+    }
+    if !ok(response) { fail Error { message:CONNECTION_ERROR } }
+    OllamaClient { root:move root }
+}
+
+// Blood JSON replaces lone UTF-16 surrogates with U+FFFD. Serde rejects
+// the entire document. Skip escaped backslashes so literal "\\u" survives.
+priv fn paired_surrogates(s:str) -> bool {
+    let i:u64 = 0
+    let pending = false
+    while i < s.len() {
+        if s.byte(i) != 92 {
+            if pending { return false }
+            i += 1
+            continue
+        }
+        if i+6 > s.len() || s.byte(i+1) != 117 {
+            if pending { return false }
+            i += 2
+            continue
+        }
+        let d = s.byte(i+2)
+        let n = s.byte(i+3)
+        let high = (d == 68 || d == 100) && ((n >= 56 && n <= 57) || (n >= 65 && n <= 66) || (n >= 97 && n <= 98))
+        let low = (d == 68 || d == 100) && ((n >= 67 && n <= 70) || (n >= 99 && n <= 102))
+        if pending != low { return false }
+        pending = high
+        i += 6
+    }
+    !pending
+}
+
+priv fn query(url:str) -> std.json.Value needs { HttpTransport } fails { Error } {
+    let response = HttpTransport.send(Request { url:url.clone(), read_body:true })?
+    if !ok(response) { return .Null }
+    if !paired_surrogates(response.body) { fail Error { message:"error decoding response body" } }
+    std.json.Value.parse(response.body) catch { _ => { fail Error { message:"error decoding response body" } } }
+}
+priv fn field(v:std.json.Value,key:str) -> Option<str> {
+    let value = v.get(key) catch { _ => { return .None } }
+    if value.as_str() is .Some(s) { return .Some(s.clone()) }
+    .None
+}
+pub fn OllamaClient.fetch_models(client:OllamaClient) -> Vec<str> needs { HttpTransport } fails { Error } {
+    let data = query("${client.root}/api/tags")?
+    let models = data.get("models") ?? std.json.Value.Null
+    let names = Vec.new<str>()
+    if models is .List { items } {
+        for i in 0..items.len() {
+            if field(items[i],"name") is .Some(name) { names.push(name.clone()) }
+        }
+    }
+    move names
+}
+priv fn rust_ascii_alphanumeric(c:u32) -> bool {
+    (c >= 48 && c <= 57) || (c >= 65 && c <= 90) || (c >= 97 && c <= 122)
+}
+priv fn trim_space(s:str) -> view str {
+    let start:u64 = 0
+    let end = s.len()
+    while start < end {
+        let ch = std.text.decode_char(s,start)
+        if !std.text.is_whitespace(ch.c) { break }
+        start += ch.len
+    }
+    while end > start {
+        let at = s.floor_char_boundary(end-1)
+        if !std.text.is_whitespace(std.text.decode_char(s,at).c) { break }
+        end = at
+    }
+    s[start..end]
+}
+priv fn normalize_version(raw:str) -> Option<str> {
+    let s = trim_space(raw)
+    let start:u64 = 0
+    while start < s.len() && s.byte(start) == 118 { start += 1 }
+    let text = s[start..s.len()].clone()
+    if version(text) is .None { return .None }
+    .Some(move text)
+}
+pub fn OllamaClient.fetch_version(client:OllamaClient) -> Option<str> needs { HttpTransport } fails { Error } {
+    let data = query("${client.root}/api/version")?
+    let .Some(raw) = field(data,"version") else { return .None }
+    normalize_version(raw)
+}
+priv fn supports_responses(text:str) -> bool {
+    if text == "0.0.0" { return true }
+    let .Some(v) = version(text) else { return false }
+    if v.core[0] > 0 || v.core[1] > 13 { return true }
+    v.core[1] == 13 && (v.core[2] > 4 || (v.core[2] == 4 && v.pre.is_empty()))
+}
+pub fn ensure_responses_supported(client:OllamaClient) needs { HttpTransport } fails { Error } {
+    let .Some(text) = client.fetch_version()? else { return }
+    if !supports_responses(text) {
+        fail Error { message:"Ollama $text is too old. Codex requires Ollama 0.13.4 or newer." }
+    }
+}
+
+pub enum PullEvent {
+    Status(str), ChunkProgress { digest:str, total:Option<u64>, completed:Option<u64> },
+    Success, Error(str)
+}
+pub service PullProgressReporter { fn on_event(event:PullEvent) fails { Error } }
+
+pub struct PullStream {
+    priv handle:Option<u64>
+    priv chunk:Vec<u8> = []
+    priv at:u64 = 0
+    priv line:Vec<u8> = []
+    priv events:Vec<PullEvent> = []
+    priv index:u64 = 0
+}
+pub fn OllamaClient.pull_model_stream(client:OllamaClient, model:str) -> PullStream needs { HttpTransport } fails { Error } {
+    let obj = std.json.object()
+    obj.push("model",.Str { value:model.clone() })
+    obj.push("stream",.Bool(true))
+    let r = HttpTransport.send(Request { url:"${client.root}/api/pull", method:"POST",
+        body:.Some(std.json.ObjectBuilder.finish(move obj).encode()), content_type:.Some("application/json"), stream:true })?
+    if !ok(r) { HttpTransport.close(r.handle); fail Error { message:"failed to start pull: HTTP ${r.status} ${r.reason}" } }
+    PullStream { handle:.Some(r.handle) }
+}
+priv fn count(v:std.json.Value,key:str) -> Option<u64> {
+    let n = v.get(key) catch { _ => { return .None } }
+    if n.encode() == "-0" { return .None }
+    n.as_u64()
+}
+priv fn decode_line(line:Vec<u8>,mut events:Vec<PullEvent>) -> bool {
+    let text = std.text.from_utf8_slice(line) catch { _ => { return false } }
+    if !paired_surrogates(text) { return false }
+    let v = std.json.Value.parse(trim_space(text)) catch { _ => { return false } }
+    let status = field(v,"status")
+    let success = status == .Some("success")
+    if status is .Some(s) { events.push(.Status(s.clone())) }
+    // Rust's value decoder and stream wrapper each emit Success. High-level
+    // reporters stop on the first, but raw stream consumers can see both.
+    if success { events.push(.Success) }
+    let total = count(v,"total")
+    let completed = count(v,"completed")
+    if total is .Some(_) || completed is .Some(_) {
+        events.push(.ChunkProgress { digest:field(v,"digest") ?? "", total, completed })
+    }
+    if field(v,"error") is .Some(msg) { events.push(.Error(msg.clone())); return true }
+    if success { events.push(.Success) }
+    success
+}
+priv fn finish_stream(mut s:PullStream) needs { HttpTransport } {
+    if s.handle is .Some(h) { HttpTransport.close(h); s.handle = .None }
+}
+pub fn PullStream.close(mut s:PullStream) needs { HttpTransport } {
+    finish_stream(mut s)
+    s.events.clear()
+    s.index = 0
+}
+pub fn PullStream.next(mut s:PullStream) -> Option<PullEvent> needs { HttpTransport } {
+    loop {
+        if s.index < s.events.len() {
+            s.index += 1
+            return .Some(s.events[s.index-1].clone())
+        }
+        let .Some(h) = s.handle else { return .None }
+        if s.at == s.chunk.len() {
+            let .Some(bytes) = HttpTransport.read_chunk(h) ?? .None else { s.close(); return .None }
+            s.chunk = move bytes
+            s.at = 0
+            continue
+        }
+        let byte = s.chunk[s.at]
+        s.at += 1
+        if byte != 10 { s.line.push(byte); continue }
+        s.events.clear()
+        s.index = 0
+        let done = decode_line(s.line,mut s.events)
+        s.line.clear()
+        if done { finish_stream(mut s) }
+    }
+}
+
+// Report the terminal event before returning its result: reporter errors
+// take precedence over both server errors and success.
+priv fn terminal(event:PullEvent) -> bool fails { Error } {
+    if event is .Error(msg) { fail Error { message:"Pull failed: $msg" } }
+    event is .Success
+}
+priv fn unexpected_eof() -> Error {
+    Error { message:"Pull stream ended unexpectedly without success." }
+}
+
+pub fn OllamaClient.pull_with_reporter(client:OllamaClient,model:str)
+    needs { HttpTransport,PullProgressReporter } fails { Error } {
+    PullProgressReporter.on_event(.Status("Pulling model $model..."))?
+    let stream = client.pull_model_stream(model)?
+    while stream.next() is .Some(event) {
+        PullProgressReporter.on_event(event) catch { e => { stream.close(); fail move e } }
+        if terminal(event)? { return }
+    }
+    fail unexpected_eof()
+}
+
+pub fn ensure_oss_ready(model:Option<str>, client:OllamaClient)
+    needs { HttpTransport,std.Log,std.sys.Clock,std.sys.Stdio } fails { Error } {
+    let name = model.clone() ?? DEFAULT_OSS_MODEL
+    let models = client.fetch_models() catch {
+        e => { std.Log.warn("Failed to query local models from Ollama: ${e.message}."); return }
+    }
+    for id in models { if id == name { return } }
+    let reporter = CliProgressReporter.new()
+    reporter.on_event(.Status("Pulling model $name..."))?
+    let stream = client.pull_model_stream(name)?
+    while stream.next() is .Some(event) {
+        reporter.on_event(event) catch { e => { stream.close(); fail move e } }
+        if terminal(event)? { return }
+    }
+    fail unexpected_eof()
+}
+
+@derive(Copy)
+priv struct LayerProgress { total:u64, completed:u64 }
+
+pub struct CliProgressReporter {
+    priv printed_header:bool = false
+    priv last_line_len:u64 = 0
+    priv last_completed_sum:u64 = 0
+    priv last_instant:u64
+    priv total:u64 = 0
+    priv completed:u64 = 0
+    priv layers:Map<str,LayerProgress>
+}
+
+pub fn CliProgressReporter.new() -> CliProgressReporter needs { std.sys.Clock } {
+    CliProgressReporter { last_instant:std.sys.Clock.now(), layers:Map.new<str,LayerProgress>() }
+}
+
+pub fn CliProgressReporter.default() -> CliProgressReporter needs { std.sys.Clock } {
+    CliProgressReporter.new()
+}
+
+priv fn progress_write(text:str) needs { std.sys.Stdio } fails { Error } {
+    std.sys.Stdio.write_err_bytes(text) catch { e => { fail Error { message:"$e" } } }
+}
+
+priv fn progress_line(mut r:CliProgressReporter, text:str) needs { std.sys.Stdio } fails { Error } {
+    let line = "\r$text"
+    if r.last_line_len > text.len() {
+        for i in text.len()..r.last_line_len { line.push(" ") }
+    }
+    r.last_line_len = text.len()
+    progress_write(line)?
+}
+
+priv fn progress_gb(bytes:u64) -> str {
+    std.text.fmt_f64_fixed_ties_even(bytes.to_f64()/1073741824.0,2)
+}
+
+pub fn CliProgressReporter.on_event(mut r:CliProgressReporter,event:PullEvent)
+    needs { std.sys.Clock, std.sys.Stdio } fails { Error } {
+    match event {
+        .Status(status) => {
+            if !std.text.eq_ignore_ascii_case(status,"pulling manifest") { progress_line(mut r,status)? }
+        },
+        .ChunkProgress { digest,total,completed } => {
+            // Each counter is an absolute snapshot; missing fields keep their last value.
+            if total is .Some(_) || completed is .Some(_) {
+                let old = r.layers.get(digest) ?? LayerProgress { total:0, completed:0 }
+                let next = LayerProgress { total:total ?? old.total, completed:completed ?? old.completed }
+                r.total = r.total.wrapping_sub(old.total).wrapping_add(next.total)
+                r.completed = r.completed.wrapping_sub(old.completed).wrapping_add(next.completed)
+                r.layers.insert(digest.clone(),next)
+            }
+            if r.total == 0 { return }
+            let size = progress_gb(r.total)
+            if !r.printed_header {
+                progress_write("\r\u{1b}[2KDownloading model: total $size GB\n")?
+                r.printed_header = true
+            }
+            let now = std.sys.Clock.now()
+            let dt = std.f64.max((now-r.last_instant).to_f64()/1000000000.0,0.001)
+            let delta = r.completed - std.num.min(r.completed,r.last_completed_sum)
+            let speed = std.text.fmt_f64_fixed_ties_even(delta.to_f64()/1048576.0/dt,1)
+            r.last_completed_sum = r.completed
+            r.last_instant = now
+            let done = progress_gb(r.completed)
+            let pct = std.text.fmt_f64_fixed_ties_even(r.completed.to_f64()*100.0/r.total.to_f64(),1)
+            progress_line(mut r,"$done/$size GB ($pct%) $speed MB/s")?
+        },
+        .Success => { progress_write("\n")? },
+        .Error(_) => {}
+    }
+}
+
+pub struct TuiProgressReporter { priv cli:CliProgressReporter }
+
+pub fn TuiProgressReporter.new() -> TuiProgressReporter needs { std.sys.Clock } {
+    TuiProgressReporter { cli:CliProgressReporter.new() }
+}
+
+pub fn TuiProgressReporter.default() -> TuiProgressReporter needs { std.sys.Clock } {
+    TuiProgressReporter.new()
+}
+
+pub fn TuiProgressReporter.on_event(mut r:TuiProgressReporter,event:PullEvent)
+    needs { std.sys.Clock, std.sys.Stdio } fails { Error } {
+    r.cli.on_event(event)?
+}

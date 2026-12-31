@@ -164,6 +164,7 @@ pub fn translate(
     code.push_str(&constants);
     code.push_str(
         &include_str!("runtime.blood")
+            .replace("@SEMVER@", include_str!("../semver.blood").trim_end())
             .replace("@ABS@", abs)
             .replace("@PATH@", paths),
     );

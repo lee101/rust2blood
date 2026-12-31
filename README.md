@@ -41,6 +41,18 @@ JSON for opaque hook payloads and a projection of the MCP handler fields the
 predicates read. This does not translate codex-config or codex-protocol, or
 execute hooks. Run `cargo test plugin::` for the source and dependency guards.
 
+## GNU/Linux Ollama
+
+`rust2blood libraries ../codex-infinity/codex-rs codex-ollama` checks the
+six production modules, dependencies and route-pool API, including legacy
+custom CA fallback. The Blood client owns probing, version gates, model
+selection, incremental NDJSON decoding and progress reporting. It shares the
+SemVer parser with the plugin utilities and the compiler's HTTP contract
+checks with LM Studio. Bind the application's Other-route pool through
+`HttpTransport`; the host still owns routing, proxies, TLS and stream I/O.
+This is not a translation of codex-http-client. See `make ollama-parity`
+in codex-infinity-blood for a standalone loopback consumer.
+
 ## GNU/Linux LM Studio
 
 `rust2blood libraries ../codex-infinity/codex-rs codex-lmstudio` checks both

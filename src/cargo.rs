@@ -41,6 +41,10 @@ mod lmstudio;
 mod memories_read;
 #[path = "milestones.rs"]
 mod milestones;
+#[path = "ollama.rs"]
+mod ollama;
+#[path = "oss_http.rs"]
+mod oss_http;
 #[path = "output.rs"]
 mod output;
 #[path = "plugin.rs"]
@@ -236,6 +240,25 @@ fn translate(
     if !program && pkg["name"] == trace_bridge::PACKAGE {
         let code = trace_bridge::translate(dir, pkg, namespace, target, entries)?;
         types.insert("TraceWebSocket".into(), format!("{namespace}.TraceWebSocket"));
+        return Ok(code);
+    }
+    if !program && pkg["name"] == ollama::PACKAGE {
+        let code = ollama::translate(root, namespace, target, pkg, members)?;
+        for name in [
+            "OllamaClient",
+            "PullEvent",
+            "PullProgressReporter",
+            "CliProgressReporter",
+            "TuiProgressReporter",
+        ] {
+            types.insert(name.into(), format!("{namespace}.{name}"));
+        }
+        exports.insert("ensure_oss_ready".into(), 2);
+        exports.insert("ensure_responses_supported".into(), 1);
+        items.insert(
+            "DEFAULT_OSS_MODEL".into(),
+            (format!("{namespace}.default_oss_model"), None),
+        );
         return Ok(code);
     }
     if !program && pkg["name"] == lmstudio::PACKAGE {
@@ -1514,7 +1537,7 @@ fn run_inner(
                     for dep in array(pkg, "dependencies")? {
                         if agent_graph::bound(pkg, dep)
                             || git_discovery::bound(pkg, dep)
-                            || lmstudio::bound(pkg, dep)
+                            || oss_http::bound(pkg, dep)
                             || plugin::bound(pkg, dep)
                             || user_input::bound(pkg, dep)
                             || provider_services::bound(pkg, dep)
