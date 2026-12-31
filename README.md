@@ -1480,7 +1480,9 @@ through `builder.draft` and consume the builder with `RequestBuilder.send`.
 The direct callback gets a built request with defaults applied. The
 routed callback gets the draft and default headers for deferred resolution.
 Both callbacks receive the logging preference. Neither runs on a recorded
-builder error.
+builder error. Bulk headers are checked when queued, not deferred until
+the routed driver builds the request. Invalid client defaults also prevent
+dispatch and release any pending upload without polling it.
 
 Use a parsed HTTP URL and method with `Draft.new`, or move an existing
 redirect request into `Draft.from_request`. Queue append and replacement

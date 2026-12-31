@@ -77,12 +77,16 @@ fn emit(members: &syn::Fields, ns: &str, name: &str, fields: &[String]) -> Resul
                     } else if m.path.is_ident("default") {
                         default = true;
                         Ok(())
+                    } else if m.path.is_ident("skip_serializing_if") {
+                        // Read projections never run serialization predicates.
+                        m.value()?.parse::<syn::LitStr>()?;
+                        Ok(())
                     } else {
                         Err(m.error("unsupported serde field transformation"))
                     }
                 })
                 .map_err(|e| e.to_string())?;
-            } else if !a.path().is_ident("doc") {
+            } else if !a.path().is_ident("doc") && !a.path().is_ident("ts") {
                 return Err(format!(
                     "conditional or unsupported field attribute on {field}"
                 ));
@@ -167,6 +171,22 @@ mod tests {
         for field in ["other", "missing"] {
             assert!(generate(&f, "fixture", "Event", &[field.into()]).is_err())
         }
+    }
+
+    #[test]
+    fn read_projection_ignores_output_metadata_but_not_custom_decoders() {
+        let f = syn::parse_file(
+            r#"enum Item { Call {
+                #[serde(default, skip_serializing_if = "Option::is_none")]
+                #[ts(optional)]
+                namespace: Option<String>,
+                #[serde(with = "WireId")] id: Option<String>,
+            } }"#,
+        )
+        .unwrap();
+        let code = generate(&f, "calls", "Item::Call", &["namespace".into()]).unwrap();
+        assert!(code.contains("f_namespace: obj.opt_str(\"namespace\")?"));
+        assert!(generate(&f, "calls", "Item::Call", &["id".into()]).is_err());
     }
 
     #[test]

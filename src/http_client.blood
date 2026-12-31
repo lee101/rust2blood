@@ -6,6 +6,7 @@ pub struct HttpClient {
     priv backend: Backend
     priv logging: bool
     priv defaults: Vec<@PARENT@.redirect.Header>
+    priv invalid_defaults: bool = false
 }
 pub struct RequestBuilder { pub draft: Draft, priv client: HttpClient }
 
@@ -16,6 +17,11 @@ pub fn HttpClient.new_without_request_logging() -> HttpClient {
     HttpClient { backend: .Direct, logging: false, defaults: [] }
 }
 pub fn HttpClient.from_parts(backend: Backend, logging: bool, move defaults: Vec<@PARENT@.redirect.Header>) -> HttpClient {
+    for h in defaults {
+        if checked_name(h.name,h.value) is .None {
+            return HttpClient { backend, logging, defaults: move defaults, invalid_defaults:true }
+        }
+    }
     HttpClient { backend, logging, defaults: move defaults }
 }
 pub fn HttpClient.without_request_logging(move c: HttpClient) -> HttpClient {
@@ -141,6 +147,7 @@ pub fn StreamingRequest.send<S: ?Discard + std.Storable + UploadSource,T: ?Disca
     match move Draft.build(move draft) {
         .Err(err) => { Upload.close(move upload); .Err(err) },
         .Ok(built) => {
+            if client.invalid_defaults { Upload.close(move upload); return .Err(.InvalidHeader) }
             built.streaming = true
             if client.backend is .Routed { .. } {
                 return .Ok(routed(move built,move upload,move client.defaults,client.logging))
@@ -160,6 +167,7 @@ pub fn RequestBuilder.send<T: ?Discard + std.Storable>(move b: RequestBuilder,
     direct: |move Built,bool| -> T from {},
     routed: |move Draft,move Vec<@PARENT@.redirect.Header>,bool| -> T from {}) -> Result<T,BuildError> {
     if b.draft.error is .Some(err) { return .Err(err) }
+    if b.client.invalid_defaults { return .Err(.InvalidHeader) }
     let RequestBuilder { draft, client } = move b
     if client.backend is .Routed { .. } {
         return .Ok(routed(move draft,move client.defaults,client.logging))

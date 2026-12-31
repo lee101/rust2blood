@@ -23,7 +23,9 @@ pub struct Built {
 pub fn Draft.from_request(move request: @PARENT@.redirect.Request, protected: bool) -> Draft {
     let @PARENT@.redirect.Request { url, method, headers, body, version, timeout_ns } = move request
     let base = @PARENT@.redirect.Request { url: move url, method: move method, headers: [], body: move body, version: move version, timeout_ns }
-    Draft { request: move base, updates: [.Replace(move headers)], protected, private_body: false, same_origin: false, error: .None }
+    let draft = Draft { request: move base, updates: [], protected, private_body: false, same_origin: false, error: .None }
+    draft.headers(move headers)
+    move draft
 }
 pub fn Draft.new(method: str, move url: std.url.Url, protected: bool) -> Draft {
     Draft.from_request(@PARENT@.redirect.Request {
@@ -35,15 +37,22 @@ pub fn Draft.same_origin_redirects_only(mut d: Draft) {
     if !d.protected { d.error = .Some(.UnsafeRedirect); return }
     d.same_origin = true
 }
+priv fn checked_name(name: str, value: [u8]) -> Option<str> {
+    for b in value { if (b < 32 && b != 9) || b == 127 { return .None } }
+    @PARENT@.provider_headers.canonical_name(name)
+}
+// Routed sends hand the draft to the driver before build. Validate on insertion.
 pub fn Draft.headers(mut d: Draft, move values: Vec<@PARENT@.redirect.Header>) {
-    if d.error is .None { d.updates.push(.Replace(move values)) }
+    if d.error is .Some(_) || values.is_empty() { return }
+    for i in 0..values.len() {
+        let .Some(key) = checked_name(values[i].name,values[i].value) else { d.error = .Some(.InvalidHeader); return }
+        values[i].name = move key
+    }
+    d.updates.push(.Replace(move values))
 }
 pub fn Draft.header(mut d: Draft, name: str, move value: Vec<u8>, sensitive: bool) {
     if d.error is .Some(_) { return }
-    let .Some(key) = @PARENT@.provider_headers.canonical_name(name) else { d.error = .Some(.InvalidHeader); return }
-    for b in value {
-        if (b < 32 && b != 9) || b == 127 { d.error = .Some(.InvalidHeader); return }
-    }
+    let .Some(key) = checked_name(name,value) else { d.error = .Some(.InvalidHeader); return }
     d.updates.push(.Append(@PARENT@.redirect.Header { name: key.clone(), value: move value, sensitive }))
 }
 pub fn Draft.bearer_auth(mut d: Draft, token: str) {
@@ -162,19 +171,11 @@ priv fn authority(mut r: @PARENT@.redirect.Request) -> bool {
 
 // Replace all values of each incoming name once. Preserve the order of
 // duplicates inside each group, including when other names intervene.
-priv fn replace_group(mut target: Vec<@PARENT@.redirect.Header>, values: Vec<@PARENT@.redirect.Header>) -> bool {
+priv fn replace_group(mut target: Vec<@PARENT@.redirect.Header>, values: Vec<@PARENT@.redirect.Header>) {
     let replaced = Map.new<str,bool>()
-    for h in values {
-        let .Some(key) = @PARENT@.provider_headers.canonical_name(h.name) else { return false }
-        for b in h.value { if (b < 32 && b != 9) || b == 127 { return false } }
-        replaced.insert(key.clone(),true)
-    }
+    for h in values { replaced.insert(h.name.clone(),true) }
     target.retain { old => replaced.get_view(old.name) is .None }
-    for h in values {
-        let .Some(key) = @PARENT@.provider_headers.canonical_name(h.name) else { return false }
-        target.push(@PARENT@.redirect.Header { name: key.clone(), value: h.value.clone(), sensitive: h.sensitive })
-    }
-    true
+    for h in values { target.push(h.clone()) }
 }
 pub fn Draft.build(move d: Draft) -> Result<Built,BuildError> {
     if d.error is .Some(err) { return .Err(err) }
@@ -182,7 +183,7 @@ pub fn Draft.build(move d: Draft) -> Result<Built,BuildError> {
     for update in d.updates {
         match update {
             .Append(h) => d.request.headers.push(h.clone()),
-            .Replace(values) => { if !replace_group(mut d.request.headers,values) { return .Err(.InvalidHeader) } },
+            .Replace(values) => replace_group(mut d.request.headers,values),
         }
     }
     let budget_ns = d.request.timeout_ns
@@ -209,10 +210,12 @@ pub fn Built.apply_defaults(mut b: Built, values: Vec<@PARENT@.redirect.Header>)
     for h in b.request.headers { seen.insert(h.name.clone(),true) }
     let missing = Vec.new<@PARENT@.redirect.Header>()
     for h in values {
-        let .Some(name) = @PARENT@.provider_headers.canonical_name(h.name) else { fail .InvalidDefaults }
-        if seen.get_view(name) is .None { missing.push(h.clone()) }
+        let .Some(name) = checked_name(h.name,h.value) else { fail .InvalidDefaults }
+        if seen.get_view(name) is .None {
+            missing.push(@PARENT@.redirect.Header { name:move name, value:h.value.clone(), sensitive:h.sensitive })
+        }
     }
-    if !replace_group(mut b.request.headers,missing) { fail .InvalidDefaults }
+    for h in missing { b.request.headers.push(h.clone()) }
 }
 
 // elapsed_ns includes route selection and every previous hop. The caller
