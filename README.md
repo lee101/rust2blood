@@ -30,6 +30,16 @@ listeners are restricted to IPv4 loopback, even though Rust accepts other
 listen addresses. The binding does not translate arbitrary Axum routers.
 Run `make trace-bridge-parity` in codex-infinity-blood for live comparisons.
 
+## 64-bit GNU/Linux message history
+
+`rust2blood libraries /path/to/codex-rs codex-message-history` checks the
+two production modules and the config declarations for history persistence
+and byte limits. The generated library uses Blood file descriptors, native
+advisory locks and positioned reads. It projects only those config types,
+not the rest of codex-config. Supply `std.os.Libc`, filesystem and clock
+services and run the blocking calls on a worker when used from an async app.
+The Rust metadata pair maps to `HistoryMetadata { log_id, count }`.
+
 ## GNU/Linux keyring store
 
 `rust2blood libraries /path/to/codex-rs codex-keyring-store` checks the

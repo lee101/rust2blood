@@ -1,0 +1,254 @@
+@derive(Copy,std.Eq,std.Json)
+pub enum HistoryPersistence {
+    @std.Json(rename:"save-all") SaveAll,
+    @std.Json(rename:"none") None
+}
+pub struct History {
+    pub persistence:HistoryPersistence = .SaveAll
+    pub max_bytes:Option<u64> = .None
+}
+pub fn History.default() -> History { History {} }
+pub struct HistoryConfig {
+    pub codex_home:str
+    pub persistence:HistoryPersistence = .SaveAll
+    pub max_bytes:Option<u64> = .None
+}
+pub fn HistoryConfig.new(codex_home:str,history:History) -> HistoryConfig {
+    HistoryConfig { codex_home:codex_home.clone(), persistence:history.persistence, max_bytes:history.max_bytes }
+}
+@derive(std.Json,std.Eq)
+pub struct HistoryEntry { pub session_id:str, pub ts:u64, pub text:str }
+pub struct HistoryMetadata { pub log_id:u64 = 0, pub count:u64 = 0 }
+
+priv const BLOCK:u64 = 8192
+priv fn path(c:HistoryConfig) -> str { std.path.join(c.codex_home,"history.jsonl") }
+
+priv fn lock(fd:std.os.Fd,exclusive:bool,name:str) needs { std.os.Libc,std.sys.Clock } fails { std.sys.IoError } {
+    let mode:std.os.FlockMode = if exclusive { .ExclusiveNonBlocking } else { .SharedNonBlocking }
+    for i in 0..10 {
+        std.os.flock(fd,mode) catch {
+            e => {
+                if e.code != std.os.EAGAIN { fail std.sys.io_of(e.code,name) }
+                std.sys.Clock.sleep(std.time.millis(100))
+                continue
+            }
+        }
+        return
+    }
+    fail std.sys.io(.WouldBlock,name)
+}
+
+priv fn trim(fd:std.os.Fd,limit:Option<u64>,name:str)
+    needs { std.sys.Fs,std.os.Libc } fails { std.sys.IoError } {
+    let .Some(cap) = limit else { return }
+    if cap == 0 { return }
+    let size = std.sys.Fs.stat_fd(fd)?.len
+    if size <= cap { return }
+    // Validate complete lines as Rust read_line does before changing the file.
+    // Only materialize the retained tail when it is safe to truncate in place.
+    let target = std.num.max(1u64,std.f64.floor(cap.to_f64()*0.8).to_u64())
+    let start:u64 = 0
+    let pos:u64 = 0
+    let row = Vec.new<u8>()
+    while pos < size {
+        let block = std.sys.Fs.read_exact_at(fd,pos,std.num.min(BLOCK,size-pos))?
+        for byte in block {
+            pos += 1
+            row.push(byte)
+            if byte != 10 && pos < size { continue }
+            let _ = std.text.from_utf8_slice(row) catch { _ => { fail std.sys.io(.Invalid,name) } }
+            row.clear()
+            if size-start > target && pos < size { start = pos }
+        }
+    }
+    if start == 0 { return }
+    let tail = std.sys.Fs.read_exact_at(fd,start,size-start)?
+    std.sys.Fs.truncate(fd,0)?
+    std.os.write_all(fd,tail) catch { e => { fail std.sys.io_of(e.code,name) } }
+}
+
+pub fn append_entry(text:str,conversation_id:str,config:HistoryConfig)
+    needs { std.sys.Fs,std.os.Libc,std.sys.Clock } fails { std.sys.IoError } {
+    if config.persistence == .None { return }
+    let name = path(config)
+    if !config.codex_home.is_empty() { std.sys.Fs.make_dir_all(config.codex_home)? }
+    let now = std.sys.Clock.wall().ns
+    if now < 0 { fail std.sys.io(.Invalid,name) }
+    let line = std.json.encode(HistoryEntry {
+        session_id:conversation_id.clone(), ts:now.to_u64()/1000000000, text:text.clone()
+    })
+    line.push("\n")
+    let flags = std.os.O_RDWR | std.os.O_CREAT | std.os.O_APPEND | std.os.O_CLOEXEC
+    let fd = std.os.open(name,flags,384) catch { e => { fail std.sys.io_of(e.code,name) } }
+    defer std.os.close_quiet(move fd)
+    if (std.sys.Fs.stat_fd(fd)?.mode & 511) != 384 {
+        std.os.fchmod(fd.borrow().raw_fd(),384) catch { e => { fail std.sys.io_of(e.code,name) } }
+    }
+    lock(fd,true,name)?
+    std.os.write_all(fd,std.bytes.of_str(line)) catch { e => { fail std.sys.io_of(e.code,name) } }
+    trim(fd,config.max_bytes,name)?
+}
+
+pub fn history_metadata(config:HistoryConfig) -> HistoryMetadata needs { std.sys.Fs } {
+    let name = path(config)
+    let info = std.sys.Fs.stat_follow_os(std.path.OsPath.from_str(name)) catch { _ => { return HistoryMetadata {} } }
+    let empty = HistoryMetadata { log_id:info.inode }
+    let fd = std.sys.Fs.open(name,.Read) catch { _ => { return empty } }
+    defer std.sys.Fs.close(move fd) catch { _ => {} }
+    let count:u64 = 0
+    let pos:u64 = 0
+    while pos < info.len {
+        let block = std.sys.Fs.read_exact_at(fd,pos,std.num.min(BLOCK,info.len-pos)) catch { _ => { return empty } }
+        for byte in block { if byte == 10 { count += 1 } }
+        pos += block.len()
+    }
+    HistoryMetadata { log_id:info.inode, count }
+}
+
+// Serde accepts a struct as either a map or a sequence. Ignored map
+// values are skipped rather than deserialized as Unicode strings.
+priv fn decode_row(text:str) -> Option<HistoryEntry> fails { std.json.Bad } {
+    if text.trim().starts_with("[") {
+        if !paired_surrogates(text) { return .None }
+        let seq = std.json.Cursor.new(text)
+        let .Some(id) = seq.next_elem()? else { return .None }
+        let .Some(ts) = seq.next_elem()? else { return .None }
+        let .Some(message) = seq.next_elem()? else { return .None }
+        if seq.next_elem()? is .Some(_) || !seq.at_end() { return .None }
+        return .Some(HistoryEntry { session_id:id.decode<str>()?, ts:ts.decode<u64>()?, text:message.decode<str>()? })
+    }
+    if !paired_surrogates(text) {
+        let obj = std.json.Cursor.new(text)
+        loop {
+            let .Some(field) = obj.next_field()? else { break }
+            if field.key_eq("session_id") || field.key_eq("text") {
+                let raw = std.bytes.to_str(field.value.raw()?) catch { _ => { return .None } }
+                if !paired_surrogates(raw) { return .None }
+            }
+        }
+    }
+    .Some(std.json.decode<HistoryEntry>(text)?)
+}
+priv fn parse_row(text:str) -> Option<HistoryEntry> { decode_row(text) ?? .None }
+pub fn lookup(log_id:u64,offset:u64,config:HistoryConfig) -> Option<HistoryEntry>
+    needs { std.sys.Fs,std.os.Libc,std.sys.Clock } {
+    let name = path(config)
+    let fd = std.sys.Fs.open(name,.Read) catch { _ => { return .None } }
+    defer std.sys.Fs.close(move fd) catch { _ => {} }
+    let info = std.sys.Fs.stat_fd(fd) catch { _ => { return .None } }
+    if log_id != 0 && log_id != info.inode { return .None }
+    lock(fd,false,name) catch { _ => { return .None } }
+    let size = (std.sys.Fs.stat_fd(fd) catch { _ => { return .None } }).len
+    let row = Vec.new<u8>()
+    let pos:u64 = 0
+    let index:u64 = 0
+    while pos < size {
+        let block = std.sys.Fs.read_exact_at(fd,pos,std.num.min(BLOCK,size-pos)) catch { _ => { return .None } }
+        for byte in block {
+            pos += 1
+            row.push(byte)
+            if byte != 10 && pos < size { continue }
+            // BufRead::lines fails on invalid UTF-8 even before the requested row.
+            let text = std.text.from_utf8_slice(row) catch { _ => { return .None } }
+            if index == offset { return parse_row(text) }
+            index += 1
+            row.clear()
+        }
+    }
+    .None
+}
+
+// Cursors are inclusive row offsets. Only uncapped, unchanged files may
+// reuse an exclusive byte boundary; a trim can rewrite the same inode.
+@derive(Copy)
+priv struct Anchor { position:u64, size:u64, modified:i64 }
+@derive(Copy)
+pub struct HistoryBatchCursor { priv offset:u64, priv anchor:Option<Anchor> = .None }
+pub fn HistoryBatchCursor.new(end_offset:u64) -> HistoryBatchCursor {
+    HistoryBatchCursor { offset:end_offset }
+}
+pub fn HistoryBatchCursor.end_offset(c:HistoryBatchCursor) -> u64 { c.offset }
+@derive(std.Json)
+pub struct HistoryBatchEntry { pub offset:u64, pub entry:Option<HistoryEntry> }
+pub struct HistoryBatch {
+    pub entries:Vec<HistoryBatchEntry> = []
+    pub next_older_cursor:Option<HistoryBatchCursor> = .None
+}
+pub fn HistoryBatch.default() -> HistoryBatch { HistoryBatch {} }
+priv struct Boundary { position:u64, offset:u64 }
+
+// Locate the end without allocating a buffer for every row passed over.
+// An unterminated tail counts for lookup, but not for history_metadata.
+priv fn boundary(fd:std.os.Fd,size:u64,offset:u64) -> Boundary needs { std.sys.Fs } fails { std.sys.IoError } {
+    let pos:u64 = 0
+    let index:u64 = 0
+    while pos < size {
+        let block = std.sys.Fs.read_exact_at(fd,pos,std.num.min(BLOCK,size-pos))?
+        for byte in block {
+            pos += 1
+            if byte == 10 || pos == size {
+                if index == offset || pos == size { return Boundary { position:pos, offset:index } }
+                index += 1
+            }
+        }
+    }
+    Boundary { position:0, offset:0 }
+}
+
+priv const MAX_BATCH_ROWS:u64 = 128
+priv const MAX_BATCH_BYTES:u64 = 65536
+priv fn batch_entry(fd:std.os.Fd,start:u64,len:u64) -> Option<HistoryEntry>
+    needs { std.sys.Fs } fails { std.sys.IoError } {
+    let raw = std.sys.Fs.read_exact_at(fd,start,len)?
+    let text = std.text.from_utf8_slice(raw) catch { _ => { return .None } }
+    parse_row(text)
+}
+
+pub fn lookup_batch(log_id:u64,cursor:HistoryBatchCursor,config:HistoryConfig) -> HistoryBatch
+    needs { std.sys.Fs,std.os.Libc,std.sys.Clock } fails { std.sys.IoError } {
+    let name = path(config)
+    let fd = std.sys.Fs.open(name,.Read)?
+    defer std.sys.Fs.close(move fd) catch { _ => {} }
+    if log_id != 0 && std.sys.Fs.stat_fd(fd)?.inode != log_id { return HistoryBatch {} }
+    lock(fd,false,name)?
+    let info = std.sys.Fs.stat_fd(fd)?
+    let cached = cursor.anchor
+    let last = if cached is .Some(a) && config.max_bytes is .None && a.size == info.len && a.modified == info.modified.ns {
+        Boundary { position:a.position,offset:cursor.offset }
+    } else { boundary(fd,info.len,cursor.offset)? }
+    let result = HistoryBatch {}
+    let end = last.position
+    let index = last.offset
+    let pos = end
+    let total:u64 = 0
+    while pos > 0 {
+        let length = std.num.min(BLOCK,pos)
+        let block = std.sys.Fs.read_exact_at(fd,pos-length,length)?
+        let i = length
+        // Treat byte zero as a virtual row start even if the first row
+        // is empty. A newline belongs to the row on its left.
+        while i > 0 || pos == 0 {
+            let start = pos
+            if pos != 0 {
+                i -= 1
+                pos -= 1
+                if block[i] != 10 || start == end { continue }
+            }
+            let bytes = end-start
+            if total > 0 && total+bytes > MAX_BATCH_BYTES { return move result }
+            let entry = batch_entry(fd,start,bytes)?
+            result.entries.push(HistoryBatchEntry { offset:index, entry:move entry })
+            if index == 0 || start == 0 { result.next_older_cursor = .None; return move result }
+            total += bytes
+            index -= 1
+            end = start
+            let next = HistoryBatchCursor.new(index)
+            if config.max_bytes is .None {
+                next.anchor = .Some(Anchor { position:start,size:info.len,modified:info.modified.ns })
+            }
+            result.next_older_cursor = .Some(next)
+            if result.entries.len() == MAX_BATCH_ROWS || total >= MAX_BATCH_BYTES { return move result }
+        }
+    }
+    move result
+}

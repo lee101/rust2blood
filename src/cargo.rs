@@ -41,6 +41,8 @@ mod links;
 mod lmstudio;
 #[path = "memories_read.rs"]
 mod memories_read;
+#[path = "message_history.rs"]
+mod message_history;
 #[path = "milestones.rs"]
 mod milestones;
 #[path = "ollama.rs"]
@@ -242,6 +244,28 @@ fn translate(
     if !program && pkg["name"] == trace_bridge::PACKAGE {
         let code = trace_bridge::translate(dir, pkg, namespace, target, entries)?;
         types.insert("TraceWebSocket".into(), format!("{namespace}.TraceWebSocket"));
+        return Ok(code);
+    }
+    if !program && pkg["name"] == message_history::PACKAGE {
+        let code = message_history::translate(root, namespace, target, pkg, members)?;
+        for name in [
+            "HistoryConfig",
+            "HistoryMetadata",
+            "HistoryEntry",
+            "HistoryBatch",
+            "HistoryBatchCursor",
+            "HistoryBatchEntry",
+        ] {
+            types.insert(name.into(), format!("{namespace}.{name}"));
+        }
+        for (name, arity) in [
+            ("append_entry", 3),
+            ("lookup", 3),
+            ("lookup_batch", 3),
+            ("history_metadata", 1),
+        ] {
+            exports.insert(name.into(), arity);
+        }
         return Ok(code);
     }
     if !program && pkg["name"] == keyring::PACKAGE {
@@ -1550,6 +1574,7 @@ fn run_inner(
                     for dep in array(pkg, "dependencies")? {
                         if agent_graph::bound(pkg, dep)
                             || git_discovery::bound(pkg, dep)
+                            || message_history::bound(pkg, dep)
                             || oss_http::bound(pkg, dep)
                             || plugin::bound(pkg, dep)
                             || user_input::bound(pkg, dep)
