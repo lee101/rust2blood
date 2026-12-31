@@ -55,6 +55,8 @@ mod sandbox_summary;
 mod sleep_inhibitor;
 #[path = "cargo_modules.rs"]
 mod selected_modules;
+#[path = "trace_bridge.rs"]
+mod trace_bridge;
 #[path = "uds.rs"]
 mod uds;
 #[path = "verification.rs"]
@@ -225,6 +227,11 @@ fn translate(
         None
     };
     let entries = array(pkg, "dependencies")?;
+    if !program && pkg["name"] == trace_bridge::PACKAGE {
+        let code = trace_bridge::translate(dir, pkg, namespace, target, entries)?;
+        types.insert("TraceWebSocket".into(), format!("{namespace}.TraceWebSocket"));
+        return Ok(code);
+    }
     if !program && pkg["name"] == git_discovery::PACKAGE {
         let code = git_discovery::translate(root, namespace, target, pkg, members, libs)?;
         types.insert(

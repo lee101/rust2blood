@@ -1,0 +1,497 @@
+priv struct Bridge {
+    ws:std.os.Fd
+    otlp:std.os.Fd
+    stop:std.sync.Shared<std.sync.Atomic<bool>>
+    failure:std.sync.Shared<std.sync.Mutex<Option<std.sys.IoError>>>
+}
+
+priv fn cleanup(move b:Bridge) needs { std.sys.Net } {
+    std.sys.Net.close_quiet(move b.ws)
+    std.sys.Net.close_quiet(move b.otlp)
+    std.sync.Shared.release_atomic(move b.stop)
+    std.sync.Shared.release_mutex(move b.failure)
+}
+
+pub struct TraceWebSocket {
+    priv endpoint:str
+    priv addr:std.sys.SocketAddr
+    priv stop:std.sync.Shared<std.sync.Atomic<bool>>
+    priv failure:std.sync.Shared<std.sync.Mutex<Option<std.sys.IoError>>>
+    priv worker:std.sync.Mutex<std.sys.Thread<()>>
+}
+
+pub fn TraceWebSocket.start(url:str) -> TraceWebSocket needs { std.sys.Net, std.sys.Clock, std.sys.Threads } fails { std.sys.IoError } {
+    if !url.starts_with("ws://127.0.0.1:") { fail std.sys.io(.Invalid,"expected ws://127.0.0.1:PORT") }
+    let addr = std.sys.SocketAddr.parse(url[5..url.len()]) catch { _ => { fail std.sys.io(.Invalid,"invalid address") } }
+    let ws = std.sys.Net.listen(std.sys.SocketAddr.localhost(addr.port()),std.sys.ListenOptions {})?
+    let otlp = std.sys.Net.listen(std.sys.SocketAddr.localhost(0),std.sys.ListenOptions {}) catch {
+        e => { std.sys.Net.close_quiet(move ws); fail e }
+    }
+    let stop = std.sync.Shared.new_atomic(false)
+    let error:Option<std.sys.IoError> = .None
+    let b = Bridge { ws:move ws, otlp:move otlp, stop:stop.share(), failure:std.sync.Shared.new_mutex(error) }
+    let ports = try {
+        std.sys.Net.set_nonblocking(b.ws,true)?
+        std.sys.Net.set_nonblocking(b.otlp,true)?
+        (std.sys.Net.local_port(b.ws)?,std.sys.Net.local_port(b.otlp)?)
+    } catch { e => { cleanup(move b); std.sync.Shared.release_atomic(move stop); fail e } }
+    let (port,receiver) = ports
+    let failure = b.failure.share()
+    let spawned = std.sys.Thread.spawn(move b) { move server =>
+        defer cleanup(move server)
+        serve(server) catch { e => {
+            server.failure.with_mutex { mut slot => slot = .Some(e.clone()) }
+        } }
+    }
+    match move spawned {
+        .Ok(worker) => TraceWebSocket {
+            endpoint:"http://127.0.0.1:$receiver/v1/traces", addr:std.sys.SocketAddr.localhost(port),
+            stop:move stop, failure:move failure, worker:std.sync.Mutex.new(move worker)
+        },
+        .Err(err) => {
+            cleanup(move err.arg)
+            std.sync.Shared.release_mutex(move failure)
+            std.sync.Shared.release_atomic(move stop)
+            fail err.error
+        },
+    }
+}
+pub fn TraceWebSocket.exporter_endpoint(s:TraceWebSocket) -> view str { s.endpoint }
+pub fn TraceWebSocket.listen_addr(s:TraceWebSocket) -> std.sys.SocketAddr { s.addr }
+pub fn TraceWebSocket.close(move s:TraceWebSocket) {
+    s.stop.with { flag => flag.store(true,.Release) }
+    std.sync.Shared.release_atomic(move s.stop)
+    std.sync.Shared.release_mutex(move s.failure)
+    std.sys.Thread.join(std.sync.Mutex.into_inner(move s.worker))
+}
+
+// The host can cancel this wait without dropping the bridge before OTLP flush.
+pub fn TraceWebSocket.wait_for_failure(s:TraceWebSocket) needs { std.tasks.Tasks } fails { std.sys.IoError, std.tasks.Cancelled } {
+    while !(s.worker.with { mut worker => worker.is_finished() }) {
+        std.tasks.sleep(std.time.millis(10))?
+    }
+    let error = s.failure.with_mutex { mut slot => slot.clone() }
+    if move error is .Some(e) { fail e }
+    fail std.sys.io(.UnexpectedEof,"trace bridge stopped")
+}
+
+priv enum Action { Reject(u16), Upgrade(str), Export(u64), Chunked }
+priv struct Head { action:Action, close:bool, expect_continue:bool, detail:str = "" }
+
+priv fn bad_head(code:u16, detail:str = "") -> Head {
+    Head { action:.Reject(code), close:true, expect_continue:false, detail:detail.clone() }
+}
+
+priv fn http_token(name:str) -> bool {
+    if name.is_empty() { return false }
+    for i in 0..name.len() {
+        let c = name.byte(i)
+        if std.text.is_ascii_alnum(c) || c == 33 || (c >= 35 && c <= 39) ||
+            c == 42 || c == 43 || c == 45 || c == 46 || c == 94 || c == 95 ||
+            c == 96 || c == 124 || c == 126 { continue }
+        return false
+    }
+    true
+}
+
+priv fn http_ows(value:str) -> str {
+    std.text.trim_bytes(value) { c => c == 32 || c == 9 }
+}
+
+priv fn parse_head(text:str, websocket:bool) -> Head {
+    let lines = text.split("\r\n")
+    if lines.is_empty() { return bad_head(400) }
+    let request = lines[0].split(" ")
+    if request.len() != 3 || !http_token(request[0]) { return bad_head(400) }
+    let v11 = request[2] == "HTTP/1.1"
+    if !v11 && request[2] != "HTTP/1.0" { return bad_head(400) }
+    for c in request[1].chars() {
+        if c <= 32 || c == 127 { return bad_head(400) }
+    }
+    let path = request[1].split("?")
+    if path.is_empty() || !path[0].starts_with("/") { return bad_head(400) }
+    let length:Option<u64> = .None
+    let chunked = false
+    let close = false
+    let keep_alive = false
+    let expect_continue = false
+    let origin = false
+    let upgrade = false
+    let protocol = false
+    let version = false
+    let key:Option<str> = .None
+    for i in 1..lines.len() {
+        let pair = std.text.split_once(lines[i],":") catch { _ => { return bad_head(400) } }
+        if !http_token(pair.before) { return bad_head(400) }
+        for c in pair.after.chars() {
+            if (c < 32 && c != 9) || c == 127 { return bad_head(400) }
+        }
+        let name = std.text.ascii_lower_str(pair.before)
+        let value = http_ows(pair.after)
+        if name == "origin" { origin = true }
+        if name == "content-length" {
+            if value.is_empty() || chunked { return bad_head(400) }
+            for c in value.chars() { if c < 48 || c > 57 { return bad_head(400) } }
+            let n = std.num.parse_u64(value) catch { _ => { return bad_head(400) } }
+            if length is .Some(prev) && prev != n { return bad_head(400) }
+            length = .Some(n)
+        }
+        if name == "transfer-encoding" {
+            if !v11 || chunked || length is .Some(_) || !std.text.eq_ignore_ascii_case(value,"chunked") {
+                return bad_head(400)
+            }
+            chunked = true
+        }
+        if name == "connection" {
+            for field in value.split(",") {
+                let token = http_ows(field)
+                if std.text.eq_ignore_ascii_case(token,"close") { close = true }
+                if std.text.eq_ignore_ascii_case(token,"keep-alive") { keep_alive = true }
+                if std.text.eq_ignore_ascii_case(token,"upgrade") { upgrade = true }
+            }
+        }
+        if name == "expect" && std.text.eq_ignore_ascii_case(value,"100-continue") { expect_continue = true }
+        if name == "upgrade" { protocol = std.text.eq_ignore_ascii_case(value,"websocket") }
+        if name == "sec-websocket-version" { version = value == "13" }
+        if name == "sec-websocket-key" {
+            if key is .Some(_) { return bad_head(400) }
+            key = .Some(move value)
+        }
+    }
+    let size = length ?? 0
+    if websocket {
+        if origin { return bad_head(403) }
+        if path[0] != "/" { return bad_head(404) }
+        if request[0] != "GET" { return bad_head(405,"Request method must be `GET`") }
+        if !upgrade { return bad_head(400,"Connection header did not include 'upgrade'") }
+        if !protocol { return bad_head(400,"`Upgrade` header did not include 'websocket'") }
+        let .Some(nonce) = key else { return bad_head(400,"`Sec-WebSocket-Key` header missing") }
+        if !version { return bad_head(400,"`Sec-WebSocket-Version` header did not include '13'") }
+        if !v11 || chunked || size != 0 { return bad_head(400) }
+        let seed = "${nonce}258EAFA5-E914-47DA-95CA-C5AB0DC85B11"
+        let accept = std.enc.base64_str(std.crypto.sha1(seed),.Standard)
+        return Head { action:.Upgrade(move accept), close:false, expect_continue:false }
+    }
+    if path[0] != "/v1/traces" { return bad_head(404) }
+    if request[0] != "POST" { return bad_head(405) }
+    if size > 2097152 { return bad_head(413) }
+    let action:Action = if chunked { .Chunked } else { .Export(size) }
+    Head { action:move action, close:close || (!v11 && !keep_alive),
+        expect_continue:v11 && expect_continue && (chunked || size > 0) }
+}
+
+// Only fragmented text needs buffering: the bridge discards inbound data.
+priv struct Frames { opcode:u8, size:u64, text:std.bytes.Bytes }
+priv fn frames() -> Frames { Frames { opcode:0, size:0, text:std.bytes.Bytes.new() } }
+
+priv fn binary_frame(body:[u8]) -> std.bytes.Bytes {
+    let out = std.bytes.Bytes.with_capacity(body.len()+10)
+    out.push_byte(0x82)
+    if body.len() < 126 {
+        out.push_byte(body.len().to_u8())
+    } else if body.len() <= 65535 {
+        out.push_byte(126)
+        out.push_u16_be(body.len().to_u16())
+    } else {
+        out.push_byte(127)
+        out.push_u64_be(body.len())
+    }
+    out.push_bytes(body)
+    move out
+}
+
+priv fn frame_error(mut output:std.bytes.Bytes, code:u16) -> bool {
+    output.push_bytes(b"\x88\x02")
+    output.push_u16_be(code)
+    false
+}
+
+priv fn unmask_frame(mut dst:std.bytes.Bytes, input:[u8], start:u64, n:u64) {
+    dst.reserve(n)
+    for i in 0..n {
+        dst.push_byte(input[start+i] ^ input[start-4+i%4])
+    }
+}
+
+priv fn receive_control(op:u8, body:std.bytes.Bytes, mut output:std.bytes.Bytes) -> bool {
+    if op == 10 { return true }
+    if op == 8 {
+        if body.len() == 1 { return frame_error(mut output,1002) }
+        if body.len() >= 2 {
+            let code = std.bytes.load_u16_be(body.view_of(),0)
+            if !(code >= 1000 && code <= 1003 || code >= 1007 && code <= 1014 || code >= 3000 && code <= 4999) {
+                return frame_error(mut output,1002)
+            }
+            if (try body.to_str_range(2,body.len())) is .Err(_) { return frame_error(mut output,1007) }
+        }
+        output.push_byte(0x88)
+    } else { output.push_byte(0x8a) }
+    output.push_byte(body.len().to_u8())
+    output.push_bytes(body.view_of())
+    op != 8
+}
+
+priv fn receive_frames(mut f:Frames, mut input:std.bytes.Bytes, mut output:std.bytes.Bytes) -> bool {
+    let at:u64 = 0
+    while input.len()-at >= 2 {
+        let first = input.byte(at)
+        let second = input.byte(at+1)
+        let last = (first & 128) != 0
+        let op = first & 15
+        let n = (second & 127).to_u64()
+        if (first & 112) != 0 || second < 128 || (op > 2 && op < 8) || op > 10 {
+            return frame_error(mut output,1002)
+        }
+        if op >= 8 {
+            if !last || n > 125 { return frame_error(mut output,1002) }
+        } else if (op == 0) != (f.opcode != 0) { return frame_error(mut output,1002) }
+        let start = at+2
+        if n == 126 {
+            if input.len()-start < 2 { break }
+            n = std.bytes.load_u16_be(input.view_of(),start).to_u64()
+            if n < 126 { return frame_error(mut output,1002) }
+            start += 2
+        } else if n == 127 {
+            if input.len()-start < 8 { break }
+            n = std.bytes.load_u64_be(input.view_of(),start)
+            if n <= 65535 || input.byte(start) >= 128 { return frame_error(mut output,1002) }
+            start += 8
+        }
+        if op < 8 && n > 4194304-f.size { return frame_error(mut output,1009) }
+        start += 4
+        if input.len() < start+n { break }
+        at = start+n
+        if op >= 8 {
+            let ctrl = std.bytes.Bytes.new()
+            unmask_frame(mut ctrl,input.view_of(),start,n)
+            if !receive_control(op,ctrl,mut output) { input.consume(at); return false }
+            continue
+        }
+        if op != 0 { f.opcode = op }
+        f.size += n
+        if f.opcode == 1 { unmask_frame(mut f.text,input.view_of(),start,n) }
+        if last {
+            if f.opcode == 1 && (try f.text.to_str()) is .Err(_) { return frame_error(mut output,1007) }
+            f.text.clear()
+            f.opcode = 0
+            f.size = 0
+        }
+    }
+    input.consume(at)
+    true
+}
+
+// One bounded sequence for all subscribers. A slow reader skips overwritten
+// batches, but never loses the tail of a partially written frame.
+priv struct Broadcast {
+    next:u64
+    first:u64
+    batches:Vec<std.bytes.Bytes>
+}
+priv fn broadcast() -> Broadcast {
+    Broadcast { next:0, first:0, batches:Vec.new<std.bytes.Bytes>() }
+}
+priv fn publish(mut bus:Broadcast, data:[u8]) {
+    let slot = bus.next % 1024
+    let frame = binary_frame(data)
+    if slot == bus.batches.len() { bus.batches.push(move frame) }
+    else { bus.batches[slot] = move frame }
+    bus.next += 1
+    if bus.next-bus.first > 1024 { bus.first += 1 }
+}
+priv fn discard_before(mut bus:Broadcast, cursor:u64) {
+    while bus.first < cursor {
+        bus.batches[bus.first%1024] = std.bytes.Bytes.new()
+        bus.first += 1
+    }
+}
+
+@derive(Copy, std.Eq)
+priv enum Phase { Handshake, Request, Fixed, Size, Chunk, Trailers, Open, Closing }
+priv struct Peer {
+    fd:std.os.Fd
+    phase:Phase
+    input:std.bytes.Bytes
+    output:std.bytes.Bytes
+    sent:u64
+    frames:Frames
+    cursor:u64
+    body:std.bytes.Bytes
+    length:u64
+    close:bool
+}
+priv fn peer(move fd:std.os.Fd, ws:bool) -> Peer {
+    let phase:Phase = if ws { .Handshake } else { .Request }
+    Peer { fd:move fd, phase, input:std.bytes.Bytes.new(), output:std.bytes.Bytes.new(), sent:0,
+        frames:frames(), cursor:0, body:std.bytes.Bytes.new(), length:0, close:false }
+}
+
+priv fn reject(mut p:Peer, code:u16, detail:str = "") {
+    let reason = match code {
+        403 => "Forbidden", 404 => "Not Found", 405 => "Method Not Allowed",
+        413 => "Payload Too Large", 431 => "Request Header Fields Too Large",
+        426 => "Upgrade Required", _ => "Bad Request",
+    }
+    let message = if code == 413 { "Failed to buffer the request body: length limit exceeded" } else { detail.clone() }
+    p.output.push_str("HTTP/1.1 $code $reason\r\n")
+    if code == 405 && p.phase == .Request { p.output.push_str("Allow: POST\r\n") }
+    if !message.is_empty() { p.output.push_str("Content-Type: text/plain; charset=utf-8\r\n") }
+    p.output.push_str("Content-Length: ${message.len()}\r\nConnection: close\r\n\r\n")
+    p.output.push_str(message)
+    p.phase = .Closing
+}
+priv fn acknowledge(mut p:Peer) {
+    p.output.push_str("HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: 2\r\n")
+    if p.close { p.output.push_str("Connection: close\r\n") }
+    p.output.push_str("\r\n{}")
+    p.phase = if p.close { .Closing } else { .Request }
+}
+
+priv fn headers(mut p:Peer, next:u64) {
+    let end = std.bytes.find(p.input.view_of(),0,p.input.len(),b"\r\n\r\n")
+    if end > 65536 { reject(mut p,431); return }
+    if end == p.input.len() { return }
+    let text = p.input.to_str_range(0,end) catch { _ => { reject(mut p,400); return } }
+    p.input.consume(end+4)
+    let head = parse_head(text,p.phase == .Handshake)
+    p.close = head.close
+    match head.action {
+        .Reject(code) => { reject(mut p,code,head.detail); return },
+        .Upgrade(key) => {
+            p.output.push_str("HTTP/1.1 101 Switching Protocols\r\nConnection: Upgrade\r\nUpgrade: websocket\r\nSec-WebSocket-Accept: $key\r\n\r\n")
+            p.cursor = next
+            p.phase = .Open
+            return
+        },
+        .Export(n) => { p.phase = .Fixed; p.length = n },
+        .Chunked => { p.phase = .Size },
+    }
+    if head.expect_continue { p.output.push_str("HTTP/1.1 100 Continue\r\n\r\n") }
+}
+
+priv fn chunk_size(mut p:Peer) {
+    let end = std.bytes.find(p.input.view_of(),0,p.input.len(),b"\r\n")
+    if end > 8192 { reject(mut p,400); return }
+    if end == p.input.len() { return }
+    let size = std.bytes.find_byte(p.input.view_of(),0,end,59)
+    let digits = p.input.to_str_range(0,size) catch { _ => { reject(mut p,400); return } }
+    if digits.is_empty() || digits.starts_with("+") { reject(mut p,400); return }
+    let n = std.num.parse_u64_radix(digits,16) catch { _ => { reject(mut p,400); return } }
+    if n > 2097152-p.body.len() { reject(mut p,413); return }
+    p.input.consume(end+2)
+    p.length = n
+    p.phase = if n == 0 { .Trailers } else { .Chunk }
+}
+
+priv fn advance(mut p:Peer, mut bus:Broadcast) {
+    loop {
+        match p.phase {
+            .Handshake | .Request => {
+                headers(mut p,bus.next)
+                if p.phase == .Handshake || p.phase == .Request { return }
+            },
+            .Fixed => {
+                if p.input.len() < p.length { return }
+                publish(mut bus,p.input.view_range(0,p.length))
+                p.input.consume(p.length)
+                acknowledge(mut p)
+                return
+            },
+            .Size => {
+                chunk_size(mut p)
+                if p.phase == .Size { return }
+            },
+            .Chunk => {
+                if p.input.len() < p.length+2 { return }
+                if p.input.byte(p.length) != 13 || p.input.byte(p.length+1) != 10 { reject(mut p,400); return }
+                p.body.push_bytes(p.input.view_range(0,p.length))
+                p.input.consume(p.length+2)
+                p.phase = .Size
+            },
+            .Trailers => {
+                if p.input.len() < 2 { return }
+                if p.input.byte(0) == 13 && p.input.byte(1) == 10 { p.input.consume(2) }
+                else {
+                    let end = std.bytes.find(p.input.view_of(),0,p.input.len(),b"\r\n\r\n")
+                    if end > 65536 { reject(mut p,431); return }
+                    if end == p.input.len() { return }
+                    p.input.consume(end+4)
+                }
+                publish(mut bus,p.body.view_of())
+                p.body.clear()
+                acknowledge(mut p)
+                return
+            },
+            .Open => {
+                if !receive_frames(mut p.frames,mut p.input,mut p.output) { p.phase = .Closing }
+                return
+            },
+            .Closing => { return },
+        }
+    }
+}
+
+priv fn tick(mut p:Peer, mut bus:Broadcast) -> bool needs { std.sys.Net } {
+    if p.output.is_empty() {
+        if p.phase == .Closing { return false }
+        // Drain pipelined requests before reading more. Otherwise a sender
+        // could append 64 KiB for each tiny request we acknowledge.
+        if !p.input.is_empty() { advance(mut p,mut bus) }
+        if p.output.is_empty() {
+            match try std.sys.Net.recv_upto(p.fd,mut p.input,65536) {
+                .Ok(0) => { return false },
+                .Ok(_) => { advance(mut p,mut bus) },
+                .Err(e) => { if !(e.kind is .WouldBlock) && !e.is_interrupted() { return false } },
+            }
+        }
+        if p.phase == .Open && p.output.is_empty() && p.cursor < bus.next {
+            if p.cursor < bus.first { p.cursor = bus.first }
+            p.output.push_bytes(bus.batches[p.cursor%1024].view_of())
+            p.cursor += 1
+        }
+    }
+    if !p.output.is_empty() {
+        let n = std.sys.Net.send_from(p.fd,p.output,p.sent) catch { e => { return e.kind is .WouldBlock } }
+        if n == 0 { return false }
+        p.sent += n
+        if p.sent == p.output.len() {
+            p.output.clear()
+            p.sent = 0
+        }
+    }
+    true
+}
+
+priv fn accept_peers(fd:std.os.Fd, ws:bool, mut peers:Vec<Peer>) needs { std.sys.Net } fails { std.sys.IoError } {
+    for i in 0..16 {
+        let client = std.sys.Net.accept_nonblocking(fd) catch {
+            e => { if e.kind is .WouldBlock || e.is_interrupted() { return }; fail e }
+        }
+        std.sys.Net.set_nonblocking(client,true) catch { e => { std.sys.Net.close_quiet(move client); fail e } }
+        peers.push_linear(peer(move client,ws))
+    }
+}
+priv fn close_peers(move peers:Vec<Peer>) needs { std.sys.Net } {
+    Vec.drain_with(move peers) { move p => std.sys.Net.close_quiet(move p.fd) }
+}
+priv fn serve(b:Bridge) needs { std.sys.Net, std.sys.Clock } fails { std.sys.IoError } {
+    let peers = Vec.new_linear<Peer>()
+    defer close_peers(move peers)
+    let bus = broadcast()
+    while !(b.stop.with { flag => flag.load(.Acquire) }) {
+        accept_peers(b.ws,true,mut peers)?
+        accept_peers(b.otlp,false,mut peers)?
+        let i:u64 = 0
+        while i < peers.len() {
+            if tick(mut peers[i],mut bus) { i += 1; continue }
+            let dropped = peers.swap_remove(i) catch { _ => { break } }
+            std.sys.Net.close_quiet(move dropped.fd)
+        }
+        let oldest = bus.next
+        for p in peers {
+            if p.phase == .Open && p.cursor < oldest { oldest = p.cursor }
+        }
+        discard_before(mut bus,oldest)
+        std.sys.Clock.sleep(std.time.millis(2))
+    }
+}

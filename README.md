@@ -20,6 +20,16 @@ HTTP library. Error projections preserve the fields used by diagnostics,
 not raw HTTP response bodies. The compiler checks the upstream API and
 transport error variants before emitting the projection.
 
+## Linux OTEL trace bridge
+
+`rust2blood libraries ../codex-infinity/codex-rs codex-otel-trace-websocket`
+checks the upstream module and its Cargo dependency declarations before
+emitting a Blood HTTP/1 and WebSocket bridge. It uses Blood sockets and a
+single nonblocking worker thread rather than linking Axum or Tokio. Both
+listeners are restricted to IPv4 loopback, even though Rust accepts other
+listen addresses. The binding does not translate arbitrary Axum routers.
+Run `make trace-bridge-parity` in codex-infinity-blood for live comparisons.
+
 ## Linux Git-root discovery
 
 `rust2blood libraries ../codex-infinity/codex-rs codex-utils-git-discovery`
