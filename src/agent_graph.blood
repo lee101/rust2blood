@@ -1,0 +1,118 @@
+@derive(Copy, std.Eq, std.Json)
+pub enum ThreadSpawnEdgeStatus {
+    @std.Json(rename: "open") Open,
+    @std.Json(rename: "closed") Closed,
+}
+priv fn status_text(status: ThreadSpawnEdgeStatus) -> str {
+    match status { .Open => "open", .Closed => "closed" }
+}
+pub enum AgentGraphStoreError {
+    InvalidRequest { message: str },
+    Internal { message: str },
+}
+impl std.Show for AgentGraphStoreError {
+    fn show(e: Self, mut out: str) {
+        match e {
+            .InvalidRequest { message } => out.push("invalid agent graph store request: $message"),
+            .Internal { message } => out.push("agent graph store internal error: $message"),
+        }
+    }
+}
+
+pub service AgentGraphStore {
+    fn upsert_thread_spawn_edge(parent: std.Uuid, child: std.Uuid, status: ThreadSpawnEdgeStatus) fails { AgentGraphStoreError }
+    fn set_thread_spawn_edge_status(child: std.Uuid, status: ThreadSpawnEdgeStatus) fails { AgentGraphStoreError }
+    fn list_thread_spawn_children(parent: std.Uuid, filter: Option<ThreadSpawnEdgeStatus>) -> Vec<std.Uuid> fails { AgentGraphStoreError }
+    fn list_thread_spawn_descendants(root: std.Uuid, filter: Option<ThreadSpawnEdgeStatus>) -> Vec<std.Uuid> fails { AgentGraphStoreError }
+}
+
+// The state owner runs migrations. Never create a second, empty database
+// if its file disappears. Escape URI delimiters before adding mode=rw.
+pub struct LocalAgentGraphStore { priv uri: str }
+pub fn LocalAgentGraphStore.new(path: str) -> LocalAgentGraphStore fails { AgentGraphStoreError } {
+    if !path.starts_with("/") || path.starts_with("//") || path.contains("\x00") {
+        fail .InvalidRequest { message:"expected an absolute local SQLite database path" }
+    }
+    let escaped = path.replace("%","%25").replace("?","%3f").replace("#","%23")
+    LocalAgentGraphStore { uri:"file:$escaped?mode=rw" }
+}
+
+// One SQLite statement per operation: a write is atomic and an entire
+// traversal sees one snapshot. SQL values come only from UUIDs and enums.
+priv fn execute(store: LocalAgentGraphStore, sql: str) -> str needs { std.sys.Process } fails { AgentGraphStoreError } {
+    let cmd = std.sys.argv_command(["/usr/bin/sqlite3","-init","/dev/null","-safe","-batch","-bail",
+        "-noheader","-cmd",".timeout 5000",store.uri.clone(),sql.clone()])
+    cmd.env = .Some([])
+    let options = std.sys.SpawnOptions { stdin:.Null,stdout:.Capture,stderr:.Null,own_group:true,reset_sigpipe:true }
+    let process = std.sys.spawn_io(cmd,options) catch { _ => { fail .Internal { message:"could not start sqlite3" } } }
+    defer std.sys.IoChild.abort(move process)
+    let bytes = std.bytes.Bytes.new()
+    loop {
+        let n = process.read_stdout_within(mut bytes,30000000000) catch { _ => { fail .Internal { message:"sqlite3 read failed" } } }
+        if n == 0 { break }
+    }
+    let exit = process.wait_within(5000000000) catch { _ => { fail .Internal { message:"sqlite3 wait failed" } } }
+    if !(exit is .Some(.Code { code:0 })) { fail .Internal { message:"SQLite thread graph operation failed" } }
+    bytes.to_str() catch { _ => { fail .Internal { message:"invalid SQLite output" } } }
+}
+
+priv fn condition(filter: Option<ThreadSpawnEdgeStatus>) -> str {
+    if filter is .Some(status) { return " AND status = '${status_text(status)}'" }
+    ""
+}
+
+// Rust's uuid::Uuid::parse_str also accepts simple, braced and URN forms.
+priv fn thread_id(text: str) -> std.Uuid fails { AgentGraphStoreError } {
+    if !std.text.is_ascii(text) { fail .Internal { message:"invalid child thread id" } }
+    let value = text.clone()
+    if text.len() == 32 {
+        value = "${text[0..8]}-${text[8..12]}-${text[12..16]}-${text[16..20]}-${text[20..32]}"
+    } else if text.len() == 38 && text.starts_with("{") && text.ends_with("}") {
+        value = text[1..37].clone()
+    } else if text.len() == 45 && text.starts_with("urn:uuid:") {
+        value = text[9..45].clone()
+    }
+    std.Uuid.parse(value) catch { _ => { fail .Internal { message:"invalid child thread id" } } }
+}
+
+// Hex framing prevents a corrupt ID containing a newline from becoming
+// two otherwise valid children. Fail the whole read on any malformed row.
+priv fn decode_ids(rows: str) -> Vec<std.Uuid> fails { AgentGraphStoreError } {
+    let ids = Vec.new<std.Uuid>()
+    if rows.is_empty() { return move ids }
+    if !rows.ends_with("\n") { fail .Internal { message:"truncated child id" } }
+    let content = rows[0..rows.len()-1].clone()
+    for line in content.split("\n") {
+        if line == "cycle" { fail .Internal { message:"cycle in thread spawn graph" } }
+        let data = std.enc.hex_decode_vec(line) catch { _ => { fail .Internal { message:"invalid SQLite output" } } }
+        let text = std.bytes.to_str(data.view_of()) catch { _ => { fail .Internal { message:"invalid child id encoding" } } }
+        ids.push(thread_id(text)?)
+    }
+    move ids
+}
+
+pub layer SqliteGraph(store: LocalAgentGraphStore): AgentGraphStore needs { std.sys.Process } {
+    fn upsert_thread_spawn_edge(parent: std.Uuid, child: std.Uuid, status: ThreadSpawnEdgeStatus) fails { AgentGraphStoreError } {
+        let sql = "INSERT INTO thread_spawn_edges(parent_thread_id,child_thread_id,status) VALUES ('${parent.text()}','${child.text()}','${status_text(status)}') ON CONFLICT(child_thread_id) DO UPDATE SET parent_thread_id=excluded.parent_thread_id,status=excluded.status"
+        let _ = execute(store,sql)?
+    }
+    fn set_thread_spawn_edge_status(child: std.Uuid, status: ThreadSpawnEdgeStatus) fails { AgentGraphStoreError } {
+        let _ = execute(store,"UPDATE thread_spawn_edges SET status='${status_text(status)}' WHERE child_thread_id='${child.text()}'")?
+    }
+    fn list_thread_spawn_children(parent: std.Uuid, filter: Option<ThreadSpawnEdgeStatus>) -> Vec<std.Uuid> fails { AgentGraphStoreError } {
+        let sql = "SELECT hex(child_thread_id) FROM thread_spawn_edges WHERE parent_thread_id='${parent.text()}'${condition(filter)} ORDER BY child_thread_id"
+        decode_ids(execute(store,sql)?)?
+    }
+    fn list_thread_spawn_descendants(root: std.Uuid, filter: Option<ThreadSpawnEdgeStatus>) -> Vec<std.Uuid> fails { AgentGraphStoreError } {
+        let keep = condition(filter)
+        let id = root.text()
+        // A child has one incoming edge, so a reachable cycle must revisit
+        // the root. Stop expanding it rather than recursing indefinitely.
+        let sql = "WITH RECURSIVE subtree(child_thread_id,depth) AS ("
+        sql.push("SELECT child_thread_id,1 FROM thread_spawn_edges WHERE parent_thread_id='$id'$keep")
+        sql.push(" UNION ALL SELECT edge.child_thread_id,subtree.depth+1 FROM thread_spawn_edges AS edge")
+        sql.push(" JOIN subtree ON edge.parent_thread_id=subtree.child_thread_id WHERE subtree.child_thread_id<>'$id'$keep")
+        sql.push(") SELECT CASE WHEN child_thread_id='$id' THEN 'cycle' ELSE hex(child_thread_id) END FROM subtree ORDER BY depth,child_thread_id")
+        decode_ids(execute(store,sql)?)?
+    }
+}

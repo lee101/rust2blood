@@ -86,7 +86,7 @@ pub(super) fn contains_decl(file: &File, decl: &Item, tokens: &str) -> bool {
     })
 }
 
-fn require(file: &File, expected: &str) -> Result<(), String> {
+pub(super) fn require(file: &File, expected: &str) -> Result<(), String> {
     for decl in parse(expected)?.items {
         let tokens = decl.to_token_stream().to_string();
         if !contains_decl(file, &decl, &tokens) {

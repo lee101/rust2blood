@@ -20,6 +20,22 @@ HTTP library. Error projections preserve the fields used by diagnostics,
 not raw HTTP response bodies. The compiler checks the upstream API and
 transport error variants before emitting the projection.
 
+## Agent graph storage
+
+`rust2blood libraries ../codex-infinity/codex-rs codex-agent-graph-store`
+emits the four graph operations as an `AgentGraphStore` service and a
+`SqliteGraph` layer. The compiler checks the production store sources,
+the protocol thread ID, and the state runtime's edge schema, status and
+queries. The remaining protocol and state packages are not translated by
+this binding.
+
+On Unix, pass the absolute path of an existing migrated state database to
+`LocalAgentGraphStore.new`. The layer needs `std.sys.Process` and uses
+`/usr/bin/sqlite3` with safe mode, no shell and a five-second busy timeout.
+This is a blocking, per-statement driver rather than Rust's async SQLx
+pool. Run `make agent-graph-parity` in codex-infinity-blood to compare
+against the original graph store and state queries.
+
 ## Terminal Mermaid
 
 `rust2blood libraries ../codex-infinity/codex-rs codex-mermaid` checks

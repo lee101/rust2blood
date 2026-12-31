@@ -68,7 +68,10 @@ pub fn order<'a>(
             return Ok(());
         }
         for d in array(p, "dependencies")? {
-            if super::provider_services::bound(p, d) || super::headers_helper::group_dep(p, d) {
+            if super::agent_graph::bound(p, d)
+                || super::provider_services::bound(p, d)
+                || super::headers_helper::group_dep(p, d)
+            {
                 continue;
             }
             if super::context_ids::inline_protocol(p, d) {

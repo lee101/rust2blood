@@ -1,5 +1,7 @@
 //! Cargo discovers the actual package roots. Only wholly supported production
 //! packages can emit code. Never emit a successful subset of a selected package.
+#[path = "agent_graph.rs"]
+mod agent_graph;
 #[path = "approval.rs"]
 mod approval;
 #[path = "build_script.rs"]
@@ -76,6 +78,7 @@ pub(super) fn inside(root: &Path, src: &str) -> Result<std::path::PathBuf, Strin
     Ok(path)
 }
 struct Context<'a> {
+    members: &'a [&'a Value],
     libs: &'a BTreeMap<String, links::Library>,
     target_env: Option<&'a build_script::TargetEnv<'a>>,
     provider: Option<crate::provider::Backend>,
@@ -96,6 +99,7 @@ fn translate(
     exports: &mut BTreeMap<String, usize>,
 ) -> Result<String, String> {
     let Context {
+        members,
         libs,
         target_env,
         provider,
@@ -217,6 +221,18 @@ fn translate(
         None
     };
     let entries = array(pkg, "dependencies")?;
+    if !program && pkg["name"] == agent_graph::PACKAGE {
+        let source = inside(dir, string(lib, "src_path")?)?;
+        let code = agent_graph::translate(root, &source, namespace, target, pkg, members)?;
+        for name in [
+            "LocalAgentGraphStore",
+            "ThreadSpawnEdgeStatus",
+            "AgentGraphStoreError",
+        ] {
+            types.insert(name.into(), format!("{namespace}.{name}"));
+        }
+        return Ok(code);
+    }
     if !program && pkg["name"] == "codex-mermaid" {
         let source = inside(dir, string(lib, "src_path")?)?;
         let code = mermaid::translate(&source, namespace, entries)?;
@@ -889,6 +905,7 @@ enum Selection<'a> {
 
 struct Package<'a> {
     root: &'a Path,
+    members: &'a [&'a Value],
     target: &'a crate::target::Target,
     libs: &'a BTreeMap<String, links::Library>,
     target_env: Option<&'a build_script::TargetEnv<'a>>,
@@ -959,6 +976,7 @@ impl Package<'_> {
                 self.target,
                 self.binding,
                 Context {
+                    members: self.members,
                     libs: self.libs,
                     target_env: self.target_env,
                     provider: self.provider,
@@ -1017,6 +1035,7 @@ impl Package<'_> {
                 self.target,
                 None,
                 Context {
+                    members: self.members,
                     libs: self.libs,
                     target_env: self.target_env,
                     provider: self.provider,
@@ -1314,6 +1333,7 @@ fn run_inner(
         };
         let package = Package {
             root: &root,
+            members: &packages,
             target: &target,
             libs: &libs,
             target_env: target_env.as_ref(),
@@ -1344,7 +1364,8 @@ fn run_inner(
                         );
                     }
                     for dep in array(pkg, "dependencies")? {
-                        if provider_services::bound(pkg, dep)
+                        if agent_graph::bound(pkg, dep)
+                            || provider_services::bound(pkg, dep)
                             || context_ids::inline_protocol(pkg, dep)
                             || headers_helper::group_dep(pkg, dep)
                         {

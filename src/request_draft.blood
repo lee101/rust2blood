@@ -1,6 +1,6 @@
 
 @derive(Copy,std.Eq)
-pub enum BuildError { InvalidHeader, InvalidUrl, UnsafeRedirect, InvalidVersion }
+pub enum BuildError { InvalidHeader, InvalidUrl, UnsafeRedirect, InvalidVersion, InvalidMethod }
 priv enum Update { Replace { values: Vec<@PARENT@.redirect.Header> }, Append { value: @PARENT@.redirect.Header } }
 pub struct Draft {
     priv request: @PARENT@.redirect.Request,
@@ -20,10 +20,22 @@ pub struct Built {
     priv budget_ns: Option<u64>,
 }
 
+// http::Method accepts case-sensitive tokens without HeaderName's length limit.
+priv fn valid_method(method: str) -> bool {
+    let punctuation: [u8] = b"!#$%&'*+-.^_`|~"
+    for i in 0..method.len() {
+        let b = method.byte(i)
+        if std.text.is_ascii_alpha(b) || (b >= 48 && b <= 57) { continue }
+        if punctuation.find_byte(0,punctuation.len,b) == punctuation.len { return false }
+    }
+    !method.is_empty()
+}
+
 pub fn Draft.from_request(move request: @PARENT@.redirect.Request, protected: bool) -> Draft {
     let @PARENT@.redirect.Request { url, method, headers, body, version, timeout_ns } = move request
     let base = @PARENT@.redirect.Request { url: move url, method: move method, headers: [], body: move body, version: move version, timeout_ns }
     let draft = Draft { request: move base, updates: [], protected, private_body: false, same_origin: false, error: .None }
+    if !valid_method(draft.request.method) { draft.error = .Some(.InvalidMethod) }
     draft.headers(move headers)
     move draft
 }
