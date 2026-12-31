@@ -1228,6 +1228,9 @@ shape and text truncation plan before specializing the head/tail edit for
 segmented text. Only the cut parts need UTF-8 rounding. The Blood API
 uses public fields for content access, generic fragment operations for
 trait helpers, and an opaque JSON payload for non-message response items.
+The generated `Message.id` is now `Option<str>`, not arbitrary JSON. Supply
+the displayed ID, not its stored allocation. Generation checks the Rust
+`OptionalWireItemId` adapter and the string projection it serializes.
 This does not translate the rest of codex-protocol.
 
 `rust2blood libraries ROOT codex-protocol-test-support` resolves the

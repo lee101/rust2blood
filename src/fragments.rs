@@ -8,6 +8,7 @@ use syn::{Expr, File, ImplItem, Item, Lit};
 pub const PACKAGE: &str = "codex-context-fragments";
 const MODULES: &str = include_str!("fragments.rs.in");
 const PROTOCOL: &str = include_str!("fragments_protocol.rs.in");
+const WIRE_ID: &str = include_str!("fragments_wire_id.rs.in");
 const PLAN: &str = include_str!("fragments_plan.rs.in");
 
 fn tokens(item: &impl ToTokens) -> String {
@@ -25,6 +26,22 @@ fn message_arm(item: &syn::ItemImpl) -> Option<String> {
         return None;
     }
     m.arms.first().map(tokens)
+}
+
+fn wire_id(mut source: File) -> Result<(), String> {
+    // The wire adapter uses Deref rather than the persistence serializer.
+    // ID generation and allocation methods are not part of this projection.
+    for item in &mut source.items {
+        if let Item::Impl(block) = item
+            && block.trait_.is_none()
+            && tokens(&block.self_ty) == "ResponseItemId"
+        {
+            block.items.retain(|item| {
+                matches!(item, ImplItem::Fn(f) if f.sig.ident == "as_str" || f.sig.ident == "from_server")
+            });
+        }
+    }
+    super::context_ids::require(&source, WIRE_ID)
 }
 
 fn protocol(models: &File, metadata: &File) -> Result<(), String> {
@@ -222,7 +239,11 @@ pub fn translate(
     {
         return Err("protocol outside workspace".into());
     }
-    protocol(&read(&dir, "models")?, &read(&dir, "models/item_metadata")?)?;
+    let models = read(&dir, "models")?;
+    super::context_ids::require(&models, "use crate::response_item_id::OptionalWireItemId;")?;
+    super::context_ids::require(&read(&dir, "lib")?, "mod response_item_id;")?;
+    wire_id(read(&dir, "response_item_id")?)?;
+    protocol(&models, &read(&dir, "models/item_metadata")?)?;
     let module = syn::parse_quote!(
         pub mod models;
     );
@@ -287,6 +308,22 @@ mod tests {
         assert!(code.contains("猫$$foo"));
         assert!(code.contains("strings.split_budget"));
         assert!(fixture(&source.replace("TOKENS: usize = 3", "TOKENS: usize = 1")).is_err());
+    }
+
+    #[test]
+    fn rejects_stored_ids_on_the_message_wire() {
+        wire_id(parse(WIRE_ID).unwrap()).unwrap();
+        for (old, new) in [
+            ("id.as_deref().serialize", "id.serialize"),
+            ("Option<String>", "Option<ResponseItemId>"),
+            ("self.as_str()", "self.other_id()"),
+            ("Self::Text(value)", "Self::Text(value.trim().to_owned())"),
+        ] {
+            assert!(wire_id(parse(&WIRE_ID.replace(old, new)).unwrap()).is_err());
+        }
+        let code = fixture(MODULES).unwrap();
+        assert!(code.contains("pub id: Option<str>"));
+        assert!(code.contains(r#"w.field_str("id",v)"#));
     }
 
     #[test]

@@ -1,0 +1,43 @@
+// Adapted from OpenAI Codex protocol/src/response_item_id.rs (Apache-2.0).
+use std::ops::Deref;
+/// Responses and raw item events exchange optional string IDs.
+#[derive(Deserialize, JsonSchema)]
+#[serde(transparent)]
+pub(crate) struct OptionalWireItemId(Option<String>);
+
+impl OptionalWireItemId {
+    pub(crate) fn serialize<S: serde::Serializer>(
+        id: &Option<ResponseItemId>,
+        serializer: S,
+    ) -> Result<S::Ok, S::Error> {
+        id.as_deref().serialize(serializer)
+    }
+
+    pub(crate) fn deserialize<'de, D: serde::Deserializer<'de>>(
+        deserializer: D,
+    ) -> Result<Option<ResponseItemId>, D::Error> {
+        Ok(<Self as Deserialize>::deserialize(deserializer)?
+            .0
+            .map(ResponseItemId::from_server))
+    }
+}
+
+impl ResponseItemId {
+    pub fn from_server(value: String) -> Self {
+        Self::Text(value)
+    }
+
+    pub fn as_str(&self) -> &str {
+        match self {
+            Self::Text(id) | Self::Generated { id, .. } => id,
+        }
+    }
+}
+
+impl Deref for ResponseItemId {
+    type Target = str;
+
+    fn deref(&self) -> &Self::Target {
+        self.as_str()
+    }
+}
