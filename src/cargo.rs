@@ -43,6 +43,8 @@ mod memories_read;
 mod milestones;
 #[path = "output.rs"]
 mod output;
+#[path = "plugin.rs"]
+mod plugin;
 #[path = "plugins.rs"]
 mod plugins;
 #[path = "process_hardening.rs"]
@@ -255,6 +257,53 @@ fn translate(
         );
         return Ok(code);
     }
+    if !program && pkg["name"] == plugin::PACKAGE {
+        let (code, common) = plugin::translate(root, namespace, target, pkg, members, libs)?;
+        types.insert("AppConnectorId".into(), "str".into());
+        for name in ["PluginId", "PluginIdError"] {
+            types.insert(name.into(), format!("{common}.{name}"));
+        }
+        for name in [
+            "AppDeclaration",
+            "PluginCapabilitySummary",
+            "PluginHookSource",
+            "ExecutorPluginHookSource",
+            "PluginTelemetryMetadata",
+            "LoadedPlugin",
+            "PluginLoadOutcome",
+            "PluginResourceLocator",
+            "ResolvedPlugin",
+            "ResolvedPluginError",
+            "ResolvedPluginLocation",
+        ] {
+            types.insert(name.into(), format!("{namespace}.{name}"));
+        }
+        for name in [
+            "PluginManifest",
+            "PluginManifestPaths",
+            "PluginManifestMcpServers",
+            "PluginManifestHooks",
+            "PluginManifestInterface",
+        ] {
+            types.insert(format!("manifest::{name}"), format!("{namespace}.{name}"));
+        }
+        for (name, arity) in [
+            ("bundled_hook_app_connector_id", 4),
+            ("is_allowlisted_bundled_cleanup_hook", 5),
+            ("app_connector_ids_from_declarations", 1),
+            ("prompt_safe_plugin_description", 1),
+            ("validate_plugin_segment", 2),
+        ] {
+            exports.insert(name.into(), arity);
+        }
+        for name in ["TOOL_MENTION_SIGIL", "PLUGIN_TEXT_MENTION_SIGIL"] {
+            items.insert(
+                format!("mention_syntax::{name}"),
+                (format!("{namespace}.{name}"), None),
+            );
+        }
+        return Ok(code);
+    }
     if !program && pkg["name"] == user_input::PACKAGE {
         let code = user_input::translate(root, namespace, target, pkg, members, libs)?;
         for name in [
@@ -436,6 +485,7 @@ fn translate(
         return Ok(code);
     }
     if !program && pkg["name"] == plugins::PACKAGE {
+        *backend = links::Backend::PluginUtils;
         let source = inside(dir, string(lib, "src_path")?)?;
         let code = plugins::translate(root, pkg, &source, namespace, entries, libs)?;
         for name in [
@@ -792,6 +842,7 @@ fn translate(
                 .ok_or_else(|| format!("invalid path dependency {name}"))
         };
         if plugins {
+            *backend = links::Backend::PluginCommon;
             let abs = dependency("codex-utils-absolute-path", links::Backend::AbsolutePaths)?;
             let path = dependency("codex-utils-path", links::Backend::PathUtils)?;
             return crate::plugin_common::translate(
@@ -1464,6 +1515,7 @@ fn run_inner(
                         if agent_graph::bound(pkg, dep)
                             || git_discovery::bound(pkg, dep)
                             || lmstudio::bound(pkg, dep)
+                            || plugin::bound(pkg, dep)
                             || user_input::bound(pkg, dep)
                             || provider_services::bound(pkg, dep)
                             || context_ids::inline_protocol(pkg, dep)

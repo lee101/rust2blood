@@ -1,0 +1,385 @@
+pub const TOOL_MENTION_SIGIL:u32 = @UTIL@.TOOL_MENTION_SIGIL
+pub const PLUGIN_TEXT_MENTION_SIGIL:u32 = @UTIL@.PLUGIN_TEXT_MENTION_SIGIL
+
+pub fn validate_plugin_segment(segment:str, kind:str) -> Result<(),str> {
+    @COMMON@.validate_plugin_segment(segment,kind)
+}
+
+pub struct AppDeclaration {
+    pub name:str
+    pub connector_id:str
+    pub category:Option<str> = .None
+}
+
+priv fn collect_ids(apps:Vec<AppDeclaration>, mut seen:Set<str>, mut ids:Vec<str>) {
+    for app in apps {
+        if seen.insert(app.connector_id.clone()) { ids.push(app.connector_id.clone()) }
+    }
+}
+pub fn app_connector_ids_from_declarations(apps:Vec<AppDeclaration>) -> Vec<str> {
+    let seen = Set.new<str>()
+    let ids = Vec.new<str>()
+    collect_ids(apps,mut seen,mut ids)
+    move ids
+}
+
+@derive(std.Json)
+pub struct PluginCapabilitySummary {
+    pub config_name:str = ""
+    pub display_name:str = ""
+    pub plugin_namespace:Option<str> = .None
+    pub description:Option<str> = .None
+    pub has_skills:bool = false
+    pub mcp_server_names:Vec<str> = []
+    pub app_connector_ids:Vec<str> = []
+}
+
+pub struct PluginHookSource {
+    pub plugin_id:@COMMON@.PluginId
+    pub plugin_root:@ABS@.AbsolutePathBuf
+    pub plugin_data_root:@ABS@.AbsolutePathBuf
+    pub source_path:@ABS@.AbsolutePathBuf
+    pub source_relative_path:str
+    pub hooks:std.json.Value
+}
+pub struct ExecutorPluginHookSource {
+    pub plugin_id:@COMMON@.PluginId
+    pub environment_id:str
+    pub mcp_environment_id:Option<str>
+    pub mcp_metadata:Option<Map<str,std.json.Value>>
+    pub plugin_root:@URI@.PathUri
+    pub manifest_path:@URI@.PathUri
+    pub source_relative_path:str
+    pub hooks:std.json.Value
+}
+pub struct PluginTelemetryMetadata {
+    pub plugin_id:Option<@COMMON@.PluginId>
+    pub remote_plugin_id:Option<str>
+    pub capability_summary:Option<PluginCapabilitySummary>
+}
+
+// Only the MCP fields consulted by the bundled exceptions. Recognition
+// does not grant approval or replace connector checks at dispatch.
+pub enum HookHandlerConfig {
+    McpTool { server:str, tool:str, input:Map<str,std.json.Value> },
+    Other
+}
+
+pub fn bundled_hook_app_connector_id(plugin_id:str,event:str,matcher:Option<str>,handler:HookHandlerConfig) -> Option<str> {
+    let .McpTool { server,tool,input } = handler else { return .None }
+    if plugin_id == "codex-dream-memory@openai-bundled" && event == "SessionStart" &&
+        matcher == .Some("^(startup|compact)$") && server == "codex_apps" &&
+        tool == "codex_dream_memory.get_mec" && input.is_empty() {
+        return .Some("connector_openai_codex_dream_memory")
+    }
+    .None
+}
+
+pub fn is_allowlisted_bundled_cleanup_hook(plugin_id:str,event:str,matcher:Option<str>,
+    handler:HookHandlerConfig,app_connector_id:Option<str>) -> bool {
+    if matcher is .Some(_) || (event != "Stop" && event != "Interrupt" && event != "SubagentStop") { return false }
+    let .McpTool { server,tool,input } = handler else { return false }
+    if plugin_id == "browser@openai-curated-remote" {
+        return server == "codex_apps" && tool == "browser.turn_ended" && input.is_empty() &&
+            app_connector_id == .Some("connector_openai_browser")
+    }
+    if tool != "turn_ended" { return false }
+    if plugin_id == "unified-computer-use@openai-bundled" { return server == "cua_repl" }
+    server == "node_repl" && (plugin_id == "browser@openai-bundled" ||
+        plugin_id == "chrome@openai-bundled" || plugin_id == "chrome-dev@openai-bundled" ||
+        plugin_id == "chrome-internal@openai-bundled" || plugin_id == "computer-use@openai-bundled")
+}
+
+pub struct LoadedPlugin<M> {
+    pub config_name:str
+    pub remote_plugin_id:Option<str> = .None
+    pub manifest_name:Option<str> = .None
+    pub plugin_namespace:Option<str> = .None
+    pub manifest_description:Option<str> = .None
+    pub root:@ABS@.AbsolutePathBuf
+    pub enabled:bool = false
+    pub skill_roots:Vec<@ABS@.AbsolutePathBuf> = []
+    pub skill_discovery_mode:@UTIL@.SkillDiscoveryMode = .Recursive
+    pub disabled_skill_paths:Set<@URI@.PathUri> = Set.new<@URI@.PathUri>()
+    pub has_enabled_skills:bool = false
+    pub mcp_servers:Map<str,M>
+    pub apps:Vec<AppDeclaration> = []
+    pub hook_sources:Vec<PluginHookSource> = []
+    pub hook_load_warnings:Vec<str> = []
+    pub error:Option<str> = .None
+}
+
+pub fn LoadedPlugin.is_active<M>(p:LoadedPlugin<M>) -> bool { p.enabled && p.error is .None }
+pub fn LoadedPlugin.display_name<M>(p:LoadedPlugin<M>) -> view str {
+    if p.manifest_name is .Some(s) { return s }
+    p.config_name
+}
+pub fn LoadedPlugin.is_agent_plugin<M>(p:LoadedPlugin<M>) -> bool {
+    p.skill_discovery_mode is .DirectChildren
+}
+
+pub fn prompt_safe_plugin_description(description:Option<str>) -> Option<str> {
+    let .Some(text) = description else { return .None }
+    let result = ""
+    let count:u64 = 0
+    let gap = false
+    for c in text.chars() {
+        if std.text.is_whitespace(c) { gap = count > 0; continue }
+        if gap {
+            result.push(" ")
+            count += 1
+            if count == 1024 { break }
+            gap = false
+        }
+        std.text.push_scalar(mut result,c)
+        count += 1
+        if count == 1024 { break }
+    }
+    if count == 0 { return .None }
+    .Some(move result)
+}
+
+pub struct PluginLoadOutcome<M> {
+    priv loaded:Vec<LoadedPlugin<M>>
+    priv summaries:Vec<PluginCapabilitySummary>
+    pub skill_catalog:@UTIL@.PluginIndex
+}
+
+pub fn PluginLoadOutcome.plugins<M>(o:PluginLoadOutcome<M>) -> view Vec<LoadedPlugin<M>> { o.loaded }
+pub fn PluginLoadOutcome.capability_summaries<M>(o:PluginLoadOutcome<M>) -> view Vec<PluginCapabilitySummary> { o.summaries }
+
+pub fn PluginLoadOutcome.from_plugins<M:std.Storable>(move plugins:Vec<LoadedPlugin<M>>) -> PluginLoadOutcome<M> {
+    let summaries = Vec.new<PluginCapabilitySummary>()
+    for p in plugins {
+        if !p.is_active() || (!p.has_enabled_skills && p.mcp_servers.is_empty() && p.apps.is_empty()) { continue }
+        let names = p.mcp_servers.keys()
+        names.sort()
+        summaries.push(PluginCapabilitySummary { config_name:p.config_name.clone(),
+            display_name:p.display_name().to_owned(), plugin_namespace:p.plugin_namespace.clone(),
+            description:prompt_safe_plugin_description(p.manifest_description), has_skills:p.has_enabled_skills,
+            mcp_server_names:move names, app_connector_ids:app_connector_ids_from_declarations(p.apps) })
+    }
+    PluginLoadOutcome { loaded:move plugins, summaries:move summaries, skill_catalog:@UTIL@.PluginIndex.default() }
+}
+pub fn PluginLoadOutcome.default<M:std.Storable>() -> PluginLoadOutcome<M> {
+    PluginLoadOutcome.from_plugins(Vec.new<LoadedPlugin<M>>())
+}
+
+pub fn PluginLoadOutcome.without_plugins<M:std.Storable>(move o:PluginLoadOutcome<M>,disabled:Vec<str>) -> PluginLoadOutcome<M> {
+    if disabled.is_empty() { return move o }
+    let ids = Set.new<str>()
+    for id in disabled { let _ = ids.insert(id.clone()) }
+    for i in 0..o.loaded.len() {
+        if ids.contains(o.loaded[i].config_name) { o.loaded[i].enabled = false }
+    }
+    // Remote IDs prune only the skill catalog, not loaded plugin metadata.
+    let next = PluginLoadOutcome.from_plugins(move o.loaded)
+    next.skill_catalog = move o.skill_catalog
+    next.skill_catalog.plugins.retain { id,meta =>
+        !ids.contains(id) && !(meta.remote_id is .Some(remote) && ids.contains(remote))
+    }
+    move next
+}
+
+pub fn PluginLoadOutcome.effective_plugin_skill_roots<M>(o:PluginLoadOutcome<M>) -> Vec<@UTIL@.PluginSkillRoot> {
+    let seen = Set.new<@ABS@.AbsolutePathBuf>()
+    let roots = Vec.new<@UTIL@.PluginSkillRoot>()
+    for p in o.loaded {
+        if !p.is_active() { continue }
+        let .Some(ns) = p.plugin_namespace else { continue }
+        for path in p.skill_roots {
+            if !seen.insert(path.clone()) { continue }
+            roots.push(@UTIL@.PluginSkillRoot { path:path.clone(),
+                plugin_identity:@UTIL@.PluginIdentity { plugin_id:p.config_name.clone(),remote_plugin_id:p.remote_plugin_id.clone() },
+                plugin_namespace:ns.clone(),plugin_root:p.root.clone(),discovery_mode:p.skill_discovery_mode })
+        }
+    }
+    roots.sort_by { a,b => a.path.cmp(b.path) }
+    move roots
+}
+
+pub fn PluginLoadOutcome.effective_mcp_servers<M:std.Clone + std.Storable>(o:PluginLoadOutcome<M>) -> Map<str,M> {
+    let servers = Map.new<str,M>()
+    for p in o.loaded {
+        if !p.is_active() { continue }
+        for name in p.mcp_servers.keys() {
+            if !servers.contains(name) && p.mcp_servers.get_cloned(name) is .Some(config) {
+                servers.insert(name.clone(),move config)
+            }
+        }
+    }
+    move servers
+}
+
+pub fn PluginLoadOutcome.effective_apps<M>(o:PluginLoadOutcome<M>) -> Vec<str> {
+    let ids = Vec.new<str>()
+    let seen = Set.new<str>()
+    for p in o.loaded { if p.is_active() { collect_ids(p.apps,mut seen,mut ids) } }
+    move ids
+}
+
+pub fn PluginLoadOutcome.iter_effective_plugin_hook_sources<M>(o:PluginLoadOutcome<M>, visit:PluginHookSource -> () from {}) {
+    for p in o.loaded { if p.is_active() { for hook in p.hook_sources { visit(hook) } } }
+}
+pub fn PluginLoadOutcome.iter_effective_plugin_hook_warnings<M>(o:PluginLoadOutcome<M>, visit:str -> () from {}) {
+    for p in o.loaded { if p.is_active() { for warning in p.hook_load_warnings { visit(warning) } } }
+}
+pub fn PluginLoadOutcome.effective_plugin_hook_sources<M>(o:PluginLoadOutcome<M>) -> Vec<PluginHookSource> {
+    let hooks = Vec.new<PluginHookSource>()
+    for p in o.loaded { if p.is_active() { hooks.append_cloned(p.hook_sources) } }
+    move hooks
+}
+pub fn PluginLoadOutcome.effective_plugin_hook_warnings<M>(o:PluginLoadOutcome<M>) -> Vec<str> {
+    let warnings = Vec.new<str>()
+    for p in o.loaded { if p.is_active() { warnings.append_cloned(p.hook_load_warnings) } }
+    move warnings
+}
+
+pub struct PluginManifest<R> {
+    pub name:str
+    pub version:Option<str> = .None
+    pub description:Option<str> = .None
+    pub keywords:Vec<str> = []
+    pub paths:PluginManifestPaths<R>
+    pub interface:Option<PluginManifestInterface<R>> = .None
+}
+
+pub struct PluginManifestPaths<R> {
+    pub skills:Vec<R> = []
+    pub onboarding_skill:Option<R> = .None
+    pub mcp_servers:Option<PluginManifestMcpServers<R>> = .None
+    pub apps:Option<R> = .None
+    pub hooks:Option<PluginManifestHooks<R>> = .None
+}
+
+pub enum PluginManifestMcpServers<R> { Path(R), Object(str) }
+pub enum PluginManifestHooks<R> { Paths(Vec<R>), Inline(Vec<std.json.Value>) }
+
+pub struct PluginManifestInterface<R> {
+    pub display_name:Option<str> = .None
+    pub short_description:Option<str> = .None
+    pub long_description:Option<str> = .None
+    pub developer_name:Option<str> = .None
+    pub category:Option<str> = .None
+    pub capabilities:Vec<str> = []
+    pub website_url:Option<str> = .None
+    pub privacy_policy_url:Option<str> = .None
+    pub terms_of_service_url:Option<str> = .None
+    pub default_prompt:Option<Vec<str>> = .None
+    pub brand_color:Option<str> = .None
+    pub composer_icon:Option<R> = .None
+    pub logo:Option<R> = .None
+    pub logo_dark:Option<R> = .None
+    pub screenshots:Vec<R> = []
+}
+
+pub fn PluginManifestInterface.default<R:std.Storable>() -> PluginManifestInterface<R> {
+    PluginManifestInterface<R> {}
+}
+
+pub fn PluginManifest.display_name<R:std.Storable>(m:PluginManifest<R>) -> str {
+    if m.interface is .Some(ui) && ui.display_name is .Some(name) {
+        let trimmed = name.trim()
+        if !trimmed.is_empty() { return trimmed.clone() }
+    }
+    m.name.clone()
+}
+
+priv fn map_resource<R:std.Storable,T:std.Storable>(r:Option<R>,f:R -> T from {} fails E) -> Option<T> fails E {
+    if r is .Some(value) { return .Some(f(value)?) }
+    .None
+}
+
+priv fn map_resources<R:std.Storable,T:std.Storable>(resources:Vec<R>,f:R -> T from {} fails E) -> Vec<T> fails E {
+    let mapped = Vec.new<T>()
+    for r in resources { mapped.push(f(r)?) }
+    move mapped
+}
+
+pub fn PluginManifest.try_map_resources<R:std.Storable,T:std.Storable>(
+    m:PluginManifest<R>, f:R -> T from {} fails E
+) -> PluginManifest<T> fails E {
+    // Rust's traversal order determines which invalid resource is reported first.
+    let hooks:Option<PluginManifestHooks<T>> = .None
+    if m.paths.hooks is .Some(h) {
+        hooks = match h {
+            .Paths(paths) => .Some(.Paths(map_resources(paths,f)?)),
+            .Inline(config) => .Some(.Inline(config.clone()))
+        }
+    }
+    let mcp:Option<PluginManifestMcpServers<T>> = .None
+    if m.paths.mcp_servers is .Some(servers) {
+        mcp = match servers {
+            .Path(path) => .Some(.Path(f(path)?)),
+            .Object(content) => .Some(.Object(content.clone()))
+        }
+    }
+    let ui:Option<PluginManifestInterface<T>> = .None
+    if m.interface is .Some(i) {
+        let icon = map_resource(i.composer_icon,f)?
+        let logo = map_resource(i.logo,f)?
+        let dark = map_resource(i.logo_dark,f)?
+        ui = .Some(PluginManifestInterface<T> {
+            display_name:i.display_name.clone(), short_description:i.short_description.clone(),
+            long_description:i.long_description.clone(), developer_name:i.developer_name.clone(),
+            category:i.category.clone(), capabilities:i.capabilities.clone(), website_url:i.website_url.clone(),
+            privacy_policy_url:i.privacy_policy_url.clone(), terms_of_service_url:i.terms_of_service_url.clone(),
+            default_prompt:i.default_prompt.clone(), brand_color:i.brand_color.clone(),
+            composer_icon:move icon, logo:move logo, logo_dark:move dark,
+            screenshots:map_resources(i.screenshots,f)?
+        })
+    }
+    let skills = map_resources(m.paths.skills,f)?
+    let onboarding = map_resource(m.paths.onboarding_skill,f)?
+    PluginManifest<T> {
+        name:m.name.clone(), version:m.version.clone(), description:m.description.clone(),
+        keywords:m.keywords.clone(), interface:move ui,
+        paths:PluginManifestPaths<T> {
+            skills:move skills, onboarding_skill:move onboarding, mcp_servers:move mcp,
+            apps:map_resource(m.paths.apps,f)?, hooks:move hooks
+        }
+    }
+}
+
+@derive(std.Eq)
+pub enum PluginResourceLocator { Environment { environment_id:str, path:@URI@.PathUri } }
+@derive(std.Eq)
+pub enum ResolvedPluginLocation { Environment { environment_id:str, root:@URI@.PathUri } }
+@derive(std.Eq)
+pub enum ResolvedPluginError { ResourceOutsideRoot { root:@URI@.PathUri, path:@URI@.PathUri } }
+
+impl std.Show for ResolvedPluginError {
+    fn show(e:Self, mut out:str) {
+        match e {
+            .ResourceOutsideRoot { root,path } => out.push("plugin resource path `$path` is outside package root `$root`")
+        }
+    }
+}
+
+pub struct ResolvedPlugin {
+    priv selected:str
+    priv owner:ResolvedPluginLocation
+    priv source:PluginResourceLocator
+    priv metadata:PluginManifest<PluginResourceLocator>
+}
+
+priv fn environment_resource(environment_id:str,root:@URI@.PathUri,path:@URI@.PathUri)
+    -> PluginResourceLocator fails { ResolvedPluginError } {
+    if !path.starts_with(root) { fail .ResourceOutsideRoot { root:root.clone(), path:path.clone() } }
+    .Environment { environment_id:environment_id.clone(), path:path.clone() }
+}
+
+pub fn ResolvedPlugin.from_environment(selected_root_id:str,environment_id:str,root:@URI@.PathUri,
+    manifest_path:@URI@.PathUri,manifest:PluginManifest<@URI@.PathUri>) -> ResolvedPlugin fails { ResolvedPluginError } {
+    let source = environment_resource(environment_id,root,manifest_path)?
+    let metadata = manifest.try_map_resources { path => environment_resource(environment_id,root,path)? }?
+    ResolvedPlugin {
+        selected:selected_root_id.clone(), source:move source, metadata:move metadata,
+        owner:.Environment { environment_id:environment_id.clone(), root:root.clone() }
+    }
+}
+
+pub fn ResolvedPlugin.selected_root_id(p:ResolvedPlugin) -> view str { p.selected }
+pub fn ResolvedPlugin.location(p:ResolvedPlugin) -> view ResolvedPluginLocation { p.owner }
+pub fn ResolvedPlugin.manifest_path(p:ResolvedPlugin) -> view PluginResourceLocator { p.source }
+pub fn ResolvedPlugin.manifest(p:ResolvedPlugin) -> view PluginManifest<PluginResourceLocator> { p.metadata }

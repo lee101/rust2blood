@@ -30,6 +30,17 @@ listeners are restricted to IPv4 loopback, even though Rust accepts other
 listen addresses. The binding does not translate arbitrary Axum routers.
 Run `make trace-bridge-parity` in codex-infinity-blood for live comparisons.
 
+## Linux plugin models
+
+`rust2blood libraries /path/to/codex-rs codex-plugin` emits the plugin
+library and six transitive or direct dependencies. The backend checks the
+active Rust implementation, dependency identities and relevant hook declarations
+before lowering load outcomes, manifest mapping, environment resource binding
+and bundled hook predicates. It uses strings for connector IDs and event names,
+JSON for opaque hook payloads and a projection of the MCP handler fields the
+predicates read. This does not translate codex-config or codex-protocol, or
+execute hooks. Run `cargo test plugin::` for the source and dependency guards.
+
 ## GNU/Linux LM Studio
 
 `rust2blood libraries ../codex-infinity/codex-rs codex-lmstudio` checks both
