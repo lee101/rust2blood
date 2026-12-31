@@ -75,7 +75,7 @@ fn read(dir: &Path, name: &str) -> Result<String, String> {
     fs::read_to_string(path).map_err(|e| e.to_string())
 }
 
-fn check(target: &Target, source: &str, expected: &str) -> Result<(), String> {
+pub(super) fn check(target: &Target, source: &str, expected: &str) -> Result<(), String> {
     let tokens = |s: &str| -> Result<String, String> {
         let mut file = parse(s)?;
         target.resolve(&mut file)?;

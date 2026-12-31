@@ -1,0 +1,146 @@
+pub const DEFAULT_OSS_MODEL:str = "openai/gpt-oss-20b"
+pub fn default_oss_model() -> str { DEFAULT_OSS_MODEL }
+
+priv const CONNECTION_ERROR:str = "LM Studio is not responding. Install from https://lmstudio.ai/download and run 'lms server start'."
+
+@derive(Copy,std.Eq)
+pub enum ErrorKind { NotFound, InvalidData, Other }
+pub struct Error { pub kind:ErrorKind, pub message:str }
+
+pub struct Request {
+    pub method:str
+    pub url:str
+    pub connect_timeout_ms:u64 = 5000
+    pub content_type:Option<str> = .None
+    pub body:Option<str> = .None
+    pub read_body:bool = false
+}
+pub struct Response {
+    pub status:u64
+    pub reason:str
+    pub body:str = ""
+}
+
+// Bind the caller's Other-route pool for the lifetime of the client. submit
+// transfers the prepared load request to the host's background executor.
+pub service HttpTransport {
+    fn send(request:Request) -> Response fails { Error }
+    fn submit(request:Request) fails { Error }
+}
+
+pub struct LMStudioClient { priv base_url:str }
+
+priv fn successful(r:Response) -> bool { r.status >= 200 && r.status < 300 }
+priv fn status_text(r:Response) -> str { "${r.status} ${r.reason}" }
+
+priv fn models(client:LMStudioClient, read_body:bool) -> Request {
+    Request { method:"GET", url:"${client.base_url}/models", read_body }
+}
+
+pub fn LMStudioClient.connect(base_url:str) -> LMStudioClient needs { HttpTransport } fails { Error } {
+    let end = base_url.len()
+    while end > 0 && base_url.byte(end-1) == 47 { end -= 1 }
+    let client = LMStudioClient { base_url:base_url[0..end].clone() }
+    let response = HttpTransport.send(models(client,false)) catch {
+        _ => { fail Error { kind:.Other, message:CONNECTION_ERROR } }
+    }
+    if !successful(response) {
+        fail Error { kind:.Other, message:"Server returned error: ${status_text(response)} $CONNECTION_ERROR" }
+    }
+    move client
+}
+
+priv fn load_request(client:LMStudioClient, model:str) -> Request {
+    let obj = std.json.object()
+    obj.push("input",.Str { value:"" })
+    obj.push("max_output_tokens",std.json.Value.from_u64(1))
+    obj.push("model",.Str { value:model.clone() })
+    Request { method:"POST", url:"${client.base_url}/responses",
+        content_type:.Some("application/json"), body:.Some(std.json.ObjectBuilder.finish(move obj).encode()) }
+}
+
+priv fn send_checked(request:Request, operation:str) -> Response needs { HttpTransport } fails { Error } {
+    let response = HttpTransport.send(request) catch {
+        e => { fail Error { kind:.Other, message:"Request failed: ${e.message}" } }
+    }
+    if !successful(response) {
+        fail Error { kind:.Other, message:"Failed to $operation: ${status_text(response)}" }
+    }
+    move response
+}
+
+pub fn LMStudioClient.load_model(client:LMStudioClient, model:str) needs { HttpTransport,std.Log } fails { Error } {
+    let _ = send_checked(load_request(client,model),"load model")?
+    std.Log.info("Successfully loaded model '$model'")
+}
+
+pub fn LMStudioClient.fetch_models(client:LMStudioClient) -> Vec<str> needs { HttpTransport } fails { Error } {
+    let response = send_checked(models(client,true),"fetch models")?
+    let root = std.json.Value.parse(response.body) catch {
+        e => { fail Error { kind:.InvalidData, message:"JSON parse error: ${e.format()}" } }
+    }
+    let data = root.get("data") ?? std.json.Value.Null
+    let .List { items } = data else {
+        fail Error { kind:.InvalidData, message:"No 'data' array in response" }
+    }
+    let ids = Vec.new<str>()
+    for i in 0..items.len() {
+        let id = items[i].get("id") catch { _ => { continue } }
+        if id.as_str() is .Some(s) { ids.push(s.clone()) }
+    }
+    move ids
+}
+
+pub fn ensure_oss_ready(model:Option<str>, base_url:str)
+    needs { HttpTransport,std.Log,std.sys.Fs,std.sys.Env,std.sys.Process,std.sys.Stdio } fails { Error } {
+    let name = model.clone() ?? DEFAULT_OSS_MODEL
+    let client = LMStudioClient.connect(base_url)?
+    match try client.fetch_models() {
+        .Ok(ids) => {
+            let found = false
+            for id in ids { if id == name { found = true; break } }
+            if !found { client.download_model(name)? }
+        },
+        .Err(e) => std.Log.warn("Failed to query local models from LM Studio: ${e.message}.")
+    }
+    HttpTransport.submit(load_request(client,name)) catch {
+        e => { std.Log.warn("Failed to load model $name: ${e.message}") }
+    }
+}
+
+priv fn find_lms_with_home_dir(home_dir:Option<str>) -> str
+    needs { std.sys.Fs, std.sys.Env } fails { Error } {
+    if std.sys.which("lms",.AllowScripts) is .Some(_) { return "lms" }
+    let home = home_dir.clone() ?? (std.sys.Env.var_strict("HOME") ?? .None) ?? ""
+    let fallback = "$home/.lmstudio/bin/lms"
+    if std.sys.Fs.exists(fallback) ?? false { return fallback }
+    fail Error { kind:.NotFound, message:"LM Studio not found. Please install LM Studio from https://lmstudio.ai/" }
+}
+
+priv fn download_exec_error(lms:str, model:str, err:std.sys.IoError) -> Error {
+    let reason = match err.kind {
+        .Denied => "Permission denied (os error 13)",
+        .NotFound => "No such file or directory (os error 2)",
+        .NotDir => "Not a directory (os error 20)",
+        .Other { code:8 } => "Exec format error (os error 8)",
+        _ => std.text.show(err)
+    }
+    Error { kind:.Other, message:"Failed to execute '$lms get --yes $model': $reason" }
+}
+
+pub fn LMStudioClient.download_model(client:LMStudioClient, model:str)
+    needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Stdio } fails { Error } {
+    let lms = find_lms_with_home_dir(.None)?
+    std.sys.Stdio.eprintln("Downloading model: $model")
+    if model.contains("\x00") {
+        fail Error { kind:.Other, message:"Failed to execute '$lms get --yes $model': nul byte found in provided data" }
+    }
+    let cmd = std.sys.argv_command([lms.clone(),"get","--yes",model.clone()])
+    let child = std.sys.spawn_io(cmd,std.sys.SpawnOptions {
+        stdin:.Inherit, stdout:.Inherit, stderr:.Null, own_group:false, reset_sigpipe:true
+    }) catch { e => { fail download_exec_error(lms,model,e) } }
+    let status = std.sys.IoChild.wait(move child) catch { e => { fail download_exec_error(lms,model,e) } }
+    if status is .Code(0) { return }
+    let code = match status { .Code(n) => std.text.show(n), _ => "-1" }
+    fail Error { kind:.Other, message:"Model download failed with exit code: $code" }
+}

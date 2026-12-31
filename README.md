@@ -30,6 +30,17 @@ listeners are restricted to IPv4 loopback, even though Rust accepts other
 listen addresses. The binding does not translate arbitrary Axum routers.
 Run `make trace-bridge-parity` in codex-infinity-blood for live comparisons.
 
+## GNU/Linux LM Studio
+
+`rust2blood libraries ../codex-infinity/codex-rs codex-lmstudio` checks both
+production modules, the Cargo dependencies and the HTTP pool entry points.
+The generated client owns the readiness sequence, model list parsing, JSON
+load requests and `lms` child processes. Supply an `HttpTransport` layer
+backed by the application's Other-route pool. Use the five-second timeout
+only for connecting, not for the response. The layer must schedule submitted
+requests in the background; it owns the HTTP policy, TLS and job lifetime.
+See `make lmstudio-parity` in codex-infinity-blood for a loopback consumer.
+
 ## Linux user input
 
 `rust2blood libraries ../codex-infinity/codex-rs codex-user-input` emits

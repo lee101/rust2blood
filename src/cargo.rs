@@ -35,6 +35,8 @@ mod headers_helper;
 mod install;
 #[path = "cargo_links.rs"]
 mod links;
+#[path = "lmstudio.rs"]
+mod lmstudio;
 #[path = "memories_read.rs"]
 mod memories_read;
 #[path = "milestones.rs"]
@@ -232,6 +234,25 @@ fn translate(
     if !program && pkg["name"] == trace_bridge::PACKAGE {
         let code = trace_bridge::translate(dir, pkg, namespace, target, entries)?;
         types.insert("TraceWebSocket".into(), format!("{namespace}.TraceWebSocket"));
+        return Ok(code);
+    }
+    if !program && pkg["name"] == lmstudio::PACKAGE {
+        let code = lmstudio::translate(root, namespace, target, pkg, members)?;
+        for name in [
+            "LMStudioClient",
+            "Request",
+            "Response",
+            "Error",
+            "ErrorKind",
+            "HttpTransport",
+        ] {
+            types.insert(name.into(), format!("{namespace}.{name}"));
+        }
+        exports.insert("ensure_oss_ready".into(), 2);
+        items.insert(
+            "DEFAULT_OSS_MODEL".into(),
+            (format!("{namespace}.default_oss_model"), None),
+        );
         return Ok(code);
     }
     if !program && pkg["name"] == user_input::PACKAGE {
@@ -1442,6 +1463,7 @@ fn run_inner(
                     for dep in array(pkg, "dependencies")? {
                         if agent_graph::bound(pkg, dep)
                             || git_discovery::bound(pkg, dep)
+                            || lmstudio::bound(pkg, dep)
                             || user_input::bound(pkg, dep)
                             || provider_services::bound(pkg, dep)
                             || context_ids::inline_protocol(pkg, dep)
