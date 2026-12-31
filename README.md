@@ -30,6 +30,18 @@ listeners are restricted to IPv4 loopback, even though Rust accepts other
 listen addresses. The binding does not translate arbitrary Axum routers.
 Run `make trace-bridge-parity` in codex-infinity-blood for live comparisons.
 
+## GNU/Linux keyring store
+
+`rust2blood libraries /path/to/codex-rs codex-keyring-store` checks the
+active Rust modules and both keyring feature declarations. The Blood library
+implements entry lifetime, missing-entry handling, headless Secret Service
+lookup, error redaction and typed Linux cause classification. The application
+must supply `KeyringApi` for OS operations; no storage fallback is installed.
+Ambiguity carries a count, not native credential objects. The separate
+account-keyed mock is for tests only. Run `cargo test keyring::` for the
+contract guards and `make keyring-parity` in codex-infinity-blood for the
+isolated Rust and Blood consumers.
+
 ## Linux plugin models
 
 `rust2blood libraries /path/to/codex-rs codex-plugin` emits the plugin

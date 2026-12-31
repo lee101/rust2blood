@@ -160,7 +160,11 @@ pub fn translate(
         }
         return Ok(format!(
             "{bindings}\n{}",
-            include_str!("response_debug.blood")
+            concat!(
+                include_str!("response_debug.blood"),
+                "\n",
+                include_str!("json_surrogates.blood")
+            )
         ));
     }
     let body = if pkg["name"] == COPY_FILE {

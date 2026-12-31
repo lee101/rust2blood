@@ -89,7 +89,9 @@ pub fn translate(
         concat!(
             include_str!("ollama.blood"),
             "\n",
-            include_str!("semver.blood")
+            include_str!("semver.blood"),
+            "\n",
+            include_str!("json_surrogates.blood")
         )
     ))
 }

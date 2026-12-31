@@ -33,6 +33,8 @@ mod git_discovery;
 mod headers_helper;
 #[path = "install.rs"]
 mod install;
+#[path = "keyring.rs"]
+mod keyring;
 #[path = "cargo_links.rs"]
 mod links;
 #[path = "lmstudio.rs"]
@@ -240,6 +242,17 @@ fn translate(
     if !program && pkg["name"] == trace_bridge::PACKAGE {
         let code = trace_bridge::translate(dir, pkg, namespace, target, entries)?;
         types.insert("TraceWebSocket".into(), format!("{namespace}.TraceWebSocket"));
+        return Ok(code);
+    }
+    if !program && pkg["name"] == keyring::PACKAGE {
+        let code = keyring::translate(dir, namespace, target, pkg)?;
+        for name in ["KeyringStore", "DefaultKeyringStore", "CredentialStoreError"] {
+            types.insert(name.into(), format!("{namespace}.{name}"));
+        }
+        types.insert(
+            "tests::MockKeyringStore".into(),
+            format!("{namespace}.MockKeyringStore"),
+        );
         return Ok(code);
     }
     if !program && pkg["name"] == ollama::PACKAGE {

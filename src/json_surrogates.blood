@@ -1,0 +1,26 @@
+// Blood JSON replaces lone UTF-16 surrogates with U+FFFD. Serde rejects
+// the entire document. Skip escaped backslashes so literal "\\u" survives.
+priv fn paired_surrogates(s:str) -> bool {
+    let i:u64 = 0
+    let pending = false
+    while i < s.len() {
+        if s.byte(i) != 92 {
+            if pending { return false }
+            i += 1
+            continue
+        }
+        if i+6 > s.len() || s.byte(i+1) != 117 {
+            if pending { return false }
+            i += 2
+            continue
+        }
+        let d = s.byte(i+2)
+        let n = s.byte(i+3)
+        let high = (d == 68 || d == 100) && ((n >= 56 && n <= 57) || (n >= 65 && n <= 66) || (n >= 97 && n <= 98))
+        let low = (d == 68 || d == 100) && ((n >= 67 && n <= 70) || (n >= 99 && n <= 102))
+        if pending != low { return false }
+        pending = high
+        i += 6
+    }
+    !pending
+}

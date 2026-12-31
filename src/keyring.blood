@@ -1,0 +1,294 @@
+// The platform adapter supplies typed causes in source-chain order, not
+// credential payloads or guessed classifications from exception text.
+pub enum Cause { Io(str), SharedIo(str), Locked, Unavailable, Other }
+pub struct NativeError { pub message:str, pub causes:Vec<Cause> = [] }
+pub enum KeyringError {
+    NoEntry, BadEncoding(Vec<u8>), Ambiguous(u64), TooLong(str,u64), Invalid(str,str),
+    PlatformFailure(NativeError), NoStorageAccess(NativeError)
+}
+pub struct CredentialStoreError { priv error:KeyringError }
+pub fn CredentialStoreError.new(error:KeyringError) -> CredentialStoreError {
+    CredentialStoreError { error:error.clone() }
+}
+pub fn CredentialStoreError.into_error(move e:CredentialStoreError) -> KeyringError { move e.error }
+
+impl std.Show for KeyringError {
+    fn show(e:Self,mut out:str) {
+        match e {
+            .NoEntry => out.push("No matching entry found in secure storage"),
+            .BadEncoding(_) => out.push("Data is not UTF-8 encoded"),
+            .Ambiguous(n) => out.push("Entry is matched by $n credentials"),
+            .TooLong(name,limit) => out.push("Attribute '$name' is longer than platform limit of $limit chars"),
+            .Invalid(name,reason) => out.push("Attribute $name is invalid: $reason"),
+            .PlatformFailure(err) => out.push("Platform secure storage failure: ${err.message}"),
+            .NoStorageAccess(err) => out.push("Couldn't access platform secure storage: ${err.message}")
+        }
+    }
+}
+impl std.Show for CredentialStoreError {
+    fn show(e:Self,mut out:str) { e.error.show(mut out) }
+}
+pub fn CredentialStoreError.message(e:CredentialStoreError) -> str { std.text.show(e) }
+pub fn CredentialStoreError.failure_reason(e:CredentialStoreError) -> Option<str> {
+    match e.error {
+        .BadEncoding(_) => .Some("bad_encoding"),
+        .Ambiguous(_) => .Some("ambiguous"),
+        .TooLong(_,_) => .Some("too_long"),
+        _ => .None
+    }
+}
+pub fn CredentialStoreError.source(e:CredentialStoreError) -> Option<KeyringError> {
+    match e.error {
+        .BadEncoding(_) => .None,
+        .Ambiguous(_) => .None,
+        _ => .Some(e.error.clone())
+    }
+}
+priv fn classify(err:NativeError) -> str {
+    for cause in err.causes {
+        match cause {
+            .Io(kind) => { return kind.clone() },
+            .SharedIo(kind) => { return kind.clone() },
+            .Locked => { return "WouldBlock" },
+            .Unavailable => { return "NotConnected" },
+            .Other => {}
+        }
+    }
+    "Other"
+}
+pub fn CredentialStoreError.io_kind(e:CredentialStoreError) -> str {
+    match e.error {
+        .PlatformFailure(err) => classify(err),
+        .NoStorageAccess(err) => classify(err),
+        _ => "Other"
+    }
+}
+
+pub service KeyringStore {
+    fn load(service:str,account:str) -> Result<Option<str>,CredentialStoreError>
+    fn save(service:str,account:str,value:str) -> Result<(),CredentialStoreError>
+    fn delete(service:str,account:str) -> Result<bool,CredentialStoreError>
+}
+
+// Mirrors the public Rust test helper. Its account-keyed credentials are
+// independent of all platform entries, including when an error is injected.
+priv struct MockEntry { value:Option<str> = .None, error:Option<KeyringError> = .None }
+priv struct Accounts {
+    active:Map<str,u64>
+    entries:Vec<MockEntry>
+}
+pub struct MockKeyringStore { priv state:std.sync.Mutex<Accounts> }
+pub struct MockCredential { priv slot:u64 }
+impl std.Show for MockKeyringStore { fn show(s:Self,mut out:str) { out.push("MockKeyringStore") } }
+pub fn MockKeyringStore.default() -> MockKeyringStore {
+    MockKeyringStore { state:std.sync.Mutex.new(Accounts { active:Map.new<str,u64>(), entries:[] }) }
+}
+pub fn MockKeyringStore.close(move s:MockKeyringStore) {
+    let _ = std.sync.Mutex.into_inner(move s.state)
+}
+priv fn slot(mut a:Accounts,account:str) -> u64 {
+    if a.active.get_cloned(account) is .Some(i) { return i }
+    let id = a.entries.len()
+    a.entries.push(MockEntry {})
+    a.active.insert(account.clone(),id)
+    id
+}
+pub fn MockKeyringStore.credential(s:MockKeyringStore,account:str) -> MockCredential {
+    s.state.with { mut a => MockCredential { slot:slot(mut a,account) } }
+}
+pub fn MockCredential.set_error(c:MockCredential,s:MockKeyringStore,error:KeyringError) {
+    s.state.with { mut a => a.entries[c.slot].error = .Some(error.clone()) }
+}
+pub fn MockKeyringStore.set_error(s:MockKeyringStore,account:str,error:KeyringError) {
+    s.credential(account).set_error(s,error)
+}
+pub fn MockKeyringStore.contains(s:MockKeyringStore,account:str) -> bool {
+    s.state.with { mut a => a.active.get_cloned(account) is .Some(_) }
+}
+priv fn take_error(mut entry:MockEntry) -> Option<KeyringError> {
+    let err = entry.error.clone()
+    entry.error = .None
+    move err
+}
+priv fn read_mock(mut entry:MockEntry) -> Result<str,KeyringError> {
+    if take_error(mut entry) is .Some(err) { return .Err(err.clone()) }
+    if entry.value is .Some(value) { return .Ok(value.clone()) }
+    .Err(.NoEntry)
+}
+priv fn write_mock(mut entry:MockEntry,value:str) -> Result<(),KeyringError> {
+    if take_error(mut entry) is .Some(err) { return .Err(err.clone()) }
+    entry.value = .Some(value.clone())
+    .Ok(())
+}
+priv fn delete_mock(mut entry:MockEntry) -> Result<(),KeyringError> {
+    if take_error(mut entry) is .Some(err) { return .Err(err.clone()) }
+    if entry.value is .None { return .Err(.NoEntry) }
+    entry.value = .None
+    .Ok(())
+}
+pub fn MockCredential.get_password(c:MockCredential,s:MockKeyringStore) -> Result<str,KeyringError> {
+    s.state.with { mut a => read_mock(mut a.entries[c.slot]) }
+}
+pub fn MockCredential.set_password(c:MockCredential,s:MockKeyringStore,value:str) -> Result<(),KeyringError> {
+    s.state.with { mut a => write_mock(mut a.entries[c.slot],value) }
+}
+pub fn MockCredential.delete_credential(c:MockCredential,s:MockKeyringStore) -> Result<(),KeyringError> {
+    s.state.with { mut a => delete_mock(mut a.entries[c.slot]) }
+}
+priv fn loaded(result:Result<str,KeyringError>) -> Result<Option<str>,CredentialStoreError> {
+    match result {
+        .Ok(v) => .Ok(.Some(v.clone())),
+        .Err(.NoEntry) => .Ok(.None),
+        .Err(e) => .Err(CredentialStoreError.new(e))
+    }
+}
+priv fn saved(result:Result<(),KeyringError>) -> Result<(),CredentialStoreError> {
+    match result { .Ok(_) => .Ok(()), .Err(e) => .Err(CredentialStoreError.new(e)) }
+}
+priv fn deleted(result:Result<(),KeyringError>) -> Result<bool,CredentialStoreError> {
+    match result {
+        .Ok(_) => .Ok(true),
+        .Err(.NoEntry) => .Ok(false),
+        .Err(e) => .Err(CredentialStoreError.new(e))
+    }
+}
+pub fn MockKeyringStore.load(s:MockKeyringStore,service:str,account:str) -> Result<Option<str>,CredentialStoreError> {
+    s.state.with { mut a =>
+        if a.active.get_cloned(account) is .Some(i) { loaded(read_mock(mut a.entries[i])) } else { .Ok(.None) }
+    }
+}
+pub fn MockKeyringStore.saved_value(s:MockKeyringStore,account:str) -> Option<str> {
+    match s.load("",account) { .Ok(value) => value.clone(), .Err(_) => .None }
+}
+pub fn MockKeyringStore.save(s:MockKeyringStore,service:str,account:str,value:str) -> Result<(),CredentialStoreError> {
+    s.state.with { mut a =>
+        let i = slot(mut a,account)
+        saved(write_mock(mut a.entries[i],value))
+    }
+}
+pub fn MockKeyringStore.delete(s:MockKeyringStore,service:str,account:str) -> Result<bool,CredentialStoreError> {
+    s.state.with { mut a =>
+        if a.active.get_cloned(account) is .Some(i) {
+            let result = deleted(delete_mock(mut a.entries[i]))
+            if result is .Ok(_) { let _ = a.active.remove(account) }
+            move result
+        } else { .Ok(false) }
+    }
+}
+
+// Each entry owns its native session and any item handles until close.
+// A target is present only for a direct Secret Service credential, not
+// persistent keyutils entries that happen to use it internally.
+pub struct Entry { pub id:u64, pub secret_service_target:Option<str> = .None }
+pub enum Search {
+    AllCollections { service:str, username:str, target:str },
+    DefaultCollection { service:str, username:str }
+}
+pub struct Matches { pub unlocked:Vec<u64> = [], pub locked:Vec<u64> = [] }
+pub service KeyringApi {
+    fn open(service:str,account:str) -> Result<Entry,KeyringError>
+    fn close(id:u64)
+    fn get_password(id:u64) -> Result<str,KeyringError>
+    fn set_password(id:u64,value:str) -> Result<(),KeyringError>
+    fn delete_credential(id:u64) -> Result<(),KeyringError>
+    fn connect_dh(id:u64) -> Result<(),NativeError>
+    fn search(id:u64,scope:Search) -> Result<Matches,KeyringError>
+    fn credential_from_item(id:u64,item:u64) -> Result<(),KeyringError>
+    fn ensure_unlocked(id:u64,item:u64) -> Result<(),KeyringError>
+    fn item_password(id:u64,item:u64) -> Result<str,KeyringError>
+}
+
+priv fn headless_read(id:u64,service:str,account:str) -> Result<str,KeyringError> needs { KeyringApi } {
+    if KeyringApi.connect_dh(id) is .Err(e) { return .Err(.PlatformFailure(e.clone())) }
+    let exact = Search.AllCollections { service:service.clone(), username:account.clone(), target:"default" }
+    let found = match KeyringApi.search(id,exact) {
+        .Ok(data) => data.clone(),
+        .Err(e) => { return .Err(e.clone()) }
+    }
+    let items = found.unlocked.clone()
+    items.append_cloned(found.locked)
+    if items.is_empty() {
+        let legacy = Search.DefaultCollection { service:service.clone(), username:account.clone() }
+        match KeyringApi.search(id,legacy) {
+            .Err(e) => { return .Err(e.clone()) },
+            .Ok(other) => { items.append_cloned(other.unlocked); items.append_cloned(other.locked) }
+        }
+    }
+    if items.is_empty() { return .Err(.NoEntry) }
+    if items.len() > 1 {
+        for item in items {
+            if KeyringApi.credential_from_item(id,item) is .Err(e) { return .Err(e.clone()) }
+        }
+        return .Err(.Ambiguous(items.len()))
+    }
+    // Never call an unlock operation in the headless path.
+    if KeyringApi.ensure_unlocked(id,items[0]) is .Err(e) { return .Err(e.clone()) }
+    KeyringApi.item_password(id,items[0])
+}
+
+priv fn has_display() -> bool needs { std.sys.Env } {
+    for name in ["DISPLAY","WAYLAND_DISPLAY"] {
+        if std.sys.Env.var_bytes(name) is .Some(value) && !value.is_empty() { return true }
+    }
+    false
+}
+
+pub struct DefaultKeyringStore {}
+priv fn load_entry(service:str,account:str,display:bool) -> Result<Option<str>,CredentialStoreError> needs { KeyringApi } {
+    let entry = match KeyringApi.open(service,account) {
+        .Ok(value) => value.clone(),
+        .Err(e) => { return .Err(CredentialStoreError.new(e)) }
+    }
+    let password = if !display && entry.secret_service_target == .Some("default") {
+        headless_read(entry.id,service,account)
+    } else { KeyringApi.get_password(entry.id) }
+    KeyringApi.close(entry.id)
+    loaded(password)
+}
+pub fn DefaultKeyringStore.load(s:DefaultKeyringStore,service:str,account:str)
+    -> Result<Option<str>,CredentialStoreError> needs { KeyringApi,std.sys.Env } {
+    load_entry(service,account,has_display())
+}
+pub fn DefaultKeyringStore.save(s:DefaultKeyringStore,service:str,account:str,value:str)
+    -> Result<(),CredentialStoreError> needs { KeyringApi } {
+    let entry = match KeyringApi.open(service,account) {
+        .Ok(value) => value.clone(),
+        .Err(e) => { return .Err(CredentialStoreError.new(e)) }
+    }
+    let result = KeyringApi.set_password(entry.id,value)
+    KeyringApi.close(entry.id)
+    saved(result)
+}
+pub fn DefaultKeyringStore.delete(s:DefaultKeyringStore,service:str,account:str)
+    -> Result<bool,CredentialStoreError> needs { KeyringApi } {
+    let entry = match KeyringApi.open(service,account) {
+        .Ok(value) => value.clone(),
+        .Err(e) => { return .Err(CredentialStoreError.new(e)) }
+    }
+    let result = KeyringApi.delete_credential(entry.id)
+    KeyringApi.close(entry.id)
+    deleted(result)
+}
+
+pub layer NativeStore:KeyringStore needs { KeyringApi,std.sys.Env } {
+    fn load(service:str,account:str) -> Result<Option<str>,CredentialStoreError> {
+        DefaultKeyringStore {}.load(service,account)
+    }
+    fn save(service:str,account:str,value:str) -> Result<(),CredentialStoreError> {
+        DefaultKeyringStore {}.save(service,account,value)
+    }
+    fn delete(service:str,account:str) -> Result<bool,CredentialStoreError> {
+        DefaultKeyringStore {}.delete(service,account)
+    }
+}
+pub layer MockStore(store:MockKeyringStore):KeyringStore {
+    fn load(service:str,account:str) -> Result<Option<str>,CredentialStoreError> {
+        store.load(service,account)
+    }
+    fn save(service:str,account:str,value:str) -> Result<(),CredentialStoreError> {
+        store.save(service,account,value)
+    }
+    fn delete(service:str,account:str) -> Result<bool,CredentialStoreError> {
+        store.delete(service,account)
+    }
+}
