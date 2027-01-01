@@ -650,6 +650,13 @@ fn translate(
                 exports.insert(name.into(), 1);
             }
             &["ApiError", "TransportError", "ResponseDebugContext", "CodexHeaderMap", "Header"]
+        } else if pkg["name"] == provider_services::BOARD_HOST {
+            exports.insert("install_agent_message_board".into(), 0);
+            exports.insert("delete_agent_message_boards".into(), 1);
+            exports.insert("local_board_host".into(), 1);
+            &["LocalBoardHost", "BoardConfig", "BoardBackend", "Connection", "PostPreview",
+              "NotificationDelivery", "HostError", "Actor", "BoardRuntime", "BoardRegistry",
+              "Communication", "BoardFactory"]
         } else if pkg["name"] == provider_services::COPY_FILE {
             exports.insert("install".into(), 0);
             &["CopyFileTool", "CopyFileArgs", "CopyEndpoints", "CopyError", "IoKind", "Registry"]

@@ -10,9 +10,23 @@ pub const OSS: &str = "codex-utils-oss";
 pub const RESPONSE: &str = "codex-response-debug-context";
 const CONNECTORS: &str = "codex-connectors-extension";
 pub const COPY_FILE: &str = "codex-multi-env-copy-file";
+pub const BOARD_HOST: &str = "codex-agent-message-board-host";
 
 fn deps(pkg: &Value) -> &'static [&'static str] {
     match pkg["name"].as_str() {
+        Some(BOARD_HOST) => &[
+            "chrono",
+            "codex-agent-message-board-client",
+            "codex-agent-message-board-extension",
+            "codex-core",
+            "codex-extension-api",
+            "codex-features",
+            "codex-message-board",
+            "codex-protocol",
+            "codex-state",
+            "codex-thread-store",
+            "futures",
+        ],
         Some(COPY_FILE) => &[
             "codex-extension-api",
             "codex-tools",
@@ -66,7 +80,8 @@ pub fn bound(pkg: &Value, dep: &Value) -> bool {
         && dep["rename"].is_null()
         && dep["target"].is_null()
         && dep["optional"] == false
-        && dep["uses_default_features"] == !(copy && dep["name"] == "futures")
+        && dep["uses_default_features"]
+            == !((copy || pkg["name"] == BOARD_HOST) && dep["name"] == "futures")
         && dep["features"] == serde_json::json!(features)
 }
 
@@ -105,6 +120,33 @@ fn check_error(source: &str, expected: &str) -> Result<(), String> {
         }
     }
     Err(format!("unsupported {} projection", reference.ident))
+}
+
+fn check_method(source: &str, owner: &str, expected: &str) -> Result<(), String> {
+    let reference: syn::ImplItemFn = syn::parse_str(expected).map_err(|e| e.to_string())?;
+    for item in parse(source)?.items {
+        if let syn::Item::Impl(block) = item
+            && block.trait_.is_none()
+            && block.self_ty.to_token_stream().to_string() == owner
+        {
+            for member in block.items {
+                if let syn::ImplItem::Fn(mut method) = member
+                    && method.sig.ident == reference.sig.ident
+                {
+                    method.attrs.retain(|a| !a.path().is_ident("doc"));
+                    if method.to_token_stream().to_string()
+                        == reference.to_token_stream().to_string()
+                    {
+                        return Ok(());
+                    }
+                }
+            }
+        }
+    }
+    Err(format!(
+        "unsupported {owner}::{} contract",
+        reference.sig.ident
+    ))
 }
 
 fn verify_constant(source: &str, name: &str, value: &str) -> Result<(), String> {
@@ -167,7 +209,22 @@ pub fn translate(
             )
         ));
     }
-    let body = if pkg["name"] == COPY_FILE {
+    let body = if pkg["name"] == BOARD_HOST {
+        check(target, &root, include_str!("board_host.rs.in"))?;
+        check_method(
+            &dependency("codex-message-board", "src/types.rs")?,
+            "PostPreview",
+            include_str!("board_notice.rs.in"),
+        )?;
+        let connection = dependency("codex-message-board", "src/local/connection.rs")?;
+        for method in [
+            include_str!("board_path.rs.in"),
+            include_str!("board_same.rs.in"),
+        ] {
+            check_method(&connection, "LocalBoardConnection", method)?;
+        }
+        include_str!("board_host.blood").to_owned()
+    } else if pkg["name"] == COPY_FILE {
         let dir = source.parent().ok_or("missing module directory")?;
         check(target, &root, include_str!("copy_file.rs.in"))?;
         check(
@@ -225,6 +282,7 @@ mod tests {
         )
         .unwrap();
         for (source, token) in [
+            (include_str!("board_host.rs.in"), "1024"),
             (include_str!("copy_tool.rs.in"), "read_file_stream"),
             (include_str!("copy_extension.rs.in"), "tool_contributor"),
             (include_str!("response_debug.rs.in"), "auth_error_code"),
@@ -235,6 +293,14 @@ mod tests {
             check(&target, source, source).unwrap();
             assert!(check(&target, &source.replace(token, "changed"), source).is_err());
         }
+    }
+
+    #[test]
+    fn rejects_board_identity_drift() {
+        let method = include_str!("board_same.rs.in");
+        let source = format!("impl LocalBoardConnection {{ {method} }}");
+        check_method(&source, "LocalBoardConnection", method).unwrap();
+        assert!(check_method(&source.replace("==", "!="), "LocalBoardConnection", method).is_err());
     }
 
     #[test]
