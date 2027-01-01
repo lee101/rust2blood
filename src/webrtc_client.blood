@@ -1,0 +1,213 @@
+
+pub fn runtime_environment() -> Vec<(str,str)> {
+    [("GST_PLUGIN_PATH",""), ("GST_PLUGIN_PATH_1_0",""),
+     ("GST_PLUGIN_SYSTEM_PATH",""), ("GST_PLUGIN_SYSTEM_PATH_1_0",""),
+     ("GST_REGISTRY","/dev/null"), ("GST_REGISTRY_UPDATE","no"), ("GST_REGISTRY_FORK","no")]
+}
+pub fn child_environment(vars:Vec<(str,str)>) -> Map<str,str> {
+    let output = Map.new<str,str>()
+    for (key,value) in vars {
+        if !std.text.is_ascii(key) { continue }
+        let allowed = match std.text.upper(key) {
+            "SYSTEMROOT" | "WINDIR" | "HOME" | "USERPROFILE" | "LOCALAPPDATA" | "APPDATA" |
+            "TEMP" | "TMP" | "TMPDIR" | "XDG_RUNTIME_DIR" | "PULSE_SERVER" | "PULSE_COOKIE" |
+            "PIPEWIRE_REMOTE" | "DBUS_SESSION_BUS_ADDRESS" | "HTTP_PROXY" | "HTTPS_PROXY" |
+            "ALL_PROXY" | "NO_PROXY" | "SSL_CERT_FILE" | "SSL_CERT_DIR" | "REQUESTS_CA_BUNDLE" |
+            "CURL_CA_BUNDLE" => true,
+            _ => false,
+        }
+        if allowed { output.insert(key.clone(),value.clone()) }
+    }
+    for (key,value) in runtime_environment() { output.insert(key.clone(),value.clone()) }
+    move output
+}
+pub fn plugin_directory(candidates:Vec<str>) -> Option<str> needs { std.sys.Fs } {
+    for candidate in candidates {
+        if (try std.sys.Fs.stat_follow_os(std.path.OsPath.from_str(candidate))) is .Ok(info) && info.kind is .Dir {
+            return .Some(candidate.clone())
+        }
+    }
+    .None
+}
+
+pub struct Abort { priv flag:std.sync.Shared<std.sync.Atomic<bool>> }
+pub fn Abort.new() -> Abort { Abort { flag:std.sync.Shared.new_atomic(false) } }
+pub fn Abort.share(a:Abort) -> Abort { Abort { flag:a.flag.share() } }
+pub fn Abort.stop(a:Abort) { a.flag.with { flag => flag.store(true,.Release) } }
+pub fn Abort.stopped(a:Abort) -> bool {
+    std.tasks.scope_cancelled() || a.flag.with { flag => flag.load(.Acquire) }
+}
+pub fn Abort.release(move a:Abort) {
+    std.sync.Shared.release_atomic(move a.flag)
+}
+
+pub linear struct VoiceHost {
+    priv child:@codex-utils-pty@.Child
+    priv output:MessageReader
+    priv abort:Abort
+}
+pub fn VoiceHost.release(move h:VoiceHost) needs { @codex-utils-pty@.Linux } {
+    let VoiceHost { child, abort, .. } = move h
+    @codex-utils-pty@.Child.close(move child)
+    Abort.release(move abort)
+}
+pub fn VoiceHost.exit_stage(h:VoiceHost) -> Option<HelperExitStage> {
+    HelperExitStage.from_code(h.child.exit_code() ?? -1)
+}
+priv fn wait_for_exit(mut h:VoiceHost, wait_ms:u64) -> i32
+    needs { @codex-utils-pty@.Linux, std.sys.Clock, std.sys.Process } fails { VoiceError }
+{
+    let start = std.sys.Clock.now()
+    loop {
+        let status = h.child.try_wait() catch { e => fail .Io(e.code) }
+        if status is .Some(code) { return code }
+        if (std.sys.Clock.now()-start)/1000000 >= wait_ms { fail .Timeout }
+        if h.abort.stopped() { fail .Cancelled }
+        if h.child.can_read() { let _ = h.child.read_next(5) catch { e => fail .Io(e.code) } }
+        else { std.sys.Clock.sleep(std.time.millis(2)) }
+    }
+}
+priv fn request(mut h:VoiceHost, message:Message, timeout_ms:u64) -> Message
+    needs { @codex-utils-pty@.Linux, std.sys.Process, std.sys.Clock } fails { VoiceError }
+{
+    let start = std.sys.Clock.now()
+    let frame = encode_frame(message)?
+    let sent = 0u64
+    loop {
+        if h.abort.stopped() { fail .Cancelled }
+        if (std.sys.Clock.now()-start)/1000000 >= timeout_ms { fail .Timeout }
+        if sent < frame.len() {
+            sent += h.child.write(frame[sent..frame.len()]) catch { e => fail .Io(e.code) }
+        }
+        if sent == frame.len() {
+            match h.output.next()? {
+                .Some(reply) => return move reply,
+                .None => {},
+            }
+        }
+        if !h.child.stdout_open() {
+            let _ = try wait_for_exit(mut h,250)
+            fail .UnexpectedEof
+        }
+        let wait = if sent == frame.len() { 10i32 } else { 1i32 }
+        let chunk = h.child.read_next(wait) catch { e => fail .Io(e.code) }
+        if chunk is .Some(data) && data.stream is .Stdout {
+            // PTY reads up to 16 KiB. Preserve the 8 KiB reader boundary.
+            let n = std.num.min(8192u64,data.bytes.len())
+            h.output.push(data.bytes[0..n])?
+            if data.bytes.len() > n { h.output.push(data.bytes[n..data.bytes.len()])? }
+        }
+    }
+}
+priv fn exchange(mut host:VoiceHost, message:Message, expected:Message, timeout_ms:u64)
+    needs { @codex-utils-pty@.Linux, std.sys.Process, std.sys.Clock } fails { VoiceError }
+{
+    if request(mut host,message,timeout_ms)? != expected { fail .UnexpectedReply }
+}
+pub fn VoiceHost.connect_with_abort(package:@codex-install-context@.CodexPackageLayout, build_commit:str, abort:Abort) -> VoiceHost
+    needs { @codex-utils-pty@.Linux, std.sys.Process, std.sys.Fs, std.sys.Env, std.sys.Clock } fails { VoiceError }
+{
+    let root = std.sys.Fs.resolve(package.package_dir) catch { _ => fail .InvalidPackage }
+    let path = std.path.join(root,"codex-resources/voice/bin/codex-voice-host")
+    let real = std.sys.Fs.resolve(path) catch { _ => fail .InvalidPackage }
+    if real != path { fail .InvalidPackage }
+    let cmd = @codex-utils-pty@.Command.new(path)
+    cmd.current_dir(root)
+    cmd.process_mode(.NewSession)
+    cmd.descriptor_policy(.Explicit)
+    cmd.envs(child_environment(std.sys.Env.vars()))
+    let multiarch = if std.os.host_cpu() is .Aarch64 { "/usr/lib/aarch64-linux-gnu/alsa-lib" }
+                    else { "/usr/lib/x86_64-linux-gnu/alsa-lib" }
+    if plugin_directory([multiarch,"/usr/lib64/alsa-lib","/usr/lib/alsa-lib"]) is .Some(dir) {
+        cmd.env("ALSA_PLUGIN_DIR",dir)
+    }
+    if abort.stopped() { fail .Cancelled }
+    let child = cmd.spawn() catch { e => fail .Io(e.code) }
+    let host = VoiceHost { child:move child, output:MessageReader.new(), abort:abort.share() }
+    let hello = Message.Hello { protocol:1, build_commit:build_commit.clone() }
+    exchange(mut host,hello,.Ready,30000) catch { e => {
+        VoiceHost.release(move host)
+        fail move e
+    } }
+    move host
+}
+pub fn VoiceHost.connect(package:@codex-install-context@.CodexPackageLayout, build_commit:str) -> VoiceHost
+    needs { @codex-utils-pty@.Linux, std.sys.Process, std.sys.Fs, std.sys.Env, std.sys.Clock } fails { VoiceError }
+{
+    let abort = Abort.new()
+    defer Abort.release(move abort)
+    VoiceHost.connect_with_abort(package,build_commit,abort)?
+}
+pub fn VoiceHost.list_devices(mut host:VoiceHost, kind:AudioDeviceKind) -> Vec<AudioDevice>
+    needs { @codex-utils-pty@.Linux, std.sys.Process, std.sys.Clock } fails { VoiceError }
+{
+    match request(mut host,.ListDevices { kind },5000)? {
+        .DeviceList { devices } => move devices,
+        _ => fail .UnexpectedReply,
+    }
+}
+pub fn VoiceHost.initialize_runtime(mut host:VoiceHost)
+    needs { @codex-utils-pty@.Linux, std.sys.Process, std.sys.Clock } fails { VoiceError }
+{
+    exchange(mut host,.InitializeRuntime,.RuntimeReady,30000)?
+}
+pub fn VoiceHost.start_transport(mut host:VoiceHost, path:[u8]) -> SessionDescription
+    needs { @codex-utils-pty@.Linux, std.sys.Process, std.sys.Clock } fails { VoiceError }
+{
+    let lock = UnixPath { bytes:[] }
+    lock.bytes.push_bytes(path)
+    exchange(mut host,.ClaimVoice { lock_path:move lock },.VoiceClaimed,5000) catch { e => {
+        if e is .Timeout { fail .Failure(.VoiceInUse) }
+        fail move e
+    } }
+    match request(mut host,.StartTransport,20000)? {
+        .Offer { sdp } => move sdp,
+        _ => fail .UnexpectedReply,
+    }
+}
+pub fn VoiceHost.apply_answer_message(mut host:VoiceHost, answer:Message)
+    needs { @codex-utils-pty@.Linux, std.sys.Process, std.sys.Clock } fails { VoiceError }
+{
+    if !(answer is .ApplyAnswer { sdp:_, bootstrap:_ }) { fail .InvalidFrame }
+    match request(mut host,answer,20000)? {
+        .TransportReady => {},
+        .TransportTimedOut => {
+            if host.child.id() is .Some(pid) {
+                @codex-utils-pty@.kill_process_group(pid) catch { e => fail .Io(e.code) }
+            }
+            host.child.kill() catch { e => fail .Io(e.code) }
+            fail .Failure(.NegotiationTimedOut)
+        },
+        _ => fail .UnexpectedReply,
+    }
+}
+pub fn VoiceHost.apply_answer(mut host:VoiceHost, sdp:SessionDescription)
+    needs { @codex-utils-pty@.Linux, std.sys.Process, std.sys.Clock } fails { VoiceError }
+{
+    host.apply_answer_message(.ApplyAnswer { sdp:sdp.clone(), bootstrap:.None })?
+}
+pub fn VoiceHost.open_devices(mut host:VoiceHost, selection:AudioDeviceSelection)
+    needs { @codex-utils-pty@.Linux, std.sys.Process, std.sys.Clock } fails { VoiceError }
+{
+    exchange(mut host,.OpenDevices { selection:selection.clone() },.DevicesOpened,5000)?
+}
+pub fn VoiceHost.set_audio_controls(mut host:VoiceHost, controls:AudioControls)
+    needs { @codex-utils-pty@.Linux, std.sys.Process, std.sys.Clock } fails { VoiceError }
+{
+    exchange(mut host,.SetAudioControls { controls },.AudioControlsApplied,5000)?
+}
+pub fn VoiceHost.inspect_audio(mut host:VoiceHost) -> AudioState
+    needs { @codex-utils-pty@.Linux, std.sys.Process, std.sys.Clock } fails { VoiceError }
+{
+    match request(mut host,.InspectAudio,5000)? {
+        .AudioState { state } => state,
+        _ => fail .UnexpectedReply,
+    }
+}
+pub fn VoiceHost.close(move host:VoiceHost)
+    needs { @codex-utils-pty@.Linux, std.sys.Process, std.sys.Clock } fails { VoiceError }
+{
+    defer VoiceHost.release(move host)
+    exchange(mut host,.Close,.Closed,5000)?
+    if wait_for_exit(mut host,5000)? != 0 { fail .Failure(.Shutdown) }
+}

@@ -84,6 +84,17 @@ uses linear child ownership, scoped channel workers and explicit cleanup
 instead of Tokio's background task handles and drop hooks. Run
 `make pty-parity` in codex-infinity-blood for Linux launch comparisons.
 
+## WebRTC control
+
+`rust2blood libraries "$CODEX_RS" codex-realtime-webrtc` checks the Linux
+client, control messages, frame reader, exit phases, ALSA lookup, session
+driver and cross-terminal call ownership. Blood uses a scoped worker,
+linear ownership and explicit cancellation rather than Tokio. The port
+requires the installed same-build voice helper for actual media; it
+translates the controller, not the separate `codex-voice-host` package.
+`make voice-parity` in codex-infinity-blood exercises the bindings against
+the original Rust integration-test peer without opening audio devices.
+
 ## Plugin host
 
 `rust2blood build "$CODEX_RS" codex-plugin-host ./plugin-helper --no-tls`

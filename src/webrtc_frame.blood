@@ -1,0 +1,63 @@
+
+pub fn Message.debug(m:Message) -> str {
+    if m is .Offer { sdp:_ } { return "Offer { sdp: [REDACTED] }" }
+    if m is .ApplyAnswer { sdp:_, bootstrap:_ } { return "ApplyAnswer { sdp: [REDACTED], .. }" }
+    "VoiceMessage { .. }"
+}
+
+pub fn encode_frame(message:Message) -> Vec<u8> fails { VoiceError } {
+    let payload = std.json.encode(message)
+    if payload.len() > MAX_FRAME_BYTES { fail .FrameTooLarge }
+    let frame = Vec.with_capacity<u8>(payload.len()+4)
+    frame.push_u32_be(payload.len().to_u32())
+    frame.push_str(payload)
+    move frame
+}
+priv fn target_size(bytes:[u8]) -> u64 fails { VoiceError } {
+    if bytes.len() < 4 { return 4 }
+    let size = (bytes[0].to_u64()<<24) | (bytes[1].to_u64()<<16) | (bytes[2].to_u64()<<8) | bytes[3].to_u64()
+    if size > MAX_FRAME_BYTES { fail .FrameTooLarge }
+    size+4
+}
+pub fn decode_frame(frame:[u8]) -> Option<Message> fails { VoiceError } {
+    let target = target_size(frame)?
+    if frame.len() < target { return .None }
+    if frame.len() != target { fail .InvalidFrame }
+    let message = std.json.decode_bytes<Message>(frame[4..target]) catch { _ => fail .InvalidFrame }
+    .Some(move message)
+}
+pub fn read_message(reader:std.os.Fd) -> Option<Message> needs { std.sys.Fs } fails { VoiceError } {
+    let pending = std.bytes.Bytes.new()
+    loop {
+        let size = target_size(pending.view_of())?
+        if pending.len() == size { return decode_frame(pending.view_of())? }
+        let n = std.sys.Fs.read_some_max(reader,mut pending,size-pending.len()) catch { _ => fail .Closed }
+        if n == 0 {
+            if pending.len() == 0 { return .None }
+            fail .UnexpectedEof
+        }
+    }
+}
+
+pub struct MessageReader { priv bytes:Vec<u8>, priv offset:u64 = 0 }
+pub fn MessageReader.new() -> MessageReader { MessageReader { bytes:[] } }
+pub fn MessageReader.push(mut r:MessageReader, chunk:[u8]) fails { VoiceError } {
+    if chunk.len() == 0 || chunk.len() > 8192 { fail .InvalidFrame }
+    let keep = r.bytes.len()-r.offset
+    if keep+chunk.len() > MAX_FRAME_BYTES+4+16384 { fail .FrameTooLarge }
+    if r.offset != 0 {
+        r.bytes.copy_within(0,r.offset,keep)
+        r.bytes.truncate(keep)
+        r.offset = 0
+    }
+    r.bytes.push_bytes(chunk)
+    let _ = target_size(r.bytes)?
+}
+pub fn MessageReader.next(mut r:MessageReader) -> Option<Message> fails { VoiceError } {
+    let size = target_size(r.bytes[r.offset..r.bytes.len()])?
+    if size > r.bytes.len()-r.offset { return .None }
+    let message = decode_frame(r.bytes[r.offset..r.offset+size])?
+    r.offset += size
+    if r.offset == r.bytes.len() { r.bytes.clear(); r.offset = 0 }
+    move message
+}

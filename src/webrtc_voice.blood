@@ -1,0 +1,87 @@
+
+pub fn open_voice_lock(path:str) -> std.os.Fd needs { std.sys.Fs } fails { std.sys.IoError } {
+    if !path.starts_with("/") { fail std.sys.io_of(22,path) }
+    let dir = std.path.parent(path) catch { _ => fail std.sys.io_of(22,path) }
+    std.sys.Fs.make_dir_all(dir)?
+    std.sys.Fs.open_mode_os(std.path.OsPath.from_str(path),.ReadWriteCreateNoFollow,384)?
+}
+priv fn try_lock(fd:std.os.Fd) -> bool needs { std.sys.Fs } fails { std.sys.IoError } {
+    std.sys.Fs.lock(fd,.ExclusiveNonBlocking) catch { err => {
+        if err.kind is .WouldBlock || err.kind is .Other { code:11 } { return false }
+        fail move err
+    } }
+    true
+}
+priv linear struct CallLocks { call:std.os.Fd, request:std.os.Fd }
+priv fn close_locks(move locks:CallLocks) needs { std.sys.Fs } {
+    let CallLocks { request, call } = move locks
+    std.sys.Fs.close_quiet(move request)
+    std.sys.Fs.close_quiet(move call)
+}
+pub struct VoiceCall {
+    pub media_path:str
+    priv owner:std.sync.Shared<std.sync.Mutex<Vec<CallLocks>>>
+}
+pub fn VoiceCall.new(media_path:str) -> VoiceCall {
+    VoiceCall { media_path:media_path.clone(), owner:std.sync.Shared.new_mutex(Vec.new<CallLocks>()) }
+}
+pub fn VoiceCall.share(c:VoiceCall) -> VoiceCall {
+    VoiceCall { media_path:c.media_path.clone(), owner:c.owner.share() }
+}
+pub fn VoiceCall.release(move c:VoiceCall) needs { std.sys.Fs } {
+    std.sync.Shared.release_mutex_with(move c.owner) { move pairs =>
+        Vec.drain_with(move pairs) { move pair => close_locks(move pair) }
+    }
+}
+priv fn wait_lock(fd:std.os.Fd, start:u64, abort:Abort)
+    needs { std.sys.Fs, std.sys.Clock } fails { ConnectionError }
+{
+    loop {
+        if abort.stopped() { fail .Failed }
+        if std.sys.Clock.now()-start >= 5000000000 { fail .VoiceInUse }
+        if try_lock(fd) catch { _ => fail .Transport } { return }
+        std.sys.Clock.sleep(std.time.millis(200))
+    }
+}
+priv fn acquire(path:str, start:u64, abort:Abort) -> CallLocks
+    needs { std.sys.Fs, std.sys.Clock } fails { ConnectionError }
+{
+    let call_path = std.path.with_extension(path,"call") catch { _ => fail .Transport }
+    let request_path = std.path.with_extension(path,"request") catch { _ => fail .Transport }
+    let call = open_voice_lock(call_path) catch { _ => fail .Transport }
+    let request = open_voice_lock(request_path) catch { _ => {
+        std.sys.Fs.close_quiet(move call)
+        fail .Transport
+    } }
+    let locks = CallLocks { call:move call, request:move request }
+    wait_lock(locks.request,start,abort) catch { e => { close_locks(move locks); fail e } }
+    wait_lock(locks.call,start,abort) catch { e => { close_locks(move locks); fail e } }
+    std.sys.Fs.lock(locks.request,.Unlock) catch { _ => { close_locks(move locks); fail .Transport } }
+    move locks
+}
+pub fn VoiceCall.claim(c:VoiceCall, abort:Abort)
+    needs { std.sys.Fs, std.sys.Clock } fails { ConnectionError }
+{
+    let start = std.sys.Clock.now()
+    c.owner.with_mutex { mut pairs =>
+        if pairs.is_empty() { pairs.push(acquire(c.media_path,start,abort)?) }
+    }
+}
+pub fn VoiceCall.contended(c:VoiceCall) -> bool needs { std.sys.Fs } fails { std.sys.IoError } {
+    c.owner.with_mutex { mut pairs =>
+        if pairs.is_empty() { false }
+        else if try_lock(pairs[0].request)? {
+            std.sys.Fs.lock(pairs[0].request,.Unlock)?
+            false
+        } else { true }
+    }
+}
+pub fn VoiceCall.takeover_requested(c:VoiceCall, abort:Abort) -> bool
+    needs { std.sys.Clock, std.sys.Fs } fails { std.sys.IoError }
+{
+    while !abort.stopped() {
+        if c.contended()? { return true }
+        std.sys.Clock.sleep(std.time.millis(200))
+    }
+    false
+}

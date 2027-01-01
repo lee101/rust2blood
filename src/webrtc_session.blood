@@ -1,0 +1,238 @@
+
+// The session worker borrows a driver in a Blood task scope. No detached
+// threads; dropping the last logical handle stops work and wakes the driver.
+priv enum SessionCommand { Answer(Message), Controls(AudioControls) }
+priv struct Owner {
+    abort:Abort
+    handles:std.sync.Atomic<u64>
+    commands:std.sync.Channel<SessionCommand>
+    applied:std.sync.Channel<Result<(),ConnectionError>>
+    answered:std.sync.Atomic<bool>
+    controls:std.sync.Mutex<AudioControls>
+    peaks:std.sync.Mutex<AudioState>
+    error:std.sync.Mutex<Option<(ConnectionError,str)>>
+}
+priv fn new_owner(abort:Abort) -> std.sync.Shared<Owner> {
+    std.sync.Shared.new(Owner {
+        abort:abort.share(), handles:std.sync.Atomic.new(1u64), answered:std.sync.Atomic.new(false),
+        commands:std.sync.Channel.new<SessionCommand>(8), applied:std.sync.Channel.new<Result<(),ConnectionError>>(1),
+        controls:std.sync.Mutex.new(AudioControls { microphone_muted:false, speaker_suppressed:false }),
+        peaks:std.sync.Mutex.new(AudioState { microphone_peak:0, speaker_peak:0 }),
+        error:std.sync.Mutex.new<Option<(ConnectionError,str)>>(.None),
+    })
+}
+priv fn stop(o:Owner) { o.abort.stop(); o.commands.close(); o.applied.close() }
+priv fn release_owner(move owner:std.sync.Shared<Owner>) {
+    std.sync.Shared.release_with(move owner) { move o =>
+        Abort.release(move o.abort)
+        std.sync.Channel.release(move o.commands)
+        std.sync.Channel.release(move o.applied)
+        let _ = std.sync.Mutex.into_inner(move o.controls)
+        let _ = std.sync.Mutex.into_inner(move o.peaks)
+        let _ = std.sync.Mutex.into_inner(move o.error)
+    }
+}
+pub struct RealtimeWebrtcSessionHandle { priv owner:std.sync.Shared<Owner> }
+pub fn RealtimeWebrtcSessionHandle.share(h:RealtimeWebrtcSessionHandle) -> RealtimeWebrtcSessionHandle {
+    h.owner.with { o => let _ = o.handles.fetch_add(1,.AcqRel) }
+    RealtimeWebrtcSessionHandle { owner:h.owner.share() }
+}
+pub fn RealtimeWebrtcSessionHandle.release(move h:RealtimeWebrtcSessionHandle) {
+    h.owner.with { o => if o.handles.fetch_sub(1,.AcqRel) == 1 { stop(o) } }
+    release_owner(move h.owner)
+}
+pub fn RealtimeWebrtcSessionHandle.close(h:RealtimeWebrtcSessionHandle) { h.owner.with { o => stop(o) } }
+pub fn RealtimeWebrtcSessionHandle.debug(_h:RealtimeWebrtcSessionHandle) -> str { "RealtimeWebrtcSessionHandle" }
+priv fn record_error(o:Owner, error:ConnectionError, text:str) {
+    o.error.with { mut value => if value is .None { value = .Some((error,text.clone())) } }
+}
+priv fn enqueue(o:Owner, move command:SessionCommand) -> bool {
+    if !o.abort.stopped() && o.commands.try_send(move command) is .Ok(_) { return true }
+    record_error(o,.Failed,"Voice control channel unavailable.")
+    stop(o)
+    false
+}
+pub fn RealtimeWebrtcSessionHandle.set_microphone_muted(h:RealtimeWebrtcSessionHandle, muted:bool)
+    fails { ConnectionError }
+{
+    let ok = h.owner.with { o => o.controls.with { mut c =>
+        c.microphone_muted = muted
+        enqueue(o,.Controls(c))
+    } }
+    if !ok { fail .Failed }
+}
+pub fn RealtimeWebrtcSessionHandle.set_speaker_suppressed(h:RealtimeWebrtcSessionHandle, suppressed:bool) {
+    h.owner.with { o => o.controls.with { mut c =>
+        c.speaker_suppressed = suppressed
+        let _ = enqueue(o,.Controls(c))
+    } }
+}
+pub fn RealtimeWebrtcSessionHandle.take_error(h:RealtimeWebrtcSessionHandle) -> Option<(ConnectionError,str)> {
+    h.owner.with { o => o.error.with { mut e => e.take() } }
+}
+pub fn RealtimeWebrtcSessionHandle.take_microphone_peak(h:RealtimeWebrtcSessionHandle) -> u16 {
+    h.owner.with { o => o.peaks.with { mut p =>
+        let n = p.microphone_peak
+        p.microphone_peak = 0
+        n
+    } }
+}
+pub fn RealtimeWebrtcSessionHandle.take_speaker_peak(h:RealtimeWebrtcSessionHandle) -> u16 {
+    h.owner.with { o => o.peaks.with { mut p =>
+        let n = p.speaker_peak
+        p.speaker_peak = 0
+        n
+    } }
+}
+priv fn submit(h:RealtimeWebrtcSessionHandle, answer:str, bootstrap:Option<CallBootstrap>) fails { ConnectionError } {
+    let sdp = SessionDescription.new(answer) catch { _ => fail .Failed }
+    let result:Result<(),ConnectionError> = h.owner.with { o =>
+        if o.answered.swap(true,.AcqRel) || !enqueue(o,.Answer(.ApplyAnswer { sdp:sdp.clone(), bootstrap:bootstrap.clone() })) {
+            .Err(.Failed)
+        } else {
+            match o.applied.recv_timeout(40000000000) {
+                .Ok(r) => r,
+                .Err(_) => { stop(o); .Err(.Failed) },
+            }
+        }
+    }
+    if result is .Err(e) { fail e }
+}
+pub fn RealtimeWebrtcSessionHandle.apply_answer_sdp(h:RealtimeWebrtcSessionHandle, answer:str) fails { ConnectionError } {
+    submit(h,answer,.None)?
+}
+pub fn RealtimeWebrtcSessionHandle.apply_answer_sdp_with_bootstrap(h:RealtimeWebrtcSessionHandle, answer:str, bootstrap:CallBootstrap)
+    fails { ConnectionError }
+{
+    submit(h,answer,.Some(bootstrap.clone()))?
+}
+
+pub struct RealtimeWebrtcSession {}
+pub struct SessionDriver {
+    priv owner:std.sync.Shared<Owner>
+    priv host:std.sync.Mutex<Option<VoiceHost>>
+    priv selection:AudioDeviceSelection
+    priv call:VoiceCall
+}
+pub struct StartedRealtimeWebrtcSession {
+    pub offer_sdp:str
+    pub handle:RealtimeWebrtcSessionHandle
+    pub driver:SessionDriver
+}
+pub fn StartedRealtimeWebrtcSession.debug(_s:StartedRealtimeWebrtcSession) -> str {
+    "StartedRealtimeWebrtcSession { offer_sdp: [REDACTED] }"
+}
+pub fn SessionDriver.release(move driver:SessionDriver) needs { @codex-utils-pty@.Linux, std.sys.Fs } {
+    if std.sync.Mutex.into_inner(move driver.host) is .Some(h) { VoiceHost.release(move h) }
+    VoiceCall.release(move driver.call)
+    release_owner(move driver.owner)
+}
+pub fn StartedRealtimeWebrtcSession.release(move s:StartedRealtimeWebrtcSession) needs { @codex-utils-pty@.Linux, std.sys.Fs } {
+    RealtimeWebrtcSessionHandle.release(move s.handle)
+    SessionDriver.release(move s.driver)
+}
+pub fn package_has_runtime(package:str) -> bool needs { std.sys.Fs } {
+    for item in ["bin/codex-voice-host","lib/libgstreamer-1.0.so.0"] {
+        let path = std.path.join(std.path.join(package,"codex-resources/voice"),item)
+        let stat = std.sys.Fs.stat_follow_os(std.path.OsPath.from_str(path)) catch { _ => return false }
+        if !(stat.kind is .File) { return false }
+    }
+    true
+}
+pub fn RealtimeWebrtcSession.is_supported() -> bool
+    needs { std.sys.Process, std.sys.Fs, std.sys.Env, std.sys.Stdio }
+{
+    let context = @codex-install-context@.current()
+    if context.package_layout is .Some(pkg) { return package_has_runtime(pkg.package_dir) }
+    false
+}
+priv fn classify(error:VoiceError, stage:ConnectionError) -> ConnectionError {
+    if error is .Failure(reason) { return reason }
+    stage
+}
+pub fn RealtimeWebrtcSession.start(abort:Abort, selection:AudioDeviceSelection, call:VoiceCall) -> StartedRealtimeWebrtcSession
+    needs { @codex-utils-pty@.Linux, std.sys.Process, std.sys.Fs, std.sys.Env, std.sys.Stdio, std.sys.Clock } fails { ConnectionError }
+{
+    let context = @codex-install-context@.current()
+    let .Some(package) = context.package_layout else { fail .HelperStartup }
+    let state = @codex-build-info@.BuildState.new()
+    let info = state.get(context)
+    RealtimeWebrtcSession.start_in(package,info.build_commit,abort,selection,call)?
+}
+pub fn RealtimeWebrtcSession.start_in(package:@codex-install-context@.CodexPackageLayout, commit:str, abort:Abort,
+                                     selection:AudioDeviceSelection, call:VoiceCall) -> StartedRealtimeWebrtcSession
+    needs { @codex-utils-pty@.Linux, std.sys.Process, std.sys.Fs, std.sys.Env, std.sys.Clock } fails { ConnectionError }
+{
+    call.claim(abort)?
+    let host = VoiceHost.connect_with_abort(package,commit,abort) catch { e => fail classify(e,.HelperStartup) }
+    host.initialize_runtime() catch { e => { VoiceHost.release(move host); fail classify(e,.RuntimeInitialization) } }
+    let offer = host.start_transport(call.media_path) catch { e => {
+        VoiceHost.release(move host)
+        fail classify(e,.Transport)
+    } }
+    let owner = new_owner(abort)
+    let handle = RealtimeWebrtcSessionHandle { owner:owner.share() }
+    let driver = SessionDriver { owner:move owner, host:std.sync.Mutex.new(.Some(move host)),
+                                 call:call.share(), selection:selection.clone() }
+    StartedRealtimeWebrtcSession {
+        offer_sdp:SessionDescription.into_sdp(move offer), handle:move handle, driver:move driver,
+    }
+}
+
+priv fn apply(mut host:VoiceHost, o:Owner, selection:AudioDeviceSelection, answer:Message)
+    needs { @codex-utils-pty@.Linux, std.sys.Process, std.sys.Clock } fails { ConnectionError }
+{
+    host.apply_answer_message(answer) catch { e => fail classify(e,.Transport) }
+    host.open_devices(selection) catch { e => fail classify(e,.AudioDevices) }
+    // The worker owns the wire. Snapshot and discard pre-start controls
+    // under the same lock used by setters, then await the ACK outside it.
+    let controls = o.controls.with { mut latest =>
+        while o.commands.try_recv() is .Ok(_) {}
+        latest.clone()
+    }
+    host.set_audio_controls(controls) catch { e => fail classify(e,.AudioControls) }
+}
+priv fn run(mut host:VoiceHost, o:Owner, selection:AudioDeviceSelection)
+    needs { @codex-utils-pty@.Linux, std.sys.Process, std.sys.Clock } fails { ConnectionError }
+{
+    let connected = false
+    let next_poll = std.sys.Clock.now()
+    while !o.abort.stopped() {
+        let now = std.sys.Clock.now()
+        let wait = if now >= next_poll { 0u64 } else { next_poll-now }
+        match o.commands.recv_timeout(wait) {
+            .Ok(.Answer(answer)) => {
+                if connected { fail .Failed }
+                let result = try apply(mut host,o,selection,answer)
+                let failed = result is .Err(_)
+                let _ = o.applied.try_send(move result)
+                if failed { return }
+                connected = true
+            },
+            .Ok(.Controls(next)) => {
+                if connected { host.set_audio_controls(next) catch { e => fail classify(e,.AudioControls) } }
+            },
+            .Err(.Closed) => return,
+            .Err(.Timeout) => {
+                let state = host.inspect_audio() catch { e => fail classify(e,.AudioSession) }
+                o.peaks.with { mut p =>
+                    p.microphone_peak = std.num.max(p.microphone_peak,state.microphone_peak)
+                    p.speaker_peak = std.num.max(p.speaker_peak,state.speaker_peak)
+                }
+                next_poll = std.sys.Clock.now()+50000000
+            },
+        }
+    }
+}
+pub fn SessionDriver.drive(d:SessionDriver) needs { @codex-utils-pty@.Linux, std.sys.Process, std.sys.Clock } {
+    let slot = d.host.with { mut value => value.take() }
+    let .Some(host) = move slot else { return }
+    defer VoiceHost.release(move host)
+    d.owner.with { o =>
+        if (try run(mut host,o,d.selection)) is .Err(stage) && !o.abort.stopped() {
+            record_error(o,stage,stage.display())
+        }
+        o.commands.close()
+        o.applied.close()
+    }
+}

@@ -1,0 +1,193 @@
+namespace @SELF@
+
+pub const MAX_FRAME_BYTES:u64 = 131072
+pub enum VoiceError {
+    InvalidFrame, FrameTooLarge, UnexpectedEof, Closed, Cancelled, InvalidDescription, InvalidChannel,
+    UnexpectedReply, Timeout, InvalidPackage, Io(i32), Failure(ConnectionError),
+}
+
+@derive(std.Eq, Copy)
+pub enum ConnectionError {
+    VoiceInUse, NegotiationTimedOut, Failed, HelperStartup, RuntimeInitialization,
+    Transport, AudioDevices, AudioControls, AudioSession, Shutdown,
+}
+pub fn ConnectionError.display(e:ConnectionError) -> str {
+    match e {
+        .VoiceInUse => "timed out waiting for voice in another terminal to stop. Try again.",
+        .NegotiationTimedOut => "voice negotiation timed out",
+        .Failed => "voice connection failed",
+        .HelperStartup => "voice helper could not start",
+        .RuntimeInitialization => "voice audio runtime could not initialize",
+        .Transport => "voice transport could not connect",
+        .AudioDevices => "voice audio devices could not open; check microphone and speaker setup",
+        .AudioControls => "voice audio controls failed",
+        .AudioSession => "voice audio session stopped unexpectedly",
+        .Shutdown => "voice helper could not shut down cleanly",
+    }
+}
+
+@derive(std.Json, std.Eq, Copy)
+@std.Json(deny_unknown_fields)
+pub struct AudioControls {
+    @std.Json(rename:"microphoneMuted") pub microphone_muted:bool
+    @std.Json(rename:"speakerSuppressed") pub speaker_suppressed:bool
+}
+@derive(std.Json, std.Eq, Copy)
+@std.Json(deny_unknown_fields)
+pub struct AudioState {
+    @std.Json(rename:"microphonePeak") pub microphone_peak:u16
+    @std.Json(rename:"speakerPeak") pub speaker_peak:u16
+}
+@derive(std.Json, std.Eq, Copy)
+pub enum AudioDeviceKind { @std.Json(rename:"input") Input, @std.Json(rename:"output") Output }
+
+@derive(std.Eq, Copy)
+pub struct ChannelNumber { priv value:u16 }
+pub fn ChannelNumber.new(n:u16) -> ChannelNumber fails { VoiceError } {
+    if n == 0 { fail .InvalidChannel }
+    ChannelNumber { value:n }
+}
+pub fn ChannelNumber.get(n:ChannelNumber) -> u16 { n.value }
+impl std.Json for ChannelNumber {
+    fn to_json(n:Self, mut out:[u8], mut at:u64) { std.Json.to_json<u16>(n.value,mut out,mut at) }
+    fn from_json(bytes:[u8], mut at:u64) -> Self fails { std.json.Bad } {
+        ChannelNumber.from_json_at(bytes,mut at,0)?
+    }
+    fn from_json_at(bytes:[u8], mut at:u64, depth:u64) -> Self fails { std.json.Bad } {
+        let n = std.Json.from_json_at<u16>(bytes,mut at,depth)?
+        ChannelNumber.new(n) catch { _ => fail std.json.Bad { at, expected:"nonzero channel", found:.Number } }
+    }
+    fn absent() -> Self fails { std.json.Bad } {
+        fail std.json.Bad { at:0, expected:"channel", found:.Missing }
+    }
+}
+@derive(std.Json, std.Eq)
+@std.Json(deny_unknown_fields)
+pub struct AudioDeviceSelection {
+    pub microphone:Option<str> = .None
+    pub speaker:Option<str> = .None
+    pub channel:Option<Vec<ChannelNumber>> = .None
+}
+@derive(std.Json, std.Eq)
+@std.Json(deny_unknown_fields)
+pub struct AudioDevice {
+    pub name:str
+    pub channels:u16
+    @std.Json(rename:"isDefault") pub is_default:bool
+}
+
+@derive(std.Eq)
+pub struct SessionDescription { priv text:str }
+pub fn SessionDescription.new(text:str) -> SessionDescription fails { VoiceError } {
+    if text.len() == 0 || text.len() > 65536 { fail .InvalidDescription }
+    SessionDescription { text:text.clone() }
+}
+pub fn SessionDescription.into_sdp(move value:SessionDescription) -> str { move value.text }
+pub fn SessionDescription.debug(_value:SessionDescription) -> str { "SessionDescription([REDACTED])" }
+impl std.Json for SessionDescription {
+    fn to_json(v:Self, mut out:[u8], mut at:u64) { std.Json.to_json<str>(v.text,mut out,mut at) }
+    fn from_json(bytes:[u8], mut at:u64) -> Self fails { std.json.Bad } {
+        SessionDescription.from_json_at(bytes,mut at,0)?
+    }
+    fn from_json_at(bytes:[u8], mut at:u64, depth:u64) -> Self fails { std.json.Bad } {
+        let s = std.Json.from_json_at<str>(bytes,mut at,depth)?
+        SessionDescription.new(s) catch { _ => fail std.json.Bad { at, expected:"session description", found:.Str } }
+    }
+    fn absent() -> Self fails { std.json.Bad } {
+        fail std.json.Bad { at:0, expected:"session description", found:.Missing }
+    }
+}
+
+@derive(std.Json, std.Eq)
+@std.Json(deny_unknown_fields)
+pub struct CallBootstrap { priv thread_id:str, priv model:str }
+pub fn CallBootstrap.new(thread_id:str, model:str) -> CallBootstrap {
+    CallBootstrap { thread_id:thread_id.clone(), model:model.clone() }
+}
+pub fn CallBootstrap.event(b:CallBootstrap) -> str {
+    let thread = std.json.encode(b.thread_id)
+    let model = std.json.encode(b.model)
+    "{\"event\":{\"app\":{\"model\":${model},\"product\":\"codex\"},\"app_prewarm\":{\"thread_id\":${thread}},\"type\":\"application.call.bootstrap\"},\"type\":\"application.event\"}"
+}
+pub fn CallBootstrap.debug(_b:CallBootstrap) -> str { "CallBootstrap { .. }" }
+
+// Serde's Linux OsString representation preserves arbitrary path bytes.
+@derive(std.Json, std.Eq)
+@std.Json(deny_unknown_fields)
+pub struct UnixPath { @std.Json(rename:"Unix") pub bytes:Vec<u8> }
+@derive(std.Json, std.Eq)
+@std.Json(tag:"type",deny_unknown_fields)
+pub enum Message {
+    @std.Json(rename:"hello") Hello { protocol:u32, @std.Json(rename:"buildCommit") build_commit:str },
+    @std.Json(rename:"ready") Ready,
+    @std.Json(rename:"initializeRuntime") InitializeRuntime,
+    @std.Json(rename:"runtimeReady") RuntimeReady,
+    @std.Json(rename:"claimVoice") ClaimVoice { @std.Json(rename:"lockPath") lock_path:UnixPath },
+    @std.Json(rename:"voiceClaimed") VoiceClaimed,
+    @std.Json(rename:"startTransport") StartTransport,
+    @std.Json(rename:"offer") Offer { sdp:SessionDescription },
+    @std.Json(rename:"applyAnswer") ApplyAnswer {
+        sdp:SessionDescription, @std.Json(omit_empty) bootstrap:Option<CallBootstrap>,
+    },
+    @std.Json(rename:"transportReady") TransportReady,
+    @std.Json(rename:"transportTimedOut") TransportTimedOut,
+    @std.Json(rename:"listDevices") ListDevices { kind:AudioDeviceKind },
+    @std.Json(rename:"deviceList") DeviceList { devices:Vec<AudioDevice> },
+    @std.Json(rename:"openDevices") OpenDevices { selection:AudioDeviceSelection },
+    @std.Json(rename:"devicesOpened") DevicesOpened,
+    @std.Json(rename:"setAudioControls") SetAudioControls { controls:AudioControls },
+    @std.Json(rename:"audioControlsApplied") AudioControlsApplied,
+    @std.Json(rename:"inspectAudio") InspectAudio,
+    @std.Json(rename:"audioState") AudioState { state:AudioState },
+    @std.Json(rename:"close") Close,
+    @std.Json(rename:"closed") Closed,
+}
+@derive(std.Eq, Copy)
+pub enum HelperExitStage {
+    ControlRead, ControlQueue, ParentGone, Runtime, Transport, OpenDevices, AudioIngress, AudioService, InspectAudio, AudioControls, Reply, Shutdown, ControlSequence, Playout, Render, Capture, Device, Send,
+}
+pub fn HelperExitStage.code(stage:HelperExitStage) -> i32 {
+    match stage {
+        .ControlRead => 20,
+        .ControlQueue => 21,
+        .ParentGone => 22,
+        .Runtime => 23,
+        .Transport => 24,
+        .OpenDevices => 25,
+        .AudioIngress => 26,
+        .AudioService => 27,
+        .InspectAudio => 28,
+        .AudioControls => 29,
+        .Reply => 30,
+        .Shutdown => 31,
+        .ControlSequence => 32,
+        .Playout => 33,
+        .Render => 35,
+        .Capture => 36,
+        .Device => 37,
+        .Send => 39,
+    }
+}
+pub fn HelperExitStage.from_code(code:i32) -> Option<HelperExitStage> {
+    match code {
+        20 => .Some(.ControlRead),
+        21 => .Some(.ControlQueue),
+        22 => .Some(.ParentGone),
+        23 => .Some(.Runtime),
+        24 => .Some(.Transport),
+        25 => .Some(.OpenDevices),
+        26 => .Some(.AudioIngress),
+        27 => .Some(.AudioService),
+        28 => .Some(.InspectAudio),
+        29 => .Some(.AudioControls),
+        30 => .Some(.Reply),
+        31 => .Some(.Shutdown),
+        32 => .Some(.ControlSequence),
+        33 => .Some(.Playout),
+        35 => .Some(.Render),
+        36 => .Some(.Capture),
+        37 => .Some(.Device),
+        39 => .Some(.Send),
+        _ => .None,
+    }
+}
