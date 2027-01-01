@@ -1,0 +1,86 @@
+namespace @SELF@
+
+pub struct WindowsSandboxAccountTestGuard { priv lock: std.os.Fd }
+
+pub fn WindowsSandboxAccountTestGuard.acquire() -> WindowsSandboxAccountTestGuard
+    needs { std.sys.Env, std.sys.Fs } fails { std.sys.IoError } {
+    let .Some(directory) = std.sys.Env.var_non_empty("LOCALAPPDATA") else {
+        fail std.sys.io(.NotFound,"Windows local application data directory is unavailable")
+    }
+    WindowsSandboxAccountTestGuard.acquire_in(directory)?
+}
+
+pub fn WindowsSandboxAccountTestGuard.acquire_in(directory: str) -> WindowsSandboxAccountTestGuard
+    needs { std.sys.Fs } fails { std.sys.IoError } {
+    let path = std.path.join(directory,"codex-windows-sandbox-integration-test.lock")
+    // lock_path adds its own prefix and suffix. Open the exact Rust lock
+    // filename so a mixed Blood/Rust test run cannot race on the accounts.
+    let lock = std.sys.Fs.open(path,.ReadWriteCreateNoFollow)?
+    errdefer std.sys.Fs.close_quiet(move lock)
+    std.sys.Fs.lock(lock,.Exclusive)?
+    WindowsSandboxAccountTestGuard { lock }
+}
+
+pub fn WindowsSandboxAccountTestGuard.close(move guard: WindowsSandboxAccountTestGuard) needs { std.sys.Fs } {
+    // Never unlink the lock: all competing processes must lock the same file.
+    std.sys.Fs.close_quiet(move guard.lock)
+}
+
+priv fn installed(source: std.os.Fd, destination: str) -> bool needs { std.sys.Fs } fails { std.sys.IoError } {
+    let current = std.sys.Fs.open(destination,.Read) catch { err => {
+        if err.kind is .NotFound { return false }
+        fail move err
+    } }
+    defer std.sys.Fs.close_quiet(move current)
+    let size = std.sys.Fs.stat_fd(source)?.len
+    if std.sys.Fs.stat_fd(current)?.len != size { return false }
+    let expected = std.bytes.Bytes.with_capacity(8192)
+    let actual = std.bytes.Bytes.with_capacity(8192)
+    let at = 0u64
+    while at < size {
+        expected.clear()
+        actual.clear()
+        let n = std.sys.Fs.read_at(source,at,8192,mut expected)?
+        if n == 0 { fail std.sys.io(.UnexpectedEof,destination) }
+        while actual.len() < n {
+            let have = actual.len()
+            if std.sys.Fs.read_at(current,at+have,n-have,mut actual)? == 0 { fail std.sys.io(.UnexpectedEof,destination) }
+        }
+        if !std.bytes.eq(expected,actual) { return false }
+        at += n
+    }
+    true
+}
+
+priv fn remove_pending(path: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    std.sys.Fs.remove(path) catch { e => { if !(e.kind is .NotFound) { fail move e } } }
+}
+
+priv fn stage_if_changed(source: str, resources: str, stem: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let input = std.sys.Fs.open(source,.Read)?
+    defer std.sys.Fs.close_quiet(move input)
+    let destination = std.path.join(resources,"${stem}.exe")
+    if installed(input,destination)? { return }
+    let pending = std.path.join(resources,"${stem}.staging")
+    remove_pending(pending)?
+    let output = std.sys.Fs.open(pending,.CreateNew)?
+    errdefer { remove_pending(pending) ?? () }
+    let block = std.bytes.Bytes.with_capacity(8192)
+    let at = 0u64
+    loop {
+        block.clear()
+        let n = std.sys.Fs.read_at(input,at,8192,mut block) catch { e => { std.sys.Fs.close_quiet(move output); fail move e } }
+        if n == 0 { break }
+        std.sys.Fs.write_all(output,block) catch { e => { std.sys.Fs.close_quiet(move output); fail move e } }
+        at += n
+    }
+    std.sys.Fs.close(move output)?
+    std.sys.Fs.rename(pending,destination)?
+}
+
+pub fn WindowsSandboxAccountTestGuard.stage_helpers(guard: WindowsSandboxAccountTestGuard, resources: str, setup: str, runner: str)
+    needs { std.sys.Fs } fails { std.sys.IoError } {
+    std.sys.Fs.make_dir_all(resources)?
+    stage_if_changed(setup,resources,"codex-windows-sandbox-setup")?
+    stage_if_changed(runner,resources,"codex-command-runner")?
+}

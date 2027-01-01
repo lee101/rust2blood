@@ -4,7 +4,7 @@ use std::collections::BTreeSet;
 use syn::fold::Fold;
 use syn::{Attribute, Expr, Item, Lit, Meta, Token, punctuated::Punctuated};
 
-#[derive(Default)]
+#[derive(Clone, Default)]
 pub struct Target(BTreeSet<(String, Option<String>)>);
 fn atom(meta: &Meta) -> Result<(String, Option<String>), String> {
     let name = meta

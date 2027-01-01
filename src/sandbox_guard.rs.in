@@ -1,0 +1,68 @@
+// Adapted from OpenAI Codex windows-sandbox-rs/tests/support/src/lib.rs (Apache-2.0).
+#![cfg(windows)]
+
+use std::fs::File;
+use std::fs::OpenOptions;
+use std::io;
+use std::path::Path;
+
+mod staging;
+
+#[must_use = "the account lock is released when the guard is dropped"]
+pub struct WindowsSandboxAccountTestGuard {
+    _file: File,
+}
+
+impl WindowsSandboxAccountTestGuard {
+    pub fn acquire() -> io::Result<Self> {
+        let directory = dirs::data_local_dir().ok_or_else(|| {
+            io::Error::new(
+                io::ErrorKind::NotFound,
+                "Windows local application data directory is unavailable",
+            )
+        })?;
+        let path = directory.join("codex-windows-sandbox-integration-test.lock");
+        let file = OpenOptions::new()
+            .read(true)
+            .write(true)
+            .create(true)
+            .truncate(false)
+            .open(path)
+            .map_err(|error| {
+                io::Error::new(
+                    error.kind(),
+                    format!("open Windows sandbox test lock: {error}"),
+                )
+            })?;
+        file.lock().map_err(|error| {
+            io::Error::new(
+                error.kind(),
+                format!("lock Windows sandbox test accounts: {error}"),
+            )
+        })?;
+        Ok(Self { _file: file })
+    }
+
+    pub fn stage_helpers(&self, resources: &Path, setup: &Path, runner: &Path) -> io::Result<()> {
+        if !resources.is_dir() {
+            std::fs::create_dir_all(resources)?;
+        }
+        for (source, name) in [
+            (setup, "codex-windows-sandbox-setup.exe"),
+            (runner, "codex-command-runner.exe"),
+        ] {
+            let destination = resources.join(name);
+            staging::stage_if_changed(source, &destination).map_err(|error| {
+                io::Error::new(
+                    error.kind(),
+                    format!(
+                        "stage Windows sandbox helper {} at {}: {error}",
+                        source.display(),
+                        destination.display()
+                    ),
+                )
+            })?;
+        }
+        Ok(())
+    }
+}

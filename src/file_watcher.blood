@@ -1,0 +1,488 @@
+namespace @SELF@
+
+@derive(std.Eq)
+pub struct WatchPath { pub path: str, pub recursive: bool = false }
+pub struct FileWatcherEvent { pub paths: Vec<str> }
+
+priv struct Watch {
+    requested: WatchPath
+    matched: str
+    actual: WatchPath
+    last_exists: bool
+    fallback: bool
+    registrations: Set<u64>
+}
+
+priv struct Subscriber {
+    id: u64
+    active: bool
+    listening: bool
+    excluded: Vec<str>
+    event_roots: Vec<str>
+    watches: Vec<Watch>
+    pending: Set<str>
+}
+
+priv struct State {
+    next: u64
+    owners: u64
+    subscribers: Vec<Subscriber>
+    ifd: i32
+    ep: i32
+    nodes: Map<str,i32>
+    paths: Map<i32,Vec<str>>
+}
+
+pub struct FileWatcher { priv state: std.sync.Shared<std.sync.Mutex<State>> }
+pub struct FileWatcherSubscriber { priv watcher: FileWatcher, priv id: u64 }
+pub struct Receiver { priv watcher: FileWatcher, priv id: u64 }
+pub struct WatchRegistration {
+    priv watcher: Option<FileWatcher>
+    priv owner: u64
+    priv id: u64
+    priv success: bool
+}
+
+priv fn make_watcher(ifd: i32, ep: i32) -> FileWatcher {
+    let state = State { next:1, owners:1, subscribers:[], ifd, ep, nodes:Map.new<str,i32>(), paths:Map.new<i32,Vec<str>>() }
+    FileWatcher { state:std.sync.Shared.new_mutex(move state) }
+}
+
+pub fn FileWatcher.new() -> FileWatcher needs { std.sys.Fs } fails { std.sys.IoError } {
+    if !std.sys.allows_native_watch() { fail std.sys.io(.Denied,"native file watcher") }
+    let handles = std.sys.pal_watch_linux_open()?
+    make_watcher(handles.ifd,handles.ep)
+}
+pub fn FileWatcher.noop() -> FileWatcher { make_watcher(-1,-1) }
+priv fn weak(w: FileWatcher) -> FileWatcher { FileWatcher { state:w.state.share() } }
+pub fn FileWatcher.share(w: FileWatcher) -> FileWatcher {
+    w.state.with_mutex { mut s => s.owners += 1 }
+    weak(w)
+}
+priv fn release(move w: FileWatcher) { std.sync.Shared.release_mutex(move w.state) }
+pub fn FileWatcher.close(move w: FileWatcher) needs { std.sys.Fs } {
+    // Receivers can drain their pending paths and old registrations can
+    // outlive the watcher, but neither should pin the kernel descriptors.
+    w.state.with_mutex { mut state =>
+        state.owners -= 1
+        if state.owners == 0 && state.ifd >= 0 {
+            std.sys.pal_watch_linux_close(state.ifd,state.ep)
+            state.ifd = -1
+            state.ep = -1
+            state.nodes.clear()
+            state.paths.clear()
+        }
+    }
+    release(move w)
+}
+
+pub fn FileWatcher.add_subscriber_excluding(w: FileWatcher, move excluded: Vec<str>) -> (FileWatcherSubscriber,Receiver) {
+    let id = w.state.with_mutex { mut s =>
+        let id = s.next
+        s.next += 1
+        s.subscribers.push(Subscriber { id, active:true, listening:true, excluded:excluded.clone(),
+            event_roots:excluded.clone(), watches:[], pending:Set.new<str>() })
+        id
+    }
+    (FileWatcherSubscriber { watcher:w.share(), id },Receiver { watcher:weak(w), id })
+}
+
+pub fn FileWatcher.add_subscriber(w: FileWatcher) -> (FileWatcherSubscriber,Receiver) {
+    w.add_subscriber_excluding([])
+}
+
+priv fn under(path: str, base: str) -> bool {
+    path == base || (path.len() > base.len() && path.starts_with(base)
+        && (base.ends_with("/") || path.byte(base.len()) == 47))
+}
+
+priv fn remap(path: str, base: str, alias: str) -> str {
+    if path == base { return alias.clone() }
+    let start = base.len() + if base.ends_with("/") { 0u64 } else { 1u64 }
+    if start >= path.len() { return alias.clone() }
+    std.path.join(alias,path[start..path.len()].clone())
+}
+
+priv fn excluded(roots: Vec<str>, path: str) -> bool {
+    for base in roots { if under(path,base) { return true } }
+    false
+}
+
+priv fn refresh(mut sub: Subscriber) {
+    if sub.excluded.is_empty() { return }
+    let roots = sub.excluded.clone()
+    for watch in sub.watches {
+        if watch.matched == watch.requested.path { continue }
+        for root in sub.excluded {
+            if under(root,watch.requested.path) { roots.push(remap(root,watch.requested.path,watch.matched)) }
+        }
+    }
+    sub.event_roots = move roots
+}
+
+priv fn exists(path: str) -> bool needs { std.sys.Fs } {
+    (try std.sys.Fs.stat_follow_os(std.path.OsPath.from_str(path))) is .Ok(_)
+}
+
+priv fn actual_path(requested: WatchPath) -> (WatchPath,str,bool) needs { std.sys.Fs } {
+    if exists(requested.path) {
+        return (requested.clone(),std.sys.Fs.resolve(requested.path) ?? requested.path.clone(),false)
+    }
+    let current = requested.path.clone()
+    loop {
+        let parent = std.path.parent(current) catch { _ => { break } }
+        if parent == current || parent.is_empty() { break }
+        current = move parent
+        let info = std.sys.Fs.stat_follow_os(std.path.OsPath.from_str(current)) catch { _ => { continue } }
+        if info.kind is .Dir {
+            let canonical = std.sys.Fs.resolve(current) ?? current.clone()
+            let matched = remap(requested.path,current,canonical)
+            return (WatchPath { path:move current },move matched,true)
+        }
+    }
+    (requested.clone(),requested.path.clone(),false)
+}
+
+priv fn changed(mut watch: Watch, matched: str, event: str) -> Option<str> needs { std.sys.Fs } {
+    if event == matched {
+        watch.last_exists = exists(matched)
+        return .Some(watch.requested.path.clone())
+    }
+    if under(matched,event) {
+        let before = watch.last_exists
+        watch.last_exists = exists(matched)
+        if watch.fallback || watch.actual.path != matched {
+            if !watch.last_exists && !before { return .None }
+            return .Some(watch.requested.path.clone())
+        }
+        return .Some(event.clone())
+    }
+    if !under(event,matched) { return .None }
+    if !watch.requested.recursive && (std.path.parent(event) ?? "") != matched { return .None }
+    watch.last_exists = exists(matched)
+    .Some(remap(event,matched,watch.requested.path))
+}
+
+priv fn notify_watch(mut watch: Watch, event: str) -> Option<str> needs { std.sys.Fs } {
+    let canonical = watch.matched.clone()
+    let item = changed(mut watch,canonical,event)
+    if item is .Some(_) || canonical == watch.requested.path { return move item }
+    let requested = watch.requested.path.clone()
+    changed(mut watch,requested,event)
+}
+
+priv fn notify(mut sub: Subscriber, events: Vec<str>) -> bool needs { std.sys.Fs } {
+    if !sub.active { return false }
+    let relevant = false
+    for event in events {
+        if excluded(sub.event_roots,event) { continue }
+        relevant = true
+        for i in 0..sub.watches.len() {
+            if notify_watch(mut sub.watches[i],event) is .Some(path) && sub.listening && !excluded(sub.excluded,path) {
+                let _ = sub.pending.insert(path.clone())
+            }
+        }
+    }
+    if !relevant { return false }
+    // Resolve once per batch, not once for every event in a burst.
+    let moved = false
+    for i in 0..sub.watches.len() {
+        let (actual,matched,fallback) = actual_path(sub.watches[i].requested)
+        if fallback { sub.watches[i].fallback = true }
+        if sub.watches[i].actual != actual {
+            sub.watches[i].actual = move actual
+            moved = true
+        }
+    }
+    moved
+}
+
+// Request create, modify, move and delete. Access/open/close notifications
+// must not trigger a watcher that just read its own configuration.
+priv const MUTATIONS: u32 = 0x00000fc6u32
+priv const OVERFLOW: u32 = 0x00004000u32
+priv const IGNORED: u32 = 0x00008000u32
+priv const DIRECTORY: u32 = 0x40000000u32
+
+priv fn add_tree(ifd: i32, path: str, recursive: bool, mut nodes: Map<str,i32>, mut visited: Set<str>)
+    needs { std.sys.Fs } {
+    let stack = Vec.new<str>()
+    stack.push(path.clone())
+    while !stack.is_empty() {
+        let next = stack.pop() catch { _ => { break } }
+        if !nodes.contains(next) {
+            let wd = std.sys.pal_watch_linux_add_watch(ifd,next,MUTATIONS)
+            if wd < 0 { continue }
+            nodes.insert(next.clone(),wd)
+        }
+        if !recursive || !visited.insert(next.clone()) { continue }
+        let entries = std.sys.Fs.list(next) catch { _ => { continue } }
+        for entry in entries {
+            if entry.kind is .Dir { stack.push(std.path.join(next,entry.name)) }
+        }
+    }
+}
+
+// Rebuild only when registrations or directory topology change. Never
+// remove a descriptor still shared through an alias or another subscriber.
+priv fn reconcile(mut s: State) needs { std.sys.Fs } {
+    if s.ifd < 0 { return }
+    let nodes = Map.new<str,i32>()
+    let visited = Set.new<str>()
+    for sub in s.subscribers {
+        for watch in sub.watches {
+            add_tree(s.ifd,watch.actual.path,watch.actual.recursive,mut nodes,mut visited)
+        }
+    }
+    let paths = Map.new<i32,Vec<str>>()
+    for path in nodes.keys_view() {
+        let wd = nodes.get(path) catch { _ => { continue } }
+        let names = paths.get(wd) ?? []
+        names.push(path.clone())
+        paths.insert(wd,move names)
+    }
+    for wd in s.paths.keys_view() {
+        if !paths.contains(wd) { std.sys.pal_watch_linux_rm_watch(s.ifd,wd) }
+    }
+    s.nodes = move nodes
+    s.paths = move paths
+}
+
+priv fn dispatch(mut s: State, paths: Vec<str>, topology: bool) needs { std.sys.Fs } {
+    let moved = topology
+    for i in 0..s.subscribers.len() {
+        if notify(mut s.subscribers[i],paths) { moved = true }
+    }
+    if moved { reconcile(mut s) }
+}
+
+priv fn decode(mut s: State, data: [u8]) needs { std.sys.Fs } {
+    let paths = Set.new<str>()
+    let topology = false
+    let offset = 0u64
+    while offset+16 <= data.len() {
+        let wd = std.bytes.load_i32_le(data,offset)
+        let mask = std.bytes.load_u32_le(data,offset+4)
+        let size = std.bytes.load_u32_le(data,offset+12).to_u64()
+        offset += 16
+        if size > data.len()-offset { break }
+        let start = offset
+        offset += size
+        if mask & OVERFLOW != 0 {
+            for sub in s.subscribers {
+                for watch in sub.watches { let _ = paths.insert(watch.requested.path.clone()) }
+            }
+            topology = true
+            continue
+        }
+        let .Some(roots) = s.paths.get_view(wd) else { continue }
+        if mask & (DIRECTORY | IGNORED | 0xc00u32) != 0 { topology = true }
+        if mask & MUTATIONS == 0 { continue }
+        let end = start
+        while end < offset && data[end] != 0 { end += 1 }
+        let tail = std.text.from_utf8_lossy(data[start..end])
+        for root in roots {
+            let path = if tail.is_empty() { root.clone() } else { std.path.join(root.clone(),tail) }
+            let _ = paths.insert(move path)
+        }
+    }
+    if !paths.is_empty() || topology { dispatch(mut s,paths.items(),topology) }
+}
+
+priv fn pump(mut s: State) needs { std.sys.Fs } {
+    if s.ifd < 0 { return }
+    // Bound the work under the shared lock even if a producer floods it.
+    let bytes = [0u8;16384]
+    for i in 0..16 {
+        let n = std.sys.pal_watch_linux_read(s.ifd,mut bytes)
+        if n <= 0 || n.to_u64() > bytes.len() { break }
+        decode(mut s,bytes[0..n.to_u64()])
+    }
+}
+
+pub fn FileWatcher.notify_paths(w: FileWatcher, paths: Vec<str>) needs { std.sys.Fs } {
+    w.state.with_mutex { mut s => dispatch(mut s,paths,false) }
+}
+
+priv fn subscribe(mut sub: Subscriber, id: u64, entries: Vec<WatchPath>) needs { std.sys.Fs } {
+    for entry in entries {
+        let (actual,matched,fallback) = actual_path(entry)
+        let found = false
+        for i in 0..sub.watches.len() {
+            if entry == sub.watches[i].requested && matched == sub.watches[i].matched {
+                let _ = sub.watches[i].registrations.insert(id)
+                found = true
+                break
+            }
+        }
+        if found { continue }
+        let registrations = Set.new<u64>()
+        let _ = registrations.insert(id)
+        let last_exists = exists(matched)
+        sub.watches.push(Watch { requested:entry.clone(), matched, actual, last_exists, fallback, registrations })
+    }
+    refresh(mut sub)
+}
+
+pub fn FileWatcherSubscriber.register_paths(sub: FileWatcherSubscriber, paths: Vec<WatchPath>) -> WatchRegistration needs { std.sys.Fs } {
+    let (id,success) = sub.watcher.state.with_mutex { mut s =>
+        pump(mut s)
+        let id = s.next
+        s.next += 1
+        let ok = false
+        for i in 0..s.subscribers.len() {
+            if s.subscribers[i].id != sub.id || !s.subscribers[i].active { continue }
+            subscribe(mut s.subscribers[i],id,paths)
+            reconcile(mut s)
+            ok = s.ifd >= 0
+            for watch in s.subscribers[i].watches {
+                if watch.registrations.contains(id) && !s.nodes.contains(watch.actual.path) { ok = false }
+            }
+            break
+        }
+        (id,ok)
+    }
+    WatchRegistration { watcher:.Some(weak(sub.watcher)), owner:sub.id, id, success }
+}
+
+pub fn WatchRegistration.default() -> WatchRegistration {
+    WatchRegistration { watcher:.None, owner:0, id:0, success:false }
+}
+pub fn WatchRegistration.registration_succeeded(r: WatchRegistration) -> bool { r.success }
+
+priv fn unregister(mut sub: Subscriber, id: u64) {
+    let i = 0u64
+    while i < sub.watches.len() {
+        let _ = sub.watches[i].registrations.remove(id)
+        if sub.watches[i].registrations.is_empty() { let _ = sub.watches.try_remove(i) }
+        else { i += 1 }
+    }
+    refresh(mut sub)
+}
+
+pub fn WatchRegistration.close(move r: WatchRegistration) needs { std.sys.Fs } {
+    let .Some(w) = move r.watcher else { return }
+    defer release(move w)
+    let owner = r.owner
+    let id = r.id
+    w.state.with_mutex { mut s =>
+        pump(mut s)
+        for i in 0..s.subscribers.len() {
+            if s.subscribers[i].id == owner {
+                unregister(mut s.subscribers[i],id)
+                reconcile(mut s)
+                break
+            }
+        }
+    }
+}
+
+priv fn detach(move w: FileWatcher, id: u64, sender: bool) needs { std.sys.Fs } {
+    defer { if sender { FileWatcher.close(move w) } else { release(move w) } }
+    w.state.with_mutex { mut s =>
+        pump(mut s)
+        for i in 0..s.subscribers.len() {
+            if s.subscribers[i].id != id { continue }
+            if sender {
+                s.subscribers[i].active = false
+                s.subscribers[i].watches.clear()
+            } else {
+                s.subscribers[i].listening = false
+                s.subscribers[i].pending.clear()
+            }
+            if !s.subscribers[i].active && !s.subscribers[i].listening { let _ = s.subscribers.try_remove(i) }
+            if sender { reconcile(mut s) }
+            break
+        }
+    }
+}
+pub fn FileWatcherSubscriber.close(move sub: FileWatcherSubscriber) needs { std.sys.Fs } {
+    detach(move sub.watcher,sub.id,true)
+}
+pub fn Receiver.close(move rx: Receiver) needs { std.sys.Fs } { detach(move rx.watcher,rx.id,false) }
+
+priv enum Poll { Ready(FileWatcherEvent), Pending(i32), Closed }
+priv fn poll(rx: Receiver) -> Poll needs { std.sys.Fs } {
+    rx.watcher.state.with_mutex { mut s =>
+        pump(mut s)
+        let result: Poll = .Closed
+        for i in 0..s.subscribers.len() {
+            if s.subscribers[i].id != rx.id { continue }
+            if !s.subscribers[i].pending.is_empty() {
+                let paths = s.subscribers[i].pending.items()
+                s.subscribers[i].pending.clear()
+                paths.sort()
+                result = .Ready(FileWatcherEvent { paths })
+            } else if s.subscribers[i].active { result = .Pending(s.ep) }
+            break
+        }
+        move result
+    }
+}
+
+pub fn Receiver.try_recv(rx: Receiver) -> Option<FileWatcherEvent> needs { std.sys.Fs } {
+    if move poll(rx) is .Ready(event) { return .Some(move event) }
+    .None
+}
+
+priv fn sleep_until(ep: i32, deadline: u64) needs { std.sys.Fs, std.sys.Clock } {
+    let now = std.sys.Clock.now()
+    if now >= deadline { return }
+    let wait = std.num.min<u64>(deadline-now,25000000)
+    if ep >= 0 {
+        let _ = std.sys.pal_watch_linux_wait(ep,((wait+999999)/1000000).to_i32()) ?? false
+    } else { std.sys.Clock.sleep(std.time.Duration { ns:wait.to_i64() }) }
+}
+
+pub fn Receiver.recv_before(rx: Receiver, deadline: u64) -> Option<FileWatcherEvent> needs { std.sys.Fs, std.sys.Clock } {
+    while !std.tasks.scope_cancelled() {
+        match move poll(rx) {
+            .Ready(event) => return .Some(move event),
+            .Closed => return .None,
+            .Pending(ep) => {
+                if std.sys.Clock.now() >= deadline { break }
+                sleep_until(ep,deadline)
+            },
+        }
+    }
+    .None
+}
+
+pub fn Receiver.recv(rx: Receiver) -> Option<FileWatcherEvent> needs { std.sys.Fs, std.sys.Clock } {
+    rx.recv_before(std.u64.MAX)
+}
+
+pub struct ThrottledWatchReceiver { priv rx: Receiver, priv interval: u64, priv next: u64 }
+pub fn ThrottledWatchReceiver.new(move rx: Receiver, interval_ns: u64) -> ThrottledWatchReceiver {
+    ThrottledWatchReceiver { rx, interval:interval_ns, next:0 }
+}
+pub fn ThrottledWatchReceiver.close(move t: ThrottledWatchReceiver) needs { std.sys.Fs } { Receiver.close(move t.rx) }
+pub fn ThrottledWatchReceiver.recv(mut t: ThrottledWatchReceiver) -> Option<FileWatcherEvent> needs { std.sys.Fs, std.sys.Clock } {
+    while std.sys.Clock.now() < t.next {
+        if std.tasks.scope_cancelled() { return .None }
+        sleep_until(-1,t.next)
+    }
+    let event = t.rx.recv()
+    if event is .Some(_) { t.next = std.u64.saturating_add(std.sys.Clock.now(),t.interval) }
+    move event
+}
+
+pub struct DebouncedWatchReceiver { priv rx: Receiver, priv interval: u64 }
+pub fn DebouncedWatchReceiver.new(move rx: Receiver, interval_ns: u64) -> DebouncedWatchReceiver {
+    DebouncedWatchReceiver { rx, interval:interval_ns }
+}
+pub fn DebouncedWatchReceiver.close(move t: DebouncedWatchReceiver) needs { std.sys.Fs } { Receiver.close(move t.rx) }
+pub fn DebouncedWatchReceiver.recv(t: DebouncedWatchReceiver) -> Option<FileWatcherEvent> needs { std.sys.Fs, std.sys.Clock } {
+    let .Some(first) = t.rx.recv() else { return .None }
+    if t.interval == 0 { return .Some(move first) }
+    let deadline = std.u64.saturating_add(std.sys.Clock.now(),t.interval)
+    let pending = Set.new<str>()
+    for path in first.paths { let _ = pending.insert(path.clone()) }
+    while std.sys.Clock.now() < deadline {
+        let .Some(event) = t.rx.recv_before(deadline) else { break }
+        for path in event.paths { let _ = pending.insert(path.clone()) }
+    }
+    let paths = pending.items()
+    paths.sort()
+    .Some(FileWatcherEvent { paths })
+}

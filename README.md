@@ -67,6 +67,21 @@ the socket and permit without further writes.
 Run `make websocket-parity` in codex-infinity-blood to exercise the Rust and
 Blood clients against the same local frame, TLS, proxy and revocation peers.
 
+## Native filesystem libraries
+
+`rust2blood libraries "$CODEX_RS" codex-file-watcher codex-windows-sandbox-test-support`
+checks the notifier's Linux implementation and the sandbox helper's Windows
+implementation. The latter is **not** accepted merely because Rust removes
+its contents with `cfg(windows)` on Linux. Its Windows source and staging
+module are also checked and the portable implementation runs on Linux.
+
+The watcher uses Blood's Linux filesystem notification API. It drains
+events while receiving or changing registrations instead of spawning a
+Tokio background task. Close registrations, receivers and subscribers
+explicitly. In codex-infinity-blood, run `make filesystem_consumer` to
+check real notifications, a cross-process lock, and staged replacements.
+This is not a test of Windows sandbox execution.
+
 ## Provider, connector and response libraries
 
 `rust2blood libraries ../codex-infinity/codex-rs codex-utils-oss codex-connectors-extension`
