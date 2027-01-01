@@ -33,6 +33,21 @@ codex-infinity-blood to exercise hermetic certificates, revocation and
 loopback sockets. Blood's TLS implementation is pre-alpha and unaudited;
 keep the existing production transport for real credentials.
 
+## Provider, retry and server-sent events
+
+`rust2blood libraries "$CODEX_RS" codex-client` checks all five active
+Rust modules and emits `codex-http-client` before `codex-client`. HTTP
+re-exports, including the `CodexHttpClient` and `CodexRequestBuilder`
+aliases, point at the same library types. Use the HTTP namespaces directly
+from Blood. No second HTTP stack or Rust async runtime is linked.
+
+Use `execute_with_retry` to rebuild the request and record telemetry on each
+attempt. Use `SseStream.open` for live HTTP streams; it joins split UTF-8,
+enforces an idle timeout per **complete event**, and propagates revocation.
+`SseStream.forward` respects sink backpressure and closes on cancellation.
+`make client-parity client_consumer` in codex-infinity-blood compares Rust
+decisions and exercises both transport callbacks and a real loopback server.
+
 ## Provider, connector and response libraries
 
 `rust2blood libraries ../codex-infinity/codex-rs codex-utils-oss codex-connectors-extension`

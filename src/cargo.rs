@@ -23,6 +23,8 @@ mod provider_services;
 mod package_contract;
 #[path = "http_package.rs"]
 mod http_package;
+#[path = "client_package.rs"]
+mod client_package;
 #[path = "websocket_auth.rs"]
 mod websocket_auth;
 #[path = "execpolicy/mod.rs"]
@@ -258,6 +260,14 @@ fn translate(
     if !program && pkg["name"] == trace_bridge::PACKAGE {
         let code = trace_bridge::translate(dir, pkg, namespace, target, entries)?;
         types.insert("TraceWebSocket".into(), format!("{namespace}.TraceWebSocket"));
+        return Ok(code);
+    }
+    if !program && pkg["name"] == client_package::PACKAGE {
+        let source = inside(dir, string(lib, "src_path")?)?;
+        let http = client_package::dependency(entries, libs)?;
+        let code = client_package::translate(&source, target, namespace, http, types, items)?;
+        *backend = links::Backend::Client;
+        exports.insert("is_azure_provider_name".into(), 1);
         return Ok(code);
     }
     if !program && pkg["name"] == message_history::PACKAGE {

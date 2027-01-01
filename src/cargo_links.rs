@@ -13,6 +13,7 @@ pub enum Backend {
     #[default]
     Generic,
     Http,
+    Client,
     Cache,
     AbsolutePaths,
     PathUtils,

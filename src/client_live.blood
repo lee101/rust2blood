@@ -1,0 +1,190 @@
+
+// Decode complete UTF-8 runs without retaining previous frames. At most one
+// split scalar (three bytes) crosses the boundary between transport chunks.
+pub struct Utf8Chunks {
+    priv suffix: std.bytes.Bytes
+    priv invalid: bool = false
+}
+pub fn Utf8Chunks.new() -> Utf8Chunks { Utf8Chunks { suffix:std.bytes.Bytes.new() } }
+pub fn Utf8Chunks.complete(d: Utf8Chunks) -> bool { !d.invalid && d.suffix.is_empty() }
+pub fn Utf8Chunks.feed(mut d: Utf8Chunks, move bytes: std.bytes.Bytes) -> str {
+    if d.invalid { return "" }
+    let raw = if d.suffix.is_empty() { move bytes } else {
+        d.suffix.push_bytes(bytes.view_of())
+        std.mem.replace(mut d.suffix,std.bytes.Bytes.new())
+    }
+    let end = std.bytes.utf8_rewind_incomplete(raw,raw.len())
+    if end < raw.len() {
+        if raw.len()-end > 3 { d.invalid = true }
+        else { d.suffix.push_bytes(raw.view_of()[end..raw.len()]) }
+        raw.truncate(end)
+    }
+    if !std.bytes.is_valid_utf8(raw) {
+        d.invalid = true
+        let i = 0u64
+        while i < end {
+            let width = std.bytes.utf8_step(raw,i) catch { _ => { break } }
+            i += width
+        }
+        return raw.to_str_range(0,i) ?? ""
+    }
+    std.bytes.Bytes.into_str(move raw) ?? ""
+}
+
+pub struct SseStream {
+    priv live: @HTTP@.transport.LiveStream
+    priv decoder: SseDecoder
+    priv utf8: Utf8Chunks
+    priv text: str = ""
+    priv index: u64 = 0
+    priv idle_ns: u64
+    priv terminal: bool = false
+}
+
+priv fn ns(ms: u64) -> u64 {
+    if ms > std.u64.MAX/1000000 { return std.u64.MAX }
+    ms*1000000
+}
+
+pub fn SseStream.open(move response: @HTTP@.transport.LiveStream, idle_ms: u64) -> SseStream {
+    SseStream { live:move response, decoder:SseDecoder.new(), utf8:Utf8Chunks.new(), idle_ns:ns(idle_ms) }
+}
+pub fn SseStream.close(move s: SseStream) needs { @HTTP@.transport.Driver } {
+    @HTTP@.transport.LiveStream.close(move s.live)
+}
+
+priv fn failure(e: @HTTP@.http_errors.TransportError) -> @HTTP@.http_errors.StreamError {
+    .Stream("Transport error: stream failed: ${e.summary()}")
+}
+priv fn receive(mut s: SseStream) -> Result<str,@HTTP@.http_errors.StreamError>
+    needs { @HTTP@.transport.Driver, std.tasks.Tasks } {
+    loop {
+        if std.tasks.scope_cancelled() { return .Err(.Timeout) }
+        if s.utf8.invalid { return .Err(.Stream("UTF8 error: invalid utf-8 sequence")) }
+        let next = s.live.next() catch { e => {
+            if std.tasks.scope_cancelled() { return .Err(.Timeout) }
+            return .Err(failure(e))
+        } }
+        let .Some(bytes) = move next else {
+            if !s.utf8.complete() { return .Err(.Stream("UTF8 error: incomplete utf-8 byte sequence from index 0")) }
+            return .Err(.Stream("stream closed before completion"))
+        }
+        s.text = s.utf8.feed(move bytes)
+        s.index = 0
+        if s.decoder.next(s.text,mut s.index) is .Some(message) { return .Ok(move message) }
+    }
+}
+
+// Bound the wait for a complete event, not the interval between TCP reads.
+// An already-buffered event needs no extra task or round trip to the driver.
+pub fn SseStream.next(mut s: SseStream) -> Option<Result<str,@HTTP@.http_errors.StreamError>>
+    needs { @HTTP@.transport.Driver, std.tasks.Tasks } {
+    if s.terminal { return .None }
+    s.terminal = true
+    s.live.check() catch { err => { return .Some(.Err(failure(err))) } }
+    if s.decoder.next(s.text,mut s.index) is .Some(message) {
+        s.terminal = false
+        return .Some(.Ok(move message))
+    }
+    let wait = s.idle_ns
+    let reply: Result<str,@HTTP@.http_errors.StreamError> = .Err(.Timeout)
+    scope {
+        let stop = std.tasks.scope_token()
+        scope {
+            let timer = fork {
+                let signal = std.sync.WaitFlag.new()
+                defer std.sync.WaitFlag.close(move signal)
+                let _ = signal.wait_cancel(.Some(wait))
+                if !std.tasks.scope_cancelled() { stop.cancel() }
+            }
+            defer std.tasks.Task.cancel(move timer)
+            reply = receive(mut s)
+        }
+    }
+    s.terminal = reply is .Err(_)
+    .Some(move reply)
+}
+
+pub fn SseStream.forward(move s: SseStream, send: |move Result<str,@HTTP@.http_errors.StreamError>| -> bool from {})
+    needs { @HTTP@.transport.Driver, std.tasks.Tasks } {
+    defer SseStream.close(move s)
+    loop {
+        let .Some(message) = s.next() else { return }
+        if !send(move message) { return }
+    }
+}
+
+pub struct RetryRecord {
+    pub attempt: u64
+    pub delay_ms: u64
+    pub layer: str
+    pub operation: str
+}
+pub fn record_retry(attempt: u64, delay_ms: u64, kind: RetryOperation) -> RetryRecord {
+    let (layer,operation) = kind.labels()
+    RetryRecord { attempt, delay_ms, layer:move layer, operation:move operation }
+}
+
+pub fn jittered_backoff(base_ms: u64, attempt: u64) -> u64 needs { std.sys.Random } {
+    if attempt == 0 || base_ms == 0 { return base_ms }
+    let bytes = std.sys.Random.bytes(8) catch { _ => { return backoff(base_ms,attempt,1.0) } }
+    if bytes.len() != 8 { return backoff(base_ms,attempt,1.0) }
+    let sample = std.bytes.load_u64_le(bytes,0) >> 11
+    backoff(base_ms,attempt,0.9+sample.to_f64()*(0.2/9007199254740992.0))
+}
+
+priv fn pause(delay_ns: u64) -> bool needs { std.tasks.Tasks } {
+    let remaining = delay_ns
+    while remaining > 0 {
+        let part = if remaining > 3600000000000 { 3600000000000u64 } else { remaining }
+        std.tasks.sleep(std.time.nanos(part)) catch { _ => { return false } }
+        remaining -= part
+    }
+    !std.tasks.scope_cancelled()
+}
+
+// Each attempt gets fresh request material and one paired telemetry callback.
+// Recompute server-directed waits after reporting; callbacks may take time.
+pub fn execute_with_retry<T: RequestTelemetry<@HTTP@.http_errors.TransportError>>(
+    policy: RetryPolicy, mut telemetry: T,
+    prepare: |u64| -> @HTTP@.transport.Request from {},
+    trace: |move RetryRecord| -> () from {}
+) -> Result<@HTTP@.transport.Response,@HTTP@.http_errors.TransportError>
+    needs { @HTTP@.transport.HttpTransport, std.tasks.Tasks, std.sys.Clock, std.sys.Random } {
+    run_attempts<@HTTP@.transport.Response,T>(policy,mut telemetry,
+        { mut t, attempt =>
+            let request = prepare(attempt)
+            if std.tasks.scope_cancelled() { return .Err(.Timeout) }
+            t.on_dispatch()
+            let start = std.sys.Clock.now()
+            let reply = try @HTTP@.transport.HttpTransport.execute(move request)
+            let elapsed = (std.sys.Clock.now()-start)/1000000
+            match move reply {
+                .Ok(r) => {
+                    t.on_request(attempt,.Some(r.status),.None,elapsed)
+                    .Ok(move r)
+                },
+                .Err(e) => {
+                    let code: Option<u64> = if e is .Http { status, .. } { .Some(status) } else { .None }
+                    let saved: Option<@HTTP@.http_errors.TransportError> = .Some(move e)
+                    t.on_request(attempt,code,saved,elapsed)
+                    let .Some(error) = move saved else { return .Err(.Timeout) }
+                    .Err(move error)
+                },
+            }
+        },
+        { mut t, attempt, move retry_after =>
+            if retry_after is .Some(advice) {
+                trace(record_retry(attempt,report_ms(@HTTP@.retry_after.remaining_delay(advice)),.HttpRequest))
+                loop {
+                    let left = @HTTP@.retry_after.remaining_delay(advice)
+                    if left.seconds == 0 && left.nanos == 0 { return !std.tasks.scope_cancelled() }
+                    let part = if left.seconds >= 3600 { 3600000000000u64 } else { left.seconds*1000000000+left.nanos }
+                    if !pause(part) { return false }
+                }
+            }
+            let delay = jittered_backoff(policy.base_delay_ms,attempt)
+            trace(record_retry(attempt,delay,.HttpRequest))
+            pause(ns(delay))
+        })
+}

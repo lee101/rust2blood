@@ -1,0 +1,272 @@
+namespace @CLIENT@
+
+pub fn is_azure_provider_name(name: str) -> bool {
+    std.text.eq_ignore_ascii_case(name, "azure")
+}
+
+@derive(Copy)
+pub struct RetryOn {
+    pub retry_429: bool
+    pub retry_5xx: bool
+    pub retry_transport: bool
+}
+
+@derive(Copy)
+pub struct RetryPolicy { pub max_attempts: u64, pub base_delay_ms: u64, pub retry_on: RetryOn }
+
+@derive(Copy)
+pub struct RetryConfig {
+    pub max_attempts: u64
+    pub base_delay_ms: u64
+    pub retry_429: bool
+    pub retry_5xx: bool
+    pub retry_transport: bool
+}
+
+pub fn RetryConfig.to_policy(c: RetryConfig) -> RetryPolicy {
+    RetryPolicy { max_attempts: c.max_attempts, base_delay_ms: c.base_delay_ms,
+        retry_on: RetryOn { retry_429: c.retry_429, retry_5xx: c.retry_5xx, retry_transport: c.retry_transport } }
+}
+
+pub struct Provider {
+    pub name: str
+    pub base_url: str
+    pub query_params: Vec<(str,str)>
+    pub headers: Vec<@HTTP@.request_body.Header>
+    pub retry: RetryConfig
+    pub stream_idle_timeout_ms: u64
+}
+
+pub fn Provider.url_for_path(p: Provider, path: str) -> str {
+    let end = p.base_url.len()
+    while end > 0 && p.base_url.byte(end-1) == 47 { end -= 1 }
+    let start: u64 = 0
+    while start < path.len() && path.byte(start) == 47 { start += 1 }
+    let out = p.base_url[0..end].clone()
+    if start < path.len() { out.push("/"); out.push(path[start..path.len()]) }
+    for i in 0..p.query_params.len() {
+        out.push(if i == 0 { "?" } else { "&" })
+        out.push(p.query_params[i].0)
+        out.push("=")
+        out.push(p.query_params[i].1)
+    }
+    move out
+}
+
+pub fn Provider.build_request(p: Provider, method: str, path: str) -> @HTTP@.transport.Request {
+    let headers = Vec.new<@HTTP@.request_body.Header>()
+    for h in p.headers {
+        headers.push(@HTTP@.request_body.Header { name: h.name.clone(), value: h.value.clone(), sensitive: h.sensitive })
+    }
+    @HTTP@.transport.Request {
+        method: method.clone(), url: p.url_for_path(path), headers: move headers,
+        body: @HTTP@.request_body.absent(), compression: .None,
+        timeout_ns: .None, response_body_limit_bytes: .None
+    }
+}
+
+pub fn Provider.websocket_url_for_path(p: Provider, path: str) -> std.url.Url fails { std.Malformed } {
+    let url = std.url.parse(p.url_for_path(path))?
+    // Reparse to update both the scheme and the serialized URL used for dispatch.
+    if url.scheme == "https" || url.scheme == "http" {
+        let scheme = if url.scheme == "https" { "wss" } else { "ws" }
+        let rest = url.text[url.scheme.len()..url.text.len()]
+        return std.url.parse("$scheme$rest")?
+    }
+    move url
+}
+
+// Only inspect the retry class. The caller receives its original transport error.
+pub fn RetryOn.should_retry(r: RetryOn, error: @HTTP@.http_errors.TransportError, attempt: u64, maximum: u64) -> bool {
+    if attempt >= maximum { return false }
+    match error {
+        .Http { status, .. } => (r.retry_429 && status == 429) || (r.retry_5xx && status >= 500 && status < 600),
+        .Timeout => r.retry_transport,
+        .Connection(_) => r.retry_transport,
+        .Network(_) => r.retry_transport,
+        .Build(_) => false,
+        .RetryLimit => false,
+        .Policy(_) => false,
+        .ResponseTooLarge { .. } => false,
+    }
+}
+
+pub fn backoff(base_ms: u64, attempt: u64, jitter: f64) -> u64 {
+    if attempt == 0 { return base_ms }
+    let exponent = (attempt-1) % 4294967296
+    let factor: u64 = 1
+    if exponent >= 64 { factor = std.u64.MAX }
+    else { for i in 0..exponent { factor *= 2 } }
+    let raw = if base_ms > std.u64.MAX/factor { std.u64.MAX } else { base_ms * factor }
+    let scaled = raw.to_f64() * jitter
+    if scaled >= 18446744073709551616.0 { return std.u64.MAX }
+    if !(scaled > 0.0) { return 0 }
+    scaled.to_u64()
+}
+
+@derive(Copy)
+pub enum RetryOperation { HttpRequest, Sampling, LocalCompaction, RemoteCompactionV2 }
+pub fn RetryOperation.labels(op: RetryOperation) -> (str,str) {
+    match op {
+        .HttpRequest => ("http","request"),
+        .Sampling => ("stream","sampling"),
+        .LocalCompaction => ("stream","local_compaction"),
+        .RemoteCompactionV2 => ("stream","remote_compaction_v2"),
+    }
+}
+
+pub trait RequestTelemetry<E> {
+    fn on_dispatch(mut t: Self) {}
+    fn on_request(mut t: Self, attempt: u64, status: Option<u64>, error: Option<E>, duration_ms: u64)
+}
+
+// Input is already UTF-8 decoded by the transport. Only incomplete lines
+// and the current event survive a chunk boundary.
+pub struct SseDecoder {
+    priv line: str = ""
+    priv data: str = ""
+    priv first: bool = true
+    priv after_cr: bool = false
+    priv has_data: bool = false
+}
+
+pub fn SseDecoder.new() -> SseDecoder { SseDecoder {} }
+
+priv fn SseDecoder.field(mut d: SseDecoder, raw: str) -> Option<str> {
+    let bom = d.first && raw.len() >= 3 && raw.byte(0) == 239 && raw.byte(1) == 187 && raw.byte(2) == 191
+    d.first = false
+    let start: u64 = if bom { 3 } else { 0 }
+    let line = raw[start..raw.len()]
+    if line.is_empty() && d.has_data {
+        d.has_data = false
+        return .Some(std.mem.take(mut d.data))
+    }
+    if line != "data" && !line.starts_with("data:") { return .None }
+    if d.has_data { d.data.push("\n") }
+    d.has_data = true
+    if line.len() > 5 {
+        let offset: u64 = if line.byte(5) == 32 { 6 } else { 5 }
+        d.data.push(line[offset..line.len()])
+    }
+    .None
+}
+
+pub fn SseDecoder.next(mut d: SseDecoder, text: str, mut at: u64) -> Option<str> {
+    let start = at
+    while at < text.len() {
+        let b = text.byte(at)
+        at += 1
+        if d.after_cr {
+            d.after_cr = false
+            if b == 10 { start = at; continue }
+        }
+        if b != 13 && b != 10 { continue }
+        d.after_cr = b == 13
+        let piece = text[start..at-1]
+        start = at
+        if d.line.is_empty() {
+            if d.field(piece) is .Some(value) { return .Some(move value) }
+        } else {
+            d.line.push(piece)
+            let line = std.mem.take(mut d.line)
+            if d.field(line) is .Some(value) { return .Some(move value) }
+        }
+    }
+    if start < text.len() { d.line.push(text[start..text.len()]) }
+    .None
+}
+
+pub enum StreamInput { Text(str), Closed, Timeout, Failed(str) }
+pub trait EventChannel {
+    fn now_ms(c: Self) -> u64
+    fn receive_until(mut c: Self, deadline_ms: u64) -> StreamInput
+    fn send(mut c: Self, move message: Result<str,@HTTP@.http_errors.StreamError>) -> bool
+}
+
+priv fn deadline(now: u64, delay: u64) -> u64 {
+    if delay > std.u64.MAX-now { return std.u64.MAX }
+    now+delay
+}
+
+// The channel supplies cancellation and backpressure. Comments and partial
+// transport reads must not extend the event deadline.
+pub fn sse_stream<C: EventChannel>(mut channel: C, idle_ms: u64) {
+    let decoder = SseDecoder.new()
+    let until = deadline(channel.now_ms(),idle_ms)
+    loop {
+        match channel.receive_until(until) {
+            .Text(text) => {
+                let at: u64 = 0
+                loop {
+                    let .Some(event) = decoder.next(text, mut at) else { break }
+                    if !channel.send(.Ok(move event)) { return }
+                    until = deadline(channel.now_ms(),idle_ms)
+                }
+            },
+            .Closed => { let sent = channel.send(.Err(.Stream("stream closed before completion"))); return },
+            .Timeout => { let sent = channel.send(.Err(.Timeout)); return },
+            .Failed(msg) => { let sent = channel.send(.Err(.Stream("Transport error: stream failed: $msg"))); return },
+        }
+    }
+}
+
+pub trait RetryDriver<T> {
+    fn make_request(mut d: Self) -> @HTTP@.transport.Request
+    fn execute(mut d: Self, move request: @HTTP@.transport.Request, attempt: u64) -> Result<T,@HTTP@.http_errors.TransportError>
+    fn now_ns(d: Self) -> u64
+    fn jitter(mut d: Self) -> f64
+    fn record_retry(mut d: Self, attempt: u64, delay_ms: u64, operation: RetryOperation)
+    fn sleep_until(mut d: Self, at: @HTTP@.retry_after.TimeParts)
+    fn sleep_for(mut d: Self, delay_ms: u64)
+}
+
+// Only telemetry uses milliseconds. The actual wait keeps the server's
+// absolute deadline, including sub-millisecond and very long delays.
+priv fn report_ms(delay: @HTTP@.retry_after.TimeParts) -> u64 {
+    let fraction = delay.nanos / 1000000
+    if delay.seconds > (std.u64.MAX - fraction) / 1000 { return std.u64.MAX }
+    delay.seconds * 1000 + fraction
+}
+
+// Callbacks can use the caller's I/O capabilities. Returning false from wait
+// cancels the retry without replacing the transport's original error.
+pub fn run_attempts<T,D>(
+    policy: RetryPolicy, mut driver: D,
+    dispatch: |mut D,u64| -> Result<T,@HTTP@.http_errors.TransportError> from {},
+    wait: |mut D,u64,move Option<@HTTP@.retry_after.RetryAfter>| -> bool from {}
+) -> Result<T,@HTTP@.http_errors.TransportError> {
+    let attempt: u64 = 0
+    loop {
+        let result = dispatch(mut driver,attempt)
+        match move result {
+            .Ok(value) => { return .Ok(move value) },
+            .Err(e) => {
+                if !policy.retry_on.should_retry(e, attempt, policy.max_attempts) { return .Err(move e) }
+                attempt += 1
+                let advice = e.retry_after()
+                let proceed = wait(mut driver,attempt,move advice)
+                if !proceed { return .Err(move e) }
+            }
+        }
+    }
+}
+
+pub fn run_with_retry<T,D: RetryDriver<T>>(policy: RetryPolicy, mut driver: D) -> Result<T,@HTTP@.http_errors.TransportError> {
+    run_attempts<T,D>(policy,mut driver,
+        { mut d, attempt =>
+            let request = d.make_request()
+            d.execute(move request,attempt)
+        },
+        { mut d, attempt, move retry_after =>
+            if retry_after is .Some(advice) {
+                let remaining = @HTTP@.retry_after.remaining_at(advice,d.now_ns())
+                d.record_retry(attempt,report_ms(remaining),.HttpRequest)
+                d.sleep_until(@HTTP@.retry_after.deadline(advice))
+            } else {
+                let delay = backoff(policy.base_delay_ms,attempt,d.jitter())
+                d.record_retry(attempt,delay,.HttpRequest)
+                d.sleep_for(delay)
+            }
+            true
+        })
+}
