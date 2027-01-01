@@ -1,0 +1,194 @@
+@derive(Copy, std.Eq)
+pub enum BoardBackend { Mcp, Connected, Remote, InMemory, Local }
+
+pub struct BoardConfig {
+    pub enabled: bool
+    pub mcp: bool
+    pub multi_agent_v2: bool
+    pub ephemeral: bool
+    pub in_memory: bool
+    pub remote: bool
+}
+
+pub fn BoardConfig.backend(c: BoardConfig, connected: bool) -> Option<BoardBackend> {
+    if connected { return .Some(.Connected) }
+    if !c.multi_agent_v2 { return .None }
+    if c.mcp { return .Some(.Mcp) }
+    if !c.enabled { return .None }
+    if c.remote { return .Some(.Remote) }
+    if c.in_memory { return .Some(.InMemory) }
+    if c.ephemeral { return .None }
+    .Some(.Local)
+}
+
+// Database keys are canonical native path bytes captured at open, not user input.
+pub struct Connection { pub identity: std.Uuid, pub database: Option<Vec<u8>> }
+
+pub fn Connection.same_board(c: Connection, other: Connection) -> bool {
+    c.identity == other.identity && c.database is .Some(_) && c.database == other.database
+}
+
+pub struct Actor {
+    pub id: std.Uuid
+    pub tree: std.Uuid
+    pub connection: Option<Connection>
+    pub path: Option<str>
+    pub uses_v2_runtime: bool
+    pub disable_native_tools: bool
+}
+
+pub struct PostPreview {
+    pub author: str
+    pub channel: str
+    pub message_id: std.Uuid
+    pub thread_id: std.Uuid
+    pub preview: str
+    pub truncated: bool
+}
+
+pub fn PostPreview.notification_text(p: PostPreview) -> str {
+    let suffix = if p.truncated { "\n[Use read_post for the rest.]" } else { "" }
+    "Message Type: CHANNEL_POST\nSender: ${p.author}\nChannel: ${p.channel}\nMessage ID: ${p.message_id.text()}\nThread ID: ${p.thread_id.text()}\nPayload:\n${p.preview}$suffix"
+}
+
+@derive(std.Eq)
+pub enum HostError { ThreadNotFound(std.Uuid), InvalidRequest(str), Internal(str) }
+@derive(Copy, std.Eq)
+pub enum NotificationDelivery { SkippedInactive, Accepted }
+
+pub struct Communication {
+    pub author: str
+    pub recipient: str
+    pub content: str
+    pub trigger_turn: bool
+}
+
+pub struct LocalBoardHost {
+    priv tree: std.Uuid
+    priv caller: std.Uuid
+    priv connection: Option<Connection>
+    priv injection: bool
+    priv remote_notifications: bool
+}
+
+pub struct BoardFactory {}
+
+// The host binds its namespace and manager when registering the factory.
+pub service BoardRegistry {
+    fn install_notifications(factory: BoardFactory)
+    fn install_boards(factory: BoardFactory)
+}
+
+pub fn install_agent_message_board() needs { BoardRegistry } {
+    BoardRegistry.install_notifications(BoardFactory {})
+    BoardRegistry.install_boards(BoardFactory {})
+}
+
+pub fn BoardFactory.start(factory: BoardFactory, config: BoardConfig, tree: std.Uuid, caller: std.Uuid, move connection: Option<Connection>) -> Option<(BoardBackend, LocalBoardHost)> {
+    let .Some(backend) = config.backend(connection is .Some(_)) else { return .None }
+    .Some((backend, LocalBoardHost { tree, caller, connection: move connection, injection: backend == .Mcp, remote_notifications: false }))
+}
+
+pub fn BoardFactory.receiver(factory: BoardFactory, remote_present: bool, host: Option<LocalBoardHost>) -> Option<LocalBoardHost> {
+    if !remote_present { return .None }
+    let .Some(h) = host else { return .None }
+    .Some(LocalBoardHost { tree:h.tree, caller:h.caller, connection:h.connection.clone(), injection:h.injection, remote_notifications:true })
+}
+
+pub fn local_board_host(root: std.Uuid) -> LocalBoardHost {
+    LocalBoardHost { tree:root, caller:root, connection:.None, injection:false, remote_notifications:false }
+}
+
+// Bind one runtime per operation. Pin the existing thread through dispatch;
+// lookup must not start or restore a thread. The clock returns UTC seconds/nanos.
+pub service BoardRuntime {
+    fn lookup(id: std.Uuid) -> Actor fails { HostError }
+    fn resolve(actor: Actor, path: str) -> std.Uuid fails { HostError }
+    fn current_time(actor: Actor) -> (i64,u32) fails { HostError }
+    fn submit(actor: Actor, message: Communication) fails { HostError }
+    fn inject(actor: Actor, message: Communication) fails { HostError }
+    fn delete_boards(ids: Vec<std.Uuid>) -> Result<(),str>
+}
+
+pub fn delete_agent_message_boards(ids: Vec<std.Uuid>) needs { BoardRuntime } fails { HostError } {
+    if BoardRuntime.delete_boards(ids) is .Err(e) {
+        fail .Internal("failed to delete agent message boards: $e")
+    }
+}
+
+priv fn actor(h: LocalBoardHost, id: std.Uuid) -> Actor needs { BoardRuntime } fails { HostError } {
+    let a = BoardRuntime.lookup(id)?
+    if a.id != id { fail .ThreadNotFound(id) }
+    if h.connection is .Some(c) {
+        let .Some(other) = a.connection else { fail .ThreadNotFound(id) }
+        if !c.same_board(other) { fail .ThreadNotFound(id) }
+    } else if a.tree != h.tree || a.connection is .Some(_) {
+        fail .InvalidRequest("agent belongs to another message board")
+    }
+    move a
+}
+
+priv fn registered_path(h: LocalBoardHost, a: Actor) -> str needs { BoardRuntime } fails { HostError } {
+    if h.connection is .Some(_) {
+        let simple = a.id.text().replace("-","")
+        return "/root/$simple"
+    }
+    let path = match a.path {
+        .Some(p) => p.clone(),
+        .None => {
+            if a.id != h.tree { fail .InvalidRequest("agent has no tree path") }
+            "/root"
+        }
+    }
+    if BoardRuntime.resolve(a,path)? != a.id { fail .InvalidRequest("agent does not own its tree path") }
+    move path
+}
+
+pub fn LocalBoardHost.agent_path(h: LocalBoardHost, id: std.Uuid) -> str needs { BoardRuntime } fails { HostError } {
+    registered_path(h,actor(h,id)?)?
+}
+
+priv fn connected_id(path: str) -> std.Uuid fails { HostError } {
+    let error = "invalid connected board agent path"
+    if !path.starts_with("/root/") || !std.text.is_ascii(path) { fail .InvalidRequest(error) }
+    let text = path[6..path.len()]
+    let value = text.clone()
+    if text.len() == 32 {
+        value = "${text[0..8]}-${text[8..12]}-${text[12..16]}-${text[16..20]}-${text[20..32]}"
+    } else if text.len() == 38 && text.starts_with("{") && text.ends_with("}") {
+        value = text[1..37].clone()
+    } else if text.len() == 45 && text.starts_with("urn:uuid:") {
+        value = text[9..45].clone()
+    }
+    std.Uuid.parse(value) catch { _ => { fail .InvalidRequest(error) } }
+}
+
+pub fn LocalBoardHost.resolve_agent(h: LocalBoardHost, path: str) -> std.Uuid needs { BoardRuntime } fails { HostError } {
+    if h.connection is .Some(_) { return actor(h,connected_id(path)?)?.id }
+    BoardRuntime.resolve(actor(h,h.caller)?,path)?
+}
+
+pub fn LocalBoardHost.current_time(h: LocalBoardHost, id: std.Uuid) -> (i64,u32) needs { BoardRuntime } fails { HostError } {
+    let a = actor(h,id)?
+    let _ = registered_path(h,a)?
+    BoardRuntime.current_time(a)?
+}
+
+pub fn LocalBoardHost.notify(h: LocalBoardHost, id: std.Uuid, post: PostPreview) -> NotificationDelivery needs { BoardRuntime } fails { HostError } {
+    let a = actor(h,id) catch {
+        HostError.ThreadNotFound(_) => { return .SkippedInactive },
+        e => { fail move e }
+    }
+    let recipient = registered_path(h,a)?
+    let content = post.notification_text()
+    if h.remote_notifications && content.len() + post.author.len() + recipient.len() > 1024 {
+        fail .InvalidRequest("remote board notice exceeds the context budget")
+    }
+    let message = Communication { author:post.author.clone(), recipient:move recipient, content:move content, trigger_turn:false }
+    if h.injection && a.uses_v2_runtime && !a.disable_native_tools {
+        BoardRuntime.inject(a,message)?
+    } else {
+        BoardRuntime.submit(a,message)?
+    }
+    .Accepted
+}
