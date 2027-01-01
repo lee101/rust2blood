@@ -1,0 +1,27 @@
+namespace @SELF@
+
+extern service Bubblewrap {
+    fn execute(argc: i32, @ptr mut argv: [u64]) -> i32 = "bwrap_main"
+}
+
+// argv includes the original executable name. Keep the underlying strings
+// alive until the native sandbox returns, including non-UTF-8 Unix paths.
+pub fn run_cli() -> u8 needs { std.sys.Env, Bubblewrap } {
+    let args = std.os.args_bytes()
+    if args.len() >= 2147483647 { return 1 }
+    provide { std.mem.Arena } {
+        let argv = Vec.new<u64>()
+        if std.os.argv0_bytes() is .Some(first) {
+            let name = std.ffi.CStr.from_bytes(first.view_of()) catch { _ => { return 1 } }
+            argv.push(name.as_ptr())
+        } else { argv.push(c"bwrap".as_ptr()) }
+        for arg in args {
+            let text = std.ffi.CStr.from_bytes(arg.view_of()) catch { _ => { return 1 } }
+            argv.push(text.as_ptr())
+        }
+        let argc = argv.len().to_i32()
+        argv.push(0)
+        let status = Bubblewrap.execute(argc,mut argv)
+        (status & 255).to_u8()
+    }
+}

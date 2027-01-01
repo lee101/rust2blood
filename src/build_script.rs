@@ -9,6 +9,7 @@ pub enum Link {
     #[default]
     Normal,
     MacObjC,
+    Bubblewrap,
 }
 
 pub fn directive(source: &str, target: &Target) -> Result<Link, String> {

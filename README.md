@@ -67,6 +67,23 @@ the socket and permit without further writes.
 Run `make websocket-parity` in codex-infinity-blood to exercise the Rust and
 Blood clients against the same local frame, TLS, proxy and revocation peers.
 
+## Linux bubblewrap launcher
+
+```sh
+rust2blood build "$CODEX_RS" codex-bwrap ./bwrap --release --no-tls
+./bwrap --version
+```
+
+This translates the Rust argument adapter, not the C isolation mechanism.
+It accepts the pinned 64-bit Linux build and checks both Rust entry points
+and every vendored C/header digest without executing Cargo's build script.
+It rejects disabled and alternate-source builds. Blood's native linker
+compiles the verified private copies with libcap. This requires
+`/usr/bin/sha256sum` and libcap development headers. The upstream C source
+retains its LGPL-2.0-or-later license (see the Codex vendor directory).
+Use `make bwrap-parity` in codex-infinity-blood to exercise byte arguments,
+the NULL sentinel, exit statuses and non-executing CLI probes.
+
 ## Fuzzy file search on Linux
 
 ```sh

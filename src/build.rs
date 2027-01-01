@@ -42,6 +42,7 @@ fn stage(parent: &Path) -> io::Result<Stage> {
 }
 
 fn compile(
+    root: &Path,
     program: &crate::cargo::Output,
     destination: &Path,
     tls: Tls<'_>,
@@ -51,7 +52,9 @@ fn compile(
         .parent()
         .ok_or_else(|| io::Error::other("expected output file"))?;
     let stage = stage(parent)?;
-    let manifest = if let Tls::OpenSsl(prefix) = tls {
+    let manifest = if program.link == crate::cargo::Link::Bubblewrap {
+        crate::cargo::bwrap::stage(root, &stage.0)?
+    } else if let Tls::OpenSsl(prefix) = tls {
         crate::openssl::stage(&stage.0, prefix)?
     } else if let Tls::Rustls(path) = tls {
         let dir = stage.0.join("lib");
@@ -144,7 +147,7 @@ pub fn run(
         Tls::Auto => Tls::None,
         other => other,
     };
-    compile(&code, destination, selected, release)
+    compile(root, &code, destination, selected, release)
         .map_err(|e| format!("cannot build {}: {e}", destination.display()))
 }
 

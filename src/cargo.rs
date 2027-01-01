@@ -7,6 +7,8 @@ mod approval;
 #[path = "build_script.rs"]
 mod build_script;
 pub use build_script::Link;
+#[path = "bwrap.rs"]
+pub(crate) mod bwrap;
 #[path = "build_info.rs"]
 mod build_info;
 #[path = "cargo_bin.rs"]
@@ -1180,6 +1182,12 @@ impl Package<'_> {
         selection: Selection<'_>,
         effects: &mut rust2blood::Effects,
     ) -> Result<(String, Option<links::Library>), String> {
+        if pkg["name"] == bwrap::PACKAGE {
+            if self.binding.is_some() {
+                return Err("unexpected character binding for bwrap".into());
+            }
+            return Ok((bwrap::translate(self.root, pkg, self.target, ns, selection)?, None));
+        }
         let mut library = None;
         let mut bins = Vec::new();
         for unit in array(pkg, "targets")? {
@@ -1531,7 +1539,15 @@ fn run_inner(
         }
         let mut target_env = None;
         let mut filtered;
-        let pkg = if let Some(script) = array(pkg, "targets")?
+        let pkg = if name == bwrap::PACKAGE {
+            // Keep both units for the combined launcher/build-script contract.
+            if selected.is_some_and(|(s, _)| s == name)
+                && matches!(selection, Selection::Executable(_))
+            {
+                link = Link::Bubblewrap;
+            }
+            pkg
+        } else if let Some(script) = array(pkg, "targets")?
             .iter()
             .find(|t| t["kind"][0] == "custom-build")
         {
