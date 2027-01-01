@@ -1,0 +1,212 @@
+
+@derive(Copy, std.Eq)
+pub enum Previous { Absent, Unknown, Enabled, Other }
+
+@derive(std.Eq)
+pub struct Fragment {
+    pub role: str
+    pub start_marker: str
+    pub end_marker: str
+    pub text: str
+}
+
+pub struct Section {
+    pub id: str
+    pub enabled: bool
+    pub fragment: Option<Fragment>
+}
+
+pub fn section(enabled: bool, previous: Previous) -> Section {
+    let was_enabled = previous == .Enabled || previous == .Unknown
+    let fragment: Option<Fragment> = .None
+    if was_enabled != enabled {
+        let text = if enabled { ENABLED_INSTRUCTIONS } else { DISABLED_INSTRUCTIONS }
+        fragment = .Some(Fragment {
+            role:"developer", start_marker:START_MARKER, end_marker:END_MARKER, text
+        })
+    }
+    Section { id:WORLD_STATE_ID, enabled, fragment:move fragment }
+}
+
+priv fn enabled_fragment(role: str, text: str) -> bool {
+    role == "developer" &&
+        rust_trim_view(text,true,false).starts_with(START_MARKER) &&
+        text.contains("Co-authored-by: Codex <noreply@openai.com>") &&
+        (text.contains("Generated with [Codex](https://openai.com/codex/).") ||
+            text.contains("Generated with Codex.")) &&
+        rust_trim_view(text,false,true).ends_with(END_MARKER)
+}
+
+pub fn Section.matches_legacy(s: Section, role: str, text: str) -> bool {
+    enabled_fragment(role,text) ||
+        (!s.enabled && role == "developer" && rust_trim_view(text,true,true) == LEGACY_COMMIT_ATTRIBUTION_INSTRUCTIONS)
+}
+
+pub fn Section.matches_retained(s: Section, role: str, text: str) -> bool {
+    s.enabled && enabled_fragment(role,text)
+}
+
+@derive(Copy, std.Eq)
+pub struct Policy {
+    pub generation: u64
+    pub enabled: bool
+    pub retry_at_ns: Option<u64> = .None
+}
+
+pub fn Policy.fresh(p: Policy, now: u64) -> bool {
+    if p.retry_at_ns is .Some(deadline) { return deadline > now }
+    true
+}
+
+pub fn Policy.supersedes(p: Policy, cached: Option<Policy>) -> bool {
+    let .Some(old) = cached else { return true }
+    old.generation < p.generation ||
+        (old.generation == p.generation && (p.retry_at_ns is .None || old.retry_at_ns is .Some(_)))
+}
+
+@derive(Copy)
+pub enum Settings { Enabled(bool), Unauthorized, Failed }
+
+@derive(Copy)
+pub struct Prewarm { pub generation: u64, pub task: u64 }
+pub struct Resolver {}
+pub struct Extension {}
+
+// Each resolver gets isolated recovery and transport state. The runtime binds
+// the thread's credentials (or the default manager), factory and runtime auth.
+// Every blocking operation must respect the same monotonic absolute deadline.
+pub service Runtime {
+    fn now_ns() -> u64
+    fn generation() -> u64
+    fn uses_backend() -> bool
+    fn reset_recovery()
+    fn capture_backend_auth(deadline: u64) -> bool
+    fn bind_account_policy() -> bool
+    fn build_client(deadline: u64) -> bool
+    fn user_settings(deadline: u64) -> Settings
+    fn recover_if_available(deadline: u64) -> bool
+    fn thread_policy() -> Option<Policy>
+    fn turn_policy() -> Option<Policy>
+    fn set_turn_policy(policy: Policy)
+    fn compare_exchange_thread(expected: Option<Policy>, policy: Policy) -> bool
+    fn spawn_prewarm(resolver: Resolver, generation: u64)
+    fn take_prewarm() -> Option<Prewarm>
+    fn abort_and_join(task: u64)
+    fn join(task: u64) -> Result<Option<Policy>,str>
+}
+
+pub service Registry {
+    fn thread_lifecycle_contributor(extension: Extension)
+    fn prompt_contributor(extension: Extension)
+}
+
+pub fn install() needs { Registry } {
+    Registry.thread_lifecycle_contributor(Extension {})
+    Registry.prompt_contributor(Extension {})
+}
+
+priv fn after(now: u64, delay: u64) -> u64 {
+    if now > std.u64.MAX - delay { return std.u64.MAX }
+    now + delay
+}
+
+priv fn timed_out(generation: u64) -> Policy needs { Runtime } {
+    Policy { generation, enabled:false, retry_at_ns:.Some(after(Runtime.now_ns(),30000000000)) }
+}
+
+pub fn Resolver.resolve(r: Resolver) -> Option<Policy> needs { Runtime } {
+    let initial = Runtime.generation()
+    let deadline = after(Runtime.now_ns(),5000000000)
+    let recovery = initial
+    Runtime.reset_recovery()
+    loop {
+        if Runtime.now_ns() >= deadline { return .Some(timed_out(initial)) }
+        let generation = Runtime.generation()
+        if generation != recovery {
+            Runtime.reset_recovery()
+            recovery = generation
+        }
+        let backend = Runtime.capture_backend_auth(deadline)
+        if Runtime.now_ns() >= deadline { return .Some(timed_out(initial)) }
+        if Runtime.generation() != generation { continue }
+        let enabled = false
+        if backend {
+            if !Runtime.bind_account_policy() { return .None }
+            let built = Runtime.build_client(deadline)
+            if Runtime.now_ns() >= deadline { return .Some(timed_out(initial)) }
+            if Runtime.generation() != generation { continue }
+            if !built { return .None }
+            let settings = Runtime.user_settings(deadline)
+            if Runtime.now_ns() >= deadline { return .Some(timed_out(initial)) }
+            if Runtime.generation() != generation { continue }
+            match settings {
+                .Enabled(value) => { enabled = value },
+                .Unauthorized => {
+                    let refreshed = Runtime.recover_if_available(deadline)
+                    if Runtime.now_ns() >= deadline { return .Some(timed_out(initial)) }
+                    if refreshed {
+                        recovery = Runtime.generation()
+                        continue
+                    }
+                    if Runtime.generation() != generation { continue }
+                    return .None
+                },
+                .Failed => { return .None },
+            }
+        }
+        if Runtime.generation() == generation { return .Some(Policy { generation, enabled }) }
+    }
+}
+
+pub fn Extension.on_thread_start(ext: Extension) needs { Runtime } {
+    if Runtime.uses_backend() { Runtime.spawn_prewarm(Resolver {},Runtime.generation()) }
+}
+
+pub fn Extension.on_thread_stop(ext: Extension) needs { Runtime } {
+    if Runtime.take_prewarm() is .Some(job) { Runtime.abort_and_join(job.task) }
+}
+
+priv fn resolve_or_join(generation: u64) -> Option<Policy> needs { Runtime } {
+    if Runtime.take_prewarm() is .Some(job) {
+        if job.generation != generation {
+            Runtime.abort_and_join(job.task)
+        } else if Runtime.join(job.task) is .Ok(result) {
+            let .Some(p) = result else { return .None }
+            if p.fresh(Runtime.now_ns()) { return .Some(p) }
+        }
+    }
+    let resolver = Resolver {}
+    resolver.resolve()
+}
+
+priv fn cached(generation: u64) -> Option<Policy> needs { Runtime } {
+    if Runtime.thread_policy() is .Some(p) {
+        if p.generation == generation && p.fresh(Runtime.now_ns()) { return .Some(p) }
+    }
+    if Runtime.turn_policy() is .Some(p) {
+        if p.generation == generation && p.fresh(Runtime.now_ns()) { return .Some(p) }
+    }
+    .None
+}
+
+pub fn Extension.contribute_world_state(ext: Extension, previous: Previous) -> Section needs { Runtime } {
+    loop {
+        let generation = Runtime.generation()
+        if cached(generation) is .Some(p) {
+            if generation == Runtime.generation() { return section(p.enabled,previous) }
+            continue
+        }
+        let .Some(policy) = resolve_or_join(generation) else {
+            Runtime.set_turn_policy(Policy { generation, enabled:false })
+            return section(false,previous)
+        }
+        let timeout = policy.retry_at_ns is .Some(_)
+        if !timeout || (policy.generation == generation && generation == Runtime.generation()) {
+            loop {
+                let old = Runtime.thread_policy()
+                if !policy.supersedes(old) || Runtime.compare_exchange_thread(old,policy) { break }
+            }
+        }
+        if timeout || policy.generation == Runtime.generation() { return section(policy.enabled,previous) }
+    }
+}

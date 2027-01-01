@@ -11,9 +11,22 @@ pub const RESPONSE: &str = "codex-response-debug-context";
 const CONNECTORS: &str = "codex-connectors-extension";
 pub const COPY_FILE: &str = "codex-multi-env-copy-file";
 pub const BOARD_HOST: &str = "codex-agent-message-board-host";
+pub const ATTRIBUTION: &str = "codex-git-attribution";
 
 fn deps(pkg: &Value) -> &'static [&'static str] {
     match pkg["name"].as_str() {
+        Some(ATTRIBUTION) => &[
+            "codex-backend-client",
+            "codex-extension-api",
+            "codex-features",
+            "codex-http-client",
+            "codex-login",
+            "codex-model-provider",
+            "codex-runtime-agent-instance",
+            "serde_json",
+            "tokio",
+            "tokio-util",
+        ],
         Some(BOARD_HOST) => &[
             "chrono",
             "codex-agent-message-board-client",
@@ -70,6 +83,10 @@ pub fn bound(pkg: &Value, dep: &Value) -> bool {
     let copy = pkg["name"] == COPY_FILE;
     let features: &[&str] = if copy && dep["name"] == "serde" {
         &["rc"]
+    } else if pkg["name"] == ATTRIBUTION && dep["name"] == "tokio" {
+        &["rt", "time"]
+    } else if pkg["name"] == ATTRIBUTION && dep["name"] == "tokio-util" {
+        &["rt"]
     } else {
         &[]
     };
@@ -209,7 +226,41 @@ pub fn translate(
             )
         ));
     }
-    let body = if pkg["name"] == BOARD_HOST {
+    let body = if pkg["name"] == ATTRIBUTION {
+        let dir = source.parent().ok_or("missing module directory")?;
+        check(target, &root, include_str!("attribution_lib.rs.in"))?;
+        check(
+            target,
+            &read(dir, "policy.rs")?,
+            include_str!("attribution_policy.rs.in"),
+        )?;
+        let world = read(dir, "world_state.rs")?;
+        check(
+            target,
+            &world,
+            include_str!("attribution_world_state.rs.in"),
+        )?;
+        // Keep the prompt bytes, including newline boundaries, in one place.
+        let mut body = String::new();
+        for item in parse(&world)?.items {
+            if let syn::Item::Const(c) = item {
+                let syn::Expr::Lit(expr) = *c.expr else {
+                    return Err("expected literal world state".into());
+                };
+                let syn::Lit::Str(value) = expr.lit else {
+                    return Err("expected text world state".into());
+                };
+                body.push_str(&format!(
+                    "pub const {}: str = {:?}\n",
+                    c.ident,
+                    value.value()
+                ));
+            }
+        }
+        body.push_str(include_str!("trim_view.blood"));
+        body.push_str(include_str!("attribution.blood"));
+        body
+    } else if pkg["name"] == BOARD_HOST {
         check(target, &root, include_str!("board_host.rs.in"))?;
         check_method(
             &dependency("codex-message-board", "src/types.rs")?,
@@ -282,6 +333,12 @@ mod tests {
         )
         .unwrap();
         for (source, token) in [
+            (include_str!("attribution_lib.rs.in"), "insert_if"),
+            (
+                include_str!("attribution_policy.rs.in"),
+                "with_account_binding",
+            ),
+            (include_str!("attribution_world_state.rs.in"), "Unknown"),
             (include_str!("board_host.rs.in"), "1024"),
             (include_str!("copy_tool.rs.in"), "read_file_stream"),
             (include_str!("copy_extension.rs.in"), "tool_contributor"),

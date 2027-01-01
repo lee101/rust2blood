@@ -650,6 +650,10 @@ fn translate(
                 exports.insert(name.into(), 1);
             }
             &["ApiError", "TransportError", "ResponseDebugContext", "CodexHeaderMap", "Header"]
+        } else if pkg["name"] == provider_services::ATTRIBUTION {
+            exports.insert("install".into(), 0);
+            &["Extension", "Policy", "Previous", "Section", "Fragment", "Settings",
+              "Runtime", "Registry", "Prewarm", "Resolver"]
         } else if pkg["name"] == provider_services::BOARD_HOST {
             exports.insert("install_agent_message_board".into(), 0);
             exports.insert("delete_agent_message_boards".into(), 1);
