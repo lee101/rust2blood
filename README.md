@@ -30,7 +30,7 @@ listeners are restricted to IPv4 loopback, even though Rust accepts other
 listen addresses. The binding does not translate arbitrary Axum routers.
 Run `make trace-bridge-parity` in codex-infinity-blood for live comparisons.
 
-## 64-bit GNU/Linux message history
+## Message history on 64-bit macOS and GNU/Linux
 
 `rust2blood libraries /path/to/codex-rs codex-message-history` checks the
 two production modules and the config declarations for history persistence

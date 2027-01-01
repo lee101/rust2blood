@@ -1,4 +1,4 @@
-//! Checked GNU/Linux message history, including the two active config types.
+//! Checked Unix message history, including the two active config types.
 use super::{array, context_ids, inside, provider_services::check, string};
 use crate::target::Target;
 use serde_json::{Value, json};
@@ -97,6 +97,13 @@ fn projection(target: &Target, source: &str, expected: &str) -> Result<(), Strin
         .map_err(|_| "unsupported message-history config binding".into())
 }
 
+fn supported_target(target: &Target) -> Result<bool, String> {
+    target.dependency(
+        r#"cfg(all(unix,not(windows),target_pointer_width="64",any(target_os="macos",all(target_os="linux",target_env="gnu"))))"#,
+        "",
+    )
+}
+
 pub fn translate(
     root: &Path,
     ns: &str,
@@ -104,8 +111,8 @@ pub fn translate(
     pkg: &Value,
     members: &[&Value],
 ) -> Result<String, String> {
-    if !target.dependency(r#"cfg(all(unix,not(windows),target_os="linux",target_env="gnu",target_pointer_width="64"))"#, "")? {
-        return Err("message-history requires 64-bit GNU/Linux".into());
+    if !supported_target(target)? {
+        return Err("message-history requires 64-bit macOS or GNU/Linux".into());
     }
     let dir = library(root, pkg)?;
     let config = members
@@ -135,6 +142,25 @@ pub fn translate(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn history_targets_use_the_checked_unix_contract() {
+        let mac = "unix\ntarget_os=\"macos\"\ntarget_arch=\"aarch64\"\ntarget_pointer_width=\"64\"\ntarget_env=\"\"";
+        let linux = mac
+            .replace("macos", "linux")
+            .replace("target_env=\"\"", "target_env=\"gnu\"");
+        for cfg in [mac, &linux] {
+            let target = Target::parse(cfg).unwrap();
+            assert!(supported_target(&target).unwrap());
+            for &(_, source) in SOURCES {
+                check(&target, source, source).unwrap();
+            }
+        }
+        assert!(Target::parse(&mac.replace("\"64\"", "\"32\"")).is_err());
+        for cfg in [mac.replace("macos", "ios"), linux.replace("gnu", "musl")] {
+            assert!(!supported_target(&Target::parse(&cfg).unwrap()).unwrap());
+        }
+    }
 
     #[test]
     fn guards_append_batch_and_config_semantics() {
