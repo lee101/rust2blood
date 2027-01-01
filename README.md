@@ -84,6 +84,17 @@ uses linear child ownership, scoped channel workers and explicit cleanup
 instead of Tokio's background task handles and drop hooks. Run
 `make pty-parity` in codex-infinity-blood for Linux launch comparisons.
 
+## Plugin host
+
+`rust2blood build "$CODEX_RS" codex-plugin-host ./plugin-helper --no-tls`
+checks the Rust packet types, framing configuration, process manager and
+test helper before linking the Linux Blood binary. The lib links the same
+process and terminal packages as the rest of the workspace. Its linear
+handle uses a caller-driven poll loop rather than Tokio streams. The host
+does not implement V8 or confer isolation on a helper. The integration
+suite in codex-infinity-blood runs the same host against the Rust and
+Blood helper executables (`make plugin-host-parity`).
+
 ## Linux bubblewrap launcher
 
 ```sh
@@ -1390,7 +1401,7 @@ executable suffix handling and live command execution.
 helper, its active dependencies and the Unix process-group operations
 it calls. The generated library depends on the translated
 `codex-utils-process` and binds group cleanup to Blood's owned child
-process. This does not translate the rest of `codex-utils-pty`. Blood
+process. This narrower binding is independent of the Linux PTY port. Blood
 uses a single deadline for capture and exit, checks cancellation between
 bounded waits, and rejects duplicate headers in wire order. Failures
 are typed and omit child output. The driver targets macOS and Linux

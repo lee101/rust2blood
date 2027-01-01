@@ -1,0 +1,94 @@
+
+// Cargo ships codex-plugin-test-helper as a binary, not a test target.
+priv fn fixture_error() -> std.sys.IoError { std.sys.io_of(22,"plugin fixture") }
+priv fn fixture_send(bytes:[u8]) needs { std.sys.Stdio } fails { std.sys.IoError } {
+    let frame = encode_frame(bytes) catch { _ => fail fixture_error() }
+    std.sys.Stdio.write_out(frame)?
+}
+priv fn fixture_crash() -> u8 needs { std.sys.Stdio } fails { std.sys.IoError } {
+    std.sys.Stdio.write_err_bytes(Vec.filled<u8>(131072,120))?
+    std.sys.Stdio.write_err_bytes("probe failed\n")?
+    42
+}
+priv fn park() -> u8 needs { std.sys.Clock } {
+    while !std.tasks.scope_cancelled() { std.sys.Clock.sleep(std.time.millis(100)) }
+    0
+}
+priv fn descendant(program:str, arg:[u8], socket:bool) -> std.sys.PipeChild
+    needs { std.sys.Process } fails { std.sys.IoError }
+{
+    let cmd = @codex-utils-process@.background_command(program)
+    let parameter = std.bytes.Bytes.new()
+    parameter.push_bytes(arg)
+    cmd.argv.push(move parameter)
+    std.sys.spawn_stdin_raw(cmd,std.sys.SpawnOptions {
+        stdin:.Pipe, stdout:.Inherit, stderr:if socket { .Inherit } else { .Null },
+        own_group:false, reset_sigpipe:true,
+    })?
+}
+priv fn fixture_loop(program:str, mut children:Vec<std.sys.PipeChild>) -> u8
+    needs { @codex-utils-pty@.Linux, std.sys.Process, std.sys.Stdio } fails { std.sys.IoError }
+{
+    let frames = codec()
+    let block = Vec.filled<u8>(16384,0)
+    loop {
+        let n = @codex-utils-pty@.Linux.read(0,mut block) catch { e => {
+            if e.code == 4 { continue }
+            fail std.sys.io_of(e.code,"stdin")
+        } }
+        if n == 0 {
+            frames.finish() catch { _ => fail fixture_error() }
+            return 0
+        }
+        frames.feed(block[0..n.to_u64()]) catch { _ => fail fixture_error() }
+        loop {
+            let data = frames.next_frame() catch { _ => fail fixture_error() }
+            let .Some(msg) = data else { break }
+            if !msg.is_empty() && msg[0] == 47 {
+                children.push(descendant(program,msg,true)?)
+            } else if std.bytes.eq(msg,"crash") {
+                return fixture_crash()?
+            } else if std.bytes.eq(msg,"spawn-descendant") {
+                children.push(descendant(program,"--descendant",false)?)
+            } else { fixture_send(msg)? }
+        }
+    }
+}
+pub fn fixture_main(args:Vec<str>) -> u8
+    needs { @codex-utils-pty@.Linux, std.sys.Env, std.sys.Process, std.sys.Stdio, std.sys.Clock, std.sys.Unix, std.sys.Fs }
+    fails { std.sys.IoError }
+{
+    let child = false
+    for i in 0..args.len() {
+        if args[i].starts_with("/") {
+            let fd = std.sys.Unix.connect(args[i])?
+            defer std.sys.Fs.close_quiet(move fd)
+            return park()
+        }
+        if args[i] == "--descendant" { child = true }
+    }
+    if child { fixture_send("descendant-ready")?; return park() }
+    let program = std.sys.Process.self_path()?
+    let name = std.path.file_name(program) ?? ""
+    let stem = std.path.with_extension(name,"") ?? name
+    if stem == "failing-plugin-probe" { return fixture_crash()? }
+    if stem == "unready-plugin-probe" {
+        let path = std.path.with_extension(program,"sock") catch { _ => fail fixture_error() }
+        let id = Vec.new<u8>()
+        id.push_u32_le(@codex-utils-pty@.Linux.pid().to_u32())
+        let fd = std.sys.Unix.connect(path)?
+        defer std.sys.Fs.close_quiet(move fd)
+        std.sys.Fs.write_all(fd,id)?
+        return park()
+    }
+    fixture_send(READY)?
+    let group = @codex-utils-pty@.Linux.get_group(0) catch { e => fail std.sys.io_of(e.code,program) }
+    fixture_send("[${@codex-utils-pty@.Linux.pid()},${group}]")?
+    let children = Vec.new<std.sys.PipeChild>()
+    let outcome = try fixture_loop(program,mut children)
+    Vec.drain_with(move children) { move proc => std.sys.PipeChild.abort(move proc) }
+    match move outcome {
+        .Ok(status) => status,
+        .Err(e) => fail move e,
+    }
+}

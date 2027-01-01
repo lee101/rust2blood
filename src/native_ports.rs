@@ -250,6 +250,52 @@ const PORTS: &[Port] = &[
             include_str!("pty_process.blood"),
         ),
     },
+    Port {
+        package: "codex-plugin-host",
+        platform: Platform::Linux,
+        modules: &[
+            ("lib.rs", include_str!("plugin_host_lib.rs.in")),
+            ("protocol.rs", include_str!("plugin_host_protocol.rs.in")),
+            ("framing.rs", include_str!("plugin_host_framing.rs.in")),
+            ("process.rs", include_str!("plugin_host_process.rs.in")),
+        ],
+        deps: &[
+            ("codex-utils-process", true, &[]),
+            ("codex-utils-pty", true, &[]),
+            ("futures", false, &["executor", "std"]),
+            ("libc", true, &[]),
+            ("serde", true, &["rc", "derive"]),
+            ("serde_json", true, &[]),
+            (
+                "tokio",
+                true,
+                &["io-util", "macros", "process", "rt", "sync", "time"],
+            ),
+            ("tokio-util", true, &["codec", "compat", "rt"]),
+        ],
+        types: &[
+            "Packet",
+            "HostMessage",
+            "RuntimeMessage",
+            "PluginScriptError",
+            "ErrorCode",
+            "ReturnMode",
+            "PluginProcess",
+            "PluginExit",
+            "PluginProcessError",
+            "Codec",
+            "FrameError",
+            "PipeError",
+            "Stop",
+            "LaunchError",
+        ],
+        functions: &[("codec", 0), ("encode_frame", 1)],
+        code: concat!(
+            include_str!("plugin_host.blood"),
+            include_str!("plugin_host_process.blood"),
+            include_str!("plugin_host_helper.blood"),
+        ),
+    },
 ];
 
 pub(super) fn find(package: &str) -> Option<&'static Port> {
@@ -266,6 +312,13 @@ impl Port {
         ns: &str,
     ) -> Result<String, String> {
         let lib = own.ok_or("missing binary's library")?;
+        if self.package == "codex-plugin-host"
+            && lib.name == "codex_plugin_host"
+            && string(unit, "name")? == "codex-plugin-test-helper"
+            && source == dir.join(PLUGIN_FIXTURE)
+        {
+            return Ok(plugin_entry(ns, &lib.namespace));
+        }
         // The library source contract includes the CLI options and main.rs.
         // Refuse a changed path, additional helper or renamed entry point.
         if self.package != "codex-file-search"
@@ -290,6 +343,16 @@ impl Port {
             return Err(format!("unexpected {} source root", self.package));
         }
         let reference = self.platform.reference(target)?;
+        if self.package == "codex-plugin-host" {
+            contract::check(
+                source
+                    .parent()
+                    .and_then(Path::parent)
+                    .ok_or("missing plugin root")?,
+                &reference,
+                &[(PLUGIN_FIXTURE, include_str!("plugin_host_fixture.rs.in"))],
+            )?;
+        }
         if self.package == "codex-utils-pty"
             && !target.dependency(
                 r#"cfg(all(target_env = "gnu", target_pointer_width = "64", target_endian = "little", any(target_arch = "x86_64", target_arch = "aarch64")))"#,
@@ -345,6 +408,25 @@ impl Port {
     }
 }
 
+const PLUGIN_FIXTURE: &str = "tests/fixtures/plugin_process.rs";
+
+fn plugin_entry(ns: &str, library: &str) -> String {
+    let service = "codex_packages.p_codex_utils_pty.Linux";
+    let call = format!("{library}.fixture_main(std.os.args())?");
+    let (entry, extra, body) = if ns == "program" {
+        (
+            "main",
+            String::new(),
+            format!("provide {{ {service} }} {{ {call} }}"),
+        )
+    } else {
+        ("run_cli", format!(", {service}"), call)
+    };
+    format!(
+        "namespace {ns}\n\npub fn {entry}() -> u8 needs {{ std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio, std.sys.Clock, std.sys.Unix{extra} }} fails {{ std.sys.IoError }} {{\n    {body}\n}}\n"
+    )
+}
+
 // Only the executable root can install the pool. In workspace output
 // run_cli is an ordinary library operation and borrows the caller's Tasks.
 fn binary_entry(ns: &str, library: &str, function: &str) -> String {
@@ -380,6 +462,16 @@ mod tests {
         for code in [entry, workspace] {
             assert!(code.contains("lib.run(std.os.args())?"));
         }
+    }
+
+    #[test]
+    fn plugin_fixture_borrows_the_workspace_process_driver() {
+        let binary = plugin_entry("program", "app_library");
+        let workspace = plugin_entry("codex_packages.bin", "lib");
+        assert!(binary.contains("provide { codex_packages.p_codex_utils_pty.Linux }"));
+        assert!(binary.contains("app_library.fixture_main(std.os.args())?"));
+        assert!(workspace.contains("std.sys.Unix, codex_packages.p_codex_utils_pty.Linux"));
+        assert!(!workspace.contains("provide"));
     }
 
     #[test]

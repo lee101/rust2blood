@@ -1,0 +1,185 @@
+
+pub struct Stop {
+    priv cancelled:std.sync.Atomic<bool>
+    priv timeout_ms:u64
+}
+pub fn Stop.new(timeout_ms:u64) -> Stop {
+    Stop { cancelled:std.sync.Atomic.new(false), timeout_ms }
+}
+pub fn Stop.cancel(s:Stop) { s.cancelled.store(true,.Release) }
+pub fn Stop.is_cancelled(s:Stop) -> bool { s.cancelled.load(.Acquire) || std.tasks.scope_cancelled() }
+
+pub enum PipeError { Cancelled, Timeout, Eof, InvalidReady, Frame(FrameError), Io(i32) }
+priv fn Stop.check(s:Stop, start:u64) needs { std.sys.Clock } fails { PipeError } {
+    if s.is_cancelled() { fail .Cancelled }
+    if s.timeout_ms != 0 && (std.sys.Clock.now()-start)/1000000 >= s.timeout_ms { fail .Timeout }
+}
+
+pub struct PluginExit {
+    pub status:i32
+    pub signal:Option<i32>
+    pub group_termination_error:Option<i32>
+    pub stderr_tail:Vec<u8>
+    pub stderr_read_error:Option<i32>
+}
+pub fn PluginExit.debug(e:PluginExit) -> str {
+    "PluginExit { status: ${e.status}, stderr_tail_bytes: ${e.stderr_tail.len()} }"
+}
+pub enum LaunchError { RelativePath, InvalidPath, Resolve(std.sys.IoError), Spawn(i32), Cancelled }
+pub enum PluginProcessError {
+    Launch(LaunchError),
+    Handshake { source:PipeError, close_result:Result<PluginExit,std.os.Errno> },
+}
+pub linear struct PluginProcess {
+    priv child:@codex-utils-pty@.Child
+    priv output:Codec
+    priv input:Vec<u8>
+    priv written:u64 = 0
+    priv tail:Vec<u8>
+    priv stderr_error:Option<i32> = .None
+    priv exit:Option<PluginExit> = .None
+}
+
+priv fn retain_tail(mut tail:Vec<u8>, bytes:[u8]) {
+    if bytes.len() >= STDERR_TAIL_BYTES {
+        tail.clear()
+        tail.push_bytes(bytes[bytes.len()-STDERR_TAIL_BYTES..bytes.len()])
+        return
+    }
+    let count = tail.len()+bytes.len()
+    if count > STDERR_TAIL_BYTES {
+        let keep = STDERR_TAIL_BYTES-bytes.len()
+        tail.copy_within(0,tail.len()-keep,keep)
+        tail.truncate(keep)
+    }
+    tail.push_bytes(bytes)
+}
+
+pub fn PluginProcess.pid(p:PluginProcess) -> Option<u32> { p.child.id() }
+pub fn PluginProcess.writing(p:PluginProcess) -> bool { p.written < p.input.len() }
+pub fn PluginProcess.queue_frame(mut p:PluginProcess, payload:[u8]) fails { PipeError } {
+    if p.exit is .Some(_) { fail .Eof }
+    if p.writing() { fail .Frame(.Backpressure) }
+    p.input = encode_frame(payload) catch { e => fail .Frame(move e) }
+    p.written = 0
+}
+
+// Drain both streams while flushing a pending frame. Never consume a
+// chunk unless we have space for it, even if the caller is write-heavy.
+pub fn PluginProcess.step(mut p:PluginProcess, wait_ms:i32)
+    needs { @codex-utils-pty@.Linux, std.sys.Process } fails { PipeError }
+{
+    if p.exit is .Some(_) { fail .Eof }
+    let n = if p.writing() {
+        p.child.write(p.input[p.written..p.input.len()]) catch { e => fail .Io(e.code) }
+    } else { 0u64 }
+    p.written += n
+    if p.output.pending() > MAX_FRAME+4 { fail .Frame(.Backpressure) }
+    let delay = if n > 0 { 0i32 } else { wait_ms }
+    let chunk = p.child.read_next(delay) catch { e => {
+        if !p.child.stderr_open() && p.child.stdout_open() { p.stderr_error = .Some(e.code); return }
+        fail .Io(e.code)
+    } }
+    if chunk is .Some(data) {
+        if data.stream is .Stderr { retain_tail(mut p.tail,data.bytes) }
+        else { p.output.feed(data.bytes) catch { e => fail .Frame(move e) } }
+    }
+}
+pub fn PluginProcess.try_recv(mut p:PluginProcess) -> Option<Vec<u8>> fails { PipeError } {
+    let frame = p.output.next_frame() catch { e => fail .Frame(move e) }
+    if frame is .None && (!p.child.stdout_open() || p.exit is .Some(_)) {
+        p.output.finish() catch { e => fail .Frame(move e) }
+        fail .Eof
+    }
+    move frame
+}
+pub fn PluginProcess.recv(mut p:PluginProcess, stop:Stop) -> Vec<u8>
+    needs { @codex-utils-pty@.Linux, std.sys.Clock, std.sys.Process } fails { PipeError }
+{
+    let start = std.sys.Clock.now()
+    loop {
+        stop.check(start)?
+        match p.try_recv()? {
+            .Some(data) => return move data,
+            .None => {},
+        }
+        p.step(10)?
+    }
+}
+pub fn PluginProcess.flush(mut p:PluginProcess, stop:Stop)
+    needs { @codex-utils-pty@.Linux, std.sys.Clock, std.sys.Process } fails { PipeError }
+{
+    let start = std.sys.Clock.now()
+    while p.writing() {
+        stop.check(start)?
+        p.step(1)?
+    }
+}
+pub fn PluginProcess.send(mut p:PluginProcess, payload:[u8], stop:Stop)
+    needs { @codex-utils-pty@.Linux, std.sys.Clock, std.sys.Process } fails { PipeError }
+{
+    if stop.is_cancelled() { fail .Cancelled }
+    p.queue_frame(payload)?
+    p.flush(stop)?
+}
+
+pub fn PluginProcess.close(mut p:PluginProcess) -> PluginExit
+    needs { @codex-utils-pty@.Linux, std.sys.Clock } fails { std.os.Errno }
+{
+    if p.exit is .Some(report) { return report.clone() }
+    let group_error:Option<i32> = .None
+    if p.child.id() is .Some(pid) {
+        if (try @codex-utils-pty@.kill_process_group(pid)) is .Err(e) { group_error = .Some(e.code) }
+    }
+    p.child.kill()?
+    // An escaped writer should not be able to hang cleanup indefinitely.
+    let start = std.sys.Clock.now()
+    while p.child.stderr_open() {
+        let data = p.child.try_read_stream(.Stderr) catch { e => {
+            p.stderr_error = .Some(e.code)
+            break
+        } }
+        if data is .Some(chunk) { retain_tail(mut p.tail,chunk.bytes) }
+        else if p.child.stderr_open() { std.sys.Clock.sleep(std.time.millis(1)) }
+        if std.sys.Clock.now()-start >= 1000000000 { p.stderr_error = .Some(110); break }
+    }
+    let exit = PluginExit {
+        status:p.child.exit_code() ?? -1, signal:p.child.signal_number(),
+        group_termination_error:group_error, stderr_tail:p.tail.clone(), stderr_read_error:p.stderr_error,
+    }
+    p.exit = .Some(exit.clone())
+    move exit
+}
+pub fn PluginProcess.release(move p:PluginProcess) needs { @codex-utils-pty@.Linux } {
+    let PluginProcess { child, .. } = move p
+    @codex-utils-pty@.Child.close(move child)
+}
+
+priv fn await_ready(mut p:PluginProcess, stop:Stop)
+    needs { @codex-utils-pty@.Linux, std.sys.Process, std.sys.Clock } fails { PipeError }
+{
+    let first = p.recv(stop)?
+    if !std.bytes.eq(first,READY) { fail .InvalidReady }
+}
+pub fn PluginProcess.spawn(program:str, stop:Stop) -> PluginProcess
+    needs { @codex-utils-pty@.Linux, std.sys.Fs, std.sys.Process, std.sys.Clock } fails { PluginProcessError }
+{
+    if !program.starts_with("/") { fail .Launch(.RelativePath) }
+    let path = std.sys.Fs.resolve(program) catch { e => fail .Launch(.Resolve(move e)) }
+    let dir = std.path.parent(path) catch { _ => fail .Launch(.InvalidPath) }
+    if stop.is_cancelled() { fail .Launch(.Cancelled) }
+    let background = @codex-utils-process@.background_command(path)
+    let cmd = @codex-utils-pty@.Command.raw(std.bytes.Bytes.into_vec(background.argv[0].clone()))
+    cmd.arg(HELPER_ARGUMENT)
+    cmd.process_mode(.NewGroup)
+    cmd.descriptor_policy(.Explicit)
+    cmd.current_dir(dir)
+    let child = cmd.spawn() catch { e => fail .Launch(.Spawn(e.code)) }
+    let p = PluginProcess { child:move child, output:codec(), input:[], tail:[] }
+    if (try await_ready(mut p,stop)) is .Err(source) {
+        let closed = try p.close()
+        PluginProcess.release(move p)
+        fail .Handshake { source:source.clone(), close_result:move closed }
+    }
+    move p
+}

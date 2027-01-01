@@ -1,0 +1,101 @@
+namespace @SELF@
+
+pub const HELPER_ARGUMENT: str = "--codex-ui-plugin-process"
+pub const READY: str = "codex-ui-plugin-process/3"
+pub const MAX_INSTANCES: u64 = 32
+pub const MAX_FRAME: u64 = 1048576
+pub const MAX_SOURCE: u64 = 131072
+pub const MAX_RESULT: u64 = 65536
+pub const MAX_METHOD: u64 = 1024
+pub const MAX_PENDING_PROMISES: u64 = 1024
+pub const MAX_IN_FLIGHT_TURNS: u64 = 8
+pub const MAX_SCRIPT_ERROR_BYTES: u64 = 16384
+priv const STDERR_TAIL_BYTES: u64 = 16384
+
+@derive(std.Json)
+@std.Json(deny_unknown_fields)
+pub struct Packet<T> { pub instance: u64, pub message: T }
+
+@derive(std.Json, std.Eq)
+pub enum ReturnMode {
+    @std.Json(rename:"sync") Sync,
+    @std.Json(rename:"maybeAsync") MaybeAsync,
+}
+@derive(std.Json, std.Eq)
+pub enum ErrorCode {
+    @std.Json(rename:"invalid_program") InvalidProgram,
+    @std.Json(rename:"invalid_result") InvalidResult,
+    @std.Json(rename:"execution_failed") ExecutionFailed,
+    @std.Json(rename:"execution_timed_out") ExecutionTimedOut,
+    @std.Json(rename:"quota_exceeded") QuotaExceeded,
+    @std.Json(rename:"instance_closed") InstanceClosed,
+}
+@derive(std.Json, std.Eq)
+@std.Json(deny_unknown_fields)
+pub struct PluginScriptError {
+    pub message: str
+    pub line: Option<u64>
+    pub column: Option<u64>
+    pub truncated: bool
+}
+pub fn PluginScriptError.debug(_e: PluginScriptError) -> str { "PluginScriptError([redacted])" }
+
+@derive(std.Json, std.Eq)
+@std.Json(tag:"type",deny_unknown_fields)
+pub enum HostMessage {
+    @std.Json(rename:"initialize") Initialize { source:str },
+    @std.Json(rename:"dispatch") Dispatch {
+        id:u64,
+        @std.Json(rename:"export") export_name:str,
+        @std.Json(rename:"returnMode") return_mode:ReturnMode,
+    },
+    @std.Json(rename:"close") Close,
+}
+
+@derive(std.Json, std.Eq)
+@std.Json(tag:"type",deny_unknown_fields)
+pub enum RuntimeMessage {
+    @std.Json(rename:"initialized") Initialized,
+    @std.Json(rename:"pending") Pending { id:u64 },
+    @std.Json(rename:"reply") Reply { id:u64, value:str },
+    @std.Json(rename:"error") Error {
+        code:ErrorCode,
+        @std.Json(rename:"scriptError") script_error:Option<PluginScriptError>,
+    },
+    @std.Json(rename:"closed") Closed,
+}
+
+pub enum FrameError { TooLarge, Incomplete, Backpressure }
+pub struct Codec { priv bytes: std.bytes.Bytes, priv offset:u64 = 0 }
+pub fn codec() -> Codec { Codec { bytes:std.bytes.Bytes.new() } }
+pub fn encode_frame(payload: [u8]) -> Vec<u8> fails { FrameError } {
+    if payload.len() > MAX_FRAME { fail .TooLarge }
+    let out = std.bytes.Bytes.new()
+    out.push_u32_le(payload.len().to_u32())
+    out.push_bytes(payload)
+    std.bytes.Bytes.into_vec(move out)
+}
+pub fn Codec.pending(c: Codec) -> u64 { c.bytes.len()-c.offset }
+pub fn Codec.feed(mut c: Codec, more: [u8]) fails { FrameError } {
+    if c.pending()+more.len() > MAX_FRAME+4+16384 { fail .Backpressure }
+    if c.offset > 0 && (c.offset > 65536 || c.offset >= c.pending()) {
+        let count = c.pending()
+        c.bytes.copy_within(0,c.offset,count)
+        c.bytes.truncate(count)
+        c.offset = 0
+    }
+    c.bytes.push_bytes(more)
+}
+pub fn Codec.next_frame(mut c: Codec) -> Option<Vec<u8>> fails { FrameError } {
+    if c.pending() < 4 { return .None }
+    let head = c.bytes.view_range(c.offset,c.offset+4)
+    let size = head[0].to_u64() | (head[1].to_u64()<<8) | (head[2].to_u64()<<16) | (head[3].to_u64()<<24)
+    if size > MAX_FRAME { fail .TooLarge }
+    if c.pending()-4 < size { return .None }
+    let payload = std.bytes.Bytes.new()
+    payload.push_bytes(c.bytes.view_range(c.offset+4,c.offset+4+size))
+    c.offset += 4+size
+    if c.offset == c.bytes.len() { c.bytes.clear(); c.offset = 0 }
+    .Some(std.bytes.Bytes.into_vec(move payload))
+}
+pub fn Codec.finish(c: Codec) fails { FrameError } { if c.pending() > 0 { fail .Incomplete } }
