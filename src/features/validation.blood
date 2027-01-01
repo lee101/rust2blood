@@ -1,0 +1,39 @@
+
+priv fn check_budget(field_name:str, value:Option<u64>) fails { std.json.Bad } {
+    if value is .Some(n) && (n < 100 || n > 100000) {
+        fail wire_error(0,"Guardian v2 $field_name must be between 100 and 100000 tokens")
+    }
+}
+priv fn check_entry(kind:str, entry:Option<u64>, total:Option<u64>) fails { std.json.Bad } {
+    if entry is .Some(x) && total is .Some(y) && x > y {
+        fail wire_error(0,"Guardian v2 transcript max_${kind}_entry_tokens must not exceed max_${kind}_transcript_tokens")
+    }
+}
+pub fn FeaturesToml.validate(config:FeaturesToml) fails { std.json.Bad } {
+    if config.guardianv2 is .Some(.Config(g)) {
+        if g.review_threshold is .Some(t) && !(t >= 0.0 && t <= 1.0) {
+            fail wire_error(0,"Guardian v2 review_threshold must be between 0.0 and 1.0")
+        }
+        if g.async_classifier_conversation_token_limit == .Some(0) {
+            fail wire_error(0,"Guardian v2 async_classifier_conversation_token_limit must be positive")
+        }
+        check_budget("max_action_tokens",g.max_action_tokens)?
+        check_budget("max_classifier_instruction_tokens",g.max_classifier_instruction_tokens)?
+        check_budget("max_parent_compaction_tokens",g.max_parent_compaction_tokens)?
+        if g.transcript is .Some(t) {
+            check_budget("transcript max_message_entry_tokens",t.max_message_entry_tokens)?
+            check_budget("transcript max_tool_entry_tokens",t.max_tool_entry_tokens)?
+            check_budget("transcript max_message_transcript_tokens",t.max_message_transcript_tokens)?
+            check_budget("transcript max_tool_transcript_tokens",t.max_tool_transcript_tokens)?
+            if t.max_recent_non_user_entries == .Some(0) {
+                fail wire_error(0,"Guardian v2 transcript max_recent_non_user_entries must be positive")
+            }
+            check_entry("message",t.max_message_entry_tokens,t.max_message_transcript_tokens)?
+            check_entry("tool",t.max_tool_entry_tokens,t.max_tool_transcript_tokens)?
+        }
+    }
+    if config.guardianv3 is .Some(.Config(g)) && g.shadow_variant_split is .Some(split)
+        && split.dedicated_turn.to_u16() + split.persistent.to_u16() != 100 {
+        fail wire_error(0,"features.guardianv3.shadow_variant_split percentages must sum to 100")
+    }
+}

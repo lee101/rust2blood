@@ -1,0 +1,46 @@
+
+priv fn legacy_usage_notice(alias:str, f:Feature) -> (str,Option<str>) {
+    let key = f.key()
+    match f {
+        .ShellZshFork | .UnifiedExecZshFork => (
+            "`[features].${key}` is deprecated and ignored.",
+            .Some("The patched zsh backend has been removed. Shell commands now use the standard shell executor. Remove `${key}` from [features] in config.toml or profile configuration files."),
+        ),
+        .GuardianThreadContext => (
+            "`[features.guardianv2].thread_context` is deprecated and ignored.",
+            .Some("Thread-owned Guardian context is always enabled. Remove `thread_context` from [features.guardianv2] in config.toml, including profile overrides."),
+        ),
+        .CodeModeHostGrpc => (
+            "`[features].code_mode_host_grpc` is deprecated and ignored.",
+            .Some("The local code-mode host always uses gRPC over stdio. Remove this setting from your configuration."),
+        ),
+        .TranscriptV2 => (
+            "`[features].transcript_v2` is deprecated and ignored.",
+            .Some("Use `[tui].fullscreen_transcript` in config.toml instead."),
+        ),
+        .WebSearchRequest | .WebSearchCached => {
+            let label = match alias {
+                "web_search" => "[features].web_search",
+                "features.web_search_request" | "web_search_request" => "[features].web_search_request",
+                "features.web_search_cached" | "web_search_cached" => "[features].web_search_cached",
+                _ => alias.clone(),
+            }
+            ("`${label}` is deprecated because web search is enabled by default.",
+                .Some("Set `web_search` to `\"live\"`, `\"indexed\"`, `\"cached\"`, or `\"disabled\"` at the top level (or under a profile) in config.toml if you want to override it."))
+        },
+        .UseLegacyLandlock => {
+            let label = if alias == "features.use_legacy_landlock" || alias == "use_legacy_landlock" {
+                "[features].use_legacy_landlock"
+            } else { alias.clone() }
+            ("`${label}` is deprecated and will be removed soon.",
+                .Some("Remove this setting to stop opting into the legacy Linux sandbox behavior."))
+        },
+        _ => {
+            let label = if alias.contains(".") || alias.starts_with("[") { alias.clone() } else { "[features].$alias" }
+            let details:Option<str> = if alias == key { .None } else {
+                .Some("Enable it with `--enable ${key}` or `[features].${key}` in config.toml. See https://developers.openai.com/codex/config-basic#feature-flags for details.")
+            }
+            ("`${label}` is deprecated. Use `[features].${key}` instead.",move details)
+        },
+    }
+}

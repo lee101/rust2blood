@@ -1,0 +1,178 @@
+
+@derive(std.Eq)
+pub struct FeaturesToml {
+    pub tool_registry:Option<ToolRegistryConfigToml> = .None
+    pub code_mode:Option<FeatureToml<CodeModeConfigToml>> = .None
+    pub code_mode_host:Option<FeatureToml<CodeModeHostConfigToml>> = .None
+    pub non_prefixed_mcp_tool_names:Option<FeatureToml<NonPrefixedMcpToolNamesConfigToml>> = .None
+    pub guardianv2:Option<FeatureToml<GuardianV2ConfigToml>> = .None
+    pub guardianv3:Option<FeatureToml<GuardianV3ConfigToml>> = .None
+    pub multi_agent_v2:Option<FeatureToml<MultiAgentV2ConfigToml>> = .None
+    pub token_budget:Option<FeatureToml<TokenBudgetConfigToml>> = .None
+    pub async_compaction:Option<FeatureToml<AsyncCompactionConfigToml>> = .None
+    pub context_management:Option<FeatureToml<ContextManagementConfigToml>> = .None
+    pub rollout_budget:Option<FeatureToml<RolloutBudgetConfigToml>> = .None
+    pub current_time_reminder:Option<FeatureToml<CurrentTimeReminderConfigToml>> = .None
+    pub send_message_to_user_async:Option<FeatureToml<SendMessageToUserAsyncConfigToml>> = .None
+    pub sleep_tool:Option<FeatureToml<SleepToolConfigToml>> = .None
+    pub runtime_agent_instances:Option<FeatureToml<RuntimeAgentInstancesConfigToml>> = .None
+    priv removed_apps_mcp_path_override:Option<FeatureToml<RemovedAppsMcpPathOverrideConfigToml>> = .None
+    pub network_proxy:Option<FeatureToml<NetworkProxyConfigToml>> = .None
+    priv toggles:Map<str,bool>
+}
+impl std.Default for FeaturesToml {
+    fn default() -> Self { FeaturesToml { toggles:Map.new<str,bool>() } }
+}
+pub fn FeaturesToml.from_entries(move entries:Map<str,bool>) -> FeaturesToml {
+    FeaturesToml { toggles:move entries }
+}
+
+priv fn write_field<T:std.Json>(key:str, value:T, mut comma:bool, mut out:[u8], mut at:u64) {
+    if comma { std.json.put(mut out,mut at,",") }
+    std.json.put_str(mut out,mut at,key)
+    std.json.put(mut out,mut at,":")
+    std.Json.to_json<T>(value,mut out,mut at)
+    comma = true
+}
+impl std.Json for FeaturesToml {
+    fn to_json(x:Self, mut out:[u8], mut at:u64) {
+        let comma = false
+        std.json.put(mut out,mut at,"{")
+        if x.tool_registry is .Some(value) { write_field("tool_registry",value,mut comma,mut out,mut at) }
+        if x.code_mode is .Some(value) { write_field("code_mode",value,mut comma,mut out,mut at) }
+        if x.code_mode_host is .Some(value) { write_field("code_mode_host",value,mut comma,mut out,mut at) }
+        if x.non_prefixed_mcp_tool_names is .Some(value) { write_field("non_prefixed_mcp_tool_names",value,mut comma,mut out,mut at) }
+        if x.guardianv2 is .Some(value) { write_field("guardianv2",value,mut comma,mut out,mut at) }
+        if x.guardianv3 is .Some(value) { write_field("guardianv3",value,mut comma,mut out,mut at) }
+        if x.multi_agent_v2 is .Some(value) { write_field("multi_agent_v2",value,mut comma,mut out,mut at) }
+        if x.token_budget is .Some(value) { write_field("token_budget",value,mut comma,mut out,mut at) }
+        if x.async_compaction is .Some(value) { write_field("async_compaction",value,mut comma,mut out,mut at) }
+        if x.context_management is .Some(value) { write_field("context_management",value,mut comma,mut out,mut at) }
+        if x.rollout_budget is .Some(value) { write_field("rollout_budget",value,mut comma,mut out,mut at) }
+        if x.current_time_reminder is .Some(value) { write_field("current_time_reminder",value,mut comma,mut out,mut at) }
+        if x.send_message_to_user_async is .Some(value) { write_field("send_message_to_user_async",value,mut comma,mut out,mut at) }
+        if x.sleep_tool is .Some(value) { write_field("sleep_tool",value,mut comma,mut out,mut at) }
+        if x.runtime_agent_instances is .Some(value) { write_field("runtime_agent_instances",value,mut comma,mut out,mut at) }
+        write_field("network_proxy",x.network_proxy,mut comma,mut out,mut at)
+        let keys = x.toggles.keys()
+        keys.sort()
+        for key in keys {
+            if x.toggles.get_view(key) is .Some(value) { write_field(key,value,mut comma,mut out,mut at) }
+        }
+        std.json.put(mut out,mut at,"}")
+    }
+    fn from_json(bytes:[u8], mut at:u64) -> Self fails { std.json.Bad } {
+        FeaturesToml.from_json_at(bytes,mut at,0)?
+    }
+    fn from_json_at(bytes:[u8], mut at:u64, depth:u64) -> Self fails { std.json.Bad } {
+        let config = read_feature_table(bytes,mut at,depth)?
+        config.validate()?
+        move config
+    }
+    fn absent() -> Self fails { std.json.Bad } { fail wire_error(0,"FeaturesToml") }
+}
+
+// Dispatch directly into typed settings; unknown feature keys must be booleans.
+priv fn read_feature_table(bytes:[u8], mut at:u64, depth:u64) -> FeaturesToml fails { std.json.Bad } {
+    at = std.json.skip_ws(bytes,at)
+    if depth >= 128 || at >= bytes.len() || bytes[at] != 123 { fail wire_error(at,"feature table") }
+    at = std.json.skip_ws(bytes,at+1)
+    let config = FeaturesToml.default()
+    if at < bytes.len() && bytes[at] == 125 { at += 1; return move config }
+    let seen = Map.new<str,bool>()
+    loop {
+        let key = std.Json.from_json_at<str>(bytes,mut at,depth+1)?
+        if seen.contains(key) { fail wire_error(at,"unique feature field") }
+        seen.insert(key.clone(),true)
+        at = std.json.skip_ws(bytes,at)
+        if at >= bytes.len() || bytes[at] != 58 { fail wire_error(at,":") }
+        at = std.json.skip_ws(bytes,at+1)
+        match key {
+            "tool_registry" => { config.tool_registry = std.Json.from_json_at<Option<ToolRegistryConfigToml>>(bytes,mut at,depth+1)? },
+            "code_mode" => { config.code_mode = std.Json.from_json_at<Option<FeatureToml<CodeModeConfigToml>>>(bytes,mut at,depth+1)? },
+            "code_mode_host" => { config.code_mode_host = std.Json.from_json_at<Option<FeatureToml<CodeModeHostConfigToml>>>(bytes,mut at,depth+1)? },
+            "non_prefixed_mcp_tool_names" => { config.non_prefixed_mcp_tool_names = std.Json.from_json_at<Option<FeatureToml<NonPrefixedMcpToolNamesConfigToml>>>(bytes,mut at,depth+1)? },
+            "guardianv2" => { config.guardianv2 = std.Json.from_json_at<Option<FeatureToml<GuardianV2ConfigToml>>>(bytes,mut at,depth+1)? },
+            "guardianv3" => { config.guardianv3 = std.Json.from_json_at<Option<FeatureToml<GuardianV3ConfigToml>>>(bytes,mut at,depth+1)? },
+            "multi_agent_v2" => { config.multi_agent_v2 = std.Json.from_json_at<Option<FeatureToml<MultiAgentV2ConfigToml>>>(bytes,mut at,depth+1)? },
+            "token_budget" => { config.token_budget = std.Json.from_json_at<Option<FeatureToml<TokenBudgetConfigToml>>>(bytes,mut at,depth+1)? },
+            "async_compaction" => { config.async_compaction = std.Json.from_json_at<Option<FeatureToml<AsyncCompactionConfigToml>>>(bytes,mut at,depth+1)? },
+            "context_management" => { config.context_management = std.Json.from_json_at<Option<FeatureToml<ContextManagementConfigToml>>>(bytes,mut at,depth+1)? },
+            "rollout_budget" => { config.rollout_budget = std.Json.from_json_at<Option<FeatureToml<RolloutBudgetConfigToml>>>(bytes,mut at,depth+1)? },
+            "current_time_reminder" => { config.current_time_reminder = std.Json.from_json_at<Option<FeatureToml<CurrentTimeReminderConfigToml>>>(bytes,mut at,depth+1)? },
+            "send_message_to_user_async" => { config.send_message_to_user_async = std.Json.from_json_at<Option<FeatureToml<SendMessageToUserAsyncConfigToml>>>(bytes,mut at,depth+1)? },
+            "sleep_tool" => { config.sleep_tool = std.Json.from_json_at<Option<FeatureToml<SleepToolConfigToml>>>(bytes,mut at,depth+1)? },
+            "runtime_agent_instances" => { config.runtime_agent_instances = std.Json.from_json_at<Option<FeatureToml<RuntimeAgentInstancesConfigToml>>>(bytes,mut at,depth+1)? },
+            "apps_mcp_path_override" => { config.removed_apps_mcp_path_override = std.Json.from_json_at<Option<FeatureToml<RemovedAppsMcpPathOverrideConfigToml>>>(bytes,mut at,depth+1)? },
+            "network_proxy" => { config.network_proxy = std.Json.from_json_at<Option<FeatureToml<NetworkProxyConfigToml>>>(bytes,mut at,depth+1)? },
+            _ => {
+                let value = std.Json.from_json_at<bool>(bytes,mut at,depth+1)?
+                config.toggles.insert(key.clone(),value)
+            },
+        }
+        at = std.json.skip_ws(bytes,at)
+        if at >= bytes.len() { fail wire_error(at,"closing brace") }
+        let delimiter = bytes[at]
+        at += 1
+        if delimiter == 125 { break }
+        if delimiter != 44 { fail wire_error(at-1,"comma") }
+        at = std.json.skip_ws(bytes,at)
+    }
+    move config
+}
+pub fn FeaturesToml.entries(config:FeaturesToml) -> Map<str,bool> {
+    let out = config.toggles.clone()
+    let _ = out.remove(Feature.DaemonUpdates.key())
+    if config.code_mode is .Some(item) && item.enabled() is .Some(value) {
+        out.insert(Feature.CodeMode.key(),value)
+    }
+    if config.code_mode_host is .Some(item) && item.enabled() is .Some(value) {
+        out.insert(Feature.CodeModeHost.key(),value)
+    }
+    if config.non_prefixed_mcp_tool_names is .Some(item) && item.enabled() is .Some(value) {
+        out.insert(Feature.NonPrefixedMcpToolNames.key(),value)
+    }
+    if config.guardianv2 is .Some(item) && item.enabled() is .Some(value) {
+        out.insert(Feature.GuardianV2.key(),value)
+    }
+    if config.guardianv3 is .Some(item) && item.enabled() is .Some(value) {
+        out.insert(Feature.GuardianV3.key(),value)
+    }
+    if config.multi_agent_v2 is .Some(item) && item.enabled() is .Some(value) {
+        out.insert(Feature.MultiAgentV2.key(),value)
+    }
+    if config.token_budget is .Some(item) && item.enabled() is .Some(value) {
+        out.insert(Feature.TokenBudget.key(),value)
+    }
+    if config.async_compaction is .Some(item) && item.enabled() is .Some(value) {
+        out.insert(Feature.AsyncCompaction.key(),value)
+    }
+    if config.context_management is .Some(item) && item.enabled() is .Some(value) {
+        out.insert(Feature.ContextManagement.key(),value)
+    }
+    if config.rollout_budget is .Some(item) && item.enabled() is .Some(value) {
+        out.insert(Feature.RolloutBudget.key(),value)
+    }
+    if config.current_time_reminder is .Some(item) && item.enabled() is .Some(value) {
+        out.insert(Feature.CurrentTimeReminder.key(),value)
+    }
+    if config.send_message_to_user_async is .Some(item) && item.enabled() is .Some(value) {
+        out.insert(Feature.SendMessageToUserAsync.key(),value)
+    }
+    if config.sleep_tool is .Some(item) && item.enabled() is .Some(value) {
+        out.insert(Feature.SleepTool.key(),value)
+    }
+    if config.runtime_agent_instances is .Some(item) && item.enabled() is .Some(value) {
+        out.insert(Feature.RuntimeAgentInstances.key(),value)
+    }
+    if config.network_proxy is .Some(item) && item.enabled() is .Some(value) {
+        out.insert(Feature.NetworkProxy.key(),value)
+    }
+    if config.guardianv2 is .Some(.Config(g)) && g.thread_context is .Some(value) {
+        out.insert(Feature.GuardianThreadContext.key(),value)
+    }
+    if config.guardianv3 is .Some(.Config(g)) && g.shadow_enabled is .Some(value) {
+        out.insert(Feature.GuardianV3Shadow.key(),value)
+    }
+    move out
+}

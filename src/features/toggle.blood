@@ -1,0 +1,60 @@
+
+pub trait FeatureConfig {
+    fn enabled(config:Self) -> Option<bool>
+}
+@derive(std.Eq)
+pub enum FeatureToml<T> { Enabled(bool), Config(T) }
+pub fn FeatureToml.enabled<T:FeatureConfig>(entry:FeatureToml<T>) -> Option<bool> {
+    match entry {
+        .Enabled(value) => .Some(value),
+        .Config(config) => FeatureConfig.enabled(config),
+    }
+}
+priv fn wire_error(at:u64, expected:str) -> std.json.Bad {
+    std.json.Bad { at, expected:expected.clone(), found:.Other }
+}
+
+impl<T:std.Json> std.Json for FeatureToml<T> {
+    fn to_json(x:Self, mut out:[u8], mut at:u64) {
+        match x {
+            .Enabled(enabled) => enabled.to_json(mut out,mut at),
+            .Config(config) => config.to_json(mut out,mut at),
+        }
+    }
+    fn from_json(bytes:[u8], mut at:u64) -> Self fails { std.json.Bad } {
+        std.Json.from_json_at<FeatureToml<T>>(bytes,mut at,0)?
+    }
+    fn from_json_at(bytes:[u8], mut at:u64, depth:u64) -> Self fails { std.json.Bad } {
+        let pos = at
+        if (try std.Json.from_json_at<bool>(bytes,mut pos,depth)) is .Ok(value) {
+            at = pos
+            return .Enabled(value)
+        }
+        .Config(std.Json.from_json_at<T>(bytes,mut at,depth)?)
+    }
+    fn absent() -> Self fails { std.json.Bad } { fail wire_error(0,"feature flag or settings") }
+}
+@derive(Copy,std.Eq)
+pub struct Nonzero32 { priv n:u32 }
+pub fn Nonzero32.get(x:Nonzero32) -> u32 { x.n }
+pub fn Nonzero32.new(n:u32) -> Option<Nonzero32> { if n == 0 { return .None }; .Some(Nonzero32 { n }) }
+impl std.Json for Nonzero32 {
+    fn to_json(x:Self, mut out:[u8], mut at:u64) {
+        x.n.to_json(mut out,mut at)
+    }
+    fn from_json(bytes:[u8], mut at:u64) -> Self fails { std.json.Bad } {
+        Nonzero32.from_json_at(bytes,mut at,0)?
+    }
+    fn from_json_at(bytes:[u8], mut at:u64, depth:u64) -> Self fails { std.json.Bad } {
+        let n = std.Json.from_json_at<u32>(bytes,mut at,depth)?
+        if n == 0 { fail wire_error(at,"positive integer") }
+        Nonzero32 { n }
+    }
+    fn absent() -> Self fails { std.json.Bad } { fail wire_error(0,"Nonzero32") }
+}
+@derive(std.Json,std.Eq,Copy)
+@std.Json(tag:"mode",deny_unknown_fields)
+pub enum GuardianV3HousekeeperBatchLimit {
+    @std.Json(rename:"tokens") Tokens { limit:Nonzero32 },
+    @std.Json(rename:"messages") Messages { limit:Nonzero32 },
+}

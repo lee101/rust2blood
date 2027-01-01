@@ -1,0 +1,57 @@
+
+@derive(std.Eq, std.Json)
+pub struct FeatureOverrides { pub web_search_request:Option<bool> = .None }
+impl std.Default for FeatureOverrides { fn default() -> Self { FeatureOverrides {} } }
+@derive(std.Eq, std.Json)
+pub struct FeatureConfigSource {
+    pub features:Option<FeaturesToml> = .None
+    pub experimental_use_unified_exec_tool:Option<bool> = .None
+}
+impl std.Default for FeatureConfigSource { fn default() -> Self { FeatureConfigSource {} } }
+
+pub fn Features.apply_toml(mut s:Features, config:FeaturesToml) {
+    if config.send_message_to_user_async is .Some(.Config(async_config)) {
+        if async_config.subagents is .Some(enabled) { s.subagent_async_messages_enabled = enabled }
+        if async_config.direct_only is .Some(direct) { s.async_messages_in_code_mode = !direct }
+    }
+    s.apply_map(config.entries())
+}
+priv fn apply_source(mut s:Features, source:FeatureConfigSource) {
+    if source.experimental_use_unified_exec_tool is .Some(enabled) {
+        s.set_enabled(.UnifiedExec,enabled)
+        s.record_legacy_usage("experimental_use_unified_exec_tool",.UnifiedExec)
+    }
+    if source.features is .Some(settings) { s.apply_toml(settings) }
+}
+pub fn Features.from_sources(base:FeatureConfigSource, profile:FeatureConfigSource, overrides:FeatureOverrides) -> Features {
+    let s = Features.with_defaults()
+    apply_source(mut s,base)
+    apply_source(mut s,profile)
+    if overrides.web_search_request is .Some(enabled) {
+        s.set_enabled(.WebSearchRequest,enabled)
+        s.record_legacy_usage("web_search_request",.WebSearchRequest)
+    }
+    s.normalize_dependencies()
+    move s
+}
+
+pub fn unstable_features_warning_event(effective:Option<Map<str,std.json.Value>>, suppress:bool,
+    features:Features, config_path:str) -> Option<@codex-protocol@.Event> {
+    if suppress { return .None }
+    let .Some(table) = effective else { return .None }
+    let keys = Vec.new<str>()
+    for key in table.keys_view() {
+        let .Some(value) = table.get_view(key) else { continue }
+        if value.as_bool() != .Some(true) {
+            let .Some(toggle) = value.get_view(feature_toggle_field(key)) else { continue }
+            if toggle.as_bool() != .Some(true) { continue }
+        }
+        let .Some(f) = canonical_feature_for_key(key) else { continue }
+        if features.enabled(f) && f.stage() is .UnderDevelopment { keys.push(key.clone()) }
+    }
+    if keys.is_empty() { return .None }
+    keys.sort()
+    let names = std.text.join(keys,", ")
+    let warning = "Under-development features enabled: ${names}. Under-development features are incomplete and may behave unpredictably. To suppress this warning, set `suppress_unstable_features_warning = true` in ${config_path}."
+    .Some(@codex-protocol@.Event { id:"", msg:.Warning(@codex-protocol@.WarningEvent { message:move warning }) })
+}

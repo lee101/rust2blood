@@ -1,0 +1,121 @@
+
+@derive(std.Eq)
+pub struct LegacyFeatureUsage {
+    pub alias:str
+    pub feature:Feature
+    pub summary:str
+    pub details:Option<str>
+}
+
+@derive(std.Eq)
+pub struct Features {
+    priv bits:[u64;5]
+    priv notices:Vec<LegacyFeatureUsage>
+    pub subagent_async_messages_enabled:bool = false
+    pub async_messages_in_code_mode:bool = false
+}
+impl std.Default for Features {
+    fn default() -> Self { Features { bits:[0;5], notices:[] } }
+}
+pub fn Features.with_defaults() -> Features { Features { bits:DEFAULT_BITS, notices:[] } }
+
+pub fn Features.enabled(s:Features, f:Feature) -> bool {
+    let i = rank(f)
+    (s.bits[i/64] & (1 << (i%64))) != 0
+}
+pub fn Features.set_enabled(mut s:Features, f:Feature, enabled:bool) {
+    let i = rank(f)
+    let mask:u64 = 1 << (i%64)
+    if enabled { s.bits[i/64] |= mask }
+    else { s.bits[i/64] &= ~mask }
+}
+pub fn Features.enable(mut s:Features, f:Feature) { s.set_enabled(f,true) }
+pub fn Features.disable(mut s:Features, f:Feature) { s.set_enabled(f,false) }
+pub fn Features.enabled_features(s:Features) -> Vec<Feature> {
+    let out = Vec.new<Feature>()
+    for i in 0..IN_ORDER.len() {
+        if (s.bits[i/64] & (1 << (i%64))) != 0 { out.push(FEATURES[IN_ORDER[i].to_u64()].id) }
+    }
+    move out
+}
+pub fn FeaturePolicy.first_disallowed(policy:FeaturePolicy, s:Features) -> Option<Feature> {
+    for spec in FEATURES {
+        if !policy.allows_audience(spec.audience) && s.enabled(spec.id) { return .Some(spec.id) }
+    }
+    .None
+}
+pub fn Features.defer_image_generation_enabled(s:Features) -> bool { s.enabled(.DeferImageGeneration) }
+pub fn Features.image_generation_animation_enabled(s:Features) -> bool { s.enabled(.ImageGenerationAnimation) }
+pub fn Features.service_tier_enabled(s:Features, service_tier:str) -> bool {
+    match service_tier {
+        "flex" => true,
+        "ultrafast" => s.enabled(.UltrafastMode),
+        _ => s.enabled(.FastMode),
+    }
+}
+pub fn Features.persistent_execution_enabled(_s:Features, effort:Option<@codex-protocol@.ReasoningEffort>) -> bool {
+    effort is .Some(.Persistent)
+}
+pub fn Features.apps_enabled_for_auth(s:Features, has_chatgpt_auth:bool) -> bool {
+    s.enabled(.Apps) && has_chatgpt_auth
+}
+pub fn Features.plugin_recommendations_enabled(s:Features) -> bool {
+    s.enabled(.Apps) && s.enabled(.Plugins) && (s.enabled(.ToolSuggest) || s.enabled(.RecommendedPlugins))
+}
+pub fn Features.use_legacy_landlock(s:Features) -> bool { s.enabled(.UseLegacyLandlock) }
+pub fn Features.normalize_dependencies(mut s:Features) {
+    if s.enabled(.CodeModeOnly) && !s.enabled(.CodeMode) { s.enable(.CodeMode) }
+}
+pub fn Features.legacy_feature_usages(s:Features) -> [LegacyFeatureUsage] { s.notices[0..s.notices.len()] }
+pub fn Features.record_legacy_usage_force(mut s:Features, alias:str, f:Feature) {
+    let at = s.notices.len()
+    for i in 0..s.notices.len() {
+        let order = std.text.cmp(alias,s.notices[i].alias)
+        if order == .Equal && f == s.notices[i].feature { return }
+        if order == .Less || (order == .Equal && f < s.notices[i].feature) { at = i; break }
+    }
+    let (summary,details) = legacy_usage_notice(alias,f)
+    s.notices.insert(at,LegacyFeatureUsage {
+        alias:alias.clone(), feature:f, summary:move summary, details:move details,
+    }) catch { _ => { assert false } }
+}
+pub fn Features.record_legacy_usage(mut s:Features, alias:str, f:Feature) {
+    if alias != f.key() { s.record_legacy_usage_force(alias,f) }
+}
+
+pub fn Features.apply_map(mut s:Features, entries:Map<str,bool>) {
+    // Rust accepts a BTreeMap: sorting matters when an alias and its
+    // canonical key both appear in the same layer.
+    let keys = entries.keys()
+    keys.sort()
+    for key in keys {
+        match key {
+            "web_search_request" => s.record_legacy_usage_force("features.web_search_request",.WebSearchRequest),
+            "web_search_cached" => s.record_legacy_usage_force("features.web_search_cached",.WebSearchCached),
+            "shell_zsh_fork" => { s.record_legacy_usage_force(key,.ShellZshFork); continue },
+            "unified_exec_zsh_fork" => { s.record_legacy_usage_force(key,.UnifiedExecZshFork); continue },
+            "code_mode_host_grpc" => { s.record_legacy_usage_force("features.code_mode_host_grpc",.CodeModeHostGrpc); continue },
+            "transcript_v2" => { s.record_legacy_usage_force("features.transcript_v2",.TranscriptV2); continue },
+            "tui_app_server" | "worktrees" | "realtime_conversation" | "defer_environment_context"
+                | "undo" | "js_repl" | "js_repl_tools_only" | "remote_control" | "remote_compaction_v2"
+                | "apply_patch_freeform" | "tool_search" | "tool_search_always_defer_mcp_tools"
+                | "apps_mcp_path_override" | "image_detail_original" | "resize_all_images" | "item_ids"
+                | "personality" | "plugin_discovery_prefetch" | "plugin_hooks" | "skill_env_var_dependency_prompt"
+                | "skill_search" | "analytics_plan_history" | "terminal_resize_reflow" => { continue },
+            "use_legacy_landlock" => s.record_legacy_usage_force("features.use_legacy_landlock",.UseLegacyLandlock),
+            "guardianv2.thread_context" => {
+                s.record_legacy_usage_force("features.guardianv2.thread_context",.GuardianThreadContext)
+                continue
+            },
+            _ => {},
+        }
+        if key == "imagegenext" && entries.contains(Feature.ImageGeneration.key()) {
+            s.record_legacy_usage(key,.ImageGeneration)
+            continue
+        }
+        let .Some(f) = feature_for_key(key) else { continue }
+        if f == .TuiAppServer { continue }
+        s.record_legacy_usage(key,f)
+        if entries.get_view(key) is .Some(enabled) { s.set_enabled(f,enabled) }
+    }
+}

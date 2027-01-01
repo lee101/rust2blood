@@ -6,6 +6,8 @@ use crate::target::Target;
 use serde_json::Value;
 use std::{collections::BTreeMap, path::Path};
 
+#[path = "features/mod.rs"]
+mod features;
 #[path = "model_provider_info/mod.rs"]
 mod model_provider_info;
 #[path = "protocol/mod.rs"]
@@ -53,6 +55,7 @@ impl Platform {
 }
 
 const PORTS: &[Port] = &[
+    features::PORT,
     model_provider_info::PORT,
     protocol::PORT,
     Port {

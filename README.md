@@ -25,6 +25,15 @@ checks still apply separately. See the [companion project](https://github.com/le
 for the Rust/Blood wire and behavior comparisons. These are tested
 contracts, not a general translator for arbitrary serde or Tokio code.
 
+## Feature flags on Linux
+
+`rust2blood libraries "$CODEX_RS" codex-features` emits the [feature catalog,
+typed settings and resolution logic](src/features/). It targets the Linux
+default build without a bundled Statsig client key. Membership uses a
+five-word bitset; independent tables preserve the Rust declaration and
+catalog orders. Check the companion project's `make features-parity`
+before changing the pin or its derived indices.
+
 ## Provider configuration on Linux
 
 `rust2blood libraries "$CODEX_RS" codex-model-provider-info` links
