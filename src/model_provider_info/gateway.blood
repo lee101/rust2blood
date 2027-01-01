@@ -1,0 +1,230 @@
+
+pub struct InvalidProvider { pub message:str }
+impl std.Show for InvalidProvider { fn show(e:Self,mut out:str) { out.push(e.message) } }
+priv fn invalid(message:str) -> InvalidProvider { InvalidProvider { message:message.clone() } }
+
+priv fn custom_header(name:str) -> str fails { InvalidProvider } {
+    let .Some(header) = @codex-http-client@.provider_headers.canonical_name(name) else {
+        fail invalid("needs a valid HTTP header name, such as X-Gateway-Auth")
+    }
+    if header == "authorization" || header == "proxy-authorization" || header == "cookie" || header == "host"
+        || header == "content-length" || header == "transfer-encoding" || header == "connection" || header == "upgrade"
+        || header == @codex-http-client@.headers.rust_const_CHATGPT_ACCOUNT_ID_HEADER()
+        || header.starts_with("x-codex-") || header.starts_with("x-openai-") || header.starts_with("sec-websocket-") {
+        fail invalid("uses a reserved header. Choose a custom header accepted by your gateway")
+    }
+    move header
+}
+pub fn OpenAiDelivery.header_name(d:OpenAiDelivery) -> str fails { InvalidProvider } {
+    match d { .Header { name } => custom_header(name)? }
+}
+pub fn GatewayOAuthDelivery.header(d:GatewayOAuthDelivery, token:str) -> @codex-http-client@.request_body.Header fails { InvalidProvider } {
+    if token.is_empty() { fail invalid("gateway access token is empty") }
+    let (key,value) = match d {
+        .Header { name, scheme } => {
+            let .Some(key) = @codex-http-client@.provider_headers.canonical_name(name) else { fail invalid("invalid gateway header") }
+            (move key,"$scheme $token")
+        },
+        .Cookie { name } => ("cookie","$name=$token"),
+    }
+    if !@codex-http-client@.provider_headers.valid_header_value(value) { fail invalid("invalid gateway OAuth token header") }
+    @codex-http-client@.request_body.Header { name:move key, value:std.bytes.of_str(value), sensitive:true }
+}
+
+priv fn is_authorization_bearer(d:GatewayOAuthDelivery) -> bool {
+    if d is .Header { name, scheme } {
+        return std.text.eq_ignore_ascii_case(name,"authorization") && std.text.eq_ignore_ascii_case(scheme,"bearer")
+    }
+    false
+}
+priv fn is_token(s:str) -> bool {
+    if s.is_empty() { return false }
+    for i in 0..s.len() {
+        let b = s.byte(i)
+        if (b >= 65 && b <= 90) || (b >= 97 && b <= 122) || (b >= 48 && b <= 57)
+            || b == 33 || (b >= 35 && b <= 39) || b == 42 || b == 43 || b == 45 || b == 46
+            || b == 94 || b == 95 || b == 96 || b == 124 || b == 126 { continue }
+        return false
+    }
+    true
+}
+priv fn secondary_header(d:GatewayOAuthDelivery) -> str fails { InvalidProvider } {
+    match d {
+        .Header { name, scheme } => {
+            let header = custom_header(name)?
+            if !is_token(scheme) { fail invalid("needs an HTTP authentication scheme such as Bearer") }
+            move header
+        },
+        .Cookie { name } => {
+            if !is_token(name) { fail invalid("needs a valid cookie name, such as gateway_session") }
+            "cookie"
+        },
+    }
+}
+
+pub fn GatewayOAuthConfig.gateway_sso(config:GatewayOAuthConfig) -> Option<view GatewayOAuthSettings> {
+    match config {
+        .OAuth(settings) => .Some(settings),
+        .Named(settings) => settings.get_view(GATEWAY_SSO),
+        .Export { .. } => .None,
+    }
+}
+pub fn GatewayOAuthConfig.openai_delivery(config:GatewayOAuthConfig) -> Option<OpenAiDelivery> {
+    match config {
+        .OAuth(settings) => {
+            if settings.openai_delivery is .Some(d) { return .Some(d.clone()) }
+        },
+        .Export { openai_delivery, .. } => {
+            if openai_delivery is .Some(d) { return .Some(d.clone()) }
+        },
+        .Named(settings) => {
+            let names = settings.keys()
+            names.sort()
+            for name in names {
+                if settings.get_view(name) is .Some(s) && s.openai_delivery is .Some(d) { return .Some(d.clone()) }
+            }
+        },
+    }
+    .None
+}
+pub fn GatewayOAuthConfig.forwards_credentials(c:GatewayOAuthConfig) -> bool {
+    c is .Named(_) || c.openai_delivery() is .Some(_)
+}
+pub fn GatewayOAuthConfig.uses_credential_export(c:GatewayOAuthConfig) -> bool { c is .Export { .. } }
+pub fn GatewayOAuthConfig.rejects_redirects(c:GatewayOAuthConfig) -> bool {
+    c.uses_credential_export() || c.forwards_credentials()
+}
+pub fn GatewayOAuthConfig.requires_gateway_origin(c:GatewayOAuthConfig) -> bool {
+    if c is .OAuth(s) { return is_authorization_bearer(s.delivery) }
+    true
+}
+
+priv fn conflicting_header<V>(headers:Option<Map<str,V>>, gateway:str, primary:Option<str>) -> Option<str> {
+    if headers is .Some(map) {
+        for key in map.keys_view() {
+            if std.text.eq_ignore_ascii_case(key,gateway) { return .Some(key.clone()) }
+            if primary is .Some(name) && std.text.eq_ignore_ascii_case(key,name) { return .Some(key.clone()) }
+        }
+    }
+    .None
+}
+priv fn claim(mut used:Map<str,bool>, name:str) fails { InvalidProvider } {
+    if used.contains(name) {
+        fail invalid("Multiple credentials use the $name header. Choose a different gateway_oauth delivery for each sign-in.")
+    }
+    used.insert(name.clone(),true)
+}
+priv fn check_delivery(d:GatewayOAuthDelivery, primary:Option<OpenAiDelivery>, p:ModelProviderInfo, mut used:Map<str,bool>) fails { InvalidProvider } {
+    let forward:Option<str> = .None
+    if primary is .Some(value) {
+        let header = value.header_name() catch { e => fail invalid("gateway_oauth.openai_delivery $e") }
+        if !p.requires_openai_auth || !is_authorization_bearer(d) {
+            fail invalid("gateway_oauth.openai_delivery requires requires_openai_auth = true and gateway delivery in Authorization.")
+        }
+        forward = .Some(move header)
+    }
+    let key = if is_authorization_bearer(d) {
+        if p.is_gcp() {
+            fail invalid("Google Cloud uses the Authorization header for its own token. Remove gateway_oauth to use the built-in Google Cloud provider")
+        }
+        if forward is .None && (p.requires_openai_auth || p.env_key is .Some(_)
+            || p.experimental_bearer_token is .Some(_) || p.has_command_auth()) {
+            fail invalid("Header conflict. Codex is configured to send both the model provider credential and the gateway token in the Authorization header. Set gateway_oauth.delivery to a different header or cookie that your gateway accepts for its token.")
+        }
+        "authorization"
+    } else { secondary_header(d) catch { e => fail invalid("gateway_oauth.delivery $e") } }
+    let conflict = conflicting_header(p.http_headers,key,forward)
+    if conflict is .None { conflict = conflicting_header(p.env_http_headers,key,forward) }
+    if conflict is .Some(name) {
+        fail invalid("The $name header is also set in http_headers or env_http_headers. Remove the duplicate header or choose a different gateway delivery.")
+    }
+    claim(mut used,key)?
+    if forward is .Some(name) { claim(mut used,name)? }
+}
+
+priv fn endpoint(value:str, name:str) -> std.url.Url fails { InvalidProvider } {
+    match @codex-http-client@.validate_endpoint_url(value,name) {
+        .Ok(url) => move url,
+        .Err(message) => fail invalid(message),
+    }
+}
+
+priv fn validate_settings(s:GatewayOAuthSettings, p:ModelProviderInfo, mut used:Map<str,bool>) fails { InvalidProvider } {
+    let _ = endpoint(s.authorization_url,"gateway_oauth.authorization_url")?
+    if s.device_authorization_url is .Some(url) { let _ = endpoint(url,"gateway_oauth.device_authorization_url")? }
+    let _ = endpoint(s.token_url,"gateway_oauth.token_url")?
+    if s.client_id.trim().is_empty() || s.redirect_port == .Some(0) {
+        fail invalid("gateway_oauth requires a nonempty client_id and a nonzero redirect_port")
+    }
+    check_delivery(s.delivery,s.openai_delivery,p,mut used)?
+}
+
+priv fn check_origin(base:std.url.Url, target:Option<@codex-utils-redacted-string@.RedactedString>, name:str) fails { InvalidProvider } {
+    if target is .Some(raw) {
+        let url = endpoint(raw.deref(),name)?
+        if url.origin() != base.origin() {
+            fail invalid("Codex would send gateway credentials to another origin. Set $name to a URL with the same scheme, host, and port as base_url, or remove $name.")
+        }
+    }
+}
+
+// The store keys a grant independently of redirect and device endpoints.
+// Use a structured key; URLs, scopes and resource names may contain separators.
+@derive(std.Hash,std.Eq)
+priv struct Grant {
+    authorization:str
+    token:str
+    client:str
+    resource:str
+    scopes:Vec<str>
+    store:OAuthCredentialsStore
+}
+
+priv fn validate_named(settings:Map<str,GatewayOAuthSettings>, p:ModelProviderInfo, mut used:Map<str,bool>) fails { InvalidProvider } {
+    if p.is_gcp() {
+        fail invalid("Named gateway sign-ins require a custom provider name. Google Cloud Vertex AI uses built-in authentication.")
+    }
+    let message = "gateway_oauth requires at least one sign-in with a nonempty name"
+    if settings.len() == 0 { fail invalid(message) }
+    for name in settings.keys_view() { if name.trim().is_empty() { fail invalid(message) } }
+    if p.usage_url is .Some(_) && !settings.contains(GATEWAY_SSO) {
+        fail invalid("usage_url requires a gateway_oauth.gateway_sso sign-in")
+    }
+    let flows = Map.new<Grant,(Option<u16>,Option<str>)>()
+    let names = settings.keys()
+    names.sort()
+    for name in names {
+        let .Some(s) = settings.get_view(name) else { continue }
+        validate_settings(s,p,mut used) catch { e => fail invalid("gateway_oauth.${name}: $e") }
+        let grant = Grant {
+            authorization:s.authorization_url.clone(), token:s.token_url.clone(), client:s.client_id.clone(),
+            resource:s.resource.clone() ?? "", scopes:s.scopes.clone(), store:s.credentials_store,
+        }
+        if flows.get_view(grant) is .Some(existing) {
+            if existing.0 != s.redirect_port || existing.1 != s.device_authorization_url {
+                fail invalid("gateway_oauth.${name}: sign-ins sharing a credential must use the same redirect_port and device_authorization_url")
+            }
+        } else { flows.insert(move grant,(s.redirect_port,s.device_authorization_url.clone())) }
+    }
+}
+
+priv fn validate_gateway(config:GatewayOAuthConfig, p:ModelProviderInfo) fails { InvalidProvider } {
+    if p.aws is .Some(_) || p.is_amazon_bedrock() {
+        fail invalid("provider gateway_oauth cannot be combined with AWS authentication")
+    }
+    let .Some(url) = p.base_url else { fail invalid("gateway_oauth requires base_url") }
+    let gateway = endpoint(url,"base_url")?
+    if config.requires_gateway_origin() {
+        check_origin(gateway,p.model_catalog_url,"model_catalog_url")?
+        check_origin(gateway,p.usage_url,"usage_url")?
+    }
+    let claimed = Map.new<str,bool>()
+    match config {
+        .Export { credential_export, delivery, openai_delivery } => {
+            credential_export.validate("gateway_oauth.credential_export")?
+            check_delivery(delivery,openai_delivery,p,mut claimed)?
+        },
+        .OAuth(s) => validate_settings(s,p,mut claimed)?,
+        .Named(settings) => validate_named(settings,p,mut claimed)?,
+    }
+}

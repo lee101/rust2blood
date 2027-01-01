@@ -1,0 +1,127 @@
+
+pub fn is_azure_provider_name(name:str) -> bool { @codex-client@.is_azure_provider_name(name) }
+
+pub fn ModelProviderInfo.decode(text:str) -> ModelProviderInfo needs { std.sys.Fs } fails { std.json.Bad, std.sys.IoError } {
+    let provider = std.json.decode<ModelProviderInfo>(text)?
+    if move provider.auth is .Some(auth) {
+        auth.resolve_defaults()?
+        provider.auth = .Some(move auth)
+    } else { provider.auth = .None }
+    move provider
+}
+
+pub fn ModelProviderInfo.request_max_retries(p:ModelProviderInfo) -> u64 {
+    std.num.min(p.request_max_retries ?? DEFAULT_REQUEST_MAX_RETRIES,MAX_REQUEST_MAX_RETRIES)
+}
+pub fn ModelProviderInfo.stream_max_retries(p:ModelProviderInfo) -> u64 {
+    std.num.min(p.stream_max_retries ?? DEFAULT_STREAM_MAX_RETRIES,MAX_STREAM_MAX_RETRIES)
+}
+pub fn ModelProviderInfo.stream_idle_timeout(p:ModelProviderInfo) -> @codex-protocol@.Duration {
+    @codex-protocol@.Duration.from_millis(p.stream_idle_timeout_ms ?? DEFAULT_STREAM_IDLE_TIMEOUT_MS)
+}
+pub fn ModelProviderInfo.websocket_connect_timeout(p:ModelProviderInfo) -> @codex-protocol@.Duration {
+    @codex-protocol@.Duration.from_millis(p.websocket_connect_timeout_ms ?? DEFAULT_WEBSOCKET_CONNECT_TIMEOUT_MS)
+}
+pub fn CredentialExportConfig.timeout(export:CredentialExportConfig) -> @codex-protocol@.Duration {
+    @codex-protocol@.Duration.from_millis(export.timeout_ms.get())
+}
+pub fn AwsAuthRefreshConfig.timeout(refresh:AwsAuthRefreshConfig) -> @codex-protocol@.Duration {
+    @codex-protocol@.Duration.from_millis(refresh.timeout_ms.get())
+}
+
+pub fn ModelProviderInfo.supports_cyber_access_programs(p:ModelProviderInfo, provider_id:str) -> bool {
+    if p.capabilities is .Some(caps) && caps.cyber_access_programs is .Some(enabled) { return enabled }
+    provider_id == OPENAI_PROVIDER_ID
+}
+pub fn ModelProviderInfo.is_openai(p:ModelProviderInfo) -> bool { p.name == OPENAI_PROVIDER_NAME }
+pub fn ModelProviderInfo.is_deepseek(p:ModelProviderInfo) -> bool { p.name == DEEPSEEK_PROVIDER_NAME }
+pub fn ModelProviderInfo.is_amazon_bedrock_runtime(p:ModelProviderInfo) -> bool { p.name == AMAZON_BEDROCK_RUNTIME_PROVIDER_NAME }
+pub fn ModelProviderInfo.is_amazon_bedrock(p:ModelProviderInfo) -> bool {
+    p.name == AMAZON_BEDROCK_PROVIDER_NAME || p.is_amazon_bedrock_runtime()
+}
+pub fn ModelProviderInfo.is_gcp(p:ModelProviderInfo) -> bool { p.name == GCP_PROVIDER_NAME }
+pub fn ModelProviderInfo.has_command_auth(p:ModelProviderInfo) -> bool { p.auth is .Some(_) }
+pub fn ModelProviderInfo.supports_codex_backend_routes(p:ModelProviderInfo) -> bool {
+    if !p.is_openai() { return false }
+    let .Some(base) = p.base_url else { return true }
+    let end = base.len()
+    while end > 0 && base.byte(end-1) == 47 { end -= 1 }
+    base[0..end].ends_with("/backend-api/codex")
+}
+pub fn ModelProviderInfo.uses_openai_actor_authorization(p:ModelProviderInfo) -> bool {
+    if p.requires_openai_auth { return false }
+    let .Some(headers) = p.http_headers else { return false }
+    for name in headers.keys_view() {
+        if std.text.eq_ignore_ascii_case(name,OPENAI_ACTOR_AUTHORIZATION_HEADER)
+            && headers.get_view(name) is .Some(value) && !value.deref().trim().is_empty() { return true }
+    }
+    false
+}
+pub fn uses_builtin_auth(name:str) -> bool {
+    name == OPENAI_PROVIDER_NAME || name == AMAZON_BEDROCK_PROVIDER_NAME
+        || name == AMAZON_BEDROCK_RUNTIME_PROVIDER_NAME || name == GCP_PROVIDER_NAME
+}
+
+pub fn ModelProviderInfo.api_key(p:ModelProviderInfo) -> Option<str> needs { std.sys.Env } fails { @codex-protocol@.CodexErr } {
+    let .Some(name) = p.env_key else { return .None }
+    if (try std.os.env(name)) is .Ok(key) && !key.trim().is_empty() { return .Some(move key) }
+    fail @codex-protocol@.CodexErr.EnvVar(@codex-protocol@.EnvVarError {
+        variable:name.clone(), instructions:p.env_key_instructions.clone(),
+    })
+}
+
+pub fn ModelProviderInfo.build_header_map(p:ModelProviderInfo) -> Map<str,str> needs { std.sys.Env } {
+    let extras = Map.new<str,str>()
+    if p.http_headers is .Some(headers) {
+        for name in headers.keys_view() {
+            if headers.get_view(name) is .Some(value) { extras.insert(name.clone(),value.deref()) }
+        }
+    }
+    let .Some(env) = p.env_http_headers else {
+        return @codex-http-client@.provider_headers.build_header_map(extras,Map.new<str,str>())
+    }
+    @codex-http-client@.provider_headers.build_header_map(extras,env)
+}
+
+// Share the host's policy between request tasks without global mutable state.
+pub struct ManagedResidency { priv state:std.sync.Shared<std.sync.Mutex<Option<ResidencyRequirement>>> }
+pub fn ManagedResidency.new() -> ManagedResidency {
+    let empty:Option<ResidencyRequirement> = .None
+    ManagedResidency { state:std.sync.Shared.new_mutex(empty) }
+}
+pub fn ManagedResidency.share(r:ManagedResidency) -> ManagedResidency {
+    ManagedResidency { state:r.state.share() }
+}
+pub fn ManagedResidency.close(move r:ManagedResidency) { std.sync.Shared.release_mutex(move r.state) }
+pub fn set_managed_residency_requirement(r:ManagedResidency, enforce:Option<ResidencyRequirement>) {
+    r.state.with_mutex { mut current => current = enforce }
+}
+pub fn read_managed_residency_requirement(r:ManagedResidency) -> Option<ResidencyRequirement> {
+    r.state.with_mutex { mut current => current }
+}
+
+pub fn ModelProviderInfo.to_api_provider(p:ModelProviderInfo, auth_mode:Option<@codex-protocol@.AuthMode>,
+    residency:Option<ResidencyRequirement>) -> @codex-client@.Provider needs { std.sys.Env } {
+    let backend = auth_mode is .Some(mode) && mode.uses_codex_backend()
+    let url = if backend { CHATGPT_CODEX_BASE_URL } else { "https://api.openai.com/v1" }
+    let extra = p.build_header_map()
+    if residency is .Some(.Us) { extra.insert(RESIDENCY_HEADER_NAME.clone(),"us") }
+    let headers = Vec.new<@codex-http-client@.request_body.Header>()
+    for key in extra.keys_view() {
+        if extra.get_view(key) is .Some(value) {
+            headers.push(@codex-http-client@.request_body.Header { name:key.clone(), value:std.bytes.of_str(value) })
+        }
+    }
+    let params = Vec.new<(str,str)>()
+    if p.query_params is .Some(query) {
+        for name in query.keys_view() {
+            if query.get_view(name) is .Some(value) { params.push((name.clone(),value.deref())) }
+        }
+    }
+    @codex-client@.Provider {
+        name:p.name.clone(), base_url:p.base_url.clone() ?? url, query_params:move params, headers:move headers,
+        retry:@codex-client@.RetryConfig { max_attempts:p.request_max_retries(), base_delay_ms:200,
+            retry_429:false, retry_5xx:true, retry_transport:true },
+        stream_idle_timeout_ms:p.stream_idle_timeout_ms ?? DEFAULT_STREAM_IDLE_TIMEOUT_MS,
+    }
+}

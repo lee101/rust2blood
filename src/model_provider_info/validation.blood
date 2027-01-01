@@ -1,0 +1,60 @@
+
+pub fn CredentialExportConfig.validate(config:CredentialExportConfig, field_name:str) fails { InvalidProvider } {
+    let command = config.command
+    if command.trim().is_empty() { fail invalid("provider ${field_name}.command must not be empty") }
+    if !command.starts_with("/") && (command == "." || command == ".." || command.contains("/")) {
+        fail invalid("provider ${field_name}.command must be an absolute path or a bare executable name")
+    }
+}
+
+pub fn ModelProviderInfo.validate_bedrock_override(p:ModelProviderInfo) fails { InvalidProvider } {
+    let fields = p.clone()
+    fields.base_url = .None
+    fields.auth = .None
+    fields.aws = .None
+    fields.http_headers = .None
+    if fields != ModelProviderInfo.default() {
+        fail invalid("only supports changing `base_url`, `auth`, `http_headers`, `aws.profile`, `aws.region`, `aws.credential_export`, and `aws.auth_refresh`; other non-default provider fields are not supported")
+    }
+}
+pub fn ModelProviderInfo.validate_gcp_credential_file(p:ModelProviderInfo) fails { InvalidProvider } {
+    if p.credential_file is .Some(path) && !path.starts_with("/") {
+        fail invalid("provider credential_file must be an absolute path")
+    }
+}
+priv fn verify_auth_conflicts(p:ModelProviderInfo, aws:bool) fails { InvalidProvider } {
+    let conflicts = Vec.new<str>()
+    if p.env_key is .Some(_) { conflicts.push("env_key") }
+    if p.experimental_bearer_token is .Some(_) { conflicts.push("experimental_bearer_token") }
+    if aws && p.has_command_auth() { conflicts.push("auth") }
+    if p.requires_openai_auth { conflicts.push("requires_openai_auth") }
+    if !conflicts.is_empty() {
+        let label = if aws { "aws" } else { "auth" }
+        let names = std.text.join(conflicts,", ")
+        fail invalid("provider $label cannot be combined with $names")
+    }
+}
+pub fn ModelProviderInfo.validate(p:ModelProviderInfo) fails { InvalidProvider } {
+    if p.is_gcp() { p.validate_gcp_credential_file()? }
+    if p.usage_url is .Some(url) {
+        let _ = endpoint(url.deref(),"usage_url")?
+        if uses_builtin_auth(p.name) { fail invalid("usage_url requires a custom provider") }
+    }
+    if p.gateway_oauth is .Some(gateway) { validate_gateway(gateway,p)? }
+    if p.aws is .Some(aws) {
+        if p.supports_websockets { fail invalid("provider aws cannot be combined with supports_websockets") }
+        verify_auth_conflicts(p,true)?
+        if aws.credential_export is .Some(config) {
+            if aws.profile is .Some(_) { fail invalid("provider aws.credential_export cannot be combined with aws.profile") }
+            config.validate("aws.credential_export")?
+        }
+        if aws.auth_refresh is .Some(refresh) {
+            if refresh.command.trim().is_empty() { fail invalid("provider aws.auth_refresh.command must not be empty") }
+            if refresh.command != "aws" { fail invalid("provider aws.auth_refresh.command must be `aws`") }
+        }
+    }
+    if p.auth is .Some(auth) {
+        if auth.command.trim().is_empty() { fail invalid("provider auth.command must not be empty") }
+        verify_auth_conflicts(p,false)?
+    }
+}

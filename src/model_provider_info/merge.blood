@@ -1,0 +1,87 @@
+
+priv fn merge_headers(mut p:ModelProviderInfo, move extra:Option<Map<str,@codex-utils-redacted-string@.RedactedString>>) {
+    let .Some(additions) = move extra else { return }
+    let headers = (move p.http_headers) ?? Map.new<str,@codex-utils-redacted-string@.RedactedString>()
+    for name in additions.keys() {
+        if additions.remove(name) is .Some(value) { headers.insert(name.clone(),move value) }
+    }
+    p.http_headers = .Some(move headers)
+}
+
+pub fn merge_gcp_provider_overrides(move built_in:Option<ModelProviderInfo>, move overrides:ModelProviderInfo) -> Option<ModelProviderInfo> fails { InvalidProvider } {
+    overrides.validate_gcp_credential_file() catch { e => fail invalid("model_providers.gcp $e") }
+    overrides.validate() catch { e => fail invalid("model_providers.gcp $e") }
+    let base_url = move overrides.base_url
+    let auth = move overrides.auth
+    let credential_file = move overrides.credential_file
+    let http_headers = move overrides.http_headers
+    let project_id = move overrides.project_id
+    let location = move overrides.location
+    overrides.base_url = .None
+    overrides.auth = .None
+    overrides.credential_file = .None
+    overrides.http_headers = .None
+    overrides.project_id = .None
+    overrides.location = .None
+    if overrides != ModelProviderInfo.default() {
+        fail invalid("model_providers.gcp only supports changing `base_url`, `auth`, `http_headers`, `project_id`, `location`, and `credential_file`; other non-default provider fields are not supported")
+    }
+    let .Some(provider) = move built_in else { return .None }
+    provider.project_id = move project_id
+    provider.location = move location
+    provider.credential_file = move credential_file
+    if base_url is .Some(_) { provider.base_url = move base_url }
+    if auth is .Some(_) { provider.auth = move auth }
+    merge_headers(mut provider,move http_headers)
+    .Some(move provider)
+}
+
+// Check the original authority as well as the parsed URL. Userinfo and
+// backslash normalization must not turn an untrusted authority into a match.
+priv fn allowed_catalog(raw:str) -> bool {
+    if raw.len() < 9 { return false }
+    for i in 0..8 { if raw.byte(i) >= 128 { return false } }
+    if !std.text.eq_ignore_ascii_case(raw[0..8],"https://") { return false }
+    let end:u64 = 8
+    while end < raw.len() {
+        let b = raw.byte(end)
+        if b == 47 || b == 63 || b == 35 { break }
+        if b == 64 || b == 92 || b <= 32 || b >= 127 { return false }
+        end += 1
+    }
+    if end == 8 { return false }
+    let url = std.url.parse(raw) catch { _ => { return false } }
+    if url.scheme != "https" || !@codex-http-client@.is_allowed_chatgpt_host(url.host) { return false }
+    let colon:u64 = 8
+    while colon < end && raw.byte(colon) != 58 { colon += 1 }
+    std.text.eq_ignore_ascii_case(raw[8..colon],url.host)
+}
+
+pub fn merge_configured_model_providers(move providers:Map<str,ModelProviderInfo>,
+    move configured:Map<str,ModelProviderInfo>) -> Map<str,ModelProviderInfo> fails { InvalidProvider } {
+    for key in configured.keys() {
+        let .Some(p) = configured.remove(key) else { continue }
+        if key == OPENAI_PROVIDER_ID {
+            if move p.model_catalog_url is .Some(catalog) {
+                let .Some(base) = providers.remove(key) else { continue }
+                if !allowed_catalog(catalog.deref()) {
+                    fail invalid("model_providers.openai.model_catalog_url must use an allowed ChatGPT host. If you need to use a 3rd party host, configure a custom model_provider")
+                }
+                base.model_catalog_url = .Some(move catalog)
+                providers.insert(key.clone(),move base)
+            }
+        } else if key == AMAZON_BEDROCK_PROVIDER_ID || key == AMAZON_BEDROCK_RUNTIME_PROVIDER_ID {
+            p.validate_bedrock_override() catch { e => fail invalid("model_providers.${key} $e") }
+            let .Some(base) = providers.remove(key) else { continue }
+            base.base_url = move p.base_url
+            base.auth = move p.auth
+            if p.aws is .Some(_) { base.aws = move p.aws }
+            merge_headers(mut base,move p.http_headers)
+            providers.insert(key.clone(),move base)
+        } else if key == GCP_PROVIDER_ID {
+            let merged = merge_gcp_provider_overrides(providers.remove(key),move p)?
+            if move merged is .Some(base) { providers.insert(key.clone(),move base) }
+        } else if !providers.contains(key) { providers.insert(key.clone(),move p) }
+    }
+    move providers
+}

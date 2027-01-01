@@ -6,6 +6,8 @@ use crate::target::Target;
 use serde_json::Value;
 use std::{collections::BTreeMap, path::Path};
 
+#[path = "model_provider_info/mod.rs"]
+mod model_provider_info;
 #[path = "protocol/mod.rs"]
 mod protocol;
 #[path = "source_pin.rs"]
@@ -13,7 +15,7 @@ mod source_pin;
 
 enum Source {
     Modules(&'static [(&'static str, &'static str)]),
-    Pinned(&'static str),
+    Pinned(&'static str, &'static str),
 }
 
 pub(super) struct Port {
@@ -51,6 +53,7 @@ impl Platform {
 }
 
 const PORTS: &[Port] = &[
+    model_provider_info::PORT,
     protocol::PORT,
     Port {
         platform: Platform::Linux,
@@ -383,6 +386,20 @@ pub(super) fn find(package: &str) -> Option<&'static Port> {
 }
 
 impl Port {
+    // Native code may expose CARGO_PKG_VERSION (e.g. the provider
+    // version header); Cargo.toml alone doesn't pin workspace inheritance.
+    pub(super) fn check_version(&self, package: &Value) -> Result<(), String> {
+        if let Source::Pinned(version, _) = self.source
+            && string(package, "version")? != version
+        {
+            return Err(format!(
+                "{} requires package version {version}",
+                self.package
+            ));
+        }
+        Ok(())
+    }
+
     pub(super) fn binary(
         &self,
         dir: &Path,
@@ -422,7 +439,7 @@ impl Port {
     ) -> Result<String, String> {
         let reference = self.platform.reference(target)?;
         let modules = match self.source {
-            Source::Pinned(manifest) if source == root.join("src/lib.rs") => {
+            Source::Pinned(_, manifest) if source == root.join("src/lib.rs") => {
                 source_pin::check(root, manifest)?;
                 &[][..]
             }
@@ -585,10 +602,18 @@ mod tests {
             assert!(packages.insert(port.package));
             assert!(port.code.starts_with("namespace @SELF@\n"));
             let Source::Modules(modules) = port.source else {
-                let Source::Pinned(files) = port.source else {
+                let Source::Pinned(version, files) = port.source else {
                     unreachable!()
                 };
                 assert!(files.contains("  src/lib.rs\n"));
+                assert!(
+                    port.check_version(&serde_json::json!({"version":version}))
+                        .is_ok()
+                );
+                assert!(
+                    port.check_version(&serde_json::json!({"version":"drift"}))
+                        .is_err()
+                );
                 assert!(files.contains("  Cargo.toml\n"));
                 continue;
             };

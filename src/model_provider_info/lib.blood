@@ -1,0 +1,95 @@
+
+priv fn wire_error(at:u64, expected:str) -> std.json.Bad {
+    std.json.Bad { at, expected:expected.clone(), found:.Other }
+}
+priv fn field<T:std.Json>(key:str, value:T, mut comma:bool, mut out:[u8], mut at:u64) {
+    if comma { std.json.put(mut out,mut at,",") }
+    key.to_json(mut out,mut at)
+    std.json.put(mut out,mut at,":")
+    value.to_json(mut out,mut at)
+    comma = true
+}
+
+@derive(std.Eq, Copy)
+pub struct Timeout { priv millis:u64 }
+pub fn Timeout.new(millis:u64) -> Option<Timeout> {
+    if millis == 0 { return .None }
+    .Some(Timeout { millis })
+}
+pub fn Timeout.get(t:Timeout) -> u64 { t.millis }
+impl std.Json for Timeout {
+    fn to_json(x:Self, mut out:[u8], mut at:u64) {
+        x.millis.to_json(mut out,mut at)
+    }
+    fn from_json(bytes:[u8], mut at:u64) -> Self fails { std.json.Bad } {
+        Timeout.from_json_at(bytes,mut at,0)?
+    }
+    fn from_json_at(bytes:[u8], mut at:u64, depth:u64) -> Self fails { std.json.Bad } {
+        let n = std.Json.from_json_at<u64>(bytes,mut at,depth)?
+        let .Some(value) = Timeout.new(n) else { fail wire_error(at,"nonzero timeout") }
+        value
+    }
+    fn absent() -> Self fails { std.json.Bad } { fail wire_error(0,"Timeout") }
+}
+
+@derive(std.Json,std.Eq)
+@std.Json(tag:"kind",deny_unknown_fields)
+pub enum GatewayOAuthDelivery {
+    @std.Json(rename:"header") Header { name:str, scheme:str = "Bearer" },
+    @std.Json(rename:"cookie") Cookie { name:str },
+}
+impl std.Default for GatewayOAuthDelivery {
+    fn default() -> Self { .Header { name:"Authorization", scheme:"Bearer" } }
+}
+@derive(std.Json,std.Eq)
+@std.Json(tag:"kind",deny_unknown_fields)
+pub enum OpenAiDelivery {
+    @std.Json(rename:"header") Header { name:str },
+}
+@derive(std.Eq)
+pub enum GatewayOAuthConfig {
+    OAuth(GatewayOAuthSettings),
+    Named(Map<str,GatewayOAuthSettings>),
+    Export { credential_export:CredentialExportConfig, delivery:GatewayOAuthDelivery, openai_delivery:Option<OpenAiDelivery> },
+}
+@derive(std.Json)
+@std.Json(deny_unknown_fields)
+priv struct IncomingExport {
+    credential_export:CredentialExportConfig
+    delivery:GatewayOAuthDelivery = .Header { name:"Authorization", scheme:"Bearer" }
+    openai_delivery:Option<OpenAiDelivery>
+}
+impl std.Json for GatewayOAuthConfig {
+    fn to_json(x:Self, mut out:[u8], mut at:u64) {
+        match x {
+            .OAuth(settings) => settings.to_json(mut out,mut at),
+            .Named(settings) => settings.to_json(mut out,mut at),
+            .Export { credential_export, delivery, openai_delivery } => {
+                let comma = false
+                std.json.put(mut out,mut at,"{")
+                field("credential_export",credential_export,mut comma,mut out,mut at)
+                field("delivery",delivery,mut comma,mut out,mut at)
+                if openai_delivery is .Some(value) { field("openai_delivery",value,mut comma,mut out,mut at) }
+                std.json.put(mut out,mut at,"}")
+            },
+        }
+    }
+    fn from_json(bytes:[u8], mut at:u64) -> Self fails { std.json.Bad } {
+        GatewayOAuthConfig.from_json_at(bytes,mut at,0)?
+    }
+    fn from_json_at(bytes:[u8], mut at:u64, depth:u64) -> Self fails { std.json.Bad } {
+        let pos = at
+        if (try GatewayOAuthSettings.from_json_at(bytes,mut pos,depth)) is .Ok(settings) {
+            at = pos
+            return .OAuth(move settings)
+        }
+        pos = at
+        if (try std.Json.from_json_at<Map<str,GatewayOAuthSettings>>(bytes,mut pos,depth)) is .Ok(settings) {
+            at = pos
+            return .Named(move settings)
+        }
+        let raw = IncomingExport.from_json_at(bytes,mut at,depth)?
+        .Export { credential_export:move raw.credential_export, delivery:move raw.delivery, openai_delivery:move raw.openai_delivery }
+    }
+    fn absent() -> Self fails { std.json.Bad } { fail wire_error(0,"GatewayOAuthConfig") }
+}

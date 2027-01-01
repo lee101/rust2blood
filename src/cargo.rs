@@ -275,6 +275,7 @@ fn translate(
         return Ok(code);
     }
     if let Some(port) = native_ports::find(string(pkg, "name")?) {
+        port.check_version(pkg)?;
         let source = inside(dir, string(lib, "src_path")?)?;
         if program {
             return port.binary(dir, &source, lib, own, namespace);

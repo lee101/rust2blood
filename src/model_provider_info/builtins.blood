@@ -1,0 +1,72 @@
+
+pub fn ModelProviderInfo.create_openai_provider(move base_url:Option<str>) -> ModelProviderInfo {
+    let headers = Map.new<str,@codex-utils-redacted-string@.RedactedString>()
+    headers.insert("version",@codex-utils-redacted-string@.RedactedString.from_str("0.180.0-infinity.1"))
+    ModelProviderInfo {
+        name:OPENAI_PROVIDER_NAME.clone(), base_url:move base_url, http_headers:.Some(move headers),
+        env_http_headers:.Some(@codex-http-client@.provider_headers.create_openai_provider_env_http_headers()),
+        requires_openai_auth:true, supports_websockets:true, supports_standalone_web_search:true,
+        include_internal_metadata:true,
+    }
+}
+pub fn ModelProviderInfo.create_openai_compatible_provider(name:str, url:str, env_key:str) -> ModelProviderInfo {
+    ModelProviderInfo { name:name.clone(), base_url:.Some(url.clone()), env_key:.Some(env_key.clone()), wire_api:.Chat }
+}
+pub fn ModelProviderInfo.create_deepseek_provider() -> ModelProviderInfo {
+    let p = ModelProviderInfo.create_openai_compatible_provider(DEEPSEEK_PROVIDER_NAME,DEEPSEEK_BASE_URL,"DEEPSEEK_API_KEY")
+    p.env_key_instructions = .Some("Create an API key at https://platform.deepseek.com/api_keys and export DEEPSEEK_API_KEY.")
+    move p
+}
+pub fn ModelProviderInfo.create_amazon_bedrock_provider(move aws:Option<ModelProviderAwsAuthInfo>) -> ModelProviderInfo {
+    let headers = Map.new<str,@codex-utils-redacted-string@.RedactedString>()
+    headers.insert(AMAZON_BEDROCK_MANTLE_CLIENT_AGENT_HEADER.clone(),
+        @codex-utils-redacted-string@.RedactedString.from_str(AMAZON_BEDROCK_MANTLE_CLIENT_AGENT_VALUE))
+    ModelProviderInfo {
+        name:AMAZON_BEDROCK_PROVIDER_NAME.clone(), http_headers:.Some(move headers),
+        aws:.Some((move aws) ?? ModelProviderAwsAuthInfo {}),
+    }
+}
+pub fn ModelProviderInfo.create_amazon_bedrock_runtime_provider(move aws:Option<ModelProviderAwsAuthInfo>) -> ModelProviderInfo {
+    let p = ModelProviderInfo.create_amazon_bedrock_provider(move aws)
+    p.name = AMAZON_BEDROCK_RUNTIME_PROVIDER_NAME.clone()
+    move p
+}
+pub fn ModelProviderInfo.create_gcp_provider() -> ModelProviderInfo { ModelProviderInfo { name:GCP_PROVIDER_NAME.clone() } }
+
+pub fn create_oss_provider_with_base_url(base_url:str, wire_api:WireApi) -> ModelProviderInfo {
+    ModelProviderInfo { name:"gpt-oss", base_url:.Some(base_url.clone()), wire_api }
+}
+priv fn oss_port(value:str, fallback:u16) -> u16 {
+    let n:u32 = 0
+    let start:u64 = if value.starts_with("+") { 1 } else { 0 }
+    if start == value.len() { return fallback }
+    for i in start..value.len() {
+        let b = value.byte(i)
+        if b < 48 || b > 57 { return fallback }
+        n = n*10+(b-48).to_u32()
+        if n > 65535 { return fallback }
+    }
+    n.to_u16()
+}
+pub fn create_oss_provider(port:u16, wire_api:WireApi) -> ModelProviderInfo needs { std.sys.Env } {
+    let url = std.os.env("CODEX_OSS_BASE_URL") ?? ""
+    if !url.trim().is_empty() { return create_oss_provider_with_base_url(url,wire_api) }
+    let choice = oss_port(std.os.env("CODEX_OSS_PORT") ?? "",port)
+    create_oss_provider_with_base_url("http://localhost:${choice}/v1",wire_api)
+}
+pub fn built_in_model_providers(move openai_base_url:Option<str>) -> Map<str,ModelProviderInfo> needs { std.sys.Env } {
+    let providers = Map.new<str,ModelProviderInfo>()
+    providers.insert(OPENAI_PROVIDER_ID.clone(),ModelProviderInfo.create_openai_provider(move openai_base_url))
+    providers.insert(AMAZON_BEDROCK_PROVIDER_ID.clone(),ModelProviderInfo.create_amazon_bedrock_provider(.None))
+    providers.insert(AMAZON_BEDROCK_RUNTIME_PROVIDER_ID.clone(),ModelProviderInfo.create_amazon_bedrock_runtime_provider(.None))
+    providers.insert(GCP_PROVIDER_ID.clone(),ModelProviderInfo.create_gcp_provider())
+    providers.insert(DEEPSEEK_PROVIDER_ID.clone(),ModelProviderInfo.create_deepseek_provider())
+    providers.insert(OPENROUTER_PROVIDER_ID.clone(),ModelProviderInfo.create_openai_compatible_provider(
+        "OpenRouter","https://openrouter.ai/api/v1","OPENROUTER_API_KEY"))
+    let paths = ModelProviderInfo.create_openai_compatible_provider("OpenPaths","https://openpaths.io/v1","OPENPATHS_API_KEY")
+    paths.env_key_instructions = .Some("Create an API key at https://openpaths.io and export OPENPATHS_API_KEY.")
+    providers.insert(OPENPATHS_PROVIDER_ID.clone(),move paths)
+    providers.insert(OLLAMA_OSS_PROVIDER_ID.clone(),create_oss_provider(DEFAULT_OLLAMA_PORT,.Responses))
+    providers.insert(LMSTUDIO_OSS_PROVIDER_ID.clone(),create_oss_provider(DEFAULT_LMSTUDIO_PORT,.Responses))
+    move providers
+}

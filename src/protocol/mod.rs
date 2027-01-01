@@ -3,7 +3,7 @@ use super::{Platform, Port, Source};
 pub(super) const PORT: Port = Port {
     package: "codex-protocol",
     platform: Platform::Linux,
-    source: Source::Pinned(include_str!("sources.sha256")),
+    source: Source::Pinned("0.180.0-infinity.1", include_str!("sources.sha256")),
     deps: &[
         ("chardetng", true, &[]),
         ("chrono", true, &["serde"]),

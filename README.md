@@ -25,6 +25,15 @@ checks still apply separately. See the [companion project](https://github.com/le
 for the Rust/Blood wire and behavior comparisons. These are tested
 contracts, not a general translator for arbitrary serde or Tokio code.
 
+## Provider configuration on Linux
+
+`rust2blood libraries "$CODEX_RS" codex-model-provider-info` links
+[provider settings](src/model_provider_info/) to the native client, HTTP
+headers, protocol and redacted strings. The source pin includes the
+inherited Cargo package version used in request headers. The companion
+project's `make provider-info-parity` checks both implementations under
+isolated environments, without issuing network requests.
+
 ## Codex HTTP client on Linux
 
 ```sh

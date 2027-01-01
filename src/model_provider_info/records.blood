@@ -1,0 +1,343 @@
+
+@derive(std.Eq, std.Hash, Copy, std.Json)
+pub enum RemoteCompactionSupport {
+    @std.Json(rename:"unsupported") Unsupported,
+    @std.Json(rename:"v2") V2,
+}
+
+@derive(std.Eq, std.Hash, Copy, std.Json)
+pub enum ResidencyRequirement {
+    @std.Json(rename:"us") Us,
+}
+
+@derive(std.Eq, std.Hash, Copy, std.Json)
+pub enum WireApi {
+    @std.Json(rename:"responses") Responses,
+    @std.Json(rename:"chat") Chat,
+}
+impl std.Default for WireApi { fn default() -> Self { .Responses } }
+
+@derive(std.Eq, std.Hash, Copy, std.Json)
+pub enum OAuthCredentialsStore {
+    @std.Json(rename:"keyring") Keyring,
+    @std.Json(rename:"file") File,
+}
+impl std.Default for OAuthCredentialsStore { fn default() -> Self { .Keyring } }
+
+impl std.Show for WireApi {
+    fn show(x:Self, mut out:str) { out.push(if x == .Chat { "chat" } else { "responses" }) }
+}
+
+@derive(std.Eq, Copy)
+pub struct ModelProviderCapabilities {
+    pub cyber_access_programs:Option<bool> = .None
+    pub external_web_access:Option<bool> = .None
+    pub remote_compaction:Option<RemoteCompactionSupport> = .None
+    pub tool_search_fallback:bool = false
+    pub trusted_guardian_catalog:bool = false
+}
+
+impl std.Default for ModelProviderCapabilities { fn default() -> Self { ModelProviderCapabilities {} } }
+
+@derive(std.Json)
+priv struct IncomingModelProviderCapabilities {
+    cyber_access_programs:Option<bool> = .None
+    external_web_access:Option<bool> = .None
+    remote_compaction:Option<RemoteCompactionSupport> = .None
+}
+
+impl std.Json for ModelProviderCapabilities {
+    fn to_json(x:Self, mut out:[u8], mut at:u64) {
+        std.json.put(mut out,mut at,"{")
+        let comma = false
+        field("cyber_access_programs",x.cyber_access_programs,mut comma,mut out,mut at)
+        field("external_web_access",x.external_web_access,mut comma,mut out,mut at)
+        field("remote_compaction",x.remote_compaction,mut comma,mut out,mut at)
+        std.json.put(mut out,mut at,"}")
+    }
+    fn from_json(bytes:[u8], mut at:u64) -> Self fails { std.json.Bad } {
+        ModelProviderCapabilities.from_json_at(bytes,mut at,0)?
+    }
+    fn from_json_at(bytes:[u8], mut at:u64, depth:u64) -> Self fails { std.json.Bad } {
+        let raw = IncomingModelProviderCapabilities.from_json_at(bytes,mut at,depth)?
+        ModelProviderCapabilities {
+            cyber_access_programs:move raw.cyber_access_programs,
+            external_web_access:move raw.external_web_access,
+            remote_compaction:move raw.remote_compaction,
+        }
+    }
+    fn absent() -> Self fails { std.json.Bad } { fail wire_error(0,"ModelProviderCapabilities") }
+}
+
+@derive(std.Eq)
+pub struct GatewayOAuthSettings {
+    pub authorization_url:str
+    pub device_authorization_url:Option<str> = .None
+    pub token_url:str
+    pub client_id:str
+    pub resource:Option<str> = .None
+    pub scopes:Vec<str> = []
+    pub redirect_port:Option<u16> = .None
+    pub credentials_store:OAuthCredentialsStore = .Keyring
+    pub delivery:GatewayOAuthDelivery = .Header { name:"Authorization", scheme:"Bearer" }
+    pub openai_delivery:Option<OpenAiDelivery> = .None
+}
+
+@derive(std.Json)
+@std.Json(deny_unknown_fields)
+priv struct IncomingGatewayOAuthSettings {
+    authorization_url:str
+    device_authorization_url:Option<str> = .None
+    token_url:str
+    client_id:str
+    resource:Option<str> = .None
+    scopes:Vec<str> = []
+    redirect_port:Option<u16> = .None
+    credentials_store:OAuthCredentialsStore = .Keyring
+    delivery:GatewayOAuthDelivery = .Header { name:"Authorization", scheme:"Bearer" }
+    openai_delivery:Option<OpenAiDelivery> = .None
+}
+
+impl std.Json for GatewayOAuthSettings {
+    fn to_json(x:Self, mut out:[u8], mut at:u64) {
+        std.json.put(mut out,mut at,"{")
+        let comma = false
+        field("authorization_url",x.authorization_url,mut comma,mut out,mut at)
+        if x.device_authorization_url is .Some(_) { field("device_authorization_url",x.device_authorization_url,mut comma,mut out,mut at) }
+        field("token_url",x.token_url,mut comma,mut out,mut at)
+        field("client_id",x.client_id,mut comma,mut out,mut at)
+        field("resource",x.resource,mut comma,mut out,mut at)
+        field("scopes",x.scopes,mut comma,mut out,mut at)
+        field("redirect_port",x.redirect_port,mut comma,mut out,mut at)
+        if x.credentials_store != .Keyring { field("credentials_store",x.credentials_store,mut comma,mut out,mut at) }
+        field("delivery",x.delivery,mut comma,mut out,mut at)
+        if x.openai_delivery is .Some(_) { field("openai_delivery",x.openai_delivery,mut comma,mut out,mut at) }
+        std.json.put(mut out,mut at,"}")
+    }
+    fn from_json(bytes:[u8], mut at:u64) -> Self fails { std.json.Bad } {
+        GatewayOAuthSettings.from_json_at(bytes,mut at,0)?
+    }
+    fn from_json_at(bytes:[u8], mut at:u64, depth:u64) -> Self fails { std.json.Bad } {
+        let raw = IncomingGatewayOAuthSettings.from_json_at(bytes,mut at,depth)?
+        GatewayOAuthSettings {
+            authorization_url:move raw.authorization_url,
+            device_authorization_url:move raw.device_authorization_url,
+            token_url:move raw.token_url,
+            client_id:move raw.client_id,
+            resource:move raw.resource,
+            scopes:move raw.scopes,
+            redirect_port:move raw.redirect_port,
+            credentials_store:move raw.credentials_store,
+            delivery:move raw.delivery,
+            openai_delivery:move raw.openai_delivery,
+        }
+    }
+    fn absent() -> Self fails { std.json.Bad } { fail wire_error(0,"GatewayOAuthSettings") }
+}
+
+@derive(std.Eq)
+pub struct ModelProviderInfo {
+    pub name:str = ""
+    pub base_url:Option<str> = .None
+    pub model_catalog_url:Option<@codex-utils-redacted-string@.RedactedString> = .None
+    pub usage_url:Option<@codex-utils-redacted-string@.RedactedString> = .None
+    pub env_key:Option<str> = .None
+    pub env_key_instructions:Option<str> = .None
+    pub experimental_bearer_token:Option<@codex-utils-redacted-string@.RedactedString> = .None
+    pub auth:Option<@codex-protocol@.ModelProviderAuthInfo> = .None
+    pub gateway_oauth:Option<GatewayOAuthConfig> = .None
+    pub aws:Option<ModelProviderAwsAuthInfo> = .None
+    pub project_id:Option<str> = .None
+    pub location:Option<str> = .None
+    pub credential_file:Option<str> = .None
+    pub wire_api:WireApi = .Responses
+    pub capabilities:Option<ModelProviderCapabilities> = .None
+    pub query_params:Option<Map<str,@codex-utils-redacted-string@.RedactedString>> = .None
+    pub http_headers:Option<Map<str,@codex-utils-redacted-string@.RedactedString>> = .None
+    pub env_http_headers:Option<Map<str,str>> = .None
+    pub request_max_retries:Option<u64> = .None
+    pub stream_max_retries:Option<u64> = .None
+    pub stream_idle_timeout_ms:Option<u64> = .None
+    pub websocket_connect_timeout_ms:Option<u64> = .None
+    pub requires_openai_auth:bool = false
+    pub supports_websockets:bool = false
+    pub supports_standalone_web_search:bool = false
+    pub include_internal_metadata:bool = false
+}
+
+impl std.Default for ModelProviderInfo { fn default() -> Self { ModelProviderInfo {} } }
+
+@derive(std.Json)
+priv struct IncomingModelProviderInfo {
+    name:str = ""
+    base_url:Option<str> = .None
+    model_catalog_url:Option<@codex-utils-redacted-string@.RedactedString> = .None
+    usage_url:Option<@codex-utils-redacted-string@.RedactedString> = .None
+    env_key:Option<str> = .None
+    env_key_instructions:Option<str> = .None
+    experimental_bearer_token:Option<@codex-utils-redacted-string@.RedactedString> = .None
+    auth:Option<@codex-protocol@.ModelProviderAuthInfo> = .None
+    gateway_oauth:Option<GatewayOAuthConfig> = .None
+    aws:Option<ModelProviderAwsAuthInfo> = .None
+    project_id:Option<str> = .None
+    location:Option<str> = .None
+    credential_file:Option<str> = .None
+    wire_api:WireApi = .Responses
+    capabilities:Option<ModelProviderCapabilities> = .None
+    query_params:Option<Map<str,@codex-utils-redacted-string@.RedactedString>> = .None
+    http_headers:Option<Map<str,@codex-utils-redacted-string@.RedactedString>> = .None
+    env_http_headers:Option<Map<str,str>> = .None
+    request_max_retries:Option<u64> = .None
+    stream_max_retries:Option<u64> = .None
+    stream_idle_timeout_ms:Option<u64> = .None
+    websocket_connect_timeout_ms:Option<u64> = .None
+    requires_openai_auth:bool = false
+    supports_websockets:bool = false
+    supports_standalone_web_search:bool = false
+}
+
+impl std.Json for ModelProviderInfo {
+    fn to_json(x:Self, mut out:[u8], mut at:u64) {
+        std.json.put(mut out,mut at,"{")
+        let comma = false
+        field("name",x.name,mut comma,mut out,mut at)
+        field("base_url",x.base_url,mut comma,mut out,mut at)
+        field("model_catalog_url",x.model_catalog_url,mut comma,mut out,mut at)
+        field("usage_url",x.usage_url,mut comma,mut out,mut at)
+        field("env_key",x.env_key,mut comma,mut out,mut at)
+        field("env_key_instructions",x.env_key_instructions,mut comma,mut out,mut at)
+        field("experimental_bearer_token",x.experimental_bearer_token,mut comma,mut out,mut at)
+        field("auth",x.auth,mut comma,mut out,mut at)
+        field("gateway_oauth",x.gateway_oauth,mut comma,mut out,mut at)
+        field("aws",x.aws,mut comma,mut out,mut at)
+        field("project_id",x.project_id,mut comma,mut out,mut at)
+        field("location",x.location,mut comma,mut out,mut at)
+        field("credential_file",x.credential_file,mut comma,mut out,mut at)
+        field("wire_api",x.wire_api,mut comma,mut out,mut at)
+        field("capabilities",x.capabilities,mut comma,mut out,mut at)
+        field("query_params",x.query_params,mut comma,mut out,mut at)
+        field("http_headers",x.http_headers,mut comma,mut out,mut at)
+        field("env_http_headers",x.env_http_headers,mut comma,mut out,mut at)
+        field("request_max_retries",x.request_max_retries,mut comma,mut out,mut at)
+        field("stream_max_retries",x.stream_max_retries,mut comma,mut out,mut at)
+        field("stream_idle_timeout_ms",x.stream_idle_timeout_ms,mut comma,mut out,mut at)
+        field("websocket_connect_timeout_ms",x.websocket_connect_timeout_ms,mut comma,mut out,mut at)
+        field("requires_openai_auth",x.requires_openai_auth,mut comma,mut out,mut at)
+        field("supports_websockets",x.supports_websockets,mut comma,mut out,mut at)
+        field("supports_standalone_web_search",x.supports_standalone_web_search,mut comma,mut out,mut at)
+        std.json.put(mut out,mut at,"}")
+    }
+    fn from_json(bytes:[u8], mut at:u64) -> Self fails { std.json.Bad } {
+        ModelProviderInfo.from_json_at(bytes,mut at,0)?
+    }
+    fn from_json_at(bytes:[u8], mut at:u64, depth:u64) -> Self fails { std.json.Bad } {
+        let raw = IncomingModelProviderInfo.from_json_at(bytes,mut at,depth)?
+        ModelProviderInfo {
+            name:move raw.name,
+            base_url:move raw.base_url,
+            model_catalog_url:move raw.model_catalog_url,
+            usage_url:move raw.usage_url,
+            env_key:move raw.env_key,
+            env_key_instructions:move raw.env_key_instructions,
+            experimental_bearer_token:move raw.experimental_bearer_token,
+            auth:move raw.auth,
+            gateway_oauth:move raw.gateway_oauth,
+            aws:move raw.aws,
+            project_id:move raw.project_id,
+            location:move raw.location,
+            credential_file:move raw.credential_file,
+            wire_api:move raw.wire_api,
+            capabilities:move raw.capabilities,
+            query_params:move raw.query_params,
+            http_headers:move raw.http_headers,
+            env_http_headers:move raw.env_http_headers,
+            request_max_retries:move raw.request_max_retries,
+            stream_max_retries:move raw.stream_max_retries,
+            stream_idle_timeout_ms:move raw.stream_idle_timeout_ms,
+            websocket_connect_timeout_ms:move raw.websocket_connect_timeout_ms,
+            requires_openai_auth:move raw.requires_openai_auth,
+            supports_websockets:move raw.supports_websockets,
+            supports_standalone_web_search:move raw.supports_standalone_web_search,
+        }
+    }
+    fn absent() -> Self fails { std.json.Bad } { fail wire_error(0,"ModelProviderInfo") }
+}
+
+@derive(std.Eq, std.Json)
+pub struct ModelProviderAwsAuthInfo {
+    pub profile:Option<str> = .None
+    @std.Json(rename:"region") pub region_name:Option<str> = .None
+    pub credential_export:Option<CredentialExportConfig> = .None
+    pub auth_refresh:Option<AwsAuthRefreshConfig> = .None
+}
+
+impl std.Default for ModelProviderAwsAuthInfo { fn default() -> Self { ModelProviderAwsAuthInfo {} } }
+
+@derive(std.Eq, std.Json)
+pub struct CredentialExportConfig {
+    pub command:str
+    pub args:Vec<@codex-utils-redacted-string@.RedactedString> = []
+    pub timeout_ms:Timeout = Timeout { millis:30000 }
+}
+
+@derive(std.Eq, std.Json)
+pub struct AwsAuthRefreshConfig {
+    pub command:str
+    pub args:Vec<@codex-utils-redacted-string@.RedactedString> = []
+    pub timeout_ms:Timeout = Timeout { millis:300000 }
+}
+
+@derive(std.Eq)
+pub struct OAuthSessionConfig {
+    pub authorization_url:str
+    pub token_url:str
+    pub device_authorization_url:Option<str> = .None
+    pub client_id:str
+    pub resource:Option<str> = .None
+    pub scopes:Vec<str> = []
+    pub redirect_port:Option<u16> = .None
+    pub credentials_store:OAuthCredentialsStore = .Keyring
+}
+
+@derive(std.Json)
+@std.Json(deny_unknown_fields)
+priv struct IncomingOAuthSessionConfig {
+    authorization_url:str
+    token_url:str
+    device_authorization_url:Option<str> = .None
+    client_id:str
+    resource:Option<str> = .None
+    scopes:Vec<str> = []
+    redirect_port:Option<u16> = .None
+}
+
+impl std.Json for OAuthSessionConfig {
+    fn to_json(x:Self, mut out:[u8], mut at:u64) {
+        std.json.put(mut out,mut at,"{")
+        let comma = false
+        field("authorization_url",x.authorization_url,mut comma,mut out,mut at)
+        field("token_url",x.token_url,mut comma,mut out,mut at)
+        if x.device_authorization_url is .Some(_) { field("device_authorization_url",x.device_authorization_url,mut comma,mut out,mut at) }
+        field("client_id",x.client_id,mut comma,mut out,mut at)
+        field("resource",x.resource,mut comma,mut out,mut at)
+        field("scopes",x.scopes,mut comma,mut out,mut at)
+        field("redirect_port",x.redirect_port,mut comma,mut out,mut at)
+        std.json.put(mut out,mut at,"}")
+    }
+    fn from_json(bytes:[u8], mut at:u64) -> Self fails { std.json.Bad } {
+        OAuthSessionConfig.from_json_at(bytes,mut at,0)?
+    }
+    fn from_json_at(bytes:[u8], mut at:u64, depth:u64) -> Self fails { std.json.Bad } {
+        let raw = IncomingOAuthSessionConfig.from_json_at(bytes,mut at,depth)?
+        OAuthSessionConfig {
+            authorization_url:move raw.authorization_url,
+            token_url:move raw.token_url,
+            device_authorization_url:move raw.device_authorization_url,
+            client_id:move raw.client_id,
+            resource:move raw.resource,
+            scopes:move raw.scopes,
+            redirect_port:move raw.redirect_port,
+        }
+    }
+    fn absent() -> Self fails { std.json.Bad } { fail wire_error(0,"OAuthSessionConfig") }
+}
