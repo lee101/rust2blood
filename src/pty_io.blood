@@ -1,0 +1,215 @@
+
+pub enum OutputStream { Stdout, Stderr }
+pub struct Chunk { pub stream: OutputStream, pub bytes: Vec<u8> }
+pub struct Output {
+    pub status: i32
+    pub stdout: Vec<u8>
+    pub stderr: Vec<u8>
+    pub truncated: bool = false
+}
+
+pub fn Child.id(c: Child) -> Option<u32> {
+    if c.status is .Some(_) { return .None }
+    .Some(c.pid.to_u32())
+}
+pub fn Child.has_exited(c: Child) -> bool { c.status is .Some(_) }
+pub fn Child.exit_code(c: Child) -> Option<i32> {
+    let .Some(status) = c.status else { return .None }
+    if status < 0 { return .Some(if c.portable_status { 1i32 } else { 128-status }) }
+    .Some(status)
+}
+pub fn Child.signal_number(c: Child) -> Option<i32> {
+    if c.status is .Some(status) && status < 0 { return .Some(-status) }
+    .None
+}
+pub fn Child.try_wait(mut c: Child) -> Option<i32> needs { Linux } fails { std.os.Errno } {
+    if c.status is .None { c.status = wait_status(c.pid,false)? }
+    c.exit_code()
+}
+
+pub fn Child.resize(c: Child, size: TerminalSize) needs { Linux } fails { std.os.Errno } {
+    if !c.terminal || c.stdout < 0 { fail err(25) }
+    resize_fd(c.stdout,size)?
+}
+
+pub fn Child.stdout_open(c: Child) -> bool { c.stdout >= 0 }
+pub fn Child.stderr_open(c: Child) -> bool { c.stderr >= 0 }
+pub fn Child.can_read(c: Child) -> bool { c.stdout >= 0 || c.stderr >= 0 }
+pub fn Child.can_write(c: Child) -> bool { c.input >= 0 && c.eof_pending == 0 }
+
+priv fn close_input(mut c: Child) needs { Linux } {
+    release(mut c.input)
+    c.eof_pending = 0
+}
+
+priv fn write_some(fd: i32, bytes: [u8]) -> u64 needs { Linux, std.sys.Process } fails { std.os.Errno } {
+    if bytes.len() == 0 { return 0 }
+    let guard = std.sys.ignore_sigpipe_scoped()?
+    defer std.sys.SigpipeGuard.restore(move guard)
+    loop {
+        let n = Linux.write(fd,bytes) catch { e => {
+            if e.code == 4 { continue }
+            if e.code == 11 { return 0 }
+            fail move e
+        } }
+        return n.to_u64()
+    }
+}
+pub fn Child.write(mut c: Child, bytes: [u8]) -> u64 needs { Linux, std.sys.Process } fails { std.os.Errno } {
+    if !c.can_write() { fail err(32) }
+    let n = write_some(c.input,bytes) catch { e => {
+        if e.code == 32 || e.code == 5 { close_input(mut c) }
+        fail move e
+    } }
+    n
+}
+
+priv fn send_eof(mut c: Child) needs { Linux, std.sys.Process } {
+    if c.eof_pending == 0 { return }
+    let attrs: [u32;32] = [0;32]
+    let _ = Linux.settings(c.input,mut attrs) catch { _ => { close_input(mut c); return } }
+    // Linux x86-64 and AArch64: c_cc starts at byte 17, VEOF is slot 4.
+    let eof = ((attrs[5] >> 8) & 255).to_u8()
+    if eof == 0 { close_input(mut c); return }
+    let bytes = [10u8,eof]
+    let sent = write_some(c.input,bytes[2-c.eof_pending.to_u64()..2]) catch { _ => {
+        close_input(mut c)
+        return
+    } }
+    c.eof_pending -= sent.to_u8()
+    if c.eof_pending == 0 { close_input(mut c) }
+}
+pub fn Child.close_stdin(mut c: Child) needs { Linux, std.sys.Process } {
+    if c.input < 0 { return }
+    if !c.portable_status { close_input(mut c); return }
+    if c.eof_pending == 0 { c.eof_pending = 2 }
+    send_eof(mut c)
+}
+
+priv fn read_chunk(mut fd: i32, stream: OutputStream, capacity: u64) -> Option<Chunk> needs { Linux } fails { std.os.Errno } {
+    if fd < 0 { return .None }
+    let bytes = Vec.filled<u8>(capacity,0)
+    loop {
+        let n = Linux.read(fd,mut bytes) catch { e => {
+            if e.code == 4 { continue }
+            if e.code == 11 { return .None }
+            release(mut fd)
+            // A Linux PTY master reports EIO once the last slave closes.
+            if e.code == 5 { return .None }
+            fail move e
+        } }
+        if n == 0 { release(mut fd); return .None }
+        bytes.truncate(n.to_u64())
+        return .Some(Chunk { stream:stream.clone(), bytes:move bytes })
+    }
+}
+
+priv fn wait_io(c: Child, writing: bool, timeout_ms: i32) -> (bool,bool) needs { Linux } fails { std.os.Errno } {
+    let input = if writing || c.eof_pending > 0 { c.input } else { -1i32 }
+    let fds = [PollFd { fd:c.stdout, events:1 },PollFd { fd:c.stderr, events:1 },PollFd { fd:input, events:4 }]
+    let _ = Linux.poll(mut fds,3,timeout_ms) catch { e => {
+        if e.code == 4 { return (false,false) }
+        fail move e
+    } }
+    (fds[0].revents != 0,fds[1].revents != 0)
+}
+
+// Poll both endpoints together, alternating the winning stream when both
+// have data. Waiting for stdout alone deadlocks stderr-heavy children.
+pub fn Child.read_next(mut c: Child, timeout_ms: i32) -> Option<Chunk>
+    needs { Linux, std.sys.Process } fails { std.os.Errno }
+{
+    if timeout_ms < 0 { fail err(22) }
+    let (out,diag) = wait_io(c,false,timeout_ms)?
+    if c.eof_pending > 0 { send_eof(mut c) }
+    if diag && (c.turn || !out) {
+        c.turn = false
+        return read_chunk(mut c.stderr,.Stderr,16384)?
+    }
+    if out {
+        c.turn = true
+        return read_chunk(mut c.stdout,.Stdout,16384)?
+    }
+    .None
+}
+
+pub fn Child.try_read_stream(mut c: Child, stream: OutputStream) -> Option<Chunk>
+    needs { Linux } fails { std.os.Errno }
+{
+    if stream is .Stdout { return read_chunk(mut c.stdout,.Stdout,16384)? }
+    read_chunk(mut c.stderr,.Stderr,16384)?
+}
+
+pub fn Child.kill(mut c: Child) needs { Linux } fails { std.os.Errno } {
+    if c.has_exited() { return }
+    let _ = Linux.kill(c.pid,9) catch { e => { if e.code != 3 { fail move e }; -1i32 } }
+    c.status = wait_status(c.pid,true)?
+}
+
+pub fn Child.close(move c: Child) needs { Linux } {
+    release(mut c.input)
+    release(mut c.stdout)
+    release(mut c.stderr)
+    if !c.has_exited() {
+        if c.group { let _ = Linux.kill(-c.pid,9) ?? -1 }
+        let _ = Linux.kill(c.pid,9) ?? -1
+        let _ = try wait_status(c.pid,true)
+    }
+    let Child { .. } = move c
+}
+
+pub fn Child.wait(mut c: Child) -> i32 needs { Linux, std.sys.Process } fails { std.os.Errno } {
+    c.close_stdin()
+    while !c.has_exited() {
+        if std.tasks.scope_cancelled() { fail err(125) }
+        let _ = c.read_next(20)?
+        let _ = c.try_wait()?
+    }
+    c.exit_code() ?? -1
+}
+
+priv fn append_limited(mut destination: Vec<u8>, chunk: Vec<u8>, limit: u64) -> bool {
+    let count = std.num.min(limit-destination.len(),chunk.len())
+    if count == chunk.len() { destination.append_copy(chunk); return false }
+    for i in 0..count { destination.push(chunk[i]) }
+    true
+}
+
+pub fn Child.communicate(move c: Child, input: Vec<u8>, max_per_stream: u64, timeout_ms: u64) -> Output
+    needs { Linux, std.sys.Clock, std.sys.Process } fails { std.os.Errno }
+{
+    defer Child.close(move c)
+    let output = Output { status:-1, stdout:[], stderr:[] }
+    let start = std.sys.Clock.now()
+    let sent = 0u64
+    while c.can_read() || !c.has_exited() {
+        if std.tasks.scope_cancelled() { fail err(125) }
+        if timeout_ms != 0 && (std.sys.Clock.now()-start)/1000000 >= timeout_ms { fail err(110) }
+        if c.can_write() && sent < input.len() {
+            let n = c.write(input[sent..input.len()]) catch { e => {
+                if e.code != 32 && e.code != 5 { fail move e }
+                0u64
+            } }
+            sent += n
+        }
+        if c.can_write() && sent == input.len() { c.close_stdin() }
+        let writing = c.can_write() && sent < input.len()
+        if c.read_next(if writing { 0 } else { 10 })? is .Some(chunk) {
+            if chunk.stream is .Stdout {
+                if append_limited(mut output.stdout,chunk.bytes,max_per_stream) { output.truncated = true }
+            } else if append_limited(mut output.stderr,chunk.bytes,max_per_stream) { output.truncated = true }
+        } else if writing {
+            let _ = wait_io(c,true,10)?
+        }
+        // Pin the process-group id while descendants still hold an output
+        // pipe. A deadline can then terminate them without signaling a reused id.
+        if !c.can_read() { let _ = c.try_wait()? }
+    }
+    output.status = c.exit_code() ?? -1
+    move output
+}
+pub fn Child.wait_with_output(move c: Child) -> Output
+    needs { Linux, std.sys.Clock, std.sys.Process } fails { std.os.Errno }
+{
+    Child.communicate(move c,[],std.u64.MAX,0)?
+}

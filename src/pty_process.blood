@@ -1,0 +1,281 @@
+
+pub enum Control { Resize(TerminalSize), Interrupt, Terminate, Graceful(u64), Kill }
+
+pub struct ProcessHandle {
+    priv writer: std.sync.Channel<Vec<u8>>
+    priv control: std.sync.Channel<Control>
+    priv status: std.sync.Atomic<i32>
+    priv terminal: bool
+}
+
+pub struct SpawnedProcess {
+    pub session: ProcessHandle
+    pub stdout_rx: std.sync.Channel<Vec<u8>>
+    pub stderr_rx: std.sync.Channel<Vec<u8>>
+    pub exit_rx: std.sync.Channel<i32>
+    priv child: std.sync.Mutex<Option<Child>>
+}
+
+pub struct ProcessDriver {
+    pub writer_tx: std.sync.Channel<Vec<u8>>
+    pub control_tx: std.sync.Channel<Control>
+    pub stdout_rx: std.sync.Channel<Vec<u8>>
+    pub stderr_rx: std.sync.Channel<Vec<u8>>
+    pub exit_rx: std.sync.Channel<i32>
+    pub terminal: bool
+}
+
+pub fn ProcessDriver.new(terminal: bool) -> ProcessDriver {
+    ProcessDriver { writer_tx:std.sync.Channel.new<Vec<u8>>(128),
+        control_tx:std.sync.Channel.unbounded<Control>(),
+        stdout_rx:std.sync.Channel.new<Vec<u8>>(128), stderr_rx:std.sync.Channel.new<Vec<u8>>(128),
+        exit_rx:std.sync.Channel.new<i32>(1), terminal }
+}
+pub fn spawn_from_driver(move driver: ProcessDriver) -> SpawnedProcess {
+    from_driver(move driver,.None)
+}
+priv fn from_driver(move driver: ProcessDriver, move child: Option<Child>) -> SpawnedProcess {
+    let session = ProcessHandle { writer:move driver.writer_tx, control:move driver.control_tx,
+        status:std.sync.Atomic.new(-1i32), terminal:driver.terminal }
+    SpawnedProcess { session:move session, stdout_rx:move driver.stdout_rx,
+        stderr_rx:move driver.stderr_rx, exit_rx:move driver.exit_rx, child:std.sync.Mutex.new(move child) }
+}
+
+pub fn SpawnedProcess.from_child(move child: Child) -> SpawnedProcess {
+    let driver = ProcessDriver.new(child.terminal)
+    if !child.can_write() { driver.writer_tx.close() }
+    if child.terminal { driver.stderr_rx.close() }
+    from_driver(move driver,.Some(move child))
+}
+pub fn SpawnedProcess.take_child(p: SpawnedProcess) -> Option<Child> {
+    p.child.with { mut value => value.take() }
+}
+pub fn SpawnedProcess.drive(p: SpawnedProcess) -> i32
+    needs { Linux, std.sys.Clock, std.sys.Process } fails { std.os.Errno }
+{
+    let .Some(child) = p.take_child() else { fail err(22) }
+    drive_child(move child,p)?
+}
+
+pub fn ProcessHandle.writer_sender(s: ProcessHandle) -> std.sync.Sink<Vec<u8>> { s.writer.sink() }
+pub fn ProcessHandle.has_exited(s: ProcessHandle) -> bool { s.status.load(.Acquire) != -1 }
+pub fn ProcessHandle.exit_code(s: ProcessHandle) -> Option<i32> {
+    let value = s.status.load(.Acquire)
+    if value == -1 { return .None }
+    .Some(value)
+}
+pub fn ProcessHandle.write(s: ProcessHandle, move input: Vec<u8>) -> Result<(),std.sync.SendError<Vec<u8>>> {
+    s.writer.try_send(move input)
+}
+pub fn ProcessHandle.close_stdin(s: ProcessHandle) { s.writer.close() }
+priv fn request(s: ProcessHandle, move control: Control) -> bool {
+    !s.has_exited() && s.control.try_send(move control) is .Ok(_)
+}
+pub fn ProcessHandle.resize(s: ProcessHandle, size: TerminalSize) -> bool {
+    s.terminal && request(s,.Resize(size.clone()))
+}
+pub fn ProcessHandle.signal(s: ProcessHandle, signal: ProcessSignal) -> bool {
+    signal is .Interrupt && request(s,.Interrupt)
+}
+pub fn ProcessHandle.request_terminate(s: ProcessHandle) -> bool { request(s,.Terminate) }
+pub fn ProcessHandle.terminate_gracefully(s: ProcessHandle) -> bool {
+    request(s,.Graceful(CANCELLATION_TERMINATION_GRACE_PERIOD_MS))
+}
+pub fn ProcessHandle.terminate(s: ProcessHandle) -> bool { request(s,.Kill) }
+pub fn ProcessHandle.next_control(s: ProcessHandle) -> Result<Control,std.sync.TryRecvError> { s.control.try_recv() }
+pub fn ProcessHandle.next_input(s: ProcessHandle) -> Result<Vec<u8>,std.sync.TryRecvError> { s.writer.try_recv() }
+
+pub fn SpawnedProcess.report_exit(p: SpawnedProcess, code: i32) {
+    p.session.status.store(code,.Release)
+    let _ = p.exit_rx.try_send(code)
+    p.exit_rx.close()
+    p.session.writer.close()
+    p.session.control.close()
+}
+pub fn SpawnedProcess.close(move p: SpawnedProcess) needs { Linux } {
+    if std.sync.Mutex.into_inner(move p.child) is .Some(child) { Child.close(move child) }
+    p.stdout_rx.close()
+    p.stderr_rx.close()
+    p.exit_rx.close()
+    p.session.writer.close()
+    p.session.control.close()
+    std.sync.Channel.release(move p.session.writer)
+    std.sync.Channel.release(move p.session.control)
+    std.sync.Channel.release(move p.stdout_rx)
+    std.sync.Channel.release(move p.stderr_rx)
+    std.sync.Channel.release(move p.exit_rx)
+}
+
+pub fn combine_output_receivers(stdout: std.sync.Channel<Vec<u8>>, stderr: std.sync.Channel<Vec<u8>>) -> Vec<Vec<u8>> {
+    let out = Vec.new<Vec<u8>>()
+    loop {
+        let before = out.len()
+        if stdout.try_recv() is .Ok(data) { out.push(data.clone()) }
+        if stderr.try_recv() is .Ok(data) { out.push(data.clone()) }
+        if out.len() == before { break }
+    }
+    move out
+}
+
+priv fn controls(mut c: Child, handle: ProcessHandle) needs { Linux, std.sys.Clock } fails { std.os.Errno } {
+    for _ in 0..64 {
+        let .Ok(next) = handle.next_control() else { break }
+        match next {
+            .Resize(size) => c.resize(size)?,
+            .Interrupt => c.signal(.Interrupt)?,
+            .Terminate => c.request_terminate()?,
+            .Graceful(grace) => {
+                if grace == CANCELLATION_TERMINATION_GRACE_PERIOD_MS { c.terminate_gracefully()? }
+                else { c.request_terminate()?; c.wait_for_graceful_termination(grace)? }
+            },
+            .Kill => c.terminate()?,
+        }
+        if c.has_exited() { break }
+    }
+}
+priv fn queue_bytes(ch: std.sync.Channel<Vec<u8>>, move bytes: Vec<u8>) -> Vec<u8> {
+    if ch.is_closed() || bytes.is_empty() { return [] }
+    let result = ch.try_send(move bytes)
+    if result is .Err(.Full { item }) { return item.clone() }
+    []
+}
+
+// Drive this on a scoped worker after take_child. Each tick processes
+// control messages even when a slow output consumer fills its queue.
+// Dropping one stream (closing its receiver) keeps draining that fd.
+pub fn drive_child(move c: Child, p: SpawnedProcess) -> i32
+    needs { Linux, std.sys.Clock, std.sys.Process } fails { std.os.Errno }
+{
+    defer Child.close(move c)
+    defer p.stdout_rx.close()
+    defer p.stderr_rx.close()
+    errdefer p.report_exit(255)
+    let pending = Vec.new<u8>()
+    let offset = 0u64
+    let out = Vec.new<u8>()
+    let diag = Vec.new<u8>()
+    loop {
+        if std.tasks.scope_cancelled() { fail err(125) }
+        let forced = false
+        if !c.has_exited() {
+            controls(mut c,p.session)?
+            forced = c.has_exited()
+            if forced { out.clear(); diag.clear() }
+        }
+        if !c.has_exited() && c.can_write() {
+            if offset >= pending.len() {
+                match p.session.next_input() {
+                    .Ok(data) => { pending = data.clone(); offset = 0 },
+                    .Err(.Closed) => c.close_stdin(),
+                    .Err(.Empty) => {},
+                }
+            }
+            if offset < pending.len() {
+                let n = c.write(pending[offset..pending.len()]) catch { e => {
+                    if e.code != 32 && e.code != 5 { fail move e }
+                    p.session.writer.close()
+                    0u64
+                } }
+                offset += n
+            }
+        }
+        if !out.is_empty() { out = queue_bytes(p.stdout_rx,move out) }
+        if !diag.is_empty() { diag = queue_bytes(p.stderr_rx,move diag) }
+        if forced { break }
+        let writing = offset < pending.len() && c.can_write()
+        if out.is_empty() && diag.is_empty() {
+            if c.read_next(if writing { 0 } else { 10 })? is .Some(chunk) {
+                if chunk.stream is .Stdout { out = queue_bytes(p.stdout_rx,chunk.bytes.clone()) }
+                else { diag = queue_bytes(p.stderr_rx,chunk.bytes.clone()) }
+            } else if writing { let _ = wait_io(c,true,10)? }
+        } else {
+            // Backpressure on only one stream must not starve its sibling.
+            if out.is_empty() && c.stdout_open() {
+                if c.try_read_stream(.Stdout)? is .Some(chunk) { out = queue_bytes(p.stdout_rx,chunk.bytes.clone()) }
+            }
+            if diag.is_empty() && c.stderr_open() {
+                if c.try_read_stream(.Stderr)? is .Some(chunk) { diag = queue_bytes(p.stderr_rx,chunk.bytes.clone()) }
+            }
+            std.sys.Clock.sleep(std.time.millis(1))
+        }
+        if c.stdout < 0 && out.is_empty() { p.stdout_rx.close() }
+        if c.stderr < 0 && diag.is_empty() { p.stderr_rx.close() }
+        if !c.can_read() && out.is_empty() && diag.is_empty() {
+            if c.try_wait()? is .Some(_) { break }
+        }
+    }
+    let code = c.exit_code() ?? 255
+    p.report_exit(code)
+    code
+}
+
+priv fn common_command(program: str, args: Vec<str>, cwd: str, env: Map<str,str>, arg0: Option<str>, files: Vec<i32>) -> Command {
+    let cmd = Command.new(program)
+    cmd.current_dir(cwd)
+    cmd.args(args)
+    cmd.envs(env)
+    if arg0 is .Some(name) { cmd.arg0(name) }
+    cmd.process_mode(.NewSession)
+    cmd.descriptor_policy(.Explicit)
+    cmd.inherit_fds(files)
+    move cmd
+}
+pub fn spawn_pipe_process(program: str, args: Vec<str>, cwd: str, env: Map<str,str>, arg0: Option<str>, files: Vec<i32>)
+    -> SpawnedProcess needs { Linux } fails { std.os.Errno }
+{
+    let cmd = common_command(program,args,cwd,env,arg0,files)
+    cmd.terminate_on_parent_death()
+    SpawnedProcess.from_child(cmd.spawn()?)
+}
+pub fn spawn_pipe_process_no_stdin(program: str, args: Vec<str>, cwd: str, env: Map<str,str>, arg0: Option<str>, files: Vec<i32>)
+    -> SpawnedProcess needs { Linux } fails { std.os.Errno }
+{
+    let cmd = common_command(program,args,cwd,env,arg0,files)
+    cmd.terminate_on_parent_death()
+    cmd.stdin(.Null)
+    SpawnedProcess.from_child(cmd.spawn()?)
+}
+
+priv fn shell() -> str needs { Linux, std.sys.Fs } {
+    let uid = Linux.uid()
+    let lines = std.sys.Fs.read_text("/etc/passwd") ?? ""
+    for line in lines.split("\n") {
+        let fields = line.split(":")
+        if fields.len() == 7 && fields[2] == "$uid" && fields[6].starts_with("/") { return fields[6].clone() }
+    }
+    "/bin/sh"
+}
+
+priv fn terminal_program(program: str, cwd: str, env: Map<str,str>) -> str
+    needs { Linux, std.sys.Fs } fails { std.os.Errno }
+{
+    if program.is_empty() || program.contains("\x00") || cwd.contains("\x00") { fail err(22) }
+    let base = if std.path.is_abs(cwd) { cwd.clone() } else { std.path.join(std.sys.Fs.resolve(".") ?? ".",cwd) }
+    if program.starts_with("/") || program.starts_with("./") || program.starts_with("../") {
+        return if std.path.is_abs(program) { program.clone() } else { std.path.join(base,program) }
+    }
+    let path = env.get("PATH") catch { _ => { fail err(2) } }
+    for item in path.split(":") {
+        let dir = if std.path.is_abs(item) { item.clone() } else { std.path.join(base,item) }
+        let name = std.path.join(dir,program)
+        if name.contains("\x00") { fail err(22) }
+        let info = std.sys.Fs.stat_follow_os(std.path.OsPath.from_str(name)) catch { _ => { continue } }
+        provide { std.mem.Arena } {
+            let file = std.ffi.CStr.from_str(name) catch { _ => { fail err(22) } }
+            if !(info.kind is .Dir) && (try Linux.executable(file,1)) is .Ok(_) { return name.clone() }
+        }
+    }
+    fail err(2)
+}
+pub fn spawn_pty_process(program: str, args: Vec<str>, cwd: str, env: Map<str,str>, arg0: Option<str>,
+    size: TerminalSize, descriptors: ChildFds) -> SpawnedProcess
+    needs { Linux, std.sys.Fs } fails { std.os.Errno }
+{
+    let files = match descriptors { .Inherited(fds) => fds.clone(), .Attached(fds) => fds.clone() }
+    let resolved = if files.is_empty() { terminal_program(program,cwd,env)? } else { program.clone() }
+    let name = arg0.clone() ?? program.clone()
+    let cmd = common_command(resolved,args,cwd,env,.Some(name),files)
+    cmd.terminal(size,descriptors)
+    if cmd.portable && !env.contains("SHELL") { cmd.env("SHELL",shell()) }
+    SpawnedProcess.from_child(cmd.spawn()?)
+}

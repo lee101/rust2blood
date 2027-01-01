@@ -1,0 +1,59 @@
+// Adapted from OpenAI Codex utils/pty/src/child_reaper.rs (Apache-2.0).
+use std::io;
+#[cfg(any(target_os = "macos", target_os = "linux"))]
+use std::ptr;
+use std::sync::Mutex;
+use std::sync::PoisonError;
+use std::sync::mpsc;
+use std::time::Duration;
+
+pub(crate) enum ChildToReap {
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    Native(libc::pid_t),
+    Tokio(tokio::process::Child),
+}
+
+static REAPER: Mutex<Option<mpsc::Sender<ChildToReap>>> = Mutex::new(None);
+const REAP_BATCH_SIZE: usize = 64;
+
+pub(crate) fn sender() -> io::Result<mpsc::Sender<ChildToReap>> {
+    let mut reaper = REAPER.lock().unwrap_or_else(PoisonError::into_inner);
+    if let Some(sender) = &*reaper {
+        return Ok(sender.clone());
+    }
+    let (sender, receiver) = mpsc::channel();
+    std::thread::Builder::new()
+        .name("codex-child-reaper".into())
+        .spawn(move || {
+            let mut pending = Vec::new();
+            loop {
+                if pending.is_empty() {
+                    let Ok(pid) = receiver.recv() else { return };
+                    pending.push(pid);
+                } else {
+                    match receiver.recv_timeout(Duration::from_millis(10)) {
+                        Ok(pid) => pending.push(pid),
+                        Err(mpsc::RecvTimeoutError::Timeout) => {}
+                        Err(mpsc::RecvTimeoutError::Disconnected) => return,
+                    }
+                }
+                pending.extend(receiver.try_iter().take(REAP_BATCH_SIZE - 1));
+                pending.retain_mut(|child| match child {
+                    #[cfg(any(target_os = "macos", target_os = "linux"))]
+                    ChildToReap::Native(pid) => {
+                        let result = unsafe { libc::waitpid(*pid, ptr::null_mut(), libc::WNOHANG) };
+                        result == 0
+                            || (result == -1
+                                && io::Error::last_os_error().kind() == io::ErrorKind::Interrupted)
+                    }
+                    ChildToReap::Tokio(child) => match child.try_wait() {
+                        Ok(None) => true,
+                        Ok(Some(_)) => false,
+                        Err(error) => error.kind() == io::ErrorKind::Interrupted,
+                    },
+                });
+            }
+        })?;
+    *reaper = Some(sender.clone());
+    Ok(sender)
+}

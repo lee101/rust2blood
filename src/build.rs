@@ -86,6 +86,24 @@ fn compile(
     } else {
         manifest
     };
+    let manifest = if program.uses_pty {
+        let symbols = include_str!("pty_symbols.json").trim();
+        if manifest.contains("symbols: [") {
+            manifest.replacen(
+                "symbols: [",
+                &format!("symbols: {}, ", &symbols[..symbols.len() - 1]),
+                1,
+            )
+        } else {
+            manifest.replacen(
+                "Package {",
+                &format!("Package {{\n    ffi: Ffi {{ symbols: {symbols} }}\n"),
+                1,
+            )
+        }
+    } else {
+        manifest
+    };
     fs::write(stage.0.join("package.blood"), manifest)?;
     fs::write(stage.0.join("main.blood"), &program.source)?;
     let mut command = Command::new("blood");

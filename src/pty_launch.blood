@@ -1,0 +1,303 @@
+
+pub linear struct Child {
+    priv pid: i32
+    priv status: Option<i32> = .None
+    priv input: i32
+    priv stdout: i32
+    priv stderr: i32
+    priv group: bool
+    priv terminal: bool
+    priv portable_status: bool
+    priv eof_pending: u8 = 0
+    priv turn: bool = false
+}
+
+priv struct Ends {
+    input: i32 = -1
+    output: i32 = -1
+    error: i32 = -1
+    reader: i32 = -1
+    writer: i32 = -1
+    diagnostic: i32 = -1
+    report: i32 = -1
+    control: i32 = -1
+}
+
+priv fn release(mut fd: i32) needs { Linux } {
+    if fd < 0 { return }
+    let value = fd
+    fd = -1
+    let _ = Linux.close(value)
+}
+
+priv fn cleanup(mut f: Ends) needs { Linux } {
+    release(mut f.input)
+    release(mut f.output)
+    release(mut f.error)
+    release(mut f.reader)
+    release(mut f.writer)
+    release(mut f.diagnostic)
+    release(mut f.report)
+    release(mut f.control)
+}
+
+// A parent with closed stdio can get a pipe numbered 0, 1 or 2. Move
+// only the descriptors we created; never duplicate a preserved file in
+// the parent, which could inadvertently drop a POSIX record lock.
+priv fn above_stdio(fd: i32) -> i32 needs { Linux } fails { std.os.Errno } {
+    if fd > 2 { return fd }
+    defer { let _ = Linux.close(fd) }
+    Linux.flags(fd,1030,3)?
+}
+priv fn nonblocking(fd: i32) needs { Linux } fails { std.os.Errno } {
+    let flags = Linux.flags(fd,3,0)?
+    let _ = Linux.flags(fd,4,flags | 2048)?
+}
+priv fn pipe_pair() -> (i32,i32) needs { Linux } fails { std.os.Errno } {
+    let pair = [-1i32,-1i32]
+    let _ = Linux.make_pipe(mut pair,524288)?
+    let read_end = above_stdio(pair[0]) catch { e => { let _ = Linux.close(pair[1]); fail move e } }
+    let write_end = above_stdio(pair[1]) catch { e => { let _ = Linux.close(read_end); fail move e } }
+    (read_end,write_end)
+}
+priv fn resize_fd(fd: i32, size: TerminalSize) needs { Linux } fails { std.os.Errno } {
+    let _ = Linux.set_size(fd,21524,WindowSize { rows:size.rows, cols:size.cols })?
+}
+
+priv fn prepare_ends(mut f: Ends, cmd: Command) needs { Linux } fails { std.os.Errno } {
+    if cmd.terminal is .Some(size) {
+        f.reader = above_stdio(Linux.open_terminal(524288 | 256 | 2)?)?
+        let _ = Linux.grant(f.reader)?
+        let _ = Linux.unlock(f.reader)?
+        let name: [u8;128] = [0;128]
+        let rc = Linux.terminal_name(f.reader,mut name)
+        if rc != 0 { fail err(rc) }
+        let len = 0u64
+        while len < 128 && name[len] != 0 { len += 1 }
+        if len >= 128 { fail err(36) }
+        provide { std.mem.Arena } {
+            let slave = std.ffi.CStr.from_bytes(name[0..len]) catch { _ => { fail err(22) } }
+            f.input = above_stdio(Linux.open(slave,524288 | 256 | 2,0)?)?
+        }
+        resize_fd(f.input,size)?
+        nonblocking(f.reader)?
+        f.writer = Linux.flags(f.reader,1030,3)?
+    } else {
+        if cmd.input is .Piped {
+            let (r,w) = pipe_pair()?
+            f.input = r
+            f.writer = w
+            nonblocking(w)?
+        } else if cmd.input is .Null {
+            f.input = above_stdio(Linux.open(c"/dev/null",524288,0)?)?
+        }
+        let (r,w) = pipe_pair()?
+        f.reader = r
+        f.output = w
+        nonblocking(r)?
+        let (e,d) = pipe_pair()?
+        f.diagnostic = e
+        f.error = d
+        nonblocking(e)?
+    }
+    let (c,p) = pipe_pair()?
+    f.control = c
+    f.report = p
+}
+
+pub fn set_parent_death_signal(parent: i32) needs { Linux } fails { std.os.Errno } {
+    if parent <= 0 { fail err(22) }
+    let _ = Linux.on_death(1,9,0,0,0)?
+    if Linux.parent() != parent { fail err(3) }
+}
+pub fn detach_from_tty() needs { Linux } fails { std.os.Errno } { let _ = Linux.set_session()? }
+pub fn set_process_group() needs { Linux } fails { std.os.Errno } { let _ = Linux.set_group(0,0)? }
+
+priv fn make_inheritable(fds: [i32]) needs { Linux } fails { std.os.Errno } {
+    for fd in fds {
+        if fd <= 2 { fail err(22) }
+        let _ = Linux.flags(fd,2,0)?
+    }
+}
+
+pub fn close_inherited_fds_except(fds: [i32]) needs { Linux } fails { std.os.Errno } {
+    // CLOSE_RANGE_CLOEXEC closes ambient descriptors at exec, not before
+    // the setup result has been sent. Fail closed on unsupported kernels.
+    let _ = Linux.cloexec(3,std.u32.MAX,4)?
+    make_inheritable(fds)?
+}
+
+priv fn child_terminal() needs { Linux } fails { std.os.Errno } {
+    let _ = Linux.signal(1,0)
+    let _ = Linux.signal(2,0)
+    let _ = Linux.signal(3,0)
+    let _ = Linux.signal(15,0)
+    let _ = Linux.signal(17,0)
+    let _ = Linux.signal(14,0)
+    let mask: [u64;16] = [0;16]
+    let _ = Linux.mask(2,mask,0)?
+    let _ = Linux.signal(20,0)
+    let _ = Linux.signal(21,0)
+    let _ = Linux.signal(22,0)
+    let _ = Linux.configure(0,21518,0)?
+}
+
+priv fn setup_child(f: Ends, cmd: Command, parent: i32, cwd: std.ffi.CStr)
+    needs { Linux } fails { std.os.Errno }
+{
+    let input = if cmd.input is .File(fd) && f.input < 0 { fd } else { f.input }
+    let _ = Linux.duplicate(input,0)?
+    if input == 0 { let _ = Linux.flags(0,2,0)? }
+    let _ = Linux.duplicate(if f.output < 0 { f.input } else { f.output },1)?
+    let _ = Linux.duplicate(if f.error < 0 { f.input } else { f.error },2)?
+    if cmd.mode is .NewSession { detach_from_tty()? }
+    else if cmd.mode is .NewGroup { set_process_group()? }
+    if cmd.death_signal { set_parent_death_signal(parent)? }
+    let _ = Linux.signal(13,0)
+    if cmd.terminal is .Some(_) { child_terminal()? }
+    if cmd.policy is .Explicit { close_inherited_fds_except(cmd.keep)? }
+    else { make_inheritable(cmd.keep)? }
+    let _ = Linux.chdir(cwd)?
+}
+
+priv fn replace_image(paths: [std.ffi.CStr], argv: [u64], env: [u64], mut shell: [u64], compatible: bool)
+    -> i32 needs { Linux }
+{
+    let code = 2i32
+    for path in paths {
+        let rc = Linux.exec(path,argv,env) catch { e => {
+            if e.code == 8 && compatible {
+                shell[1] = path.as_ptr()
+                let _ = Linux.exec(c"/bin/sh",shell,env) catch { reason => { return reason.code } }
+                return 5
+            }
+            if e.code == 13 { code = 13; continue }
+            if e.code == 2 || e.code == 20 { continue }
+            return e.code
+        } }
+        return 5
+    }
+    code
+}
+
+priv fn report_error(fd: i32, code: i32) needs { Linux } {
+    let bytes = [code.to_u8()]
+    loop {
+        let _ = Linux.write(fd,bytes) catch { e => {
+            if e.code == 4 { continue }
+            break
+        } }
+        break
+    }
+    Linux.exit(127)
+}
+
+// The multi-threaded parent constructs all strings, PATH candidates and
+// pointer arrays before _Fork. This branch cannot allocate, log, unwind
+// into the task scheduler or run user callbacks.
+@budget(max_heap_allocs: 0)
+priv fn child_branch(f: Ends, cmd: Command, parent: i32, cwd: std.ffi.CStr,
+    paths: [std.ffi.CStr], argv: [u64], env: [u64], mut shell: [u64]) needs { Linux }
+{
+    setup_child(f,cmd,parent,cwd) catch { e => { report_error(f.report,e.code); return } }
+    let code = replace_image(paths,argv,env,mut shell,cmd.compatibility is .Compatible)
+    report_error(f.report,code)
+}
+
+priv fn c_string(text: Vec<u8>) -> std.ffi.CStr needs { std.mem.Arena } fails { std.os.Errno } {
+    std.ffi.CStr.from_bytes(text) catch { _ => { fail err(22) } }
+}
+
+priv fn launch(f: Ends, cmd: Command, handoff: i32) -> i32 needs { Linux } fails { std.os.Errno } {
+    provide { std.mem.Arena } {
+        let argv = Vec.new<u64>()
+        if cmd.argv0 is .Some(value) { argv.push(c_string(value)?.as_ptr()) }
+        else { argv.push(c_string(cmd.program)?.as_ptr()) }
+        let shell: Vec<u64> = [c"/bin/sh".as_ptr(),0]
+        for arg in cmd.arguments {
+            let ptr = c_string(arg)?.as_ptr()
+            argv.push(ptr)
+            shell.push(ptr)
+        }
+        argv.push(0)
+        shell.push(0)
+        let environment = Vec.new<u64>()
+        for pair in cmd.env_entries {
+            let text = pair.key.clone()
+            text.push(61)
+            text.append_copy(pair.value)
+            environment.push(c_string(text)?.as_ptr())
+        }
+        environment.push(0)
+        let search = Vec.new<std.ffi.CStr>()
+        for path in candidates(cmd) { search.push(c_string(path)?) }
+        let dir = c_string(cmd.cwd)?
+        if handoff >= 0 {
+            let _ = Linux.chdir(dir)?
+            // A prefix distinguishes target exec from a helper which died
+            // before attempting it. No fallback may replay a started target.
+            let n = Linux.send(handoff,[0u8],16384)?
+            if n != 1 { fail err(5) }
+            let code = replace_image(search,argv,environment,mut shell,cmd.compatibility is .Compatible)
+            return code
+        }
+        let parent = Linux.pid()
+        let pid = Linux.fork_child()?
+        if pid == 0 {
+            child_branch(f,cmd,parent,dir,search,argv,environment,mut shell)
+            Linux.exit(127)
+            fail err(5)
+        }
+        pid
+    }
+}
+
+priv fn wait_status(pid: i32, block: bool) -> Option<i32> needs { Linux } fails { std.os.Errno } {
+    let status = [0i32]
+    loop {
+        let n = Linux.wait(pid,mut status,if block { 0 } else { 1 }) catch { e => {
+            if e.code == 4 { continue }
+            fail move e
+        } }
+        if n == 0 { return .None }
+        if n != pid { fail err(10) }
+        let value = status[0]
+        if (value & 127) == 0 { return .Some((value >> 8) & 255) }
+        if (value & 127) != 127 { return .Some(-(value & 127)) }
+    }
+}
+
+priv fn verify_exec(fd: i32, pid: i32) needs { Linux } fails { std.os.Errno } {
+    let reason = [0u8]
+    loop {
+        let n = Linux.read(fd,mut reason) catch { e => {
+            if e.code == 4 { continue }
+            let _ = Linux.kill(pid,9) ?? -1
+            let ignored = try wait_status(pid,true)
+            fail move e
+        } }
+        if n == 0 { return }
+        let ignored = try wait_status(pid,true)
+        fail err(reason[0].to_i32())
+    }
+}
+
+priv fn spawn_native(cmd: Command, setup: Command) -> Child needs { Linux } fails { std.os.Errno } {
+    let f = Ends {}
+    errdefer cleanup(mut f)
+    prepare_ends(mut f,cmd)?
+    let pid = launch(f,setup,-1)?
+    release(mut f.report)
+    release(mut f.input)
+    release(mut f.output)
+    release(mut f.error)
+    verify_exec(f.control,pid)?
+    release(mut f.control)
+    Child { pid, input:f.writer, stdout:f.reader, stderr:f.diagnostic, group:!(cmd.mode is .Inherit),
+        terminal:cmd.terminal is .Some(_), portable_status:cmd.portable }
+}
+
+pub fn Command.spawn(cmd: Command) -> Child needs { Linux } fails { std.os.Errno } {
+    validate(cmd)?
+    spawn_native(cmd,cmd)?
+}

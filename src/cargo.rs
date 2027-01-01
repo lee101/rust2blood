@@ -1360,6 +1360,7 @@ pub fn libraries(root: &Path, names: &[String]) -> Result<String, String> {
 pub struct Output {
     pub uses_provider: bool,
     pub uses_http: bool,
+    pub uses_pty: bool,
     pub source: String,
     pub link: Link,
 }
@@ -1505,6 +1506,7 @@ fn run_inner(
         .iter()
         .any(|p| p["name"] == crate::provider::PACKAGE);
     let uses_http = ordered.iter().any(|p| p["name"] == http_package::PACKAGE);
+    let uses_pty = ordered.iter().any(|p| p["name"] == "codex-utils-pty");
     let provider = match provider {
         Some(crate::provider::Backend::Standalone) if !uses_provider => None,
         Some(_) if !uses_provider => {
@@ -1694,6 +1696,7 @@ fn run_inner(
     Ok(Output {
         uses_provider,
         uses_http,
+        uses_pty,
         source: output,
         link,
     })

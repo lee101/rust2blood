@@ -157,6 +157,99 @@ const PORTS: &[Port] = &[
             include_str!("search_chars.blood"),
         ),
     },
+    Port {
+        package: "codex-utils-pty",
+        platform: Platform::Linux,
+        modules: &[
+            ("lib.rs", include_str!("utils_pty_lib.rs.in")),
+            ("child.rs", include_str!("utils_pty_child.rs.in")),
+            (
+                "child_command.rs",
+                include_str!("utils_pty_child_command.rs.in"),
+            ),
+            (
+                "child_reaper.rs",
+                include_str!("utils_pty_child_reaper.rs.in"),
+            ),
+            (
+                "posix_child.rs",
+                include_str!("utils_pty_posix_child.rs.in"),
+            ),
+            ("linux_fds.rs", include_str!("utils_pty_linux_fds.rs.in")),
+            (
+                "linux_process_group.rs",
+                include_str!("utils_pty_linux_process_group.rs.in"),
+            ),
+            ("pipe.rs", include_str!("utils_pty_pipe.rs.in")),
+            ("process.rs", include_str!("utils_pty_process.rs.in")),
+            (
+                "process_group.rs",
+                include_str!("utils_pty_process_group.rs.in"),
+            ),
+            ("pty.rs", include_str!("utils_pty_pty.rs.in")),
+            (
+                "spawn_helper.rs",
+                include_str!("utils_pty_spawn_helper.rs.in"),
+            ),
+            (
+                "spawn_helper_main.rs",
+                include_str!("utils_pty_spawn_helper_main.rs.in"),
+            ),
+            ("unix_io.rs", include_str!("utils_pty_unix_io.rs.in")),
+        ],
+        deps: &[
+            ("anyhow", true, &[]),
+            ("portable-pty", true, &[]),
+            (
+                "tokio",
+                true,
+                &[
+                    "io-util",
+                    "macros",
+                    "net",
+                    "process",
+                    "rt-multi-thread",
+                    "signal",
+                    "sync",
+                    "time",
+                ],
+            ),
+            ("libc", true, &[]),
+            ("nix", true, &["fs", "user"]),
+        ],
+        types: &[
+            "Child",
+            "ChildStdin",
+            "Command",
+            "DescriptorPolicy",
+            "ProcessMode",
+            "SpawnFallback",
+            "ChildFds",
+            "ProcessDriver",
+            "ProcessHandle",
+            "ProcessSignal",
+            "SpawnedProcess",
+            "TerminalSize",
+        ],
+        functions: &[
+            ("attach_fds", 2),
+            ("conpty_supported", 0),
+            ("combine_output_receivers", 2),
+            ("spawn_from_driver", 1),
+            ("spawn_pipe_process", 6),
+            ("spawn_pipe_process_no_stdin", 6),
+            ("spawn_pty_process", 7),
+            ("init_spawn_helper", 0),
+        ],
+        code: concat!(
+            include_str!("pty_command.blood"),
+            include_str!("pty_launch.blood"),
+            include_str!("pty_io.blood"),
+            include_str!("pty_signals.blood"),
+            include_str!("pty_helper.blood"),
+            include_str!("pty_process.blood"),
+        ),
+    },
 ];
 
 pub(super) fn find(package: &str) -> Option<&'static Port> {
@@ -197,6 +290,14 @@ impl Port {
             return Err(format!("unexpected {} source root", self.package));
         }
         let reference = self.platform.reference(target)?;
+        if self.package == "codex-utils-pty"
+            && !target.dependency(
+                r#"cfg(all(target_env = "gnu", target_pointer_width = "64", target_endian = "little", any(target_arch = "x86_64", target_arch = "aarch64")))"#,
+                "",
+            )?
+        {
+            return Err("the native PTY requires 64-bit little-endian GNU/Linux x86-64 or AArch64".into());
+        }
         let deps = if matches!(self.platform, Platform::WindowsTestHelper)
             && !target.dependency("cfg(windows)", "")?
         {
@@ -279,6 +380,19 @@ mod tests {
         for code in [entry, workspace] {
             assert!(code.contains("lib.run(std.os.args())?"));
         }
+    }
+
+    #[test]
+    fn pty_ffi_grants_are_exact() {
+        let checked: Vec<String> = serde_json::from_str(include_str!("pty_symbols.json")).unwrap();
+        let declared: std::collections::BTreeSet<_> = include_str!("pty_command.blood")
+            .lines()
+            .filter_map(|line| line.trim().strip_prefix("fn "))
+            .filter_map(|line| line.split_once(" = \""))
+            .map(|(_, name)| name.trim_end_matches('"').to_owned())
+            .collect();
+        assert_eq!(declared.len(), checked.len());
+        assert_eq!(declared, checked.into_iter().collect());
     }
 
     #[test]

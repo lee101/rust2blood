@@ -1,0 +1,191 @@
+
+priv const HELPER_ARG: str = "--codex-run-as-process-setup"
+priv const ENV_LIMIT: u64 = 8388608
+
+priv fn read_exact(fd: i32, mut bytes: [u8]) needs { Linux } fails { std.os.Errno } {
+    let at = 0u64
+    let length = bytes.len()
+    while at < length {
+        let n = Linux.read(fd,mut bytes[at..length]) catch { e => {
+            if e.code == 4 { continue }
+            fail move e
+        } }
+        if n == 0 { fail err(5) }
+        at += n.to_u64()
+    }
+}
+priv fn decode_word(b: [u8]) -> u32 {
+    b[0].to_u32() | (b[1].to_u32() << 8) | (b[2].to_u32() << 16) | (b[3].to_u32() << 24)
+}
+priv fn child_environment(fd: i32, mut cmd: Command) needs { Linux } fails { std.os.Errno } {
+    let header: [u8;4] = [0;4]
+    read_exact(fd,mut header)?
+    let size = decode_word(header).to_u64()
+    if size > ENV_LIMIT { fail err(7) }
+    let bytes = Vec.filled<u8>(size,0)
+    read_exact(fd,mut bytes)?
+    let start = 0u64
+    for end in 0..size+1 {
+        if end < size && bytes[end] != 0 { continue }
+        if end > start {
+            let mid = start
+            while mid < end && bytes[mid] != 61 { mid += 1 }
+            if mid >= end || mid == start { fail err(22) }
+            cmd.env_bytes(bytes.slice(start,mid),bytes.slice(mid+1,end))
+        }
+        start = end+1
+    }
+}
+
+priv fn helper_dispatch(args: Vec<std.bytes.Bytes>, fd: i32) -> i32 needs { Linux } fails { std.os.Errno } {
+    if args.len() < 8 { fail err(22) }
+    let parent = std.num.parse_i32(args[2].to_str() ?? "") ?? 0
+    if parent <= 0 || parent != Linux.parent() { fail err(22) }
+    let setup = args[3].to_str() ?? ""
+    let preserve = args[4].to_str() catch { _ => { fail err(22) } }
+    let cmd = Command.raw(std.bytes.Bytes.into_vec(args[6].clone()))
+    cmd.current_dir_bytes(std.bytes.Bytes.into_vec(args[5].clone()))
+    cmd.arg0_bytes(std.bytes.Bytes.into_vec(args[7].clone()))
+    for i in 8..args.len() { cmd.arg_bytes(std.bytes.Bytes.into_vec(args[i].clone())) }
+    for entry in preserve.split(",") {
+        if entry.is_empty() { continue }
+        let number = std.num.parse_i32(entry) ?? 0
+        if number <= 2 || number == fd { fail err(22) }
+        cmd.keep.push(number)
+    }
+    validate(cmd)?
+    let _ = Linux.flags(fd,2,1)?
+    detach_from_tty()?
+    if setup == "pipe" { set_parent_death_signal(parent)? }
+    else if setup == "pty" { child_terminal()? }
+    else { fail err(22) }
+    close_inherited_fds_except(cmd.keep)?
+    child_environment(fd,mut cmd)?
+    validate(cmd)?
+    let _ = Linux.signal(13,0)
+    launch(Ends {},cmd,fd)?
+}
+
+// Call from main before creating task pools. Dispatch is only accepted
+// over a Unix control socket originating in the immediate parent.
+pub fn init_spawn_helper() -> Option<u8> needs { Linux, std.sys.Env } {
+    let args = std.os.args_bytes()
+    if args.is_empty() || (args[0].to_str() ?? "") != HELPER_ARG { return .None }
+    if args.len() < 2 { return .Some(127) }
+    let fd = std.num.parse_i32(args[1].to_str() ?? "") ?? -1
+    if fd <= 2 { return .Some(127) }
+    let cred: [i32;3] = [0;3]
+    let len = [12u32]
+    let _ = Linux.peer(fd,1,17,mut cred,mut len) catch { _ => { return .Some(127) } }
+    if len[0] != 12 || cred[0] != Linux.parent() { return .Some(127) }
+    let code = helper_dispatch(args,fd) catch { e => {
+        let _ = Linux.send(fd,[0u8],16384) ?? -1
+        e.code
+    } }
+    let body = std.bytes.Bytes.new()
+    body.push_u32_le(code.to_u32())
+    let _ = Linux.send(fd,body.view_of(),16384) ?? -1
+    let _ = Linux.close(fd)
+    .Some(127)
+}
+
+priv fn socket_pair() -> (i32,i32) needs { Linux } fails { std.os.Errno } {
+    let pair = [0i32,0i32]
+    let _ = Linux.socket_pair(1,524289,0,mut pair)?
+    let a = above_stdio(pair[0]) catch { e => { let _ = Linux.close(pair[1]); fail move e } }
+    let b = above_stdio(pair[1]) catch { e => { let _ = Linux.close(a); fail move e } }
+    (a,b)
+}
+priv fn encode_env(cmd: Command) -> std.bytes.Bytes fails { std.os.Errno } {
+    let bytes = std.bytes.Bytes.new()
+    bytes.push_u32_le(0)
+    for pair in cmd.env_entries {
+        if bytes.len()+pair.key.len()+pair.value.len()+2 > ENV_LIMIT+4 { fail err(7) }
+        bytes.push_bytes(pair.key)
+        bytes.push_byte(61)
+        bytes.push_bytes(pair.value)
+        bytes.push_byte(0)
+    }
+    bytes.put_u32_le(0,(bytes.len()-4).to_u32())
+    move bytes
+}
+
+priv fn handshake(fd: i32, payload: [u8]) needs { Linux, std.sys.Clock } fails { std.os.Errno } {
+    let cursor = 0u64
+    let started = std.sys.Clock.now()
+    let message: [u8;6] = [0;6]
+    let n = 0u64
+    while n < 6 {
+        if std.tasks.scope_cancelled() { fail err(125) }
+        if std.sys.Clock.now()-started > 10000000000 { fail err(110) }
+        let events = if cursor < payload.len() { 5i16 } else { 1i16 }
+        let files = [PollFd { fd, events }]
+        let ready = Linux.poll(mut files,1,20) catch { e => {
+            if e.code == 4 { continue }
+            fail move e
+        } }
+        if ready == 0 { continue }
+        if (files[0].revents & 4) != 0 && cursor < payload.len() {
+            let sent = Linux.send(fd,payload[cursor..payload.len()],16384) catch { e => {
+                if e.code == 4 || e.code == 11 { continue }
+                // A setup failure may close the socket before consuming the
+                // environment. Prefer its specific errno to EPIPE.
+                cursor = payload.len()
+                0i64
+            } }
+            cursor += sent.to_u64()
+        }
+        if (files[0].revents & 25) != 0 {
+            let got = Linux.read(fd,mut message[n..6]) catch { e => {
+                if e.code == 4 || e.code == 11 { continue }
+                if n == 5 { break }
+                fail move e
+            } }
+            if got == 0 { break }
+            n += got.to_u64()
+        }
+    }
+    if n == 1 && message[0] == 0 && cursor == payload.len() { return }
+    if n == 5 && message[0] == 0 { fail err(decode_word(message[1..5]).to_i32()) }
+    fail err(5)
+}
+
+// Use only from an executable that calls init_spawn_helper at entry.
+// A failure after handing control to the target is never retried.
+pub fn Command.spawn_with_helper(cmd: Command) -> Child
+    needs { Linux, std.sys.Clock } fails { std.os.Errno }
+{
+    validate(cmd)?
+    let tty = cmd.terminal is .Some(_)
+    if !(cmd.mode is .NewSession) || !(cmd.policy is .Explicit)
+        || (tty == cmd.death_signal) || cmd.compatibility is .ReturnError { return cmd.spawn()? }
+    let data = encode_env(cmd)?
+    let (peer,control) = socket_pair() catch { _ => { return cmd.spawn()? } }
+    defer release(mut peer)
+    defer release(mut control)
+    nonblocking(peer)?
+    let helper = Command.new("/proc/self/exe")
+    let names = Vec.new<str>()
+    for fd in cmd.keep { names.push("$fd") }
+    let mode = if tty { "pty" } else { "pipe" }
+    helper.args([HELPER_ARG,"$control","${Linux.pid()}",mode,std.text.join(names,",")])
+    helper.arg_bytes(cmd.cwd)
+    helper.arg_bytes(cmd.program)
+    helper.arg_bytes(cmd.argv0.clone() ?? cmd.program.clone())
+    for arg in cmd.arguments { helper.arg_bytes(arg) }
+    helper.stdin(cmd.input)
+    helper.descriptor_policy(.Explicit)
+    helper.inherit_fds(cmd.keep)
+    helper.keep.push(control)
+    let child = spawn_native(cmd,helper) catch { _ => {
+        release(mut peer)
+        release(mut control)
+        return cmd.spawn()?
+    } }
+    release(mut control)
+    handshake(peer,data.view_of()) catch { e => {
+        Child.close(move child)
+        fail move e
+    } }
+    move child
+}

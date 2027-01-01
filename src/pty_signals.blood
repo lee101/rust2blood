@@ -1,0 +1,118 @@
+
+pub const CANCELLATION_TERMINATION_GRACE_PERIOD_MS: u64 = 50
+
+priv fn group_id(pid: u32) -> i32 needs { Linux } fails { std.os.Errno } {
+    if pid <= 1 || pid > 2147483647 { fail err(22) }
+    let id = pid.to_i32()
+    if id == Linux.get_group(0)? { fail err(22) }
+    id
+}
+
+priv fn signal_group(pid: u32, signal: i32) -> bool needs { Linux } fails { std.os.Errno } {
+    let id = group_id(pid)?
+    let _ = Linux.kill(-id,signal) catch { e => {
+        if e.code == 3 { return false }
+        fail move e
+    } }
+    true
+}
+pub fn terminate_process_group(pid: u32) -> bool needs { Linux } fails { std.os.Errno } {
+    signal_group(pid,15)?
+}
+pub fn kill_process_group(pid: u32) needs { Linux } fails { std.os.Errno } {
+    let _ = signal_group(pid,9)?
+}
+pub fn interrupt_process_group(pid: u32) needs { Linux } fails { std.os.Errno } {
+    let _ = signal_group(pid,2)?
+}
+pub fn kill_process_group_by_pid(pid: u32) needs { Linux } fails { std.os.Errno } {
+    if pid <= 1 || pid > 2147483647 { fail err(22) }
+    let group = Linux.get_group(pid.to_i32()) catch { e => {
+        if e.code == 3 { return }
+        fail move e
+    } }
+    kill_process_group(group.to_u32())?
+}
+pub fn kill_child_process_group(c: Child) needs { Linux } fails { std.os.Errno } {
+    if c.id() is .Some(pid) { kill_process_group_by_pid(pid)? }
+}
+
+priv fn pause_until(start: u64, grace_ms: u64) -> bool needs { std.sys.Clock } {
+    let elapsed = (std.sys.Clock.now()-start)/1000000
+    if elapsed >= grace_ms { return false }
+    std.sys.Clock.sleep(std.time.millis(std.num.min(10u64,grace_ms-elapsed).to_i64()))
+    true
+}
+pub fn wait_for_process_group_exit(pid: u32, grace_ms: u64) needs { Linux, std.sys.Clock } {
+    let start = std.sys.Clock.now()
+    while (signal_group(pid,0) ?? false) && pause_until(start,grace_ms) {}
+}
+
+priv fn wait_pidfd(mut c: Child, fd: i32, grace_ms: u64) -> bool needs { Linux, std.sys.Clock } {
+    let start = std.sys.Clock.now()
+    loop {
+        let _ = try c.try_wait()
+        if (try Linux.signal_pid(fd,0,0,4)) is .Err(e) && e.code == 3 { return true }
+        if !pause_until(start,grace_ms) { return false }
+    }
+}
+
+// PIDFD_SIGNAL_PROCESS_GROUP (Linux 6.9+) lets the leader be reaped
+// before the grace period ends without risking a reused numeric id.
+pub fn try_terminate_process_group_via_pidfd(mut leader: Child, grace_ms: u64) -> bool
+    needs { Linux, std.sys.Clock } fails { std.os.Errno }
+{
+    if !leader.group || leader.has_exited() || leader.pid <= 1 { fail err(22) }
+    let fd = Linux.open_pid(leader.pid,0) catch { _ => { return false } }
+    defer { let _ = Linux.close(fd) }
+    if (try Linux.signal_pid(fd,0,0,4)) is .Err(_) { return false }
+    let _ = Linux.signal_pid(fd,15,0,4) catch { _ => { return false } }
+    if !wait_pidfd(mut leader,fd,grace_ms) {
+        let _ = Linux.signal_pid(fd,9,0,4) catch { e => {
+            if e.code == 3 { return true }
+            fail move e
+        } }
+        let _ = wait_pidfd(mut leader,fd,1000)
+    }
+    true
+}
+
+priv fn signal_child(c: Child, signal: i32) needs { Linux } fails { std.os.Errno } {
+    if c.has_exited() || c.pid <= 1 { return }
+    if c.group { let _ = signal_group(c.pid.to_u32(),signal)?; return }
+    let _ = Linux.kill(c.pid,signal) catch { e => {
+        if e.code == 3 { return }
+        fail move e
+    } }
+}
+pub fn Child.signal(c: Child, signal: ProcessSignal) needs { Linux } fails { std.os.Errno } {
+    if signal is .Interrupt { signal_child(c,2)? }
+}
+pub fn Child.request_terminate(c: Child) needs { Linux } fails { std.os.Errno } {
+    signal_child(c,15)?
+}
+pub fn Child.terminate(mut c: Child) needs { Linux } fails { std.os.Errno } {
+    if c.has_exited() { return }
+    signal_child(c,9)?
+    c.status = wait_status(c.pid,true)?
+}
+pub fn Child.wait_for_graceful_termination(mut c: Child, grace_ms: u64)
+    needs { Linux, std.sys.Clock } fails { std.os.Errno }
+{
+    if c.has_exited() { return }
+    if c.group {
+        // On older kernels keep the owned leader unreaped through escalation.
+        wait_for_process_group_exit(c.pid.to_u32(),grace_ms)
+    } else {
+        let start = std.sys.Clock.now()
+        while c.try_wait()? is .None && pause_until(start,grace_ms) {}
+    }
+    c.terminate()?
+}
+pub fn Child.terminate_gracefully(mut c: Child) needs { Linux, std.sys.Clock } fails { std.os.Errno } {
+    if c.has_exited() { return }
+    let grace = CANCELLATION_TERMINATION_GRACE_PERIOD_MS
+    if c.group && try_terminate_process_group_via_pidfd(mut c,grace)? { return }
+    c.request_terminate()?
+    c.wait_for_graceful_termination(grace)?
+}

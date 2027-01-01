@@ -67,6 +67,23 @@ the socket and permit without further writes.
 Run `make websocket-parity` in codex-infinity-blood to exercise the Rust and
 Blood clients against the same local frame, TLS, proxy and revocation peers.
 
+## Linux processes, pipes and PTYs
+
+`rust2blood libraries "$CODEX_RS" codex-utils-pty` checks the command,
+child, reaper, descriptor, session, helper and process-group modules
+against the active Rust target. The library uses a narrow set of glibc
+symbols listed in `src/pty_symbols.json`; applications installing the
+Linux service must explicitly grant FFI. It needs little-endian x86-64
+or AArch64 GNU/Linux, glibc 2.36+ and Linux 5.11+ for CLOSE_RANGE_CLOEXEC.
+
+The parent prepares byte strings, pointer arrays, file descriptors and
+executable candidates before calling `_Fork`. The child branch has a zero
+heap-allocation budget and reports setup errors on a close-on-exec pipe.
+The optional early-dispatch helper requires registration at entry. Blood
+uses linear child ownership, scoped channel workers and explicit cleanup
+instead of Tokio's background task handles and drop hooks. Run
+`make pty-parity` in codex-infinity-blood for Linux launch comparisons.
+
 ## Linux bubblewrap launcher
 
 ```sh

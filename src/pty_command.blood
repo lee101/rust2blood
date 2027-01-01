@@ -1,0 +1,185 @@
+namespace @SELF@
+
+// Linux/glibc ABI. Only a process-owning entry point can install this
+// service. Do not wire it into untrusted plugin or sandboxed guest code.
+pub shareable extern service Linux {
+    fn socket_pair(domain: i32, kind: i32, protocol: i32, @ptr mut pair: [i32]) -> i32 fails { std.os.Errno } = "socketpair"
+    fn peer(fd: i32, level: i32, name: i32, @ptr mut data: [i32], @ptr mut len: [u32]) -> i32 fails { std.os.Errno } = "getsockopt"
+    fn send(fd: i32, bytes: [u8], flags: i32) -> i64 fails { std.os.Errno } = "send"
+    fn make_pipe(@ptr mut pair: [i32], flags: i32) -> i32 fails { std.os.Errno } = "pipe2"
+    fn executable(path: std.ffi.CStr, mode: i32) -> i32 fails { std.os.Errno } = "access"
+    fn uid() -> u32 = "getuid"
+    fn open(path: std.ffi.CStr, flags: i32, ...mode: u32) -> i32 fails { std.os.Errno } = "open"
+    fn close(fd: i32) -> i32 = "close"
+    fn duplicate(src: i32, dst: i32) -> i32 fails { std.os.Errno } = "dup2"
+    fn flags(fd: i32, op: i32, ...arg: i32) -> i32 fails { std.os.Errno } = "fcntl"
+    fn cloexec(start: u32, end: u32, flags: i32) -> i32 fails { std.os.Errno } = "close_range"
+    fn read(fd: i32, mut data: [u8]) -> i64 fails { std.os.Errno } = "read"
+    fn write(fd: i32, data: [u8]) -> i64 fails { std.os.Errno } = "write"
+    fn poll(@ptr mut files: [PollFd], n: u64, ms: i32) -> i32 fails { std.os.Errno } = "poll"
+    fn open_terminal(flags: i32) -> i32 fails { std.os.Errno } = "posix_openpt"
+    fn grant(fd: i32) -> i32 fails { std.os.Errno } = "grantpt"
+    fn unlock(fd: i32) -> i32 fails { std.os.Errno } = "unlockpt"
+    fn terminal_name(fd: i32, mut path: [u8]) -> i32 = "ptsname_r"
+    fn set_size(fd: i32, request: u64, size: WindowSize) -> i32 fails { std.os.Errno } = "ioctl"
+    fn settings(fd: i32, @ptr mut out: [u32]) -> i32 fails { std.os.Errno } = "tcgetattr"
+    fn mask(how: i32, @ptr set: [u64], old: u64) -> i32 fails { std.os.Errno } = "sigprocmask"
+    fn configure(fd: i32, request: u64, ...arg: i32) -> i32 fails { std.os.Errno } = "ioctl"
+    fn set_session() -> i32 fails { std.os.Errno } = "setsid"
+    fn set_group(pid: i32, pgid: i32) -> i32 fails { std.os.Errno } = "setpgid"
+    fn get_group(pid: i32) -> i32 fails { std.os.Errno } = "getpgid"
+    fn pid() -> i32 = "getpid"
+    fn parent() -> i32 = "getppid"
+    fn on_death(option: i32, signal: u64, b: u64, c: u64, d: u64) -> i32 fails { std.os.Errno } = "prctl"
+    fn signal(sig: i32, handler: u64) -> u64 = "signal"
+    fn kill(pid: i32, sig: i32) -> i32 fails { std.os.Errno } = "kill"
+    fn wait(pid: i32, @ptr mut status: [i32], options: i32) -> i32 fails { std.os.Errno } = "waitpid"
+    fn open_pid(pid: i32, flags: u32) -> i32 fails { std.os.Errno } = "pidfd_open"
+    fn signal_pid(fd: i32, sig: i32, info: u64, flags: u32) -> i32 fails { std.os.Errno } = "pidfd_send_signal"
+    fn fork_child() -> i32 fails { std.os.Errno } = "_Fork"
+    fn chdir(dir: std.ffi.CStr) -> i32 fails { std.os.Errno } = "chdir"
+    fn exec(path: std.ffi.CStr, @ptr argv: [u64], @ptr env: [u64]) -> i32 fails { std.os.Errno } = "execve"
+    fn exit(status: i32) = "_exit"
+}
+
+@repr(C)
+pub struct PollFd { fd: i32, events: i16, revents: i16 = 0 }
+@repr(C)
+pub struct WindowSize { rows: u16, cols: u16, x: u16 = 0, y: u16 = 0 }
+
+pub struct TerminalSize { pub rows: u16 = 24, pub cols: u16 = 80 }
+pub enum ProcessMode { Inherit, NewGroup, NewSession }
+pub enum DescriptorPolicy { Inherit, Explicit }
+pub enum SpawnFallback { Compatible, ReturnError }
+pub enum ProcessSignal { Interrupt }
+pub enum ChildStdin { Piped, Null, File(i32) }
+pub enum ChildFds { Inherited(Vec<i32>), Attached(Vec<i32>) }
+
+pub const DEFAULT_OUTPUT_BYTES_CAP: u64 = 1048576
+pub fn ChildFds.as_slice(f: ChildFds) -> [i32] {
+    match f { .Inherited(files) => files.view_of(), .Attached(files) => files.view_of() }
+}
+pub fn attach_fds(mut cmd: Command, files: Vec<i32>) {
+    cmd.keep.append_copy(files)
+}
+
+pub fn conpty_supported() -> bool { false }
+
+priv fn err(code: i32) -> std.os.Errno { std.os.Errno { code } }
+priv fn bad_string(s: Vec<u8>) -> bool {
+    for c in s { if c == 0 { return true } }
+    false
+}
+priv struct Pair { key: Vec<u8>, value: Vec<u8> }
+
+// A command starts with an empty environment. Unix byte paths, env and
+// argv never round-trip through a Unicode decoder.
+pub struct Command {
+    priv program: Vec<u8>
+    priv arguments: Vec<Vec<u8>> = []
+    priv argv0: Option<Vec<u8>> = .None
+    priv env_entries: Vec<Pair> = []
+    priv cwd: Vec<u8> = [46]
+    priv mode: ProcessMode = .Inherit
+    priv policy: DescriptorPolicy = .Inherit
+    priv compatibility: SpawnFallback = .Compatible
+    priv input: ChildStdin = .Piped
+    priv keep: Vec<i32> = []
+    priv death_signal: bool = false
+    priv invalid: bool = false
+    priv terminal: Option<TerminalSize> = .None
+    priv portable: bool = false
+}
+
+pub fn Command.raw(program: Vec<u8>) -> Command {
+    Command { program:program.clone(), invalid:bad_string(program) }
+}
+pub fn Command.new(program: str) -> Command { Command.raw(std.bytes.of_str(program)) }
+pub fn Command.arg_bytes(mut cmd: Command, value: Vec<u8>) {
+    if bad_string(value) { cmd.invalid = true }
+    cmd.arguments.push(value.clone())
+}
+pub fn Command.arg(mut cmd: Command, value: str) { cmd.arg_bytes(std.bytes.of_str(value)) }
+pub fn Command.args(mut cmd: Command, values: Vec<str>) { for value in values { cmd.arg(value) } }
+pub fn Command.arg0_bytes(mut cmd: Command, value: Vec<u8>) {
+    if bad_string(value) { cmd.invalid = true }
+    cmd.argv0 = .Some(value.clone())
+}
+pub fn Command.arg0(mut cmd: Command, value: str) { cmd.arg0_bytes(std.bytes.of_str(value)) }
+pub fn Command.env_bytes(mut cmd: Command, key: Vec<u8>, value: Vec<u8>) {
+    if key.is_empty() || bad_string(key) || bad_string(value) { cmd.invalid = true }
+    for byte in key { if byte == 61 { cmd.invalid = true } }
+    for i in 0..cmd.env_entries.len() {
+        if cmd.env_entries[i].key == key { cmd.env_entries[i].value = value.clone(); return }
+    }
+    cmd.env_entries.push(Pair { key:key.clone(), value:value.clone() })
+}
+pub fn Command.env(mut cmd: Command, key: str, value: str) {
+    cmd.env_bytes(std.bytes.of_str(key),std.bytes.of_str(value))
+}
+pub fn Command.envs(mut cmd: Command, values: Map<str,str>) {
+    for key in values.keys() {
+        if (try values.get(key)) is .Ok(value) { cmd.env(key,value) }
+    }
+}
+pub fn Command.current_dir_bytes(mut cmd: Command, dir: Vec<u8>) {
+    if bad_string(dir) { cmd.invalid = true }
+    cmd.cwd = dir.clone()
+}
+pub fn Command.current_dir(mut cmd: Command, dir: str) { cmd.current_dir_bytes(std.bytes.of_str(dir)) }
+pub fn Command.process_mode(mut cmd: Command, mode: ProcessMode) { cmd.mode = mode.clone() }
+pub fn Command.stdin(mut cmd: Command, input: ChildStdin) { cmd.input = input.clone() }
+pub fn Command.descriptor_policy(mut cmd: Command, policy: DescriptorPolicy) { cmd.policy = policy.clone() }
+pub fn Command.fallback(mut cmd: Command, fallback: SpawnFallback) { cmd.compatibility = fallback.clone() }
+pub fn Command.terminal(mut cmd: Command, size: TerminalSize, descriptors: ChildFds) {
+    cmd.terminal = .Some(size.clone())
+    cmd.mode = .NewSession
+    cmd.policy = .Explicit
+    cmd.portable = descriptors is .Attached(_) || descriptors.as_slice().len() == 0
+    cmd.keep = match descriptors { .Inherited(fds) => fds.clone(), .Attached(fds) => fds.clone() }
+}
+pub fn Command.terminate_on_parent_death(mut cmd: Command) { cmd.death_signal = true }
+
+pub fn Command.preserve_fds(mut cmd: Command, files: Vec<i32>) needs { Linux } {
+    cmd.keep.clear()
+    for fd in files {
+        if fd <= 2 { continue }
+        let flags = Linux.flags(fd,1,0) catch { _ => { continue } }
+        if (flags & 1) == 0 { cmd.keep.push(fd) }
+    }
+}
+pub fn Command.inherit_fds(mut cmd: Command, files: Vec<i32>) { cmd.keep = files.clone() }
+
+priv fn validate(cmd: Command) needs { Linux } fails { std.os.Errno } {
+    if cmd.invalid { fail err(22) }
+    if cmd.program.is_empty() { fail err(2) }
+    if cmd.input is .File(fd) {
+        if fd < 0 { fail err(9) }
+        let _ = Linux.flags(fd,1,0)?
+    }
+    for fd in cmd.keep {
+        if fd <= 2 { fail err(22) }
+        let _ = Linux.flags(fd,1,0)?
+    }
+}
+
+priv fn candidates(cmd: Command) -> Vec<Vec<u8>> {
+    for b in cmd.program { if b == 47 { return [cmd.program.clone()] } }
+    let path = std.bytes.of_str("/bin:/usr/bin")
+    for pair in cmd.env_entries {
+        if pair.key == std.bytes.of_str("PATH") { path = pair.value.clone(); break }
+    }
+    let result = Vec.new<Vec<u8>>()
+    let start = 0u64
+    for i in 0..path.len()+1 {
+        if i == path.len() || path[i] == 58 {
+            let file = Vec.new<u8>()
+            for j in start..i { file.push(path[j]) }
+            if start != i { file.push(47) }
+            file.append_copy(cmd.program)
+            result.push(move file)
+            start = i+1
+        }
+    }
+    move result
+}
