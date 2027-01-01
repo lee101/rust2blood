@@ -1,0 +1,222 @@
+namespace @SELF@
+
+@derive(std.Eq)
+pub enum MatchType { File, Directory }
+@derive(std.Eq)
+pub enum IndexUnit { Grapheme, Scalar }
+@derive(std.Eq)
+pub struct FileMatch {
+    pub score: u32
+    pub path: str
+    pub match_type: MatchType
+    pub root: str
+    pub indices: Option<Vec<u32>>
+}
+
+pub fn FileMatch.full_path(hit: FileMatch) -> str { std.path.join(hit.root,hit.path) }
+pub fn file_name_from_path(path: str) -> str { std.path.file_name(path) ?? path.clone() }
+pub fn cmp_by_score_desc_then_path_asc(a: FileMatch, b: FileMatch) -> std.Ordering {
+    if a.score != b.score { return b.score.cmp(a.score) }
+    a.path.cmp(b.path)
+}
+
+pub struct FileSearchResults {
+    pub matches: Vec<FileMatch>
+    pub total_match_count: u64
+}
+
+@derive(std.Eq)
+pub struct FileSearchSnapshot {
+    pub query: str = ""
+    pub matches: Vec<FileMatch> = []
+    pub total_match_count: u64 = 0
+    pub scanned_file_count: u64 = 0
+    pub walk_complete: bool = false
+}
+
+pub struct FileSearchOptions {
+    pub limit: u64 = 20
+    pub exclude: Vec<str> = []
+    pub threads: u64 = 2
+    pub index_unit: Option<IndexUnit> = .None
+    pub respect_gitignore: bool = true
+}
+
+priv struct Entry { root: u64, path: str, kind: MatchType }
+
+@derive(Copy)
+priv struct Hit {
+    index: u64
+    length: u64
+    score: u32
+    raw: u32
+    folder: bool
+}
+priv struct Ranking {
+    best: Vec<Hit> = []
+    folder: Option<Hit> = .None
+    total: u64 = 0
+}
+
+priv fn basename_offset(text: [Glyph]) -> u64 {
+    let i = text.len()
+    while i > 0 && text[i-1].folded != 47 { i -= 1 }
+    i
+}
+
+priv fn better(a: Hit, b: Hit) -> bool {
+    if a.score != b.score { return a.score > b.score }
+    if a.raw != b.raw { return a.raw > b.raw }
+    if a.length != b.length { return a.length < b.length }
+    a.index < b.index
+}
+
+// Keep the worst selected item at the heap root. Only the top K paths and
+// one candidate for the directory bonus survive each scoring batch.
+priv fn retain_hit(mut heap: Vec<Hit>, limit: u64, hit: Hit) {
+    if heap.len() < limit {
+        let i = heap.len()
+        heap.push(hit)
+        while i > 0 {
+            let parent = (i-1)/2
+            if !better(heap[parent],hit) { break }
+            heap.swap(parent,i)
+            i = parent
+        }
+        return
+    }
+    if !better(hit,heap[0]) { return }
+    let i = 0u64
+    while 2*i+1 < heap.len() {
+        let child = 2*i+1
+        if child+1 < heap.len() && better(heap[child],heap[child+1]) { child += 1 }
+        if !better(hit,heap[child]) { break }
+        heap[i] = heap[child]
+        i = child
+    }
+    heap[i] = hit
+}
+
+priv fn consider_folder(mut r: Ranking, hit: Hit) {
+    if r.folder is .Some(old) && !better(hit,old) { return }
+    r.folder = .Some(hit)
+}
+
+priv fn scan_chunk(entries: [Entry], start: u64, pattern: Pattern, limit: u64) -> Ranking {
+    let r = Ranking {}
+    let scratch = Vec.new<u64>()
+    for j in 0..entries.len() {
+        if !possible(entries[j].path,pattern) { continue }
+        let text = glyphs(entries[j].path)
+        let .Some(raw) = match_pattern(text,pattern,mut scratch,false) else { continue }
+        r.total += 1
+        let score = raw
+        let folder = false
+        if pattern.rank_names {
+            let base = basename_offset(text)
+            let exact = text.len()-base == pattern.atoms[0].needle.len()
+            if exact || entries[j].kind is .File {
+                if match_pattern(text[base..text.len()],pattern,mut scratch,false) is .Some(value) {
+                    if entries[j].kind is .Directory { folder = true }
+                    else if exact { score = 196608+value }
+                    else { score = 65536+value }
+                }
+            }
+        }
+        let hit = Hit { index:start+j, length:text.len(), score, raw, folder }
+        if folder { consider_folder(mut r,hit) }
+        retain_hit(mut r.best,limit,hit)
+    }
+    move r
+}
+
+priv fn merge_rank(mut ranking: Ranking, batch: Ranking, limit: u64) {
+    ranking.total += batch.total
+    if batch.folder is .Some(dir) { consider_folder(mut ranking,dir) }
+    for hit in batch.best { retain_hit(mut ranking.best,limit,hit) }
+}
+
+// A one-shot search does not need a reusable index. Compact older
+// batches in walk order to preserve the tie breaker, retaining at most
+// K entries and an exact folder even when it fell below the raw cutoff.
+priv fn compact(mut entries: Vec<Entry>, mut r: Ranking, limit: u64) {
+    let keep = std.mem.take(mut r.best)
+    if r.folder is .Some(folder) { keep.push(folder) }
+    r.folder = .None
+    keep.sort_by { a,b => a.index.cmp(b.index) }
+    let last = entries.len()
+    let next = Vec.new<Entry>()
+    for hit in keep {
+        if hit.index == last { continue }
+        last = hit.index
+        let item = hit
+        item.index = next.len()
+        next.push(entries[last].clone())
+        if item.folder { consider_folder(mut r,item) }
+        retain_hit(mut r.best,limit,item)
+    }
+    entries = move next
+}
+
+priv fn scan(mut ranking: Ranking, entries: [Entry], start: u64, pattern: Pattern, options: FileSearchOptions) needs { std.tasks.Tasks } {
+    let workers = std.num.min(options.threads,(entries.len()+63)/64)
+    if workers <= 1 {
+        let batch = scan_chunk(entries,start,pattern,options.limit)
+        merge_rank(mut ranking,batch,options.limit)
+        return
+    }
+    let chunks = Vec.new<u64>()
+    let width = (entries.len()+workers-1)/workers
+    for i in 0..workers { if i*width < entries.len() { chunks.push(i*width) } }
+    let parts = std.tasks.par_map<u64,Ranking>(chunks,{ offset =>
+        let end = std.num.min(entries.len(),offset+width)
+        scan_chunk(entries[offset..end],start+offset,pattern,options.limit)
+    })
+    for batch in parts { merge_rank(mut ranking,batch,options.limit) }
+}
+
+priv fn highlight(path: str, pattern: Pattern, hit: Hit, unit: IndexUnit) -> Vec<u32> {
+    let text = glyphs(path)
+    let offset = if hit.score != hit.raw { basename_offset(text) } else { 0u64 }
+    let positions = Vec.new<u64>()
+    let score = match_pattern(text[offset..text.len()],pattern,mut positions,true)
+    positions.sort()
+    let out = Vec.new<u32>()
+    let previous = text.len()
+    for pos in positions {
+        let i = offset+pos
+        if i == previous { continue }
+        previous = i
+        if unit is .Scalar {
+            let g = text[i]
+            for j in 0..g.count.to_u64() { out.push(g.start+j.to_u32()) }
+        } else { out.push(i.to_u32()) }
+    }
+    move out
+}
+
+priv fn materialize(r: Ranking, roots: Vec<str>, entries: Vec<Entry>, pattern: Pattern, options: FileSearchOptions) -> Vec<FileMatch> {
+    let selected = r.best.clone()
+    if r.folder is .Some(dir) {
+        // This folder may have fallen below the cutoff before the boost.
+        let boosted = Hit { index:dir.index, length:dir.length, score:131072+dir.raw, raw:dir.raw, folder:true }
+        let found = false
+        for i in 0..selected.len() {
+            if selected[i].index == dir.index { selected[i] = boosted; found = true; break }
+        }
+        if !found { retain_hit(mut selected,options.limit,boosted) }
+    }
+    selected.sort_by { a,b =>
+        if a.index == b.index { std.Ordering.Equal }
+        else if better(a,b) { std.Ordering.Less } else { std.Ordering.Greater }
+    }
+    let out = Vec.new<FileMatch>()
+    for hit in selected {
+        let item = entries[hit.index]
+        let indices: Option<Vec<u32>> = .None
+        if options.index_unit is .Some(unit) { indices = .Some(highlight(item.path,pattern,hit,unit)) }
+        out.push(FileMatch { score:hit.score, path:item.path.clone(), match_type:item.kind.clone(),
+            root:roots[item.root].clone(), indices })
+    }
+    move out
+}

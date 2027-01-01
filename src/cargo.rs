@@ -272,8 +272,11 @@ fn translate(
         exports.insert("is_azure_provider_name".into(), 1);
         return Ok(code);
     }
-    if !program && let Some(port) = native_ports::find(string(pkg, "name")?) {
+    if let Some(port) = native_ports::find(string(pkg, "name")?) {
         let source = inside(dir, string(lib, "src_path")?)?;
+        if program {
+            return port.binary(dir, &source, lib, own, namespace);
+        }
         let code = port.translate(&source, target, namespace, entries, libs)?;
         for &name in port.types {
             types.insert(name.into(), format!("{namespace}.{name}"));

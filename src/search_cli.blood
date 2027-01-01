@@ -1,0 +1,171 @@
+
+pub struct Cli {
+    pub json: bool = false
+    pub limit: u64 = 64
+    pub cwd: Option<str> = .None
+    pub compute_indices: bool = false
+    pub threads: u64 = 2
+    pub exclude: Vec<str> = []
+    pub pattern: Option<str> = .None
+}
+
+pub enum Invocation { Search(Cli), Help, Version }
+
+pub fn Cli.parse(args: Vec<str>) -> Result<Invocation,str> {
+    let cli = Cli {}
+    let positional = false
+    let flags = Set.new<str>()
+    let i = 0u64
+    while i < args.len() {
+        let arg = args[i]
+        i += 1
+        if !positional && arg == "--" { positional = true; continue }
+        if positional || arg == "-" || !arg.starts_with("-") {
+            if cli.pattern is .Some(_) { return .Err("unexpected argument '$arg'") }
+            cli.pattern = .Some(arg.clone())
+            continue
+        }
+        if arg == "--help" || arg == "-h" { return .Ok(.Help) }
+        if arg == "--version" || arg == "-V" { return .Ok(.Version) }
+        let name = arg.clone()
+        let value: Option<str> = .None
+        if arg.starts_with("--") {
+            if (try std.text.split_once(arg,"=")) is .Ok(parts) {
+                name = parts.before.clone()
+                value = .Some(parts.after.clone())
+            }
+        } else {
+            if arg.starts_with("-C") { name = "--cwd" }
+            else if arg.starts_with("-e") { name = "--exclude" }
+            else if arg.starts_with("-l") { name = "--limit" }
+            else { return .Err("unexpected argument '$arg'") }
+            if arg.len() > 2 {
+                let start = if arg.byte(2) == 61 { 3u64 } else { 2u64 }
+                value = .Some(arg[start..arg.len()].clone())
+            }
+        }
+        if name != "--exclude" && !flags.insert(name.clone()) {
+            return .Err("the argument '$name' cannot be used multiple times")
+        }
+        if name == "--json" || name == "--compute-indices" {
+            if value is .Some(_) { return .Err("unexpected value for '$name'") }
+            if name == "--json" { cli.json = true } else { cli.compute_indices = true }
+            continue
+        }
+        if name != "--cwd" && name != "--exclude" && name != "--threads" && name != "--limit" {
+            return .Err("unexpected argument '$name'")
+        }
+        if value is .None {
+            if i == args.len() || (args[i].starts_with("-") && args[i] != "-") { return .Err("a value is required for '$name'") }
+            value = .Some(args[i].clone())
+            i += 1
+        }
+        let text = move value ?? ""
+        if name == "--cwd" {
+            if text.is_empty() { return .Err("empty working directory") }
+            cli.cwd = .Some(move text)
+        } else if name == "--exclude" { cli.exclude.push(move text) }
+        else {
+            let n = std.num.parse_u64(text) ?? 0
+            if n == 0 { return .Err("invalid value '$text' for '$name': expected a positive integer") }
+            if name == "--threads" { cli.threads = n } else { cli.limit = n }
+        }
+    }
+    .Ok(.Search(move cli))
+}
+
+pub enum Report { Silent, Stdout(str), Stderr(str) }
+priv fn emit(report: Report) needs { std.sys.Stdio } fails { std.sys.IoError } {
+    if report is .Stdout(line) { std.sys.Stdio.write_out("$line\n")? }
+    if report is .Stderr(line) { std.sys.Stdio.eprintln(line) }
+}
+
+pub trait Reporter {
+    fn report_match(mut r: Self, hit: FileMatch) -> Report
+    fn warn_matches_truncated(mut r: Self, total: u64, shown: u64) -> Report
+    fn warn_no_search_pattern(mut r: Self, directory: str) -> Report
+}
+
+pub fn run_main<T: Reporter>(cli: Cli, mut reporter: T)
+    needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Stdio, std.tasks.Tasks } fails { std.sys.IoError }
+{
+    let directory = if cli.cwd is .Some(dir) { dir.clone() } else { std.sys.Fs.resolve(".")? }
+    let .Some(query) = cli.pattern else {
+        emit(reporter.warn_no_search_pattern(directory))?
+        let cmd = std.sys.command("ls")
+        cmd.args = ["-al"]
+        cmd.cwd = directory.clone()
+        cmd.stdout = .Inherit
+        cmd.stderr = .Inherit
+        let _ = std.sys.Process.run_status(cmd)?
+        return
+    }
+    let unit: Option<IndexUnit> = if cli.compute_indices { .Some(.Scalar) } else { .None }
+    let options = FileSearchOptions { limit:cli.limit, exclude:cli.exclude.clone(), threads:cli.threads, index_unit:unit }
+    let result = run(query,[directory.clone()],options,.None)?
+    for hit in result.matches { emit(reporter.report_match(hit))? }
+    if result.total_match_count > cli.limit {
+        emit(reporter.warn_matches_truncated(result.total_match_count,result.matches.len()))?
+    }
+}
+
+pub fn FileMatch.json(hit: FileMatch) -> str {
+    let kind = if hit.match_type is .File { "file" } else { "directory" }
+    let out = "{\"score\":${hit.score},\"path\":${std.json.encode(hit.path)},\"match_type\":\"$kind\",\"root\":${std.json.encode(hit.root)}"
+    if hit.indices is .Some(indices) { out.push(",\"indices\":${std.json.encode(indices)}") }
+    out.push("}")
+    move out
+}
+
+priv fn terminal_path(path: str, indices: Vec<u32>) -> str {
+    let next = 0u64
+    let i = 0u32
+    let out = ""
+    for c in path.chars() {
+        let mark = next < indices.len() && indices[next] == i
+        if mark { out.push("\x1b[1m") }
+        out.push_scalar(c)
+        if mark { out.push("\x1b[0m"); next += 1 }
+        i += 1
+    }
+    move out
+}
+
+priv struct StdioReporter { json: bool, terminal: bool }
+impl Reporter for StdioReporter {
+    fn report_match(mut r: Self, hit: FileMatch) -> Report {
+        let text = if r.json { hit.json() }
+            else if r.terminal && hit.indices is .Some(indices) { terminal_path(hit.path,indices) }
+            else { hit.path.clone() }
+        .Stdout(move text)
+    }
+    fn warn_matches_truncated(mut r: Self, total: u64, shown: u64) -> Report {
+        if r.json { .Stdout("{\"matches_truncated\":true}") }
+        else { .Stderr("Warning: showing $shown out of $total results. Provide a more specific pattern or increase the --limit.") }
+    }
+    fn warn_no_search_pattern(mut r: Self, directory: str) -> Report {
+        .Stderr("No search pattern specified. Showing the contents of the current directory ($directory):")
+    }
+}
+
+pub fn search_main(args: Vec<str>) -> u8
+    needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio, std.tasks.Tasks } fails { std.sys.IoError }
+{
+    let invocation = Cli.parse(args)
+    if invocation is .Err(message) { std.sys.Stdio.eprintln("error: $message"); return 2 }
+    if invocation is .Ok(.Version) {
+        std.sys.Stdio.write_out("codex-file-search 0.180.0-infinity.1\n")?
+        return 0
+    }
+    if invocation is .Ok(.Help) {
+        std.sys.Stdio.write_out("Fuzzy matches filenames under a directory\n\nUsage: codex-file-search [OPTIONS] [PATTERN]\n\nArguments:\n  [PATTERN]  Search pattern\n\nOptions:\n      --json               Whether to output results in JSON format\n  -l, --limit <LIMIT>      Maximum number of results to return [default: 64]\n  -C, --cwd <CWD>          Directory to search\n      --compute-indices    Include matching file indices in the output\n      --threads <THREADS>  Number of worker threads to use [default: 2]\n  -e, --exclude <EXCLUDE>  Exclude patterns\n  -h, --help               Print help\n  -V, --version            Print version\n")?
+        return 0
+    }
+    let .Ok(.Search(cli)) = invocation else { return 2 }
+    let reporter = StdioReporter { json:cli.json, terminal:cli.compute_indices && std.sys.Stdio.is_tty(1) }
+    run_main(cli,mut reporter) catch { e => {
+        std.sys.Stdio.eprintln("Error: ${e.path}")
+        return 1
+    } }
+    0
+}

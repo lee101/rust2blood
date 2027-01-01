@@ -1,0 +1,216 @@
+
+priv struct Root {
+    path: str
+    prefix: str
+    nested: bool
+    seen: Set<str>
+}
+priv struct Frame {
+    path: str
+    inode: u64
+    dev: u64
+    entries: Vec<std.sys.DirEntry>
+    restore: u64
+    git_start: u64
+}
+priv struct Walker {
+    roots: Vec<Root>
+    next: u64 = 0
+    frames: Vec<Frame> = []
+    rules: Vec<IgnoreRule>
+    overrides: u64
+    respect: bool
+    global_ignore: str
+}
+
+priv fn with_slash(dir: str) -> str {
+    if dir.ends_with("/") { return dir.clone() }
+    "$dir/"
+}
+
+priv fn ignore_text(path: str) -> str needs { std.sys.Fs } {
+    let raw = std.sys.Fs.read_regular_bounded_nofollow(path,8388608) catch { _ => { return "" } }
+    raw.to_str() ?? ""
+}
+
+priv fn git_global_ignore() -> str needs { std.sys.Env, std.sys.Fs } {
+    let home = std.sys.Env.var_non_empty("HOME") ?? ""
+    let config = std.sys.Env.var_non_empty("XDG_CONFIG_HOME") ?? "$home/.config"
+    let override_path = std.sys.Env.var_non_empty("GIT_CONFIG_GLOBAL")
+    let choices: Vec<str> = if override_path is .Some(path) { [path.clone()] }
+        else { ["$config/git/config","$home/.gitconfig"] }
+    let path = "$config/git/ignore"
+    for file in choices {
+        let core = false
+        let config_text = ignore_text(file)
+        for raw in config_text.split("\n") {
+            let line = raw.trim()
+            if line.starts_with("[") { core = std.text.ascii_lower_str(line) == "[core]"; continue }
+            if !core { continue }
+            let parts = line.split("=")
+            if parts.len() != 2 || std.text.ascii_lower_str(parts[0].trim()) != "excludesfile" { continue }
+            let item = parts[1].trim()
+            path = item.clone()
+            if item.len() >= 2 && item.starts_with("\"") && item.ends_with("\"") { path = item[1..item.len()-1].clone() }
+            if path.starts_with("~/") { path = std.path.join(home,path[2..path.len()].clone()) }
+        }
+    }
+    ignore_text(path)
+}
+
+priv fn new_walker(roots: Vec<str>, options: FileSearchOptions) -> Walker
+    needs { std.sys.Fs, std.sys.Env } fails { std.sys.IoError }
+{
+    if roots.is_empty() { fail std.sys.io(.Invalid,"at least one search directory is required") }
+    if options.limit == 0 || options.threads == 0 { fail std.sys.io(.Invalid,"limit and threads must be non-zero") }
+    let descriptors = Vec.new<Root>()
+    let cwd = std.sys.Fs.resolve(".") ?? "."
+    for root in roots {
+        let path = if std.path.is_abs(root) { std.path.normalize(root) } else { std.path.normalize(std.path.join(cwd,root)) }
+        descriptors.push(Root { path:path.clone(), prefix:with_slash(path), nested:false, seen:Set.new<str>() })
+    }
+    for i in 0..descriptors.len() {
+        for j in 0..descriptors.len() {
+            if descriptors[i].path != descriptors[j].path && descriptors[i].path.starts_with(descriptors[j].prefix) {
+                descriptors[i].nested = true
+                break
+            }
+        }
+    }
+    let rules = Vec.new<IgnoreRule>()
+    for exclude in options.exclude {
+        if !add_rule(mut rules,exclude,descriptors[0].prefix,5) { fail std.sys.io(.Invalid,"error parsing glob '!$exclude'") }
+    }
+    let global_ignore = if options.respect_gitignore { git_global_ignore() } else { "" }
+    Walker { roots:move descriptors, overrides:rules.len(), rules:move rules, respect:options.respect_gitignore, global_ignore }
+}
+
+priv fn read_rules(mut rules: Vec<IgnoreRule>, base: str, text: str, priority: u8) {
+    if text.is_empty() { return }
+    for line in text.split("\n") {
+        let _ = add_rule(mut rules,line,base,priority)
+    }
+}
+
+@derive(Copy)
+priv struct RuleFiles { repository: bool, gitignore: bool, ignore: bool }
+priv fn present(entries: Vec<std.sys.DirEntry>) -> RuleFiles {
+    let flags = RuleFiles { repository:false, gitignore:false, ignore:false }
+    for e in entries {
+        if !e.name.starts_with(".") { continue }
+        if e.name == ".git" || e.name == ".jj" { flags.repository = true }
+        if e.name == ".ignore" { flags.ignore = true }
+        if e.name == ".gitignore" { flags.gitignore = true }
+    }
+    flags
+}
+
+priv fn directory_rules(mut walk: Walker, path: str, parent_git: u64, files: RuleFiles) -> u64 needs { std.sys.Fs } {
+    if !walk.respect { return std.u64.MAX }
+    if !files.repository && !files.gitignore && !files.ignore { return parent_git }
+    let git = parent_git
+    let base = with_slash(path)
+    let dotgit = std.path.join(path,".git")
+    if files.repository {
+        git = walk.rules.len()
+        read_rules(mut walk.rules,base,walk.global_ignore,1)
+        let git_dir = dotgit.clone()
+        if (try std.sys.Fs.stat(dotgit)) is .Ok(info) && info.kind is .File {
+            let descriptor = ignore_text(dotgit)
+            if descriptor.starts_with("gitdir: ") { git_dir = std.path.join(path,descriptor[8..descriptor.len()].trim()) }
+        }
+        read_rules(mut walk.rules,base,ignore_text(std.path.join(git_dir,"info/exclude")),2)
+    }
+    if files.gitignore && git != std.u64.MAX { read_rules(mut walk.rules,base,ignore_text(std.path.join(path,".gitignore")),3) }
+    if files.ignore { read_rules(mut walk.rules,base,ignore_text(std.path.join(path,".ignore")),4) }
+    git
+}
+
+priv fn parent_rules(mut walk: Walker, path: str) -> u64 needs { std.sys.Fs } {
+    walk.rules.truncate(walk.overrides)
+    if !walk.respect { return std.u64.MAX }
+    let ancestors = Vec.new<str>()
+    let dir = path.clone()
+    while !dir.is_empty() && dir != "/" && dir != "." {
+        let parent = std.path.parent(dir) catch { _ => { break } }
+        if parent == dir { break }
+        ancestors.push(parent.clone())
+        dir = move parent
+    }
+    let git = std.u64.MAX
+    let i = ancestors.len()
+    while i > 0 {
+        i -= 1
+        let repo = (std.sys.Fs.exists(std.path.join(ancestors[i],".git")) ?? false)
+            || (std.sys.Fs.exists(std.path.join(ancestors[i],".jj")) ?? false)
+        git = directory_rules(mut walk,ancestors[i],git,RuleFiles { repository:repo, gitignore:true, ignore:true })
+    }
+    git
+}
+
+priv fn remember(mut walk: Walker, path: str, dir: bool) -> Option<Entry> {
+    let best = 0u64
+    let depth = 0u64
+    for i in 0..walk.roots.len() {
+        if path == walk.roots[i].path || path.starts_with(walk.roots[i].prefix) {
+            if walk.roots[i].path.len() > depth { best = i; depth = walk.roots[i].path.len() }
+        }
+    }
+    if depth == 0 { return .None }
+    let pos = std.num.min(path.len(),walk.roots[best].prefix.len())
+    let relative = path[pos..path.len()].clone()
+    if walk.roots[best].nested && !walk.roots[best].seen.insert(relative.clone()) { return .None }
+    .Some(Entry { root:best, path:move relative, kind:if dir { .Directory } else { .File } })
+}
+
+priv fn visit(mut walk: Walker, path: str, name: str, kind: std.sys.FileKind, top: bool, parent_git: u64) -> Option<Entry>
+    needs { std.sys.Fs }
+{
+    let dir = false
+    let dev = 0u64
+    let inode = 0u64
+    if top || kind is .Symlink || kind is .Dir {
+        let info = std.sys.Fs.stat_follow_os(std.path.OsPath.from_str(path)) catch { _ => { return .None } }
+        dir = info.kind is .Dir
+        dev = info.dev
+        inode = info.inode
+    }
+    if !top && ignored(walk.rules,parent_git,path,name,dir) { return .None }
+    if dir {
+        for ancestor in walk.frames {
+            if inode != 0 && ancestor.inode == inode && ancestor.dev == dev { return .None }
+        }
+        let list = std.sys.Fs.list_lossless(path) catch { _ => { return remember(mut walk,path,true) } }
+        let restore = walk.rules.len()
+        let git_start = if walk.respect { directory_rules(mut walk,path,parent_git,present(list.entries)) } else { std.u64.MAX }
+        walk.frames.push(Frame { path:with_slash(path), inode, dev, entries:move list.entries, restore, git_start })
+    }
+    remember(mut walk,path,dir)
+}
+
+priv fn done(w: Walker) -> bool { w.next >= w.roots.len() && w.frames.is_empty() }
+
+// Consume at most one entry, including ignored files, before returning
+// to the cancellation and query-change checks.
+priv fn walk_step(mut w: Walker) -> Option<Entry> needs { std.sys.Fs } {
+    if w.frames.is_empty() {
+        if w.next >= w.roots.len() { return .None }
+        let i = w.next
+        w.next += 1
+        for j in 0..i { if w.roots[j].path == w.roots[i].path { return .None } }
+        let path = w.roots[i].path.clone()
+        let git = parent_rules(mut w,path)
+        return visit(mut w,path,"",.Other,true,git)
+    }
+    let top = w.frames.len()-1
+    if w.frames[top].entries.is_empty() {
+        let restore = w.frames[top].restore
+        w.rules.truncate(restore)
+        w.frames.truncate(top)
+        return .None
+    }
+    let entry = w.frames[top].entries.pop() catch { _ => { return .None } }
+    let git = w.frames[top].git_start
+    let path = "${w.frames[top].path}${entry.name}"
+    visit(mut w,path,entry.name,entry.kind,false,git)
+}

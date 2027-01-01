@@ -108,6 +108,55 @@ const PORTS: &[Port] = &[
         functions: &[],
         code: include_str!("file_watcher.blood"),
     },
+    Port {
+        package: "codex-file-search",
+        platform: Platform::Linux,
+        modules: &[
+            ("lib.rs", include_str!("file_search_lib.rs.in")),
+            ("cli.rs", include_str!("file_search_cli.rs.in")),
+            ("snapshot.rs", include_str!("file_search_snapshot.rs.in")),
+            ("main.rs", include_str!("file_search_main.rs.in")),
+        ],
+        deps: &[
+            ("anyhow", true, &[]),
+            ("clap", true, &["derive"]),
+            ("crossbeam-channel", true, &[]),
+            ("ignore", true, &[]),
+            ("nucleo", true, &[]),
+            ("serde", true, &["rc", "derive"]),
+            ("serde_json", true, &[]),
+            ("tokio", true, &["full"]),
+            ("unicode-segmentation", true, &[]),
+        ],
+        types: &[
+            "FileMatch",
+            "MatchType",
+            "FileSearchResults",
+            "FileSearchSnapshot",
+            "IndexUnit",
+            "FileSearchOptions",
+            "FileSearchSession",
+            "SessionReporter",
+            "Reporter",
+            "Cli",
+        ],
+        functions: &[
+            ("file_name_from_path", 1),
+            ("cmp_by_score_desc_then_path_asc", 2),
+            ("run", 4),
+            ("create_session", 4),
+            ("run_main", 2),
+        ],
+        code: concat!(
+            include_str!("file_search.blood"),
+            include_str!("search_match.blood"),
+            include_str!("search_glob.blood"),
+            include_str!("search_walk.blood"),
+            include_str!("search_session.blood"),
+            include_str!("search_cli.blood"),
+            include_str!("search_chars.blood"),
+        ),
+    },
 ];
 
 pub(super) fn find(package: &str) -> Option<&'static Port> {
@@ -115,6 +164,27 @@ pub(super) fn find(package: &str) -> Option<&'static Port> {
 }
 
 impl Port {
+    pub(super) fn binary(
+        &self,
+        dir: &Path,
+        source: &Path,
+        unit: &Value,
+        own: Option<&links::Library>,
+        ns: &str,
+    ) -> Result<String, String> {
+        let lib = own.ok_or("missing binary's library")?;
+        // The library source contract includes the CLI options and main.rs.
+        // Refuse a changed path, additional helper or renamed entry point.
+        if self.package != "codex-file-search"
+            || lib.name != "codex_file_search"
+            || string(unit, "name")? != self.package
+            || source != dir.join("src/main.rs")
+        {
+            return Err(format!("unexpected {} binary", self.package));
+        }
+        Ok(binary_entry(ns, &lib.namespace, "search_main"))
+    }
+
     pub(super) fn translate(
         &self,
         source: &Path,
@@ -135,6 +205,16 @@ impl Port {
             self.deps
         };
         contract::dependencies(entries, deps)?;
+        for dep in entries {
+            if dep["name"] == "nucleo"
+                && dep["source"]
+                    != "git+https://github.com/helix-editor/nucleo.git?rev=4253de9faabb4e5c6d81d946a5e35a90f87347ee"
+            {
+                return Err(
+                    "search matcher revision changed; verify its Unicode and scoring rules".into(),
+                );
+            }
+        }
         if matches!(self.platform, Platform::WindowsTestHelper) {
             contract::check(
                 source.parent().ok_or("missing library root")?,
@@ -164,10 +244,42 @@ impl Port {
     }
 }
 
+// Only the executable root can install the pool. In workspace output
+// run_cli is an ordinary library operation and borrows the caller's Tasks.
+fn binary_entry(ns: &str, library: &str, function: &str) -> String {
+    let call = format!("{library}.{function}(std.os.args())?");
+    let (entry, service, body) = if ns == "program" {
+        (
+            "main",
+            "",
+            format!("provide {{ std.tasks.PoolTasks }} {{ {call} }}"),
+        )
+    } else {
+        ("run_cli", ", std.tasks.Tasks", call)
+    };
+    format!(
+        "namespace {ns}\n\npub fn {entry}() -> u8 needs {{ std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio{service} }} fails {{ std.sys.IoError }} {{\n    {body}\n}}\n"
+    )
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::cargo::provider_services::check;
+
+    #[test]
+    fn executable_and_workspace_borrow_different_task_scopes() {
+        let entry = binary_entry("program", "lib", "run");
+        assert!(entry.contains("fn main()"));
+        assert!(entry.contains("provide { std.tasks.PoolTasks }"));
+        let workspace = binary_entry("codex_packages.bin", "lib", "run");
+        assert!(workspace.contains("fn run_cli()"));
+        assert!(workspace.contains("std.tasks.Tasks"));
+        assert!(!workspace.contains("provide"));
+        for code in [entry, workspace] {
+            assert!(code.contains("lib.run(std.os.args())?"));
+        }
+    }
 
     #[test]
     fn checked_port_sources_reject_drift() {

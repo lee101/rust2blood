@@ -1,0 +1,181 @@
+
+priv enum GlobPart { Literal(u8), Char, Star, Any, Dirs, OneOf(Vec<bool>) }
+priv enum Glob { Literal(str), Suffix(str), Parts(Vec<GlobPart>) }
+priv struct IgnoreRule {
+    base: str
+    priority: u8
+    directories: bool
+    keep: bool
+    basename: bool
+    glob: Glob
+}
+
+priv fn parse_glob(s: str) -> Option<Glob> {
+    if !s.contains("?") && !s.contains("[") && !s.contains("\\") {
+        if !s.contains("*") { return .Some(.Literal(s.clone())) }
+        if s.starts_with("*") && !s[1..s.len()].contains("*") && !s.contains("/") {
+            return .Some(.Suffix(s[1..s.len()].clone()))
+        }
+    }
+    let parts = Vec.new<GlobPart>()
+    let i = 0u64
+    while i < s.len() {
+        let byte = s.byte(i)
+        i += 1
+        if byte == 92 {
+            if i == s.len() { return .None }
+            parts.push(.Literal(s.byte(i)))
+            i += 1
+        } else if byte == 42 {
+            if i < s.len() && s.byte(i) == 42 && (i == 1 || s.byte(i-2) == 47) {
+                if i+1 == s.len() { parts.push(.Any); i += 1; continue }
+                if s.byte(i+1) == 47 { parts.push(.Dirs); i += 2; continue }
+            }
+            parts.push(.Star)
+        } else if byte == 63 { parts.push(.Char) }
+        else if byte == 91 {
+            let neg = i < s.len() && (s.byte(i) == 33 || s.byte(i) == 94)
+            if neg { i += 1 }
+            let first = i
+            let mask = Vec.filled<bool>(256,neg)
+            while i < s.len() && (s.byte(i) != 93 || i == first) {
+                let low = s.byte(i).to_u64()
+                i += 1
+                let high = low
+                if i+1 < s.len() && s.byte(i) == 45 && s.byte(i+1) != 93 {
+                    high = s.byte(i+1).to_u64()
+                    if high < low { return .None }
+                    i += 2
+                }
+                for c in low..high+1 { mask[c] = !neg }
+            }
+            if i == s.len() { return .None }
+            i += 1
+            parts.push(.OneOf(move mask))
+        } else { parts.push(.Literal(byte)) }
+    }
+    .Some(.Parts(move parts))
+}
+
+// One bit per candidate byte offset. No recursive backtracking on globs
+// such as **/*a*a*a*a*b, even for deeply nested directories.
+priv fn glob_matches(glob: Glob, name: str) -> bool {
+    if glob is .Literal(s) { return name == s }
+    if glob is .Suffix(s) { return name.ends_with(s) }
+    let .Parts(parts) = glob else { return false }
+    let state = Vec.filled<bool>(name.len()+1,false)
+    state[0] = true
+    for part in parts {
+        if part is .Star || part is .Any || part is .Dirs {
+            let active = false
+            for i in 0..name.len() {
+                let slash = name.byte(i) == 47
+                active = active || state[i]
+                if part is .Star && slash { active = false }
+                if active && (!(part is .Dirs) || slash) { state[i+1] = true }
+            }
+            continue
+        }
+        let i = name.len()
+        while i > 0 {
+            i -= 1
+            let c = name.byte(i)
+            let yes = false
+            if state[i] {
+                if part is .Char { yes = c != 47 }
+                if part is .Literal(b) { yes = c == b }
+                if part is .OneOf(mask) { yes = mask[c.to_u64()] }
+            }
+            state[i+1] = yes
+        }
+        state[0] = false
+    }
+    state[name.len()]
+}
+
+priv fn alternatives(line: str) -> Option<Vec<str>> {
+    let variants: Vec<str> = [""]
+    let begin = 0u64
+    let i = 0u64
+    let in_class = false
+    let group = false
+    let options = Vec.new<str>()
+    while i < line.len() {
+        let c = line.byte(i)
+        i += 1
+        if c == 92 && i < line.len() { i += 1; continue }
+        if c == 91 { in_class = true }
+        if c == 93 { in_class = false }
+        if in_class { continue }
+        if c == 123 {
+            if group { return .None }
+            group = true
+            for j in 0..variants.len() { variants[j].push(line[begin..i-1]) }
+            begin = i
+        } else if (c == 44 && group) || c == 125 {
+            if !group { return .None }
+            if begin < i-1 { options.push(line[begin..i-1].clone()) }
+            begin = i
+            if c == 125 {
+                if options.len()*variants.len() > 1024 { return .None }
+                if !options.is_empty() {
+                    let expanded = Vec.new<str>()
+                    for start in variants { for opt in options { expanded.push("$start$opt") } }
+                    variants = move expanded
+                    options.clear()
+                }
+                group = false
+            }
+        }
+    }
+    if group { return .None }
+    for j in 0..variants.len() { variants[j].push(line[begin..line.len()]) }
+    .Some(move variants)
+}
+
+priv fn add_rule(mut rules: Vec<IgnoreRule>, line: str, base: str, priority: u8) -> bool {
+    let end = line.len()
+    while end > 0 && (line.byte(end-1) == 13 || line.byte(end-1) == 32 || line.byte(end-1) == 9) {
+        if end > 1 && line.byte(end-2) == 92 { break }
+        end -= 1
+    }
+    if end == 0 || (priority != 5 && line.starts_with("#")) { return true }
+    let keep = priority != 5 && line.starts_with("!")
+    let start = if keep { 1u64 } else { 0u64 }
+    let anchored = start < end && line.byte(start) == 47
+    if anchored { start += 1 }
+    let directories = end > start && line.byte(end-1) == 47
+    if directories { end -= 1 }
+    if end <= start { return true }
+    let body = line[start..end]
+    let basename = !anchored && !body.contains("/")
+    let .Some(patterns) = alternatives(body) else { return false }
+    let old = rules.len()
+    for pattern in patterns {
+        let .Some(glob) = parse_glob(pattern) else { rules.truncate(old); return false }
+        rules.push(IgnoreRule { base:base.clone(), priority, directories, keep, basename, glob })
+    }
+    true
+}
+
+priv fn ignored(rules: Vec<IgnoreRule>, git_start: u64, path: str, name: str, dir: bool) -> bool {
+    let rank = 0u8
+    let skip = false
+    let i = rules.len()
+    while i > 0 {
+        i -= 1
+        let r = rules[i]
+        if rank >= r.priority || (r.directories && !dir) { continue }
+        if (r.priority == 3 || r.priority == 2) && i < git_start { continue }
+        let yes = false
+        if r.basename { yes = glob_matches(r.glob,name) }
+        else if path.starts_with(r.base) { yes = glob_matches(r.glob,path[r.base.len()..path.len()]) }
+        else if r.priority == 5 { yes = glob_matches(r.glob,path) }
+        if yes {
+            rank = r.priority
+            skip = !r.keep
+            if rank == 5 { break }
+        }
+    }
+    skip
+}

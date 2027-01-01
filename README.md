@@ -67,6 +67,22 @@ the socket and permit without further writes.
 Run `make websocket-parity` in codex-infinity-blood to exercise the Rust and
 Blood clients against the same local frame, TLS, proxy and revocation peers.
 
+## Fuzzy file search on Linux
+
+```sh
+rust2blood build "$CODEX_RS" codex-file-search ./search --release --no-tls
+./search --json --compute-indices -C "$CODEX_RS" -l 8 'protocol'
+```
+
+The library and binary contracts check the walker, snapshot ranking,
+CLI source and pinned Nucleo revision. The Blood implementation uses
+its own rolling-row matcher, bounded top-K selection and a scoped search
+worker. `search_chars.blood` is generated from public normalization
+results by `tools/fuzzy` in codex-infinity-blood (see `make file-search-parity`
+there). Parallel walks can disagree on equally ranked ties. The port
+limits ignore files to regular UTF-8 files up to 8 MiB and brace expansion
+to 1024 non-nested alternatives; it does not process Git config includes.
+
 ## Native filesystem libraries
 
 `rust2blood libraries "$CODEX_RS" codex-file-watcher codex-windows-sandbox-test-support`

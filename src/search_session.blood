@@ -1,0 +1,182 @@
+
+pub trait SessionReporter {
+    fn on_update(mut reporter: Self, snapshot: FileSearchSnapshot)
+    fn on_complete(mut reporter: Self)
+}
+
+pub struct FileSearchSession<R> {
+    pub reporter: R
+    priv flag: std.sync.Shared<std.sync.Atomic<bool>>
+    priv options: FileSearchOptions
+    priv roots: Vec<str>
+    priv walk: Walker
+    priv entries: Vec<Entry> = []
+    priv scanned: u64 = 0
+    priv query: str = ""
+    priv pattern: Pattern
+    priv ranking: Ranking = Ranking {}
+    priv reusable: bool = true
+    priv pending: bool = false
+    priv notified: bool = false
+}
+
+pub fn create_session<R: SessionReporter>(roots: Vec<str>, options: FileSearchOptions, move reporter: R,
+    move cancel_flag: Option<std.sync.Shared<std.sync.Atomic<bool>>>) -> FileSearchSession<R>
+    needs { std.sys.Fs, std.sys.Env } fails { std.sys.IoError }
+{
+    let flag = std.Option.unwrap_or_else(move cancel_flag,{ => std.sync.Shared.new_atomic(false) })
+    let walk = new_walker(roots,options) catch { e => {
+        std.sync.Shared.release_atomic(move flag)
+        fail move e
+    } }
+    FileSearchSession { reporter:move reporter, flag:move flag, options:options.clone(), roots:roots.clone(), walk:move walk, pattern:parse_pattern("") }
+}
+
+pub fn FileSearchSession.cancel<R>(s: FileSearchSession<R>) { s.flag.with { f => f.store(true,.Release) } }
+pub fn FileSearchSession.cancelled<R>(s: FileSearchSession<R>) -> bool {
+    std.tasks.scope_cancelled() || s.flag.with { f => f.load(.Acquire) }
+}
+
+priv fn complete<R: SessionReporter>(mut s: FileSearchSession<R>) {
+    if !s.pending { return }
+    s.pending = false
+    s.reporter.on_complete()
+}
+
+pub fn FileSearchSession.close<R: SessionReporter>(move s: FileSearchSession<R>) -> R {
+    complete(mut s)
+    std.sync.Shared.release_atomic(move s.flag)
+    move s.reporter
+}
+
+pub fn FileSearchSession.update_query<R: SessionReporter>(mut s: FileSearchSession<R>, query: str) {
+    complete(mut s)
+    s.pending = true
+    s.notified = false
+    s.scanned = 0
+    s.query = query.clone()
+    s.pattern = parse_pattern(query)
+    s.ranking = Ranking {}
+}
+
+pub fn FileSearchSession.snapshot<R>(s: FileSearchSession<R>) -> FileSearchSnapshot {
+    FileSearchSnapshot { query:s.query.clone(),
+        matches:materialize(s.ranking,s.roots,s.entries,s.pattern,s.options),
+        total_match_count:s.ranking.total, scanned_file_count:s.entries.len(),
+        walk_complete:done(s.walk) && s.scanned == s.entries.len() }
+}
+
+// Work is owned by the caller's task scope. A UI can advance one slice
+// per tick or drive the session from a scoped worker. Query changes reuse
+// discovered entries, never matches or offsets from the previous query.
+pub fn FileSearchSession.step<R: SessionReporter>(mut s: FileSearchSession<R>, budget: u64) -> bool
+    needs { std.sys.Fs, std.tasks.Tasks }
+{
+    if !s.pending { return false }
+    let remaining = std.num.max(1u64,budget)
+    let before = s.scanned
+    while remaining > 0 && !s.cancelled() {
+        let chunk = std.num.min(remaining,512u64)
+        let count = std.num.min(s.entries.len()-s.scanned,chunk)
+        while count < chunk && !done(s.walk) && !s.cancelled() {
+            if walk_step(mut s.walk) is .Some(entry) { s.entries.push(entry.clone()) }
+            count += 1
+        }
+        let end = s.scanned+std.num.min(count,s.entries.len()-s.scanned)
+        if end > s.scanned && !s.cancelled() {
+            scan(mut s.ranking,s.entries[s.scanned..end],s.scanned,s.pattern,s.options)
+            s.scanned = end
+            if !s.reusable && end > 1024 && end/2 > s.options.limit {
+                compact(mut s.entries,mut s.ranking,s.options.limit)
+                s.scanned = s.entries.len()
+            }
+        }
+        remaining -= count
+        if done(s.walk) && s.scanned == s.entries.len() { break }
+    }
+    let finished = done(s.walk) && s.scanned == s.entries.len()
+    let stopped = s.cancelled()
+    if !stopped && (finished || !s.notified || s.scanned != before) {
+        let snapshot = s.snapshot()
+        s.reporter.on_update(snapshot)
+        s.notified = true
+    }
+    if finished || stopped { complete(mut s) }
+    s.pending
+}
+
+pub fn FileSearchSession.finish<R: SessionReporter>(mut s: FileSearchSession<R>) needs { std.sys.Fs, std.tasks.Tasks } {
+    while s.step(std.u64.MAX) {}
+}
+
+priv struct FinalReport { result: FileSearchResults }
+impl SessionReporter for FinalReport {
+    fn on_update(mut reporter: Self, snapshot: FileSearchSnapshot) {
+        reporter.result = FileSearchResults { matches:snapshot.matches.clone(), total_match_count:snapshot.total_match_count }
+    }
+    fn on_complete(mut reporter: Self) {}
+}
+
+pub fn run(pattern_text: str, roots: Vec<str>, options: FileSearchOptions,
+    move cancel_flag: Option<std.sync.Shared<std.sync.Atomic<bool>>>) -> FileSearchResults
+    needs { std.sys.Fs, std.sys.Env, std.tasks.Tasks } fails { std.sys.IoError }
+{
+    let reporter = FinalReport { result:FileSearchResults { matches:[], total_match_count:0 } }
+    let session = create_session(roots,options,move reporter,move cancel_flag)?
+    session.reusable = false
+    session.update_query(pattern_text)
+    session.finish()
+    let final_report = FileSearchSession.close(move session)
+    move final_report.result
+}
+
+pub enum SearchEvent { Update(FileSearchSnapshot), Complete }
+priv struct Forwarder { events: Vec<SearchEvent> = [] }
+impl SessionReporter for Forwarder {
+    fn on_update(mut r: Self, snapshot: FileSearchSnapshot) { r.events.push(.Update(snapshot.clone())) }
+    fn on_complete(mut r: Self) { r.events.push(.Complete) }
+}
+
+// Run inside a scoped worker. Closing the query channel drains the last
+// query; dropping the event receiver or cancelling the scope stops the walk.
+// Use an unbounded channel or keep consuming until events is closed.
+pub fn serve(roots: Vec<str>, options: FileSearchOptions, queries: std.sync.Channel<str>,
+    events: std.sync.Channel<SearchEvent>, move cancel_flag: Option<std.sync.Shared<std.sync.Atomic<bool>>>)
+    needs { std.sys.Clock, std.sys.Fs, std.sys.Env, std.tasks.Tasks } fails { std.sys.IoError }
+{
+    defer events.close()
+    let session = create_session(roots,options,Forwarder {},move cancel_flag)?
+    let last = 0u64
+    loop {
+        if session.cancelled() || events.is_closed() {
+            complete(mut session)
+            for event in session.reporter.events { let _ = events.try_send(event.clone()) }
+            break
+        }
+        if session.pending {
+            if queries.try_recv() is .Ok(query) { session.update_query(query); last = 0 }
+        } else {
+            let next = queries.recv_timeout(10000000)
+            if next is .Err(.Closed) { break }
+            let .Ok(query) = next else { continue }
+            session.update_query(query)
+            last = 0
+        }
+        let more = session.step(256)
+        for event in session.reporter.events {
+            if event is .Update(_) {
+                let now = std.sys.Clock.now()
+                if more && last != 0 && now >= last && now-last < 10000000 { continue }
+                last = now
+            }
+            if session.cancelled() { let _ = events.try_send(event.clone()); continue }
+            // Never block a worker on a reader which left the scope.
+            while !session.cancelled() && !events.is_closed() {
+                if events.try_send(event.clone()) is .Ok(_) { break }
+                std.tasks.sleep(std.time.millis(1)) catch { _ => { break } }
+            }
+        }
+        session.reporter.events.clear()
+    }
+    let _ = FileSearchSession.close(move session)
+}

@@ -1,0 +1,343 @@
+
+priv enum SearchMode { Fuzzy, Contains, Prefix, Suffix, Exact }
+priv struct Atom {
+    mode: SearchMode
+    negative: bool
+    normalize: bool
+    needle: Vec<std.text.Char>
+}
+priv struct Pattern { atoms: Vec<Atom>, rank_names: bool }
+
+priv fn add_atom(mut atoms: Vec<Atom>, word: str) {
+    let text = word.clone()
+    let negative = text.starts_with("!")
+    if negative || text.starts_with("\\!") { text = text[1..text.len()].clone() }
+    let mode: SearchMode = .Fuzzy
+    if text.starts_with("^") {
+        mode = .Prefix
+        text = text[1..text.len()].clone()
+    } else if text.starts_with("'") {
+        mode = .Contains
+        text = text[1..text.len()].clone()
+    } else if text.starts_with("\\^") || text.starts_with("\\'") {
+        text = text[1..text.len()].clone()
+    }
+    if text.ends_with("\\$$") {
+        text = text[0..text.len()-2].clone()
+        text.push("$$")
+    } else if text.ends_with("$$") {
+        mode = if mode is .Fuzzy { .Suffix } else { .Exact }
+        text = text[0..text.len()-1].clone()
+    }
+    if text.is_empty() { return }
+    if negative && mode is .Fuzzy { mode = .Contains }
+    let needle = Vec.new<std.text.Char>()
+    let normalize = true
+    let at = 0u64
+    while at < text.len() {
+        let c = std.text.fold_char(std.text.decode_char(text,at).c)
+        if search_normalize(c) != c { normalize = false }
+        needle.push(c)
+        at = std.text.next_grapheme(text,at)
+    }
+    atoms.push(Atom { mode, negative, normalize, needle })
+}
+
+priv fn parse_pattern(query: str) -> Pattern {
+    let atoms = Vec.new<Atom>()
+    let word = ""
+    let escaped = false
+    for c in query.chars() {
+        if escaped && c == 32 { word.push(" "); escaped = false; continue }
+        if escaped { word.push("\\") }
+        escaped = c == 92
+        if escaped { continue }
+        if std.text.is_whitespace(c) {
+            add_atom(mut atoms,word)
+            word = ""
+        } else { word.push_scalar(c) }
+    }
+    if escaped { word.push("\\") }
+    add_atom(mut atoms,word)
+    let rank_names = atoms.len() == 1 && atoms[0].mode is .Fuzzy && !atoms[0].negative
+        && !query.contains("/") && !query.contains("\\")
+    Pattern { atoms, rank_names }
+}
+
+// Each cluster contributes its first code point to the matcher, but a
+// scalar highlight covers every code point of the original grapheme.
+@derive(Copy)
+priv struct Glyph { folded: u32, plain: u32, bonus: u32, start: u32, count: u32, kind: Kind, unicode: bool }
+@derive(Copy)
+priv enum Kind { Space, Punctuation, Slash, Lower, Upper, Letter, Digit }
+
+priv fn ascii_kind(c: u32) -> Kind {
+    if c == 47 { return .Slash }
+    if c >= 97 && c <= 122 { return .Lower }
+    if c >= 65 && c <= 90 { return .Upper }
+    if c >= 48 && c <= 57 { return .Digit }
+    if c == 32 || (c >= 9 && c <= 13) { return .Space }
+    .Punctuation
+}
+priv fn classify(c: std.text.Char) -> Kind {
+    if c < 128 { return ascii_kind(c) }
+    if std.text.upper_char(c) != c || search_extra_lower(c) { return .Lower }
+    if std.text.fold_char(c) != c { return .Upper }
+    if std.text.is_alphabetic(c) { return .Letter }
+    if std.text.is_alphanumeric(c) { return .Digit }
+    if std.text.is_whitespace(c) { return .Space }
+    .Punctuation
+}
+
+priv fn word_bonus(prev: Kind, kind: Kind) -> u32 {
+    if kind is .Punctuation || kind is .Space { return 8 }
+    if kind is .Slash { return 0 }
+    if prev is .Slash { return 9 }
+    if prev is .Space || prev is .Punctuation { return 8 }
+    if (prev is .Lower && kind is .Upper) || (kind is .Digit && !(prev is .Digit)) { return 5 }
+    0
+}
+
+// Reject ASCII non-matches before allocating matcher columns or DP rows.
+priv fn possible(text: str, pattern: Pattern) -> bool {
+    if !std.text.is_ascii(text) { return true }
+    for atom in pattern.atoms {
+        if atom.negative { continue }
+        if atom.needle.len() > text.len() { return false }
+        let offset = 0u64
+        for c in atom.needle {
+            while offset < text.len() && std.text.ascii_lower(text.byte(offset)).to_u32() != c { offset += 1 }
+            if offset == text.len() { return false }
+            offset += 1
+        }
+    }
+    true
+}
+
+priv fn glyphs(text: str) -> Vec<Glyph> {
+    let glyphs: Vec<Glyph> = Vec.with_capacity(text.len())
+    let unicode = !std.text.is_ascii(text)
+    let prev: Kind = .Slash
+    if !unicode {
+        for i in 0..text.len() {
+            let c = text.byte(i)
+            let kind = ascii_kind(c.to_u32())
+            let folded = std.text.ascii_lower(c).to_u32()
+            glyphs.push(Glyph { folded, plain:folded, bonus:word_bonus(prev,kind), start:i.to_u32(), count:1, kind, unicode })
+            prev = kind
+        }
+        return move glyphs
+    }
+    let start = 0u32
+    let at = 0u64
+    while at < text.len() {
+        let raw = std.text.decode_char(text,at)
+        let kind = classify(raw.c)
+        let folded = std.text.fold_char(raw.c)
+        let plain = if raw.c < 128 { folded } else { std.text.fold_char(search_normalize(raw.c)) }
+        let end = std.text.next_grapheme(text,at)
+        let count = 1u32
+        at += raw.len
+        while at < end {
+            at += std.text.decode_char(text,at).len
+            count += 1
+        }
+        glyphs.push(Glyph { folded, plain, bonus:word_bonus(prev,kind), start, count, kind, unicode })
+        prev = move kind
+        start += count
+    }
+    move glyphs
+}
+
+priv fn matches_char(g: Glyph, atom: Atom, i: u64) -> bool {
+    if atom.normalize { g.plain == atom.needle[i] } else { g.folded == atom.needle[i] }
+}
+priv fn minus(n: u32, cost: u32) -> u32 { if n < cost { 0 } else { n-cost } }
+priv fn streak(carry: u32, bonus: u32) -> u32 {
+    if bonus >= 8 && bonus > carry { bonus } else { std.num.max<u32>(carry,4) }
+}
+
+priv fn score_run(text: [Glyph], positions: Vec<u64>) -> u32 {
+    if positions.is_empty() { return 0 }
+    let start = positions[0]
+    let carry = text[start].bonus
+    let score = 16u32+2u32*carry
+    for i in 1..positions.len() {
+        let n = positions[i]
+        let bonus = text[n].bonus
+        let gap = n-positions[i-1]-1
+        if gap == 0 {
+            carry = streak(carry,bonus)
+            score += 16 + std.num.max<u32>(bonus,carry)
+        } else {
+            carry = bonus
+            score = minus(score,gap.to_u32()+2)+16+bonus
+        }
+    }
+    score
+}
+
+priv fn contiguous(text: [Glyph], atom: Atom, mut indices: Vec<u64>, collect: bool) -> Option<u32> {
+    let n = atom.needle.len()
+    let left = 0u64
+    let right = text.len()
+    let prefix = atom.mode is .Prefix || atom.mode is .Exact
+    let suffix = atom.mode is .Suffix || atom.mode is .Exact
+    if prefix && !std.text.is_whitespace(atom.needle[0]) {
+        while left < right && text[left].kind is .Space { left += 1 }
+    }
+    if suffix && !std.text.is_whitespace(atom.needle[n-1]) {
+        while left < right && text[right-1].kind is .Space { right -= 1 }
+    }
+    if right-left < n || (prefix && suffix && right-left != n) { return .None }
+    if suffix { left = right-n }
+    let end = if prefix { left+1 } else { right-n+1 }
+    // In Nucleo's Unicode substring scan the boundary class advances
+    // only at a candidate start; a multi-character scan excludes the
+    // last start unless the whole column is an exact match.
+    let unicode_scan = text[0].unicode && !prefix && !suffix && n < text.len()
+    if unicode_scan && n > 1 { end -= 1 }
+    let previous: Option<Kind> = .None
+    let best = 0u32
+    let found = 0u64
+    for start in left..end {
+        let bonus = text[start].bonus
+        if unicode_scan {
+            if !matches_char(text[start],atom,0) { continue }
+            if previous is .Some(last) { bonus = word_bonus(last,text[start].kind) }
+            previous = .Some(text[start].kind)
+        }
+        if best != 0 && 16+2*bonus <= best { continue }
+        let length = 0u64
+        while length < n && matches_char(text[start+length],atom,length) { length += 1 }
+        if length < n { continue }
+        best = 16+2*bonus
+        found = start
+        if bonus >= 8 { break }
+    }
+    if best == 0 { return .None }
+    let carry = text[found].bonus
+    if n > 1 { best = 16+2*carry }
+    if collect { indices.push(found) }
+    for i in 1..n {
+        let bonus = text[found+i].bonus
+        carry = streak(carry,bonus)
+        best += 16+std.num.max<u32>(carry,bonus)
+        if collect { indices.push(found+i) }
+    }
+    .Some(best)
+}
+
+// Bound memory for long paths. Shrink the first full subsequence from
+// the right, then re-scan the shortest containing window from the left.
+priv fn greedy(text: [Glyph], atom: Atom, end: u64, mut indices: Vec<u64>, collect: bool) -> Option<u32> {
+    let i = end
+    let remaining = atom.needle.len()
+    while remaining > 0 && i > 0 {
+        i -= 1
+        if matches_char(text[i],atom,remaining-1) { remaining -= 1 }
+    }
+    let hits = Vec.new<u64>()
+    for at in i..end {
+        if hits.len() < atom.needle.len() && matches_char(text[at],atom,hits.len()) { hits.push(at) }
+    }
+    if hits.len() != atom.needle.len() { return .None }
+    if collect { indices.append_cloned(hits) }
+    .Some(score_run(text,hits))
+}
+
+@derive(Copy)
+priv struct Cell { score: u32 = 0, carry: u32 = 0 }
+
+// Two rolling rows for ranking. Allocate predecessor slots only when
+// materializing highlights for a result that survived the top-k cut.
+priv fn fuzzy(text: [Glyph], atom: Atom, mut indices: Vec<u64>, collect: bool) -> Option<u32> {
+    let n = atom.needle.len()
+    if n > text.len() { return .None }
+    if n == 1 || n == text.len() { return contiguous(text,atom,mut indices,collect) }
+    let first = 0u64
+    let at = 0u64
+    let k = 0u64
+    while at < text.len() && k < n {
+        if matches_char(text[at],atom,k) {
+            if k == 0 { first = at }
+            k += 1
+        }
+        at += 1
+    }
+    if k < n { return .None }
+    let last = text.len()
+    while last > at && !matches_char(text[last-1],atom,n-1) { last -= 1 }
+    if last-first == n { return greedy(text,atom,at,mut indices,collect) }
+    let width = last-first-n+1
+    if last-first > 2048 || width*n > 102400 { return greedy(text,atom,at,mut indices,collect) }
+    let prev: Vec<Cell> = Vec.filled(width,Cell {})
+    let row: Vec<Cell> = Vec.filled(width,Cell {})
+    let steps: Vec<u16> = if collect { Vec.filled(width*n,0u16) } else { [] }
+    for x in 0..width {
+        let item = text[first+x]
+        if matches_char(item,atom,0) { prev[x] = Cell { score:16+2*item.bonus, carry:item.bonus } }
+    }
+    for i in 1..n {
+        let gap = 0u32
+        let origin: Option<u64> = .None
+        for x in 0..width {
+            let item = text[first+i+x]
+            let diagonal = prev[x]
+            let result = Cell {}
+            if matches_char(item,atom,i) && (diagonal.score != 0 || origin is .Some(_)) {
+                let bonus = item.bonus
+                let carry = streak(diagonal.carry,bonus)
+                let together = diagonal.score+std.num.max<u32>(carry,bonus)
+                let split = gap+bonus
+                if diagonal.score != 0 && (together > split || origin is .None) {
+                    result = Cell { score:together+16, carry }
+                    if collect { steps[i*width+x] = x.to_u16() }
+                } else {
+                    result = Cell { score:split+16, carry:bonus }
+                    if collect { steps[i*width+x] = (origin ?? 0).to_u16() }
+                }
+            }
+            row[x] = result
+            gap = minus(gap,1)
+            let begin = minus(diagonal.score,3)
+            if diagonal.score != 0 && (origin is .None || begin > gap) {
+                gap = begin
+                origin = .Some(x)
+            }
+        }
+        std.mem.swap(mut prev,mut row)
+    }
+    let best = 0u64
+    for i in 1..width { if prev[i].score >= prev[best].score { best = i } }
+    if prev[best].score == 0 { return .None }
+    if collect {
+        let x = best
+        let i = n
+        while i > 0 {
+            i -= 1
+            indices.push(first+i+x)
+            x = steps[i*width+x].to_u64()
+        }
+    }
+    .Some(prev[best].score)
+}
+
+priv fn match_pattern(text: [Glyph], pattern: Pattern, mut indices: Vec<u64>, collect: bool) -> Option<u32> {
+    let score = 0u32
+    for atom in pattern.atoms {
+        if atom.needle.len() > text.len() {
+            if atom.negative { continue }
+            return .None
+        }
+        let hit = if atom.mode is .Fuzzy { fuzzy(text,atom,mut indices,collect) }
+            else { contiguous(text,atom,mut indices,collect && !atom.negative) }
+        if atom.negative {
+            if hit is .Some(_) { return .None }
+        } else {
+            let .Some(value) = hit else { return .None }
+            score += value
+        }
+    }
+    .Some(score)
+}
