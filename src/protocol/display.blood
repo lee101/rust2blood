@@ -1,0 +1,65 @@
+
+impl std.Show for RequestId {
+    fn show(id:Self,mut out:str) {
+        match id {
+            .String(text) => out.push(text),
+            .Integer(value) => std.Show.show(value,mut out),
+        }
+    }
+}
+impl std.Show for McpAuthStatus {
+    fn show(s:Self,mut out:str) {
+        out.push(match s {
+            .Unknown => "Unknown", .Unsupported => "Unsupported", .NotLoggedIn => "Not logged in",
+            .BearerToken => "Bearer token", .OAuth => "OAuth",
+        })
+    }
+}
+impl std.Show for InternalSessionSource {
+    fn show(s:Self,mut out:str) {
+        out.push(match s {
+            .MemoryConsolidation => "memory_consolidation",
+            .Guardian => "guardian",
+        })
+    }
+}
+impl std.Show for SubAgentSource {
+    fn show(s:Self,mut out:str) {
+        match s {
+            .Review => out.push("review"),
+            .Compact => out.push("compact"),
+            .MemoryConsolidation => out.push("memory_consolidation"),
+            .ThreadSpawn { parent_thread_id, depth, .. } => out.push("thread_spawn_${parent_thread_id}_d${depth}"),
+            .Other(other) => out.push(other),
+        }
+    }
+}
+impl std.Show for SessionSource {
+    fn show(s:Self,mut out:str) {
+        match s {
+            .Cli => out.push("cli"),
+            .VSCode => out.push("vscode"),
+            .Exec => out.push("exec"),
+            .Mcp => out.push("mcp"),
+            .Custom(other) => out.push(other),
+            .Internal(source) => out.push("internal_${source}"),
+            .SubAgent(source) => out.push("subagent_${source}"),
+            .Unknown => out.push("unknown"),
+        }
+    }
+}
+
+pub fn FinalOutput.render(output:FinalOutput, fmt:NumberFormat) -> str {
+    let usage = output.token_usage
+    let text = "Token usage: total=${fmt.format(usage.blended_total())} input=${fmt.format(usage.non_cached_input())}"
+    if usage.cached_input() > 0 { text.push(" (+ ${fmt.format(usage.cached_input())} cached)") }
+    text.push(" output=${fmt.format(usage.output_tokens)}")
+    if usage.reasoning_output_tokens > 0 { text.push(" (reasoning ${fmt.format(usage.reasoning_output_tokens)})") }
+    move text
+}
+pub fn FinalOutput.render_local(output:FinalOutput) -> str needs { std.sys.Env } {
+    output.render(NumberFormat.local())
+}
+impl std.Show for FinalOutput {
+    fn show(output:Self,mut out:str) { out.push(output.render(NumberFormat.for_locale("en-US"))) }
+}

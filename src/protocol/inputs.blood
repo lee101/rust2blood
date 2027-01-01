@@ -1,0 +1,74 @@
+
+pub fn ToolName.new(move ns:Option<str>, name:str) -> ToolName {
+    ToolName { ns:move ns, name:name.clone() }
+}
+pub fn TextElement.new(byte_range:ByteRange, move placeholder:Option<str>) -> TextElement {
+    TextElement { byte_range, placeholder:move placeholder }
+}
+pub fn TextElement.map_range(element:TextElement, map:(ByteRange) -> ByteRange) -> TextElement {
+    TextElement { byte_range:map(element.byte_range), placeholder:element.placeholder.clone() }
+}
+pub fn TextElement.set_placeholder(mut element:TextElement, move placeholder:Option<str>) {
+    element.placeholder = move placeholder
+}
+pub fn TextElement._placeholder_for_conversion_only(element:TextElement) -> Option<str> {
+    element.placeholder.clone()
+}
+pub fn TextElement.placeholder(element:TextElement, text:str) -> Option<str> {
+    if element.placeholder is .Some(value) { return .Some(value.clone()) }
+    let range = element.byte_range
+    if range.start > range.end || range.end > text.len() ||
+        !text.is_char_boundary(range.start) || !text.is_char_boundary(range.end) { return .None }
+    .Some(text[range.start..range.end].clone())
+}
+pub fn MemoryVersion.directory_name(version:MemoryVersion) -> str {
+    match version { .V1 => "memories", .V2 => "memories_v2" }
+}
+pub fn DynamicToolCallResult.success(result:DynamicToolCallResult) -> bool {
+    match result {
+        .ContentItems(response) => response.success,
+        .StructuredContent { success, .. } => success,
+        .Error { .. } => false,
+    }
+}
+pub fn PluginMcpRequirements.is_empty(config:PluginMcpRequirements) -> bool {
+    if config.mcp_servers is .Some(servers) { return servers.len() == 0 }
+    true
+}
+pub fn NetworkPolicyDecisionPayload.is_ask_from_decider(p:NetworkPolicyDecisionPayload) -> bool {
+    p.decision == .VAsk && p.source == .VDecider
+}
+pub fn RequestPermissionProfile.is_empty(req:RequestPermissionProfile) -> bool {
+    req.network is .None && req.file_system is .None
+}
+
+pub fn format_review_findings_block(findings:[ReviewFinding], selection:Option<Vec<bool>>) -> str {
+    let result = if findings.len() > 1 { "\nFull review comments:" } else { "\nReview comment:" }
+    for i in 0..findings.len() {
+        let f = findings[i]
+        let loc = f.code_location
+        result.push("\n\n- ")
+        if selection is .Some(flags) {
+            if i >= flags.len() || flags[i] { result.push("[x] ") } else { result.push("[ ] ") }
+        }
+        result.push(f.title)
+        result.push(" \u{2014} ")
+        result.push(loc.absolute_file_path)
+        result.push(":")
+        result.push(std.text.show(loc.line_range.start))
+        result.push("-")
+        result.push(std.text.show(loc.line_range.end))
+        for line in std.text.lines_views(f.body) { result.push("\n  "); result.push(line) }
+    }
+    move result
+}
+pub fn render_review_output_text(output:ReviewOutputEvent) -> str {
+    let result = output.overall_explanation.trim().clone()
+    if !output.findings.is_empty() {
+        if !result.is_empty() { result.push("\n\n") }
+        let findings = format_review_findings_block(output.findings,.None)
+        result.push(findings.trim())
+    }
+    if result.is_empty() { return REVIEW_FALLBACK_MESSAGE }
+    move result
+}

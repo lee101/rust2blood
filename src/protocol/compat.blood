@@ -1,0 +1,260 @@
+
+priv fn api_path_uri(value:str) -> @codex-utils-path-uri@.PathUri fails { std.json.Bad } {
+    if (try @codex-utils-path-uri@.PathUri.parse(value)) is .Ok(uri) { return uri.clone() }
+    let path = @codex-utils-path-uri@.LegacyAppPathString.from_string(value)
+    let .Some(uri) = path.to_inferred_path_uri() else { fail wire_error(0,"absolute API path") }
+    uri.clone()
+}
+priv fn optional_timestamp(raw:Option<std.json.Value>) -> Option<UtcTimestamp> {
+    if raw is .Some(value) && value.as_str() is .Some(text) {
+        if (try UtcTimestamp.parse(text)) is .Ok(t) { return .Some(t) }
+    }
+    .None
+}
+priv fn model_selector_multi_agent_version(raw:Option<str>) -> Option<MultiAgentVersion> {
+    std.json.decode<Option<MultiAgentVersion>>(std.json.encode(raw)) ?? .None
+}
+priv fn model_selector_tool_mode(raw:Option<str>) -> Option<ToolMode> {
+    std.json.decode<Option<ToolMode>>(std.json.encode(raw)) ?? .None
+}
+priv fn show_reasoning_content(parts:Option<Vec<ReasoningItemContent>>) -> bool {
+    let .Some(items) = parts else { return true }
+    for item in items { if item is .ReasoningText { text:_ } { return true } }
+    false
+}
+
+pub fn default_input_modalities() -> Vec<InputModality> { [.Text,.Image] }
+pub fn serialize_model_infos_with_legacy_base(models:Vec<ModelInfo>) -> str {
+    let result = "["
+    for i in 0..models.len() {
+        if i != 0 { result.push(",") }
+        let json = std.json.encode(models[i])
+        let text = ""
+        if models[i].model_messages is .Some(messages) && messages.instructions_template is .Some(s) {
+            text = s.clone()
+        }
+        result.push(json[0..json.len()-1])
+        result.push(",\"base_instructions\":")
+        result.push(std.json.encode(text))
+        result.push("}")
+    }
+    result.push("]")
+    move result
+}
+pub fn deserialize_model_infos_with_legacy_base(values:Vec<std.json.Value>) -> Vec<ModelInfo> fails { std.json.Bad } {
+    let models = Vec.with_capacity<ModelInfo>(values.len())
+    for row in values {
+        let model = std.json.decode<ModelInfo>(std.json.encode(row))?
+        let legacy = row.get("base_instructions") ?? .Null
+        if !legacy.is_null() && !legacy.is_str() { fail wire_error(0,"base_instructions") }
+        let messages = model.model_messages.take() ?? ModelMessages {}
+        if messages.instructions_template is .None {
+            let .Some(text) = legacy.as_str() else { fail wire_error(0,"instruction template") }
+            messages.instructions_template = .Some(text.clone())
+        }
+        model.model_messages = .Some(move messages)
+        models.push(move model)
+    }
+    move models
+}
+
+priv fn legacy_tool(value:std.json.Value) -> bool {
+    value.get_view("type") is .None || value.get_view("namespace") is .Some(_) ||
+        value.get_view("exposeToContext") is .Some(_)
+}
+pub fn normalize_dynamic_tool_specs(input:Vec<std.json.Value>) -> Vec<DynamicToolSpec> fails { std.json.Bad } {
+    let old = false
+    let canonical = false
+    for value in input {
+        if legacy_tool(value) { old = true }
+        if value.get_view("type") is .Some(_) { canonical = true }
+        if value.get_view("tools") is .Some(tools) && tools.is_array() {
+            for i in 0..tools.len() {
+                if tools.at_view(i) is .Some(nested) && legacy_tool(nested) { old = true }
+            }
+        }
+    }
+    if canonical && old { fail wire_error(0,"consistent dynamic tool format") }
+    if !old {
+        let tools = Vec.with_capacity<DynamicToolSpec>(input.len())
+        for v in input { tools.push(std.json.decode<DynamicToolSpec>(std.json.encode(v))?) }
+        return move tools
+    }
+    let legacy = Vec.new<(Option<str>,DynamicToolFunctionSpec)>()
+    for v in input {
+        let item = std.json.decode<LegacyDynamicToolSpec>(std.json.encode(v))?
+        let deferred = item.defer_loading ?? !(item.expose_to_context ?? true)
+        let func = DynamicToolFunctionSpec {
+            name:move item.name, description:move item.description, input_schema:move item.input_schema,
+            output_schema:move item.output_schema, defer_loading:deferred,
+        }
+        legacy.push((move item.ns,move func))
+    }
+    group_dynamic_tools_by_namespace(legacy)
+}
+pub fn group_dynamic_tools_by_namespace(tools:Vec<(Option<str>,DynamicToolFunctionSpec)>) -> Vec<DynamicToolSpec> {
+    let indices = Map.new<str,u64>()
+    let positions = Vec.new<(bool,u64)>()
+    let groups = Vec.new<DynamicToolNamespaceSpec>()
+    for i in 0..tools.len() {
+        let (key,func) = tools[i]
+        let .Some(ns) = key else { positions.push((false,i)); continue }
+        let index = indices.get(ns) catch { _ => {
+            let added = groups.len()
+            indices.insert(ns.clone(),added)
+            positions.push((true,added))
+            groups.push(DynamicToolNamespaceSpec { name:ns.clone(), description:"", tools:[] })
+            added
+        } }
+        groups[index].tools.push(.Function(func.clone()))
+    }
+    let result = Vec.with_capacity<DynamicToolSpec>(positions.len())
+    for (group,index) in positions {
+        if group { result.push(.Namespace(groups[index].clone())) }
+        else { let (_,func) = tools[index]; result.push(.Function(func.clone())) }
+    }
+    move result
+}
+pub fn deserialize_dynamic_tool_specs(values:Option<Vec<std.json.Value>>) -> Option<Vec<DynamicToolSpec>> fails { std.json.Bad } {
+    let .Some(input) = values else { return .None }
+    .Some(normalize_dynamic_tool_specs(input)?)
+}
+
+priv fn optional_wire_value<T:std.Json>(data:Option<std.json.Value>) -> Option<T> {
+    if data is .Some(raw) {
+        let parsed = std.json.decode<T>(raw.encode()) catch { _ => { return .None } }
+        return .Some(move parsed)
+    }
+    .None
+}
+priv fn stored_provenance(current:Option<ContentItemProvenance>, injected:Option<bool>, source:Option<str>) -> ContentItemProvenance {
+    if current is .Some(value) { return value.clone() }
+    if source is .Some(label) { return .Tool { ns:.Some(ContentItemNamespace.parse(label)) } }
+    if injected == .Some(true) { return .Harness { hook:false } }
+    .Unknown
+}
+priv fn known_cyber_programs(input:Vec<str>) -> Vec<CyberAccessProgram> {
+    let result:Vec<CyberAccessProgram> = []
+    for program in input {
+        match program {
+            "standard" => result.push(.Standard),
+            "daybreak_blue" => result.push(.DaybreakBlue),
+            "daybreak_red" => result.push(.DaybreakRed),
+            _ => {},
+        }
+    }
+    move result
+}
+
+priv fn thread_statuses(raw:Map<str,AgentStatus>) -> Map<ThreadId,AgentStatus> fails { std.json.Bad } {
+    let result:Map<ThreadId,AgentStatus> = Map.new()
+    let keys = raw.keys_view()
+    let values = raw.values_view()
+    for i in 0..keys.len() {
+        let .Ok(id) = ThreadId.from_string(keys[i]) else { fail wire_error(0,"agent thread id") }
+        result.insert(id,values[i].clone())
+    }
+    move result
+}
+priv fn write_thread_statuses(key:str, states:Map<ThreadId,AgentStatus>, mut comma:bool, mut out:[u8], mut at:u64) {
+    if comma { std.json.put(mut out,mut at,",") }
+    std.json.put_str(mut out,mut at,key)
+    std.json.put(mut out,mut at,":{")
+    let sep = false
+    let ids = states.keys_view()
+    let values = states.values_view()
+    for i in 0..ids.len() { write_field(std.text.show(ids[i]),values[i],mut sep,mut out,mut at) }
+    std.json.put(mut out,mut at,"}")
+    comma = true
+}
+
+@derive(std.Json)
+@std.Json(deny_unknown_fields)
+priv struct TaggedPlan {
+    @std.Json(rename:"type") label:str
+    explanation:Option<str>
+    plan:Vec<PlanItemArg>
+}
+priv fn tagged_plan(bytes:[u8], mut at:u64, depth:u64) -> UpdatePlanArgs fails { std.json.Bad } {
+    if is_sequence(bytes,at) { return UpdatePlanArgs.from_json_at(bytes,mut at,depth)? }
+    let update = TaggedPlan.from_json_at(bytes,mut at,depth)?
+    UpdatePlanArgs { explanation:move update.explanation, plan:move update.plan }
+}
+pub fn ModelProviderAuthInfo.resolve_defaults(mut auth:ModelProviderAuthInfo) needs { std.sys.Fs } fails { std.sys.IoError } {
+    if auth.cwd is .None { auth.cwd = .Some(@codex-utils-absolute-path@.AbsolutePathBuf.current_dir()?) }
+}
+pub fn ModelProviderAuthInfo.timeout(auth:ModelProviderAuthInfo) -> Duration { Duration.from_millis(auth.timeout_ms.get()) }
+pub fn ModelProviderAuthInfo.refresh_interval(auth:ModelProviderAuthInfo) -> Option<Duration> {
+    if auth.refresh_interval_ms == 0 { return .None }
+    .Some(Duration.from_millis(auth.refresh_interval_ms))
+}
+
+@derive(std.Json)
+@std.Json(transparent)
+priv struct WireCwdPath { value:@codex-utils-absolute-path@.AbsolutePathBuf }
+priv struct WireCwd { value:Option<@codex-utils-absolute-path@.AbsolutePathBuf> }
+impl std.Json for WireCwd {
+    fn to_json(x:Self, mut out:[u8], mut at:u64) {
+        x.value.to_json(mut out,mut at)
+    }
+    fn from_json(bytes:[u8], mut at:u64) -> Self fails { std.json.Bad } {
+        WireCwd.from_json_at(bytes,mut at,0)?
+    }
+    fn from_json_at(bytes:[u8], mut at:u64, depth:u64) -> Self fails { std.json.Bad } {
+        let raw = WireCwdPath.from_json_at(bytes,mut at,depth)?
+        WireCwd { value:.Some(move raw.value) }
+    }
+    fn absent() -> Self fails { std.json.Bad } { fail wire_error(0,"WireCwd") }
+}
+pub fn ModelProviderAuthInfo.decode(text:str) -> ModelProviderAuthInfo needs { std.sys.Fs } fails { std.json.Bad, std.sys.IoError } {
+    let auth = std.json.decode<ModelProviderAuthInfo>(text)?
+    auth.resolve_defaults()?
+    move auth
+}
+
+priv fn stored_meta(bytes:[u8], mut at:u64, depth:u64) -> SessionMeta fails { std.json.Bad } {
+    let pos = at
+    if (try SessionMeta.from_json_at(bytes,mut pos,depth)) is .Ok(meta) { at = pos; return meta.clone() }
+    let raw = std.Json.from_json_at<Map<str,std.json.Value>>(bytes,mut at,depth)?
+    if raw.contains_str("session_id") { fail wire_error(at,"session metadata") }
+    let .Some(id) = raw.get_cloned_str("id") else { fail wire_error(at,"id") }
+    raw.insert("session_id",id.clone())
+    std.json.decode<SessionMeta>(std.json.encode(raw))?
+}
+
+pub fn EventMsg.is_public(message:EventMsg) -> bool {
+    match message {
+        .NetworkApprovalResolved { .. } => false,
+        .PermissionReplyError { .. } => false,
+        .PrivateSessionEvent(_) => false,
+        _ => true,
+    }
+}
+pub fn EventMsg.encode_checked(message:EventMsg) -> str fails { std.json.Bad } {
+    if !message.is_public() { fail wire_error(0,"internal event cannot be serialized") }
+    if message is .SessionConfigured(event) { let _ = event.permission_profile.encode_checked()? }
+    std.json.encode(message)
+}
+pub fn Event.encode_checked(event:Event) -> str fails { std.json.Bad } {
+    let _ = event.msg.encode_checked()?
+    std.json.encode(event)
+}
+pub fn EventMsg.decode(text:str) -> EventMsg needs { std.sys.Fs } fails { std.json.Bad } {
+    if is_sequence(text,0) { return std.json.decode<EventMsg>(text)? }
+    let tag = std.json.decode<TypeTag>(text)?
+    if tag.label == "session_configured" { return .SessionConfigured(SessionConfiguredEvent.decode(text)?) }
+    std.json.decode<EventMsg>(text)?
+}
+@derive(std.Json)
+priv struct StoredEvent { id:str, msg:std.json.Value }
+pub fn Event.decode(text:str) -> Event needs { std.sys.Fs } fails { std.json.Bad } {
+    if (try std.json.decode<Event>(text)) is .Ok(event) { return event.clone() }
+    let raw = if is_sequence(text,0) {
+        let fields = std.json.decode<Vec<std.json.Value>>(text)?
+        if fields.len() != 2 { fail wire_error(0,"event fields") }
+        let .Some(id) = fields[0].as_str() else { fail wire_error(0,"event id") }
+        StoredEvent { id:id.clone(), msg:fields[1].clone() }
+    } else { std.json.decode<StoredEvent>(text)? }
+    let msg = EventMsg.decode(raw.msg.encode())?
+    Event { id:move raw.id, msg:move msg }
+}

@@ -1,0 +1,238 @@
+
+priv fn wire_error(at:u64, expected:str) -> std.json.Bad {
+    std.json.Bad { at, expected:expected.clone(), found:.Other }
+}
+
+@derive(std.Eq, Copy)
+pub struct Nonzero { priv value:u64 }
+pub fn Nonzero.new(n:u64) -> Option<Nonzero> {
+    if n == 0 { return .None }
+    .Some(Nonzero { value:n })
+}
+pub fn Nonzero.get(n:Nonzero) -> u64 { n.value }
+impl std.Json for Nonzero {
+    fn to_json(x:Self, mut out:[u8], mut at:u64) { x.value.to_json(mut out,mut at) }
+    fn from_json(bytes:[u8], mut at:u64) -> Self fails { std.json.Bad } { Nonzero.from_json_at(bytes,mut at,0)? }
+    fn from_json_at(bytes:[u8], mut at:u64, depth:u64) -> Self fails { std.json.Bad } {
+        let n = std.Json.from_json_at<u64>(bytes,mut at,depth)?
+        let .Some(x) = Nonzero.new(n) else { fail wire_error(at,"nonzero integer") }
+        x
+    }
+    fn absent() -> Self fails { std.json.Bad } { fail wire_error(0,"nonzero integer") }
+}
+
+@derive(std.Eq, Copy, std.Json)
+@std.Json(transparent)
+pub struct ProtocolUuid { pub id:ThreadId }
+pub fn ProtocolUuid.from_uuid(value:std.Uuid) -> ProtocolUuid {
+    ProtocolUuid { id:ThreadId.from_u128(value.hi,value.lo) }
+}
+pub fn ProtocolUuid.as_uuid(value:ProtocolUuid) -> std.Uuid { value.id.as_uuid() }
+impl std.Show for ProtocolUuid {
+    fn show(value:Self, mut out:str) { out.push(std.text.show(value.id)) }
+}
+
+@derive(std.Eq, Copy)
+pub struct Duration { pub secs:u64, pub nanos:u32 }
+pub fn Duration.from_millis(ms:u64) -> Duration {
+    Duration { secs:ms/1000, nanos:((ms%1000)*1000000).to_u32() }
+}
+pub fn Duration.as_millis(d:Duration) -> u64 {
+    let fraction = d.nanos.to_u64()/1000000
+    if d.secs > (18446744073709551615u64-fraction)/1000 { return 18446744073709551615u64 }
+    d.secs*1000+fraction
+}
+@derive(std.Json)
+priv struct SerdeDuration { secs:u64, nanos:u32 }
+impl std.Json for Duration {
+    fn to_json(x:Self, mut out:[u8], mut at:u64) { SerdeDuration { secs:x.secs, nanos:x.nanos }.to_json(mut out,mut at) }
+    fn from_json(bytes:[u8], mut at:u64) -> Self fails { std.json.Bad } { Duration.from_json_at(bytes,mut at,0)? }
+    fn from_json_at(bytes:[u8], mut at:u64, depth:u64) -> Self fails { std.json.Bad } {
+        let raw = SerdeDuration.from_json_at(bytes,mut at,depth)?
+        let extra = raw.nanos.to_u64()/1000000000
+        if raw.secs > 18446744073709551615u64-extra { fail wire_error(at,"duration") }
+        Duration { secs:raw.secs+extra, nanos:raw.nanos%1000000000 }
+    }
+    fn absent() -> Self fails { std.json.Bad } { fail wire_error(0,"duration") }
+}
+@derive(std.Eq, Copy, std.Json)
+pub struct SystemTime { pub secs_since_epoch:u64, pub nanos_since_epoch:u32 }
+
+@derive(std.Eq, Copy)
+pub struct UtcTimestamp { pub ns:i64 }
+pub fn UtcTimestamp.parse(s:str) -> UtcTimestamp fails { std.Malformed } {
+    UtcTimestamp { ns:std.time.parse_rfc3339(s)?.ns }
+}
+pub fn UtcTimestamp.rfc3339(t:UtcTimestamp) -> str {
+    std.time.format_rfc3339(std.time.Timestamp { ns:t.ns })
+}
+impl std.Json for UtcTimestamp {
+    fn to_json(x:Self, mut out:[u8], mut at:u64) { x.rfc3339().to_json(mut out,mut at) }
+    fn from_json(bytes:[u8], mut at:u64) -> Self fails { std.json.Bad } { UtcTimestamp.from_json_at(bytes,mut at,0)? }
+    fn from_json_at(bytes:[u8], mut at:u64, depth:u64) -> Self fails { std.json.Bad } {
+        let s = std.Json.from_json_at<str>(bytes,mut at,depth)?
+        UtcTimestamp.parse(s) catch { _ => fail wire_error(at,"RFC3339 timestamp") }
+    }
+    fn absent() -> Self fails { std.json.Bad } { fail wire_error(0,"timestamp") }
+}
+
+pub struct SeccompError { pub message:str }
+pub enum JoinFailure { Cancelled, Panicked(str) }
+@derive(std.Eq)
+pub struct EnvironmentVariablePattern { pub pattern:str, pub case_insensitive:bool = false }
+
+@derive(std.Eq)
+pub enum McpToolResult { Ok(CallToolResult), Err(str) }
+@derive(std.Json)
+@std.Json(deny_unknown_fields)
+priv struct McpSuccess { @std.Json(rename:"Ok") value:CallToolResult }
+@derive(std.Json)
+@std.Json(deny_unknown_fields)
+priv struct McpFailure { @std.Json(rename:"Err") reason:str }
+impl std.Json for McpToolResult {
+    fn to_json(x:Self, mut out:[u8], mut at:u64) {
+        match x {
+            .Ok(result) => {
+                std.json.put(mut out,mut at,"{\"Ok\":")
+                result.to_json(mut out,mut at)
+            },
+            .Err(reason) => {
+                std.json.put(mut out,mut at,"{\"Err\":")
+                reason.to_json(mut out,mut at)
+            },
+        }
+        std.json.put(mut out,mut at,"}")
+    }
+    fn from_json(bytes:[u8], mut at:u64) -> Self fails { std.json.Bad } { McpToolResult.from_json_at(bytes,mut at,0)? }
+    fn from_json_at(bytes:[u8], mut at:u64, depth:u64) -> Self fails { std.json.Bad } {
+        let pos = at
+        if (try McpSuccess.from_json_at(bytes,mut pos,depth)) is .Ok(success) {
+            at = pos
+            return .Ok(success.value.clone())
+        }
+        let failure = McpFailure.from_json_at(bytes,mut at,depth)?
+        .Err(move failure.reason)
+    }
+    fn absent() -> Self fails { std.json.Bad } { fail wire_error(0,"tool result") }
+}
+
+@derive(std.Json)
+priv struct TypeTag { @std.Json(rename:"type") label:str }
+@derive(std.Json)
+priv struct KindTag { @std.Json(rename:"kind") label:str }
+@derive(std.Json)
+priv struct ModeTag { @std.Json(rename:"mode") label:str }
+@derive(std.Json)
+priv struct MatchTag { @std.Json(rename:"match") label:str }
+
+priv fn write_field<T:std.Json>(key:str, value:T, mut comma:bool, mut out:[u8], mut at:u64) {
+    if comma { std.json.put(mut out,mut at,",") }
+    std.json.put_str(mut out,mut at,key)
+    std.json.put(mut out,mut at,":")
+    std.Json.to_json<T>(value,mut out,mut at)
+    comma = true
+}
+
+// The embedded value is always an object. Reuse its braces to avoid
+// serializing, copying and reparsing large tool outputs or attachments.
+priv fn merge_fields<T:std.Json>(value:T, mut comma:bool, mut out:[u8], mut at:u64) {
+    let before = at
+    if !comma && at > 0 { at -= 1 }
+    let start = at
+    std.Json.to_json<T>(value,mut out,mut at)
+    if at == start+2 { at = before; return }
+    if comma && start < out.len() { out[start] = 44 }
+    at -= 1
+    comma = true
+}
+priv fn write_tagged<T:std.Json>(key:str, label:str, payload:T, mut out:[u8], mut at:u64) {
+    std.json.put(mut out,mut at,"{")
+    let comma = false
+    write_field(key,label,mut comma,mut out,mut at)
+    merge_fields(payload,mut comma,mut out,mut at)
+    std.json.put(mut out,mut at,"}")
+}
+priv fn external_variant(bytes:[u8], mut at:u64, depth:u64) -> str fails { std.json.Bad } {
+    let i = std.json.skip_ws(bytes,at)
+    if i >= bytes.len() || bytes[i] != 123 || depth > 127 { fail wire_error(i,"enum") }
+    at = i+1
+    let name = std.Json.from_json_at<str>(bytes,mut at,depth+1)?
+    let colon = std.json.skip_ws(bytes,at)
+    if colon >= bytes.len() || bytes[colon] != 58 { fail wire_error(colon,":") }
+    at = colon+1
+    move name
+}
+priv fn finish_external(bytes:[u8], mut at:u64) fails { std.json.Bad } {
+    let pos = std.json.skip_ws(bytes,at)
+    if pos >= bytes.len() || bytes[pos] != 125 { fail wire_error(pos,"end of variant") }
+    at = pos+1
+}
+priv fn decode_base64(s:str) -> Vec<u8> fails { std.json.Bad } {
+    std.enc.base64_decode_vec(s,.Standard) catch { _ => fail wire_error(0,"base64") }
+}
+priv fn encode_base64(bytes:[u8]) -> str { std.enc.base64_str(bytes,.Standard) }
+
+impl std.Default for ResponseItemAnnotations {
+    fn default() -> Self { ResponseItemAnnotations { retain:false, kind:.None } }
+}
+
+// Serde accepts named structs as positional sequences as well as objects.
+// Only the uncommon sequence form needs an intermediate representation;
+// the ordinary object path decodes straight into typed fields.
+priv fn is_sequence(bytes:[u8], at:u64) -> bool {
+    let i = std.json.skip_ws(bytes,at)
+    i < bytes.len() && bytes[i] == 91
+}
+priv fn sequence_record<T:std.Json>(bytes:[u8], mut at:u64, depth:u64, names:[str], required:u64) -> T fails { std.json.Bad } {
+    let fields = std.Json.from_json_at<Vec<std.json.Value>>(bytes,mut at,depth)?
+    if fields.len() < required || fields.len() > names.len() { fail wire_error(at,"record field count") }
+    let object:Map<str,std.json.Value> = Map.new()
+    for i in 0..fields.len() { object.insert(names[i].clone(),fields[i].clone()) }
+    let start:u64 = 0
+    let body = std.json.encode(object)
+    std.Json.from_json_at<T>(body,mut start,depth)?
+}
+
+@derive(std.Json)
+priv struct StateTag { @std.Json(rename:"state") label:str }
+priv struct TaggedSequence {
+    label:str
+    payload:str
+}
+priv fn tagged_sequence(bytes:[u8], mut at:u64, depth:u64) -> TaggedSequence fails { std.json.Bad } {
+    let fields = std.Json.from_json_at<Vec<std.json.Value>>(bytes,mut at,depth)?
+    let first = fields.remove(0) catch { _ => fail wire_error(at,"missing variant") }
+    let .Some(label) = first.as_str() else { fail wire_error(at,"variant name") }
+    TaggedSequence { label:label.clone(), payload:std.json.encode(fields) }
+}
+priv fn require_unit_variant(item:TaggedSequence) fails { std.json.Bad } {
+    if item.payload != "[]" { fail wire_error(0,"unit variant") }
+}
+
+@derive(std.Json)
+@std.Json(deny_unknown_fields)
+priv struct CompactedTag { @std.Json(rename:"type") label:str }
+priv fn compacted_event(bytes:[u8], mut at:u64, depth:u64) -> ContextCompactedEvent fails { std.json.Bad } {
+    if is_sequence(bytes,at) {
+        let fields = std.Json.from_json_at<Vec<std.json.Value>>(bytes,mut at,depth)?
+        if !fields.is_empty() { fail wire_error(at,"unit event") }
+    } else {
+        let _ = CompactedTag.from_json_at(bytes,mut at,depth)?
+    }
+    ContextCompactedEvent {}
+}
+
+priv fn read_unit(bytes:[u8], mut at:u64, depth:u64) fails { std.json.Bad } {
+    let raw = std.Json.from_json_at<std.json.Value>(bytes,mut at,depth)?
+    if !raw.is_null() { fail wire_error(at,"unit") }
+}
+priv fn unit_label(bytes:[u8], mut at:u64, depth:u64) -> str fails { std.json.Bad } {
+    let start = std.json.skip_ws(bytes,at)
+    if start < bytes.len() && bytes[start] == 123 {
+        let name = external_variant(bytes,mut at,depth)?
+        read_unit(bytes,mut at,depth+1)?
+        finish_external(bytes,mut at)?
+        return move name
+    }
+    std.Json.from_json_at<str>(bytes,mut at,depth)?
+}

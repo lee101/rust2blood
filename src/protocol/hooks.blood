@@ -1,0 +1,96 @@
+
+priv fn toml_value(value:std.json.Value) -> bool {
+    match value {
+        .Null => false,
+        .Number { .. } => value.as_u64() is .None || value.as_i64() is .Some(_),
+        .List { items } => {
+            for child in std.buf.view_of(items) { if !toml_value(child) { return false } }
+            true
+        },
+        .Object { values, .. } => {
+            for child in std.buf.view_of(values) { if !toml_value(child) { return false } }
+            true
+        },
+        _ => true,
+    }
+}
+priv fn hook_input(move input:Map<str,std.json.Value>) -> Map<str,std.json.Value> fails { std.json.Bad } {
+    for item in input.values_view() {
+        if !toml_value(item) { fail wire_error(0,"MCP hook input must be representable as TOML") }
+    }
+    move input
+}
+
+pub fn HookEventsToml.is_empty(config:HookEventsToml) -> bool {
+    config.pre_model_request.is_empty() &&
+        config.post_model_request.is_empty() &&
+        config.pre_tool_use.is_empty() &&
+        config.permission_request.is_empty() &&
+        config.post_tool_use.is_empty() &&
+        config.pre_compact.is_empty() &&
+        config.post_compact.is_empty() &&
+        config.session_start.is_empty() &&
+        config.session_end.is_empty() &&
+        config.user_prompt_submit.is_empty() &&
+        config.subagent_start.is_empty() &&
+        config.subagent_stop.is_empty() &&
+        config.stop.is_empty() &&
+        config.interrupt.is_empty()
+}
+priv fn handlers(groups:[MatcherGroup]) -> u64 {
+    let count = 0u64
+    for group in groups { count += group.hooks.len() }
+    count
+}
+pub fn HookEventsToml.handler_count(config:HookEventsToml) -> u64 {
+    handlers(config.pre_model_request) +
+        handlers(config.post_model_request) +
+        handlers(config.pre_tool_use) +
+        handlers(config.permission_request) +
+        handlers(config.post_tool_use) +
+        handlers(config.pre_compact) +
+        handlers(config.post_compact) +
+        handlers(config.session_start) +
+        handlers(config.session_end) +
+        handlers(config.user_prompt_submit) +
+        handlers(config.subagent_start) +
+        handlers(config.subagent_stop) +
+        handlers(config.stop) +
+        handlers(config.interrupt)
+}
+pub fn HookEventsToml.into_matcher_groups(move config:HookEventsToml) -> Vec<(HookEventName,Vec<MatcherGroup>)> {
+    [
+        (.PreModelRequest,move config.pre_model_request),
+        (.PostModelRequest,move config.post_model_request),
+        (.PreToolUse,move config.pre_tool_use),
+        (.PermissionRequest,move config.permission_request),
+        (.PostToolUse,move config.post_tool_use),
+        (.PreCompact,move config.pre_compact),
+        (.PostCompact,move config.post_compact),
+        (.SessionStart,move config.session_start),
+        (.SessionEnd,move config.session_end),
+        (.UserPromptSubmit,move config.user_prompt_submit),
+        (.SubagentStart,move config.subagent_start),
+        (.SubagentStop,move config.subagent_stop),
+        (.Stop,move config.stop),
+        (.Interrupt,move config.interrupt),
+    ]
+}
+
+// A visitor keeps the mutable groups scoped to their owning configuration.
+pub fn HookEventsToml.matcher_groups_mut(mut config:HookEventsToml, visit:(HookEventName,mut Vec<MatcherGroup>) -> ()) {
+    visit(.PreModelRequest,mut config.pre_model_request)
+    visit(.PostModelRequest,mut config.post_model_request)
+    visit(.PreToolUse,mut config.pre_tool_use)
+    visit(.PermissionRequest,mut config.permission_request)
+    visit(.PostToolUse,mut config.post_tool_use)
+    visit(.PreCompact,mut config.pre_compact)
+    visit(.PostCompact,mut config.post_compact)
+    visit(.SessionStart,mut config.session_start)
+    visit(.SessionEnd,mut config.session_end)
+    visit(.UserPromptSubmit,mut config.user_prompt_submit)
+    visit(.SubagentStart,mut config.subagent_start)
+    visit(.SubagentStop,mut config.subagent_stop)
+    visit(.Stop,mut config.stop)
+    visit(.Interrupt,mut config.interrupt)
+}

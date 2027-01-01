@@ -6,10 +6,20 @@ use crate::target::Target;
 use serde_json::Value;
 use std::{collections::BTreeMap, path::Path};
 
+#[path = "protocol/mod.rs"]
+mod protocol;
+#[path = "source_pin.rs"]
+mod source_pin;
+
+enum Source {
+    Modules(&'static [(&'static str, &'static str)]),
+    Pinned(&'static str),
+}
+
 pub(super) struct Port {
     package: &'static str,
     platform: Platform,
-    modules: &'static [(&'static str, &'static str)],
+    source: Source,
     deps: &'static [(&'static str, bool, &'static [&'static str])],
     pub types: &'static [&'static str],
     pub functions: &'static [(&'static str, usize)],
@@ -41,13 +51,14 @@ impl Platform {
 }
 
 const PORTS: &[Port] = &[
+    protocol::PORT,
     Port {
         platform: Platform::Linux,
         package: "codex-websocket-client",
-        modules: &[
+        source: Source::Modules(&[
             ("lib.rs", include_str!("ws_lib.rs.in")),
             ("dialer.rs", include_str!("ws_dialer.rs.in")),
-        ],
+        ]),
         deps: &[
             ("codex-http-client", true, &[]),
             ("futures", false, &[]),
@@ -77,10 +88,10 @@ const PORTS: &[Port] = &[
     Port {
         package: "codex-windows-sandbox-test-support",
         platform: Platform::WindowsTestHelper,
-        modules: &[
+        source: Source::Modules(&[
             ("lib.rs", include_str!("sandbox_guard.rs.in")),
             ("staging.rs", include_str!("sandbox_staging.rs.in")),
-        ],
+        ]),
         deps: &[("dirs", true, &[])],
         types: &["WindowsSandboxAccountTestGuard"],
         functions: &[],
@@ -89,7 +100,7 @@ const PORTS: &[Port] = &[
     Port {
         package: "codex-file-watcher",
         platform: Platform::Linux,
-        modules: &[("lib.rs", include_str!("file_watcher_lib.rs.in"))],
+        source: Source::Modules(&[("lib.rs", include_str!("file_watcher_lib.rs.in"))]),
         deps: &[
             ("notify", true, &[]),
             ("tokio", true, &["macros", "rt", "sync", "time"]),
@@ -111,12 +122,12 @@ const PORTS: &[Port] = &[
     Port {
         package: "codex-file-search",
         platform: Platform::Linux,
-        modules: &[
+        source: Source::Modules(&[
             ("lib.rs", include_str!("file_search_lib.rs.in")),
             ("cli.rs", include_str!("file_search_cli.rs.in")),
             ("snapshot.rs", include_str!("file_search_snapshot.rs.in")),
             ("main.rs", include_str!("file_search_main.rs.in")),
-        ],
+        ]),
         deps: &[
             ("anyhow", true, &[]),
             ("clap", true, &["derive"]),
@@ -160,7 +171,7 @@ const PORTS: &[Port] = &[
     Port {
         package: "codex-utils-pty",
         platform: Platform::Linux,
-        modules: &[
+        source: Source::Modules(&[
             ("lib.rs", include_str!("utils_pty_lib.rs.in")),
             ("child.rs", include_str!("utils_pty_child.rs.in")),
             (
@@ -196,7 +207,7 @@ const PORTS: &[Port] = &[
                 include_str!("utils_pty_spawn_helper_main.rs.in"),
             ),
             ("unix_io.rs", include_str!("utils_pty_unix_io.rs.in")),
-        ],
+        ]),
         deps: &[
             ("anyhow", true, &[]),
             ("portable-pty", true, &[]),
@@ -253,12 +264,12 @@ const PORTS: &[Port] = &[
     Port {
         package: "codex-plugin-host",
         platform: Platform::Linux,
-        modules: &[
+        source: Source::Modules(&[
             ("lib.rs", include_str!("plugin_host_lib.rs.in")),
             ("protocol.rs", include_str!("plugin_host_protocol.rs.in")),
             ("framing.rs", include_str!("plugin_host_framing.rs.in")),
             ("process.rs", include_str!("plugin_host_process.rs.in")),
-        ],
+        ]),
         deps: &[
             ("codex-utils-process", true, &[]),
             ("codex-utils-pty", true, &[]),
@@ -299,7 +310,7 @@ const PORTS: &[Port] = &[
     Port {
         package: "codex-realtime-webrtc",
         platform: Platform::Linux,
-        modules: &[
+        source: Source::Modules(&[
             ("lib.rs", include_str!("webrtc_lib.rs.in")),
             ("protocol.rs", include_str!("webrtc_protocol.rs.in")),
             ("helper_exit.rs", include_str!("webrtc_helper_exit.rs.in")),
@@ -311,7 +322,7 @@ const PORTS: &[Port] = &[
             ("linux_alsa.rs", include_str!("webrtc_linux_alsa.rs.in")),
             ("voice_call.rs", include_str!("webrtc_voice_call.rs.in")),
             ("session.rs", include_str!("webrtc_session.rs.in")),
-        ],
+        ]),
         deps: &[
             ("anyhow", true, &[]),
             ("codex-build-info", true, &[]),
@@ -402,16 +413,22 @@ impl Port {
 
     pub(super) fn translate(
         &self,
+        root: &Path,
         source: &Path,
         target: &Target,
         ns: &str,
         entries: &[Value],
         libs: &BTreeMap<String, links::Library>,
     ) -> Result<String, String> {
-        if source.file_name().is_none_or(|s| s != self.modules[0].0) {
-            return Err(format!("unexpected {} source root", self.package));
-        }
         let reference = self.platform.reference(target)?;
+        let modules = match self.source {
+            Source::Pinned(manifest) if source == root.join("src/lib.rs") => {
+                source_pin::check(root, manifest)?;
+                &[][..]
+            }
+            Source::Modules(files) if source.file_name().is_some_and(|s| s == files[0].0) => files,
+            _ => return Err(format!("unexpected {} source root", self.package)),
+        };
         if self.package == "codex-plugin-host" {
             contract::check(
                 source
@@ -452,13 +469,13 @@ impl Port {
             contract::check(
                 source.parent().ok_or("missing library root")?,
                 target,
-                self.modules,
+                modules,
             )?;
         }
         contract::check(
             source.parent().ok_or("missing library root")?,
             &reference,
-            self.modules,
+            modules,
         )?;
         let mut code = self.code.replace("@SELF@", ns);
         for dep in entries.iter().filter(|d| d["path"].is_string()) {
@@ -567,7 +584,15 @@ mod tests {
             let target = port.platform.reference(&target).unwrap();
             assert!(packages.insert(port.package));
             assert!(port.code.starts_with("namespace @SELF@\n"));
-            for &(name, model) in port.modules {
+            let Source::Modules(modules) = port.source else {
+                let Source::Pinned(files) = port.source else {
+                    unreachable!()
+                };
+                assert!(files.contains("  src/lib.rs\n"));
+                assert!(files.contains("  Cargo.toml\n"));
+                continue;
+            };
+            for &(name, model) in modules {
                 check(&target, model, model).unwrap();
                 let changed = format!("{model}\nconst DRIFT: bool = true;");
                 assert!(

@@ -1,0 +1,109 @@
+
+pub fn ExecPolicyAmendment.new(move command:Vec<str>) -> ExecPolicyAmendment {
+    ExecPolicyAmendment { command:move command }
+}
+pub fn ExecPolicyAmendment.command(rule:ExecPolicyAmendment) -> [str] { rule.command }
+pub fn ExecApprovalRequestEvent.starts_command(event:ExecApprovalRequestEvent) -> bool {
+    event.kind == .Command && event.approval_id is .None && event.network_approval_context is .None
+}
+pub fn ExecApprovalRequestEvent.effective_approval_id(event:ExecApprovalRequestEvent) -> str {
+    if event.approval_id is .Some(id) { return id.clone() }
+    event.call_id.clone()
+}
+pub fn ExecApprovalRequestEvent.effective_available_decisions(event:ExecApprovalRequestEvent) -> Vec<ReviewDecision> {
+    if event.available_decisions is .Some(options) { return options.clone() }
+    ExecApprovalRequestEvent.default_available_decisions(
+        event.network_approval_context,event.proposed_execpolicy_amendment,
+        event.proposed_network_policy_amendments,event.additional_permissions)
+}
+pub fn ExecApprovalRequestEvent.default_available_decisions(
+    network:Option<NetworkApprovalContext>, amendment:Option<ExecPolicyAmendment>,
+    proposed:Option<Vec<NetworkPolicyAmendment>>, extra:Option<AdditionalPermissionProfile>
+) -> Vec<ReviewDecision> {
+    let result:Vec<ReviewDecision> = [.Approved]
+    if network is .Some(_) {
+        result.push(.ApprovedForSession)
+        if proposed is .Some(amendments) {
+            for option in amendments {
+                if option.action == .Allow {
+                    result.push(.NetworkPolicyAmendment { network_policy_amendment:option.clone() })
+                    break
+                }
+            }
+        }
+    } else if extra is .None && amendment is .Some(prefix) {
+        result.push(.ApprovedExecpolicyAmendment { proposed_execpolicy_amendment:prefix.clone() })
+    }
+    result.push(.Abort)
+    move result
+}
+
+pub fn ProfileWorkspaceRoot.as_uri(root:ProfileWorkspaceRoot) -> view @codex-utils-path-uri@.PathUri { root.value }
+pub fn ProfileWorkspaceRoot.from_path(path:@codex-utils-absolute-path@.AbsolutePathBuf) -> ProfileWorkspaceRoot fails { std.json.Bad } {
+    ProfileWorkspaceRoot { value:absolute_uri(path)? }
+}
+pub fn PermissionProfileSnapshot.legacy(move profile:PermissionProfile) -> PermissionProfileSnapshot {
+    PermissionProfileSnapshot.from_session_snapshot(move profile,.None)
+}
+pub fn PermissionProfileSnapshot.active(move profile:PermissionProfile, move active:ActivePermissionProfile) -> PermissionProfileSnapshot {
+    PermissionProfileSnapshot.active_with_profile_workspace_roots(move profile,move active,[])
+}
+pub fn PermissionProfileSnapshot.active_with_profile_workspace_roots(move profile:PermissionProfile, move active:ActivePermissionProfile, move roots:Vec<ProfileWorkspaceRoot>) -> PermissionProfileSnapshot {
+    PermissionProfileSnapshot { permission_profile:move profile, active_permission_profile:.Some(move active), profile_workspace_roots:move roots }
+}
+pub fn PermissionProfileSnapshot.from_session_snapshot(move profile:PermissionProfile, move active:Option<ActivePermissionProfile>) -> PermissionProfileSnapshot {
+    PermissionProfileSnapshot { permission_profile:move profile, active_permission_profile:move active, profile_workspace_roots:[] }
+}
+pub fn PermissionProfileSnapshot.permission_profile(snapshot:PermissionProfileSnapshot) -> view PermissionProfile { snapshot.permission_profile }
+pub fn PermissionProfileSnapshot.active_permission_profile(snapshot:PermissionProfileSnapshot) -> Option<ActivePermissionProfile> { snapshot.active_permission_profile.clone() }
+pub fn PermissionProfileSnapshot.profile_workspace_roots(snapshot:PermissionProfileSnapshot) -> [ProfileWorkspaceRoot] { snapshot.profile_workspace_roots }
+
+pub fn GranularApprovalConfig.allows_sandbox_approval(policy:GranularApprovalConfig) -> bool { policy.sandbox_approval }
+pub fn GranularApprovalConfig.allows_rules_approval(policy:GranularApprovalConfig) -> bool { policy.rules }
+pub fn GranularApprovalConfig.allows_skill_approval(policy:GranularApprovalConfig) -> bool { policy.skill_approval }
+pub fn GranularApprovalConfig.allows_request_permissions(policy:GranularApprovalConfig) -> bool { policy.request_permissions }
+pub fn GranularApprovalConfig.allows_mcp_elicitations(policy:GranularApprovalConfig) -> bool { policy.mcp_elicitations }
+
+pub fn ReviewDecision.denied(rejection:str) -> ReviewDecision { .Denied { rejection:rejection.clone() } }
+pub fn ReviewDecision.to_opaque_string(decision:ReviewDecision) -> str {
+    match decision {
+        .Approved => "approved",
+        .ApprovedExecpolicyAmendment { .. } => "approved_with_amendment",
+        .ApprovedForSession => "approved_for_session",
+        .ApprovedMcpPolicyAmendment => "approved_mcp_policy_amendment",
+        .NetworkPolicyAmendment { network_policy_amendment } => match network_policy_amendment.action {
+            .Allow => "approved_with_network_policy_allow",
+            .Deny => "denied_with_network_policy_deny",
+        },
+        .Denied { .. } => "denied",
+        .TimedOut => "timed_out",
+        .Abort => "abort",
+    }
+}
+pub fn EventMsg.guardian_command_start(event:EventMsg) -> Option<(str,i64)> {
+    let .GuardianAssessment(assessment) = event else { return .None }
+    if assessment.status != .InProgress { return .None }
+    let .Some(id) = assessment.target_item_id else { return .None }
+    match assessment.action {
+        .Command { .. } | .Execve { .. } => .Some((id.clone(),assessment.started_at_ms)),
+        _ => .None,
+    }
+}
+pub fn CodexErrorInfo.is_usage_limit(info:CodexErrorInfo) -> bool {
+    match info {
+        .UsageLimitExceeded | .ApiKeySpendLimitExceeded | .ProjectSpendLimitExceeded |
+        .OrganizationSpendLimitExceeded | .GatewaySpendLimitExceeded => true,
+        _ => false,
+    }
+}
+pub fn CodexErrorInfo.affects_turn_status(info:CodexErrorInfo) -> bool {
+    match info { .ThreadRollbackFailed | .ActiveTurnNotSteerable { .. } => false, _ => true }
+}
+pub fn ErrorEvent.affects_turn_status(event:ErrorEvent) -> bool {
+    if event.codex_error_info is .Some(info) { return info.affects_turn_status() }
+    true
+}
+pub fn McpToolCallEndEvent.is_success(event:McpToolCallEndEvent) -> bool {
+    if event.result is .Ok(result) { return result.is_error != .Some(true) }
+    false
+}

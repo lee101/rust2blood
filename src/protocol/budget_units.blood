@@ -1,0 +1,26 @@
+
+@derive(Copy)
+pub struct BudgetUnitsSum {
+    priv posted: f64 = 0.0
+    priv remainder: f64 = 0.0
+}
+
+pub fn BudgetUnitsSum.default() -> BudgetUnitsSum { BudgetUnitsSum {} }
+pub fn BudgetUnitsSum.total(s: BudgetUnitsSum) -> f64 { s.posted }
+
+pub fn BudgetUnitsSum.checked_add(s: BudgetUnitsSum, units: f64) -> Option<BudgetUnitsSum> {
+    if !units.is_finite() || units < 0.0 { return .None }
+    if units == 0.0 { return .Some(s) }
+    // A negative correction may bring an overflowing intermediate back into range.
+    let scale = if (s.posted + units).is_finite() { 1.0 } else { 0.5 }
+    let a = s.posted * scale
+    let b = units * scale
+    let sum = a + b
+    let lost = if a >= b { (a - sum) + b } else { (b - sum) + a }
+    let correction = s.remainder * scale + lost
+    let next = std.num.max(sum + correction, a)
+    let total = next / scale
+    let remainder = ((sum - next) + correction) / scale
+    if !total.is_finite() || !remainder.is_finite() { return .None }
+    .Some(BudgetUnitsSum { posted: total, remainder: remainder })
+}

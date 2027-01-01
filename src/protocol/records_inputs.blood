@@ -1,0 +1,1206 @@
+
+@derive(std.Eq)
+pub enum DynamicToolSpec {
+    Function(DynamicToolFunctionSpec),
+    Namespace(DynamicToolNamespaceSpec),
+}
+impl std.Json for DynamicToolSpec {
+    fn to_json(x:Self, mut out:[u8], mut at:u64) {
+        match x {
+            .Function(data) => write_tagged("type","function",data,mut out,mut at),
+            .Namespace(data) => write_tagged("type","namespace",data,mut out,mut at),
+        }
+    }
+    fn from_json(bytes:[u8], mut at:u64) -> Self fails { std.json.Bad } {
+        DynamicToolSpec.from_json_at(bytes,mut at,0)?
+    }
+    fn from_json_at(bytes:[u8], mut at:u64, depth:u64) -> Self fails { std.json.Bad } {
+        if is_sequence(bytes,at) {
+            let sequence = tagged_sequence(bytes,mut at,depth)?
+            let pos:u64 = 0
+            return match sequence.label {
+                "function" => .Function(std.Json.from_json_at<DynamicToolFunctionSpec>(sequence.payload,mut pos,depth)?),
+                "namespace" => .Namespace(std.Json.from_json_at<DynamicToolNamespaceSpec>(sequence.payload,mut pos,depth)?),
+                _ => fail wire_error(at,"DynamicToolSpec"),
+            }
+        }
+        let pos = at
+        let label = TypeTag.from_json_at(bytes,mut at,depth)?.label
+        match label {
+            "function" => .Function(std.Json.from_json_at<DynamicToolFunctionSpec>(bytes,mut pos,depth)?),
+            "namespace" => .Namespace(std.Json.from_json_at<DynamicToolNamespaceSpec>(bytes,mut pos,depth)?),
+            _ => fail wire_error(at,"DynamicToolSpec"),
+        }
+    }
+    fn absent() -> Self fails { std.json.Bad } { fail wire_error(0,"DynamicToolSpec") }
+}
+
+@derive(std.Eq)
+pub struct DynamicToolFunctionSpec {
+    pub name:str
+    pub description:str
+    pub input_schema:std.json.Value
+    pub output_schema:Option<std.json.Value> = .None
+    pub defer_loading:bool
+}
+@derive(std.Json)
+priv struct IncomingDynamicToolFunctionSpec {
+    name:str
+    description:str
+    @std.Json(rename:"inputSchema") input_schema:std.json.Value
+    @std.Json(rename:"outputSchema") output_schema:Option<std.json.Value>
+    @std.Json(rename:"deferLoading", default) defer_loading:bool
+}
+impl std.Json for DynamicToolFunctionSpec {
+    fn to_json(x:Self, mut out:[u8], mut at:u64) {
+        std.json.put(mut out,mut at,"{")
+        let comma = false
+        write_field("name",x.name,mut comma,mut out,mut at)
+        write_field("description",x.description,mut comma,mut out,mut at)
+        write_field("inputSchema",x.input_schema,mut comma,mut out,mut at)
+        write_field("outputSchema",x.output_schema,mut comma,mut out,mut at)
+        if x.defer_loading { write_field("deferLoading",x.defer_loading,mut comma,mut out,mut at) }
+        std.json.put(mut out,mut at,"}")
+    }
+    fn from_json(bytes:[u8], mut at:u64) -> Self fails { std.json.Bad } {
+        DynamicToolFunctionSpec.from_json_at(bytes,mut at,0)?
+    }
+    fn from_json_at(bytes:[u8], mut at:u64, depth:u64) -> Self fails { std.json.Bad } {
+        let raw = if is_sequence(bytes,at) {
+            sequence_record<IncomingDynamicToolFunctionSpec>(bytes,mut at,depth,["name","description","inputSchema","outputSchema","deferLoading"],4)?
+        } else { IncomingDynamicToolFunctionSpec.from_json_at(bytes,mut at,depth)? }
+        DynamicToolFunctionSpec {
+            name:move raw.name,
+            description:move raw.description,
+            input_schema:move raw.input_schema,
+            output_schema:move raw.output_schema,
+            defer_loading:move raw.defer_loading,
+        }
+    }
+    fn absent() -> Self fails { std.json.Bad } { fail wire_error(0,"DynamicToolFunctionSpec") }
+}
+
+@derive(std.Eq)
+pub struct DynamicToolNamespaceSpec {
+    pub name:str
+    pub description:str
+    pub tools:Vec<DynamicToolNamespaceTool>
+}
+@derive(std.Json)
+priv struct IncomingDynamicToolNamespaceSpec {
+    name:str
+    description:str
+    tools:Vec<DynamicToolNamespaceTool>
+}
+impl std.Json for DynamicToolNamespaceSpec {
+    fn to_json(x:Self, mut out:[u8], mut at:u64) {
+        std.json.put(mut out,mut at,"{")
+        let comma = false
+        write_field("name",x.name,mut comma,mut out,mut at)
+        write_field("description",x.description,mut comma,mut out,mut at)
+        write_field("tools",x.tools,mut comma,mut out,mut at)
+        std.json.put(mut out,mut at,"}")
+    }
+    fn from_json(bytes:[u8], mut at:u64) -> Self fails { std.json.Bad } {
+        DynamicToolNamespaceSpec.from_json_at(bytes,mut at,0)?
+    }
+    fn from_json_at(bytes:[u8], mut at:u64, depth:u64) -> Self fails { std.json.Bad } {
+        let raw = if is_sequence(bytes,at) {
+            sequence_record<IncomingDynamicToolNamespaceSpec>(bytes,mut at,depth,["name","description","tools"],3)?
+        } else { IncomingDynamicToolNamespaceSpec.from_json_at(bytes,mut at,depth)? }
+        DynamicToolNamespaceSpec {
+            name:move raw.name,
+            description:move raw.description,
+            tools:move raw.tools,
+        }
+    }
+    fn absent() -> Self fails { std.json.Bad } { fail wire_error(0,"DynamicToolNamespaceSpec") }
+}
+
+@derive(std.Eq)
+pub enum DynamicToolNamespaceTool {
+    Function(DynamicToolFunctionSpec),
+}
+impl std.Json for DynamicToolNamespaceTool {
+    fn to_json(x:Self, mut out:[u8], mut at:u64) {
+        match x {
+            .Function(data) => write_tagged("type","function",data,mut out,mut at),
+        }
+    }
+    fn from_json(bytes:[u8], mut at:u64) -> Self fails { std.json.Bad } {
+        DynamicToolNamespaceTool.from_json_at(bytes,mut at,0)?
+    }
+    fn from_json_at(bytes:[u8], mut at:u64, depth:u64) -> Self fails { std.json.Bad } {
+        if is_sequence(bytes,at) {
+            let sequence = tagged_sequence(bytes,mut at,depth)?
+            let pos:u64 = 0
+            return match sequence.label {
+                "function" => .Function(std.Json.from_json_at<DynamicToolFunctionSpec>(sequence.payload,mut pos,depth)?),
+                _ => fail wire_error(at,"DynamicToolNamespaceTool"),
+            }
+        }
+        let pos = at
+        let label = TypeTag.from_json_at(bytes,mut at,depth)?.label
+        match label {
+            "function" => .Function(std.Json.from_json_at<DynamicToolFunctionSpec>(bytes,mut pos,depth)?),
+            _ => fail wire_error(at,"DynamicToolNamespaceTool"),
+        }
+    }
+    fn absent() -> Self fails { std.json.Bad } { fail wire_error(0,"DynamicToolNamespaceTool") }
+}
+
+@derive(std.Eq)
+pub struct DynamicToolCallRequest {
+    pub call_id:str
+    pub turn_id:str
+    pub started_at_ms:i64
+    pub ns:Option<str> = .None
+    pub tool:str
+    pub arguments:std.json.Value
+}
+@derive(std.Json)
+priv struct IncomingDynamicToolCallRequest {
+    @std.Json(rename:"callId") call_id:str
+    @std.Json(rename:"turnId") turn_id:str
+    @std.Json(rename:"startedAtMs", default) started_at_ms:i64
+    @std.Json(rename:"namespace") ns:Option<str>
+    tool:str
+    arguments:std.json.Value
+}
+impl std.Json for DynamicToolCallRequest {
+    fn to_json(x:Self, mut out:[u8], mut at:u64) {
+        std.json.put(mut out,mut at,"{")
+        let comma = false
+        write_field("callId",x.call_id,mut comma,mut out,mut at)
+        write_field("turnId",x.turn_id,mut comma,mut out,mut at)
+        write_field("startedAtMs",x.started_at_ms,mut comma,mut out,mut at)
+        write_field("namespace",x.ns,mut comma,mut out,mut at)
+        write_field("tool",x.tool,mut comma,mut out,mut at)
+        write_field("arguments",x.arguments,mut comma,mut out,mut at)
+        std.json.put(mut out,mut at,"}")
+    }
+    fn from_json(bytes:[u8], mut at:u64) -> Self fails { std.json.Bad } {
+        DynamicToolCallRequest.from_json_at(bytes,mut at,0)?
+    }
+    fn from_json_at(bytes:[u8], mut at:u64, depth:u64) -> Self fails { std.json.Bad } {
+        let raw = if is_sequence(bytes,at) {
+            sequence_record<IncomingDynamicToolCallRequest>(bytes,mut at,depth,["callId","turnId","startedAtMs","namespace","tool","arguments"],6)?
+        } else { IncomingDynamicToolCallRequest.from_json_at(bytes,mut at,depth)? }
+        DynamicToolCallRequest {
+            call_id:move raw.call_id,
+            turn_id:move raw.turn_id,
+            started_at_ms:move raw.started_at_ms,
+            ns:move raw.ns,
+            tool:move raw.tool,
+            arguments:move raw.arguments,
+        }
+    }
+    fn absent() -> Self fails { std.json.Bad } { fail wire_error(0,"DynamicToolCallRequest") }
+}
+
+@derive(std.Eq)
+pub struct DynamicToolResponse {
+    pub content_items:Vec<DynamicToolCallOutputContentItem>
+    pub success:bool
+}
+@derive(std.Json)
+priv struct IncomingDynamicToolResponse {
+    @std.Json(rename:"contentItems") content_items:Vec<DynamicToolCallOutputContentItem>
+    success:bool
+}
+impl std.Json for DynamicToolResponse {
+    fn to_json(x:Self, mut out:[u8], mut at:u64) {
+        std.json.put(mut out,mut at,"{")
+        let comma = false
+        write_field("contentItems",x.content_items,mut comma,mut out,mut at)
+        write_field("success",x.success,mut comma,mut out,mut at)
+        std.json.put(mut out,mut at,"}")
+    }
+    fn from_json(bytes:[u8], mut at:u64) -> Self fails { std.json.Bad } {
+        DynamicToolResponse.from_json_at(bytes,mut at,0)?
+    }
+    fn from_json_at(bytes:[u8], mut at:u64, depth:u64) -> Self fails { std.json.Bad } {
+        let raw = if is_sequence(bytes,at) {
+            sequence_record<IncomingDynamicToolResponse>(bytes,mut at,depth,["contentItems","success"],2)?
+        } else { IncomingDynamicToolResponse.from_json_at(bytes,mut at,depth)? }
+        DynamicToolResponse {
+            content_items:move raw.content_items,
+            success:move raw.success,
+        }
+    }
+    fn absent() -> Self fails { std.json.Bad } { fail wire_error(0,"DynamicToolResponse") }
+}
+
+@derive(std.Eq)
+pub enum DynamicToolCallResult {
+    ContentItems(DynamicToolResponse),
+    StructuredContent { structured_content:std.json.Value, success:bool },
+    Error { error_message:str },
+}
+@derive(std.Json)
+priv struct IncomingDynamicToolCallResultStructuredContent {
+    @std.Json(rename:"structuredContent") structured_content:std.json.Value
+    success:bool
+}
+@derive(std.Json)
+priv struct IncomingDynamicToolCallResultError {
+    @std.Json(rename:"errorMessage") error_message:str
+}
+priv fn read_dynamic_tool_call_result_structured_content(bytes:[u8], mut at:u64, depth:u64) -> DynamicToolCallResult fails { std.json.Bad } {
+    let raw = IncomingDynamicToolCallResultStructuredContent.from_json_at(bytes,mut at,depth)?
+    .StructuredContent {
+        structured_content:move raw.structured_content,
+        success:move raw.success,
+    }
+}
+priv fn read_dynamic_tool_call_result_error(bytes:[u8], mut at:u64, depth:u64) -> DynamicToolCallResult fails { std.json.Bad } {
+    let raw = IncomingDynamicToolCallResultError.from_json_at(bytes,mut at,depth)?
+    .Error {
+        error_message:move raw.error_message,
+    }
+}
+impl std.Json for DynamicToolCallResult {
+    fn to_json(x:Self, mut out:[u8], mut at:u64) {
+        match x {
+            .ContentItems(data) => data.to_json(mut out,mut at),
+            .StructuredContent { structured_content:f_structured_content, success:f_success } => {
+                std.json.put(mut out,mut at,"{")
+                let comma = false
+                write_field("structuredContent",f_structured_content,mut comma,mut out,mut at)
+                write_field("success",f_success,mut comma,mut out,mut at)
+                std.json.put(mut out,mut at,"}")
+            },
+            .Error { error_message:f_error_message } => {
+                std.json.put(mut out,mut at,"{")
+                let comma = false
+                write_field("errorMessage",f_error_message,mut comma,mut out,mut at)
+                std.json.put(mut out,mut at,"}")
+            },
+        }
+    }
+    fn from_json(bytes:[u8], mut at:u64) -> Self fails { std.json.Bad } {
+        DynamicToolCallResult.from_json_at(bytes,mut at,0)?
+    }
+    fn from_json_at(bytes:[u8], mut at:u64, depth:u64) -> Self fails { std.json.Bad } {
+        let pos = at
+        pos = at
+        if (try std.Json.from_json_at<DynamicToolResponse>(bytes,mut pos,depth)) is .Ok(value) { at = pos; return .ContentItems(value.clone()) }
+        pos = at
+        if (try read_dynamic_tool_call_result_structured_content(bytes,mut pos,depth)) is .Ok(value) { at = pos; return value.clone() }
+        pos = at
+        if (try read_dynamic_tool_call_result_error(bytes,mut pos,depth)) is .Ok(value) { at = pos; return value.clone() }
+        fail wire_error(at,"DynamicToolCallResult")
+    }
+    fn absent() -> Self fails { std.json.Bad } { fail wire_error(0,"DynamicToolCallResult") }
+}
+
+@derive(std.Eq)
+pub enum DynamicToolCallOutputContentItem {
+    InputText { text:str },
+    InputImage { image_url:str },
+    InputAudio { audio_url:str },
+}
+@derive(std.Json)
+priv struct IncomingDynamicToolCallOutputContentItemInputText {
+    text:str
+}
+@derive(std.Json)
+priv struct IncomingDynamicToolCallOutputContentItemInputImage {
+    @std.Json(rename:"imageUrl") image_url:str
+}
+@derive(std.Json)
+priv struct IncomingDynamicToolCallOutputContentItemInputAudio {
+    @std.Json(rename:"audioUrl") audio_url:str
+}
+priv fn read_dynamic_tool_call_output_content_item_input_text(bytes:[u8], mut at:u64, depth:u64) -> DynamicToolCallOutputContentItem fails { std.json.Bad } {
+    let raw = if is_sequence(bytes,at) {
+        sequence_record<IncomingDynamicToolCallOutputContentItemInputText>(bytes,mut at,depth,["text"],1)?
+    } else { IncomingDynamicToolCallOutputContentItemInputText.from_json_at(bytes,mut at,depth)? }
+    .InputText {
+        text:move raw.text,
+    }
+}
+priv fn read_dynamic_tool_call_output_content_item_input_image(bytes:[u8], mut at:u64, depth:u64) -> DynamicToolCallOutputContentItem fails { std.json.Bad } {
+    let raw = if is_sequence(bytes,at) {
+        sequence_record<IncomingDynamicToolCallOutputContentItemInputImage>(bytes,mut at,depth,["imageUrl"],1)?
+    } else { IncomingDynamicToolCallOutputContentItemInputImage.from_json_at(bytes,mut at,depth)? }
+    .InputImage {
+        image_url:move raw.image_url,
+    }
+}
+priv fn read_dynamic_tool_call_output_content_item_input_audio(bytes:[u8], mut at:u64, depth:u64) -> DynamicToolCallOutputContentItem fails { std.json.Bad } {
+    let raw = if is_sequence(bytes,at) {
+        sequence_record<IncomingDynamicToolCallOutputContentItemInputAudio>(bytes,mut at,depth,["audioUrl"],1)?
+    } else { IncomingDynamicToolCallOutputContentItemInputAudio.from_json_at(bytes,mut at,depth)? }
+    .InputAudio {
+        audio_url:move raw.audio_url,
+    }
+}
+impl std.Json for DynamicToolCallOutputContentItem {
+    fn to_json(x:Self, mut out:[u8], mut at:u64) {
+        match x {
+            .InputText { text:f_text } => {
+                std.json.put(mut out,mut at,"{\"type\":\"inputText\"")
+                let comma = true
+                write_field("text",f_text,mut comma,mut out,mut at)
+                std.json.put(mut out,mut at,"}")
+            },
+            .InputImage { image_url:f_image_url } => {
+                std.json.put(mut out,mut at,"{\"type\":\"inputImage\"")
+                let comma = true
+                write_field("imageUrl",f_image_url,mut comma,mut out,mut at)
+                std.json.put(mut out,mut at,"}")
+            },
+            .InputAudio { audio_url:f_audio_url } => {
+                std.json.put(mut out,mut at,"{\"type\":\"inputAudio\"")
+                let comma = true
+                write_field("audioUrl",f_audio_url,mut comma,mut out,mut at)
+                std.json.put(mut out,mut at,"}")
+            },
+        }
+    }
+    fn from_json(bytes:[u8], mut at:u64) -> Self fails { std.json.Bad } {
+        DynamicToolCallOutputContentItem.from_json_at(bytes,mut at,0)?
+    }
+    fn from_json_at(bytes:[u8], mut at:u64, depth:u64) -> Self fails { std.json.Bad } {
+        if is_sequence(bytes,at) {
+            let sequence = tagged_sequence(bytes,mut at,depth)?
+            let pos:u64 = 0
+            return match sequence.label {
+                "inputText" => read_dynamic_tool_call_output_content_item_input_text(sequence.payload,mut pos,depth)?,
+                "inputImage" => read_dynamic_tool_call_output_content_item_input_image(sequence.payload,mut pos,depth)?,
+                "inputAudio" => read_dynamic_tool_call_output_content_item_input_audio(sequence.payload,mut pos,depth)?,
+                _ => fail wire_error(at,"DynamicToolCallOutputContentItem"),
+            }
+        }
+        let pos = at
+        let label = TypeTag.from_json_at(bytes,mut at,depth)?.label
+        match label {
+            "inputText" => read_dynamic_tool_call_output_content_item_input_text(bytes,mut pos,depth)?,
+            "inputImage" => read_dynamic_tool_call_output_content_item_input_image(bytes,mut pos,depth)?,
+            "inputAudio" => read_dynamic_tool_call_output_content_item_input_audio(bytes,mut pos,depth)?,
+            _ => fail wire_error(at,"DynamicToolCallOutputContentItem"),
+        }
+    }
+    fn absent() -> Self fails { std.json.Bad } { fail wire_error(0,"DynamicToolCallOutputContentItem") }
+}
+
+pub struct LegacyDynamicToolSpec {
+    pub ns:Option<str> = .None
+    pub name:str
+    pub description:str
+    pub input_schema:std.json.Value
+    pub output_schema:Option<std.json.Value> = .None
+    pub defer_loading:Option<bool> = .None
+    pub expose_to_context:Option<bool> = .None
+}
+@derive(std.Json)
+priv struct IncomingLegacyDynamicToolSpec {
+    @std.Json(rename:"namespace") ns:Option<str>
+    name:str
+    description:str
+    @std.Json(rename:"inputSchema") input_schema:std.json.Value
+    @std.Json(rename:"outputSchema") output_schema:Option<std.json.Value>
+    @std.Json(rename:"deferLoading") defer_loading:Option<bool>
+    @std.Json(rename:"exposeToContext") expose_to_context:Option<bool>
+}
+impl std.Json for LegacyDynamicToolSpec {
+    fn to_json(x:Self, mut out:[u8], mut at:u64) {
+        std.json.put(mut out,mut at,"{")
+        let comma = false
+        write_field("namespace",x.ns,mut comma,mut out,mut at)
+        write_field("name",x.name,mut comma,mut out,mut at)
+        write_field("description",x.description,mut comma,mut out,mut at)
+        write_field("inputSchema",x.input_schema,mut comma,mut out,mut at)
+        write_field("outputSchema",x.output_schema,mut comma,mut out,mut at)
+        write_field("deferLoading",x.defer_loading,mut comma,mut out,mut at)
+        write_field("exposeToContext",x.expose_to_context,mut comma,mut out,mut at)
+        std.json.put(mut out,mut at,"}")
+    }
+    fn from_json(bytes:[u8], mut at:u64) -> Self fails { std.json.Bad } {
+        LegacyDynamicToolSpec.from_json_at(bytes,mut at,0)?
+    }
+    fn from_json_at(bytes:[u8], mut at:u64, depth:u64) -> Self fails { std.json.Bad } {
+        let raw = if is_sequence(bytes,at) {
+            sequence_record<IncomingLegacyDynamicToolSpec>(bytes,mut at,depth,["namespace","name","description","inputSchema","outputSchema","deferLoading","exposeToContext"],7)?
+        } else { IncomingLegacyDynamicToolSpec.from_json_at(bytes,mut at,depth)? }
+        LegacyDynamicToolSpec {
+            ns:move raw.ns,
+            name:move raw.name,
+            description:move raw.description,
+            input_schema:move raw.input_schema,
+            output_schema:move raw.output_schema,
+            defer_loading:move raw.defer_loading,
+            expose_to_context:move raw.expose_to_context,
+        }
+    }
+    fn absent() -> Self fails { std.json.Bad } { fail wire_error(0,"LegacyDynamicToolSpec") }
+}
+
+@derive(std.Eq, Copy)
+pub enum StepStatus {
+    Pending,
+    InProgress,
+    Completed,
+}
+impl std.Json for StepStatus {
+    fn to_json(x:Self, mut out:[u8], mut at:u64) {
+        x.wire_name().to_json(mut out,mut at)
+    }
+    fn from_json(bytes:[u8], mut at:u64) -> Self fails { std.json.Bad } {
+        StepStatus.from_json_at(bytes,mut at,0)?
+    }
+    fn from_json_at(bytes:[u8], mut at:u64, depth:u64) -> Self fails { std.json.Bad } {
+        let value = unit_label(bytes,mut at,depth)?
+        match value {
+            "pending" => .Pending,
+            "in_progress" => .InProgress,
+            "completed" => .Completed,
+            _ => fail wire_error(at,"StepStatus"),
+        }
+    }
+    fn absent() -> Self fails { std.json.Bad } { fail wire_error(0,"StepStatus") }
+}
+pub fn StepStatus.wire_name(x:StepStatus) -> str {
+    match x {
+        .Pending => "pending",
+        .InProgress => "in_progress",
+        .Completed => "completed",
+    }
+}
+
+pub struct PlanItemArg {
+    pub step:str
+    pub status:StepStatus
+}
+@derive(std.Json)
+@std.Json(deny_unknown_fields)
+priv struct IncomingPlanItemArg {
+    step:str
+    status:StepStatus
+}
+impl std.Json for PlanItemArg {
+    fn to_json(x:Self, mut out:[u8], mut at:u64) {
+        std.json.put(mut out,mut at,"{")
+        let comma = false
+        write_field("step",x.step,mut comma,mut out,mut at)
+        write_field("status",x.status,mut comma,mut out,mut at)
+        std.json.put(mut out,mut at,"}")
+    }
+    fn from_json(bytes:[u8], mut at:u64) -> Self fails { std.json.Bad } {
+        PlanItemArg.from_json_at(bytes,mut at,0)?
+    }
+    fn from_json_at(bytes:[u8], mut at:u64, depth:u64) -> Self fails { std.json.Bad } {
+        let raw = if is_sequence(bytes,at) {
+            sequence_record<IncomingPlanItemArg>(bytes,mut at,depth,["step","status"],2)?
+        } else { IncomingPlanItemArg.from_json_at(bytes,mut at,depth)? }
+        PlanItemArg {
+            step:move raw.step,
+            status:move raw.status,
+        }
+    }
+    fn absent() -> Self fails { std.json.Bad } { fail wire_error(0,"PlanItemArg") }
+}
+
+pub struct UpdatePlanArgs {
+    pub explanation:Option<str> = .None
+    pub plan:Vec<PlanItemArg>
+}
+@derive(std.Json)
+@std.Json(deny_unknown_fields)
+priv struct IncomingUpdatePlanArgs {
+    explanation:Option<str>
+    plan:Vec<PlanItemArg>
+}
+impl std.Json for UpdatePlanArgs {
+    fn to_json(x:Self, mut out:[u8], mut at:u64) {
+        std.json.put(mut out,mut at,"{")
+        let comma = false
+        write_field("explanation",x.explanation,mut comma,mut out,mut at)
+        write_field("plan",x.plan,mut comma,mut out,mut at)
+        std.json.put(mut out,mut at,"}")
+    }
+    fn from_json(bytes:[u8], mut at:u64) -> Self fails { std.json.Bad } {
+        UpdatePlanArgs.from_json_at(bytes,mut at,0)?
+    }
+    fn from_json_at(bytes:[u8], mut at:u64, depth:u64) -> Self fails { std.json.Bad } {
+        let raw = if is_sequence(bytes,at) {
+            sequence_record<IncomingUpdatePlanArgs>(bytes,mut at,depth,["explanation","plan"],2)?
+        } else { IncomingUpdatePlanArgs.from_json_at(bytes,mut at,depth)? }
+        UpdatePlanArgs {
+            explanation:move raw.explanation,
+            plan:move raw.plan,
+        }
+    }
+    fn absent() -> Self fails { std.json.Bad } { fail wire_error(0,"UpdatePlanArgs") }
+}
+
+@derive(std.Eq, Copy)
+pub enum PermissionGrantScope {
+    Turn,
+    Session,
+}
+impl std.Json for PermissionGrantScope {
+    fn to_json(x:Self, mut out:[u8], mut at:u64) {
+        x.wire_name().to_json(mut out,mut at)
+    }
+    fn from_json(bytes:[u8], mut at:u64) -> Self fails { std.json.Bad } {
+        PermissionGrantScope.from_json_at(bytes,mut at,0)?
+    }
+    fn from_json_at(bytes:[u8], mut at:u64, depth:u64) -> Self fails { std.json.Bad } {
+        let value = unit_label(bytes,mut at,depth)?
+        match value {
+            "turn" => .Turn,
+            "session" => .Session,
+            _ => fail wire_error(at,"PermissionGrantScope"),
+        }
+    }
+    fn absent() -> Self fails { std.json.Bad } { fail wire_error(0,"PermissionGrantScope") }
+}
+pub fn PermissionGrantScope.wire_name(x:PermissionGrantScope) -> str {
+    match x {
+        .Turn => "turn",
+        .Session => "session",
+    }
+}
+impl std.Default for PermissionGrantScope { fn default() -> Self { .Turn } }
+
+@derive(std.Eq)
+pub struct RequestPermissionProfile {
+    pub network:Option<NetworkPermissions> = .None
+    pub file_system:Option<FileSystemPermissions> = .None
+}
+@derive(std.Json)
+@std.Json(deny_unknown_fields)
+priv struct IncomingRequestPermissionProfile {
+    network:Option<NetworkPermissions>
+    file_system:Option<FileSystemPermissions>
+}
+impl std.Json for RequestPermissionProfile {
+    fn to_json(x:Self, mut out:[u8], mut at:u64) {
+        std.json.put(mut out,mut at,"{")
+        let comma = false
+        write_field("network",x.network,mut comma,mut out,mut at)
+        write_field("file_system",x.file_system,mut comma,mut out,mut at)
+        std.json.put(mut out,mut at,"}")
+    }
+    fn from_json(bytes:[u8], mut at:u64) -> Self fails { std.json.Bad } {
+        RequestPermissionProfile.from_json_at(bytes,mut at,0)?
+    }
+    fn from_json_at(bytes:[u8], mut at:u64, depth:u64) -> Self fails { std.json.Bad } {
+        let raw = if is_sequence(bytes,at) {
+            sequence_record<IncomingRequestPermissionProfile>(bytes,mut at,depth,["network","file_system"],2)?
+        } else { IncomingRequestPermissionProfile.from_json_at(bytes,mut at,depth)? }
+        RequestPermissionProfile {
+            network:move raw.network,
+            file_system:move raw.file_system,
+        }
+    }
+    fn absent() -> Self fails { std.json.Bad } { fail wire_error(0,"RequestPermissionProfile") }
+}
+
+@derive(std.Eq)
+pub struct RequestPermissionsArgs {
+    pub environment_id:Option<str> = .None
+    pub reason:Option<str> = .None
+    pub permissions:RequestPermissionProfile
+}
+@derive(std.Json)
+priv struct IncomingRequestPermissionsArgs {
+    @std.Json(alias:"environmentId") environment_id:Option<str>
+    reason:Option<str>
+    permissions:RequestPermissionProfile
+}
+impl std.Json for RequestPermissionsArgs {
+    fn to_json(x:Self, mut out:[u8], mut at:u64) {
+        std.json.put(mut out,mut at,"{")
+        let comma = false
+        if x.environment_id is .Some(_) { write_field("environment_id",x.environment_id,mut comma,mut out,mut at) }
+        if x.reason is .Some(_) { write_field("reason",x.reason,mut comma,mut out,mut at) }
+        write_field("permissions",x.permissions,mut comma,mut out,mut at)
+        std.json.put(mut out,mut at,"}")
+    }
+    fn from_json(bytes:[u8], mut at:u64) -> Self fails { std.json.Bad } {
+        RequestPermissionsArgs.from_json_at(bytes,mut at,0)?
+    }
+    fn from_json_at(bytes:[u8], mut at:u64, depth:u64) -> Self fails { std.json.Bad } {
+        let raw = if is_sequence(bytes,at) {
+            sequence_record<IncomingRequestPermissionsArgs>(bytes,mut at,depth,["environment_id","reason","permissions"],3)?
+        } else { IncomingRequestPermissionsArgs.from_json_at(bytes,mut at,depth)? }
+        RequestPermissionsArgs {
+            environment_id:move raw.environment_id,
+            reason:move raw.reason,
+            permissions:move raw.permissions,
+        }
+    }
+    fn absent() -> Self fails { std.json.Bad } { fail wire_error(0,"RequestPermissionsArgs") }
+}
+
+@derive(std.Eq)
+pub struct RequestPermissionsResponse {
+    pub permissions:RequestPermissionProfile
+    pub scope_value:PermissionGrantScope
+    pub strict_auto_review:bool
+}
+@derive(std.Json)
+priv struct IncomingRequestPermissionsResponse {
+    permissions:RequestPermissionProfile
+    @std.Json(rename:"scope", default) scope_value:PermissionGrantScope
+    @std.Json(default) strict_auto_review:bool
+}
+impl std.Json for RequestPermissionsResponse {
+    fn to_json(x:Self, mut out:[u8], mut at:u64) {
+        std.json.put(mut out,mut at,"{")
+        let comma = false
+        write_field("permissions",x.permissions,mut comma,mut out,mut at)
+        write_field("scope",x.scope_value,mut comma,mut out,mut at)
+        if x.strict_auto_review { write_field("strict_auto_review",x.strict_auto_review,mut comma,mut out,mut at) }
+        std.json.put(mut out,mut at,"}")
+    }
+    fn from_json(bytes:[u8], mut at:u64) -> Self fails { std.json.Bad } {
+        RequestPermissionsResponse.from_json_at(bytes,mut at,0)?
+    }
+    fn from_json_at(bytes:[u8], mut at:u64, depth:u64) -> Self fails { std.json.Bad } {
+        let raw = if is_sequence(bytes,at) {
+            sequence_record<IncomingRequestPermissionsResponse>(bytes,mut at,depth,["permissions","scope","strict_auto_review"],1)?
+        } else { IncomingRequestPermissionsResponse.from_json_at(bytes,mut at,depth)? }
+        RequestPermissionsResponse {
+            permissions:move raw.permissions,
+            scope_value:move raw.scope_value,
+            strict_auto_review:move raw.strict_auto_review,
+        }
+    }
+    fn absent() -> Self fails { std.json.Bad } { fail wire_error(0,"RequestPermissionsResponse") }
+}
+
+@derive(std.Eq)
+pub struct RequestPermissionsEvent {
+    pub reply_id:Option<ProtocolUuid> = .None
+    pub call_id:str
+    pub turn_id:str
+    pub environment_id:Option<str> = .None
+    pub started_at_ms:i64
+    pub reason:Option<str> = .None
+    pub permissions:RequestPermissionProfile
+    pub cwd:Option<@codex-utils-path-uri@.LegacyAppPathString> = .None
+}
+@derive(std.Json)
+priv struct IncomingRequestPermissionsEvent {
+    call_id:str
+    @std.Json(default) turn_id:str
+    @std.Json(rename:"environmentId", alias:"environment_id") environment_id:Option<str>
+    started_at_ms:i64
+    reason:Option<str>
+    permissions:RequestPermissionProfile
+    cwd:Option<@codex-utils-path-uri@.LegacyAppPathString>
+}
+impl std.Json for RequestPermissionsEvent {
+    fn to_json(x:Self, mut out:[u8], mut at:u64) {
+        std.json.put(mut out,mut at,"{")
+        let comma = false
+        write_field("call_id",x.call_id,mut comma,mut out,mut at)
+        write_field("turn_id",x.turn_id,mut comma,mut out,mut at)
+        if x.environment_id is .Some(_) { write_field("environmentId",x.environment_id,mut comma,mut out,mut at) }
+        write_field("started_at_ms",x.started_at_ms,mut comma,mut out,mut at)
+        if x.reason is .Some(_) { write_field("reason",x.reason,mut comma,mut out,mut at) }
+        write_field("permissions",x.permissions,mut comma,mut out,mut at)
+        if x.cwd is .Some(_) { write_field("cwd",x.cwd,mut comma,mut out,mut at) }
+        std.json.put(mut out,mut at,"}")
+    }
+    fn from_json(bytes:[u8], mut at:u64) -> Self fails { std.json.Bad } {
+        RequestPermissionsEvent.from_json_at(bytes,mut at,0)?
+    }
+    fn from_json_at(bytes:[u8], mut at:u64, depth:u64) -> Self fails { std.json.Bad } {
+        let raw = if is_sequence(bytes,at) {
+            sequence_record<IncomingRequestPermissionsEvent>(bytes,mut at,depth,["call_id","turn_id","environmentId","started_at_ms","reason","permissions","cwd"],6)?
+        } else { IncomingRequestPermissionsEvent.from_json_at(bytes,mut at,depth)? }
+        RequestPermissionsEvent {
+            reply_id:.None,
+            call_id:move raw.call_id,
+            turn_id:move raw.turn_id,
+            environment_id:move raw.environment_id,
+            started_at_ms:move raw.started_at_ms,
+            reason:move raw.reason,
+            permissions:move raw.permissions,
+            cwd:move raw.cwd,
+        }
+    }
+    fn absent() -> Self fails { std.json.Bad } { fail wire_error(0,"RequestPermissionsEvent") }
+}
+
+@derive(std.Eq)
+pub struct RequestUserInputQuestionOption {
+    pub label:str
+    pub description:str
+}
+@derive(std.Json)
+priv struct IncomingRequestUserInputQuestionOption {
+    label:str
+    description:str
+}
+impl std.Json for RequestUserInputQuestionOption {
+    fn to_json(x:Self, mut out:[u8], mut at:u64) {
+        std.json.put(mut out,mut at,"{")
+        let comma = false
+        write_field("label",x.label,mut comma,mut out,mut at)
+        write_field("description",x.description,mut comma,mut out,mut at)
+        std.json.put(mut out,mut at,"}")
+    }
+    fn from_json(bytes:[u8], mut at:u64) -> Self fails { std.json.Bad } {
+        RequestUserInputQuestionOption.from_json_at(bytes,mut at,0)?
+    }
+    fn from_json_at(bytes:[u8], mut at:u64, depth:u64) -> Self fails { std.json.Bad } {
+        let raw = if is_sequence(bytes,at) {
+            sequence_record<IncomingRequestUserInputQuestionOption>(bytes,mut at,depth,["label","description"],2)?
+        } else { IncomingRequestUserInputQuestionOption.from_json_at(bytes,mut at,depth)? }
+        RequestUserInputQuestionOption {
+            label:move raw.label,
+            description:move raw.description,
+        }
+    }
+    fn absent() -> Self fails { std.json.Bad } { fail wire_error(0,"RequestUserInputQuestionOption") }
+}
+
+@derive(std.Eq)
+pub struct RequestUserInputQuestion {
+    pub id:str
+    pub header:str
+    pub question:str
+    pub is_other:bool
+    pub is_secret:bool
+    pub options:Option<Vec<RequestUserInputQuestionOption>> = .None
+}
+@derive(std.Json)
+priv struct IncomingRequestUserInputQuestion {
+    id:str
+    header:str
+    question:str
+    @std.Json(rename:"isOther", default) is_other:bool
+    @std.Json(rename:"isSecret", default) is_secret:bool
+    options:Option<Vec<RequestUserInputQuestionOption>>
+}
+impl std.Json for RequestUserInputQuestion {
+    fn to_json(x:Self, mut out:[u8], mut at:u64) {
+        std.json.put(mut out,mut at,"{")
+        let comma = false
+        write_field("id",x.id,mut comma,mut out,mut at)
+        write_field("header",x.header,mut comma,mut out,mut at)
+        write_field("question",x.question,mut comma,mut out,mut at)
+        write_field("isOther",x.is_other,mut comma,mut out,mut at)
+        write_field("isSecret",x.is_secret,mut comma,mut out,mut at)
+        if x.options is .Some(_) { write_field("options",x.options,mut comma,mut out,mut at) }
+        std.json.put(mut out,mut at,"}")
+    }
+    fn from_json(bytes:[u8], mut at:u64) -> Self fails { std.json.Bad } {
+        RequestUserInputQuestion.from_json_at(bytes,mut at,0)?
+    }
+    fn from_json_at(bytes:[u8], mut at:u64, depth:u64) -> Self fails { std.json.Bad } {
+        let raw = if is_sequence(bytes,at) {
+            sequence_record<IncomingRequestUserInputQuestion>(bytes,mut at,depth,["id","header","question","isOther","isSecret","options"],6)?
+        } else { IncomingRequestUserInputQuestion.from_json_at(bytes,mut at,depth)? }
+        RequestUserInputQuestion {
+            id:move raw.id,
+            header:move raw.header,
+            question:move raw.question,
+            is_other:move raw.is_other,
+            is_secret:move raw.is_secret,
+            options:move raw.options,
+        }
+    }
+    fn absent() -> Self fails { std.json.Bad } { fail wire_error(0,"RequestUserInputQuestion") }
+}
+
+@derive(std.Eq)
+pub struct RequestUserInputArgs {
+    pub questions:Vec<RequestUserInputQuestion>
+    pub is_blocking:bool
+    pub auto_resolution_ms:Option<u64> = .None
+}
+@derive(std.Json)
+priv struct IncomingRequestUserInputArgs {
+    questions:Vec<RequestUserInputQuestion>
+    @std.Json(rename:"isBlocking") is_blocking:bool
+    @std.Json(rename:"autoResolutionMs") auto_resolution_ms:Option<u64>
+}
+impl std.Json for RequestUserInputArgs {
+    fn to_json(x:Self, mut out:[u8], mut at:u64) {
+        std.json.put(mut out,mut at,"{")
+        let comma = false
+        write_field("questions",x.questions,mut comma,mut out,mut at)
+        write_field("isBlocking",x.is_blocking,mut comma,mut out,mut at)
+        if x.auto_resolution_ms is .Some(_) { write_field("autoResolutionMs",x.auto_resolution_ms,mut comma,mut out,mut at) }
+        std.json.put(mut out,mut at,"}")
+    }
+    fn from_json(bytes:[u8], mut at:u64) -> Self fails { std.json.Bad } {
+        RequestUserInputArgs.from_json_at(bytes,mut at,0)?
+    }
+    fn from_json_at(bytes:[u8], mut at:u64, depth:u64) -> Self fails { std.json.Bad } {
+        let raw = if is_sequence(bytes,at) {
+            sequence_record<IncomingRequestUserInputArgs>(bytes,mut at,depth,["questions","isBlocking","autoResolutionMs"],3)?
+        } else { IncomingRequestUserInputArgs.from_json_at(bytes,mut at,depth)? }
+        RequestUserInputArgs {
+            questions:move raw.questions,
+            is_blocking:move raw.is_blocking,
+            auto_resolution_ms:move raw.auto_resolution_ms,
+        }
+    }
+    fn absent() -> Self fails { std.json.Bad } { fail wire_error(0,"RequestUserInputArgs") }
+}
+
+@derive(std.Eq)
+pub struct RequestUserInputAnswer {
+    pub answers:Vec<str>
+}
+@derive(std.Json)
+priv struct IncomingRequestUserInputAnswer {
+    answers:Vec<str>
+}
+impl std.Json for RequestUserInputAnswer {
+    fn to_json(x:Self, mut out:[u8], mut at:u64) {
+        std.json.put(mut out,mut at,"{")
+        let comma = false
+        write_field("answers",x.answers,mut comma,mut out,mut at)
+        std.json.put(mut out,mut at,"}")
+    }
+    fn from_json(bytes:[u8], mut at:u64) -> Self fails { std.json.Bad } {
+        RequestUserInputAnswer.from_json_at(bytes,mut at,0)?
+    }
+    fn from_json_at(bytes:[u8], mut at:u64, depth:u64) -> Self fails { std.json.Bad } {
+        let raw = if is_sequence(bytes,at) {
+            sequence_record<IncomingRequestUserInputAnswer>(bytes,mut at,depth,["answers"],1)?
+        } else { IncomingRequestUserInputAnswer.from_json_at(bytes,mut at,depth)? }
+        RequestUserInputAnswer {
+            answers:move raw.answers,
+        }
+    }
+    fn absent() -> Self fails { std.json.Bad } { fail wire_error(0,"RequestUserInputAnswer") }
+}
+
+@derive(std.Eq)
+pub struct RequestUserInputResponse {
+    pub answers:Map<str,RequestUserInputAnswer>
+}
+@derive(std.Json)
+priv struct IncomingRequestUserInputResponse {
+    answers:Map<str,RequestUserInputAnswer>
+}
+impl std.Json for RequestUserInputResponse {
+    fn to_json(x:Self, mut out:[u8], mut at:u64) {
+        std.json.put(mut out,mut at,"{")
+        let comma = false
+        write_field("answers",x.answers,mut comma,mut out,mut at)
+        std.json.put(mut out,mut at,"}")
+    }
+    fn from_json(bytes:[u8], mut at:u64) -> Self fails { std.json.Bad } {
+        RequestUserInputResponse.from_json_at(bytes,mut at,0)?
+    }
+    fn from_json_at(bytes:[u8], mut at:u64, depth:u64) -> Self fails { std.json.Bad } {
+        let raw = if is_sequence(bytes,at) {
+            sequence_record<IncomingRequestUserInputResponse>(bytes,mut at,depth,["answers"],1)?
+        } else { IncomingRequestUserInputResponse.from_json_at(bytes,mut at,depth)? }
+        RequestUserInputResponse {
+            answers:move raw.answers,
+        }
+    }
+    fn absent() -> Self fails { std.json.Bad } { fail wire_error(0,"RequestUserInputResponse") }
+}
+
+@derive(std.Eq)
+pub struct RequestUserInputEvent {
+    pub reply_id:Option<ProtocolUuid> = .None
+    pub call_id:str
+    pub turn_id:str
+    pub questions:Vec<RequestUserInputQuestion>
+    pub is_blocking:bool
+    pub auto_resolution_ms:Option<u64> = .None
+}
+@derive(std.Json)
+priv struct IncomingRequestUserInputEvent {
+    call_id:str
+    @std.Json(default) turn_id:str
+    questions:Vec<RequestUserInputQuestion>
+    @std.Json(rename:"isBlocking") is_blocking:Option<bool>
+    @std.Json(rename:"autoResolutionMs") auto_resolution_ms:Option<u64>
+}
+impl std.Json for RequestUserInputEvent {
+    fn to_json(x:Self, mut out:[u8], mut at:u64) {
+        std.json.put(mut out,mut at,"{")
+        let comma = false
+        write_field("call_id",x.call_id,mut comma,mut out,mut at)
+        write_field("turn_id",x.turn_id,mut comma,mut out,mut at)
+        write_field("questions",x.questions,mut comma,mut out,mut at)
+        write_field("isBlocking",x.is_blocking,mut comma,mut out,mut at)
+        if x.auto_resolution_ms is .Some(_) { write_field("autoResolutionMs",x.auto_resolution_ms,mut comma,mut out,mut at) }
+        std.json.put(mut out,mut at,"}")
+    }
+    fn from_json(bytes:[u8], mut at:u64) -> Self fails { std.json.Bad } {
+        RequestUserInputEvent.from_json_at(bytes,mut at,0)?
+    }
+    fn from_json_at(bytes:[u8], mut at:u64, depth:u64) -> Self fails { std.json.Bad } {
+        let raw = if is_sequence(bytes,at) {
+            sequence_record<IncomingRequestUserInputEvent>(bytes,mut at,depth,["call_id","turn_id","questions","isBlocking","autoResolutionMs"],5)?
+        } else { IncomingRequestUserInputEvent.from_json_at(bytes,mut at,depth)? }
+        RequestUserInputEvent {
+            reply_id:.None,
+            call_id:move raw.call_id,
+            turn_id:move raw.turn_id,
+            questions:move raw.questions,
+            is_blocking:raw.is_blocking != .Some(false),
+            auto_resolution_ms:move raw.auto_resolution_ms,
+        }
+    }
+    fn absent() -> Self fails { std.json.Bad } { fail wire_error(0,"RequestUserInputEvent") }
+}
+
+@derive(std.Eq)
+pub enum UserInput {
+    Text { text:str, text_elements:Vec<TextElement> },
+    Image { image:ImageReference, detail:Option<ImageDetail> },
+    LocalImage { path:str, detail:Option<ImageDetail> },
+    Audio { audio:AudioReference },
+    LocalAudio { path:str },
+    Skill { name:str, path:str },
+    Mention { name:str, path:str },
+}
+@derive(std.Json)
+priv struct IncomingUserInputText {
+    text:str
+    @std.Json(default) text_elements:Vec<TextElement>
+}
+@derive(std.Json)
+priv struct IncomingUserInputImage {
+    detail:Option<ImageDetail>
+}
+@derive(std.Json)
+priv struct IncomingUserInputLocalImage {
+    path:str
+    detail:Option<ImageDetail>
+}
+@derive(std.Json)
+priv struct IncomingUserInputAudio {
+
+}
+@derive(std.Json)
+priv struct IncomingUserInputLocalAudio {
+    path:str
+}
+@derive(std.Json)
+priv struct IncomingUserInputSkill {
+    name:str
+    path:str
+}
+@derive(std.Json)
+priv struct IncomingUserInputMention {
+    name:str
+    path:str
+}
+priv fn read_user_input_text(bytes:[u8], mut at:u64, depth:u64) -> UserInput fails { std.json.Bad } {
+    let raw = if is_sequence(bytes,at) {
+        sequence_record<IncomingUserInputText>(bytes,mut at,depth,["text","text_elements"],1)?
+    } else { IncomingUserInputText.from_json_at(bytes,mut at,depth)? }
+    .Text {
+        text:move raw.text,
+        text_elements:move raw.text_elements,
+    }
+}
+priv fn read_user_input_image(bytes:[u8], mut at:u64, depth:u64) -> UserInput fails { std.json.Bad } {
+    let origin = at
+    let raw = IncomingUserInputImage.from_json_at(bytes,mut at,depth)?
+    .Image {
+        image:std.Json.from_json_at<ImageReference>(bytes,mut origin,depth)?,
+        detail:move raw.detail,
+    }
+}
+priv fn read_user_input_local_image(bytes:[u8], mut at:u64, depth:u64) -> UserInput fails { std.json.Bad } {
+    let raw = if is_sequence(bytes,at) {
+        sequence_record<IncomingUserInputLocalImage>(bytes,mut at,depth,["path","detail"],1)?
+    } else { IncomingUserInputLocalImage.from_json_at(bytes,mut at,depth)? }
+    .LocalImage {
+        path:move raw.path,
+        detail:move raw.detail,
+    }
+}
+priv fn read_user_input_audio(bytes:[u8], mut at:u64, depth:u64) -> UserInput fails { std.json.Bad } {
+    let origin = at
+    let _ = IncomingUserInputAudio.from_json_at(bytes,mut at,depth)?
+    .Audio {
+        audio:std.Json.from_json_at<AudioReference>(bytes,mut origin,depth)?,
+    }
+}
+priv fn read_user_input_local_audio(bytes:[u8], mut at:u64, depth:u64) -> UserInput fails { std.json.Bad } {
+    let raw = if is_sequence(bytes,at) {
+        sequence_record<IncomingUserInputLocalAudio>(bytes,mut at,depth,["path"],1)?
+    } else { IncomingUserInputLocalAudio.from_json_at(bytes,mut at,depth)? }
+    .LocalAudio {
+        path:move raw.path,
+    }
+}
+priv fn read_user_input_skill(bytes:[u8], mut at:u64, depth:u64) -> UserInput fails { std.json.Bad } {
+    let raw = if is_sequence(bytes,at) {
+        sequence_record<IncomingUserInputSkill>(bytes,mut at,depth,["name","path"],2)?
+    } else { IncomingUserInputSkill.from_json_at(bytes,mut at,depth)? }
+    .Skill {
+        name:move raw.name,
+        path:move raw.path,
+    }
+}
+priv fn read_user_input_mention(bytes:[u8], mut at:u64, depth:u64) -> UserInput fails { std.json.Bad } {
+    let raw = if is_sequence(bytes,at) {
+        sequence_record<IncomingUserInputMention>(bytes,mut at,depth,["name","path"],2)?
+    } else { IncomingUserInputMention.from_json_at(bytes,mut at,depth)? }
+    .Mention {
+        name:move raw.name,
+        path:move raw.path,
+    }
+}
+impl std.Json for UserInput {
+    fn to_json(x:Self, mut out:[u8], mut at:u64) {
+        match x {
+            .Text { text:f_text, text_elements:f_text_elements } => {
+                std.json.put(mut out,mut at,"{\"type\":\"text\"")
+                let comma = true
+                write_field("text",f_text,mut comma,mut out,mut at)
+                write_field("text_elements",f_text_elements,mut comma,mut out,mut at)
+                std.json.put(mut out,mut at,"}")
+            },
+            .Image { image:f_image, detail:f_detail } => {
+                std.json.put(mut out,mut at,"{\"type\":\"image\"")
+                let comma = true
+                merge_fields(f_image,mut comma,mut out,mut at)
+                if f_detail is .Some(_) { write_field("detail",f_detail,mut comma,mut out,mut at) }
+                std.json.put(mut out,mut at,"}")
+            },
+            .LocalImage { path:f_path, detail:f_detail } => {
+                std.json.put(mut out,mut at,"{\"type\":\"local_image\"")
+                let comma = true
+                write_field("path",f_path,mut comma,mut out,mut at)
+                if f_detail is .Some(_) { write_field("detail",f_detail,mut comma,mut out,mut at) }
+                std.json.put(mut out,mut at,"}")
+            },
+            .Audio { audio:f_audio } => {
+                std.json.put(mut out,mut at,"{\"type\":\"audio\"")
+                let comma = true
+                merge_fields(f_audio,mut comma,mut out,mut at)
+                std.json.put(mut out,mut at,"}")
+            },
+            .LocalAudio { path:f_path } => {
+                std.json.put(mut out,mut at,"{\"type\":\"local_audio\"")
+                let comma = true
+                write_field("path",f_path,mut comma,mut out,mut at)
+                std.json.put(mut out,mut at,"}")
+            },
+            .Skill { name:f_name, path:f_path } => {
+                std.json.put(mut out,mut at,"{\"type\":\"skill\"")
+                let comma = true
+                write_field("name",f_name,mut comma,mut out,mut at)
+                write_field("path",f_path,mut comma,mut out,mut at)
+                std.json.put(mut out,mut at,"}")
+            },
+            .Mention { name:f_name, path:f_path } => {
+                std.json.put(mut out,mut at,"{\"type\":\"mention\"")
+                let comma = true
+                write_field("name",f_name,mut comma,mut out,mut at)
+                write_field("path",f_path,mut comma,mut out,mut at)
+                std.json.put(mut out,mut at,"}")
+            },
+        }
+    }
+    fn from_json(bytes:[u8], mut at:u64) -> Self fails { std.json.Bad } {
+        UserInput.from_json_at(bytes,mut at,0)?
+    }
+    fn from_json_at(bytes:[u8], mut at:u64, depth:u64) -> Self fails { std.json.Bad } {
+        if is_sequence(bytes,at) {
+            let sequence = tagged_sequence(bytes,mut at,depth)?
+            let pos:u64 = 0
+            return match sequence.label {
+                "text" => read_user_input_text(sequence.payload,mut pos,depth)?,
+                "image" => read_user_input_image(sequence.payload,mut pos,depth)?,
+                "local_image" => read_user_input_local_image(sequence.payload,mut pos,depth)?,
+                "audio" => read_user_input_audio(sequence.payload,mut pos,depth)?,
+                "local_audio" => read_user_input_local_audio(sequence.payload,mut pos,depth)?,
+                "skill" => read_user_input_skill(sequence.payload,mut pos,depth)?,
+                "mention" => read_user_input_mention(sequence.payload,mut pos,depth)?,
+                _ => fail wire_error(at,"UserInput"),
+            }
+        }
+        let pos = at
+        let label = TypeTag.from_json_at(bytes,mut at,depth)?.label
+        match label {
+            "text" => read_user_input_text(bytes,mut pos,depth)?,
+            "image" => read_user_input_image(bytes,mut pos,depth)?,
+            "local_image" => read_user_input_local_image(bytes,mut pos,depth)?,
+            "audio" => read_user_input_audio(bytes,mut pos,depth)?,
+            "local_audio" => read_user_input_local_audio(bytes,mut pos,depth)?,
+            "skill" => read_user_input_skill(bytes,mut pos,depth)?,
+            "mention" => read_user_input_mention(bytes,mut pos,depth)?,
+            _ => fail wire_error(at,"UserInput"),
+        }
+    }
+    fn absent() -> Self fails { std.json.Bad } { fail wire_error(0,"UserInput") }
+}
+
+@derive(std.Eq)
+pub struct TextElement {
+    pub byte_range:ByteRange
+    pub placeholder:Option<str> = .None
+}
+@derive(std.Json)
+priv struct IncomingTextElement {
+    byte_range:ByteRange
+    placeholder:Option<str>
+}
+impl std.Json for TextElement {
+    fn to_json(x:Self, mut out:[u8], mut at:u64) {
+        std.json.put(mut out,mut at,"{")
+        let comma = false
+        write_field("byte_range",x.byte_range,mut comma,mut out,mut at)
+        write_field("placeholder",x.placeholder,mut comma,mut out,mut at)
+        std.json.put(mut out,mut at,"}")
+    }
+    fn from_json(bytes:[u8], mut at:u64) -> Self fails { std.json.Bad } {
+        TextElement.from_json_at(bytes,mut at,0)?
+    }
+    fn from_json_at(bytes:[u8], mut at:u64, depth:u64) -> Self fails { std.json.Bad } {
+        let raw = if is_sequence(bytes,at) {
+            sequence_record<IncomingTextElement>(bytes,mut at,depth,["byte_range","placeholder"],2)?
+        } else { IncomingTextElement.from_json_at(bytes,mut at,depth)? }
+        TextElement {
+            byte_range:move raw.byte_range,
+            placeholder:move raw.placeholder,
+        }
+    }
+    fn absent() -> Self fails { std.json.Bad } { fail wire_error(0,"TextElement") }
+}
+
+@derive(std.Eq, Copy)
+pub struct ByteRange {
+    pub start:u64
+    pub end:u64
+}
+@derive(std.Json)
+priv struct IncomingByteRange {
+    start:u64
+    end:u64
+}
+impl std.Json for ByteRange {
+    fn to_json(x:Self, mut out:[u8], mut at:u64) {
+        std.json.put(mut out,mut at,"{")
+        let comma = false
+        write_field("start",x.start,mut comma,mut out,mut at)
+        write_field("end",x.end,mut comma,mut out,mut at)
+        std.json.put(mut out,mut at,"}")
+    }
+    fn from_json(bytes:[u8], mut at:u64) -> Self fails { std.json.Bad } {
+        ByteRange.from_json_at(bytes,mut at,0)?
+    }
+    fn from_json_at(bytes:[u8], mut at:u64, depth:u64) -> Self fails { std.json.Bad } {
+        let raw = if is_sequence(bytes,at) {
+            sequence_record<IncomingByteRange>(bytes,mut at,depth,["start","end"],2)?
+        } else { IncomingByteRange.from_json_at(bytes,mut at,depth)? }
+        ByteRange {
+            start:move raw.start,
+            end:move raw.end,
+        }
+    }
+    fn absent() -> Self fails { std.json.Bad } { fail wire_error(0,"ByteRange") }
+}

@@ -1,0 +1,76 @@
+
+impl std.Default for ToolResultMetadata {
+    fn default() -> Self { ToolResultMetadata.plain(.None) }
+}
+pub fn ToolResultMetadata.new(value:std.json.Value) -> ToolResultMetadata {
+    ToolResultMetadata.plain(.Some(value.clone()))
+}
+pub fn ToolResultMetadata.plain(move item:Option<std.json.Value>) -> ToolResultMetadata {
+    ToolResultMetadata { value:.Plain(move item) }
+}
+pub fn ToolResultMetadata.with_result_id(move meta:ToolResultMetadata, id:Option<ProtocolUuid>) -> ToolResultMetadata {
+    if meta.result_id() == id { return move meta }
+    let item = match move meta.value {
+        .Plain(value) => move value,
+        .Bound { value, .. } => move value,
+    }
+    if id is .Some(uuid) {
+        return ToolResultMetadata { value:.Bound { id:uuid, value:move item } }
+    }
+    ToolResultMetadata.plain(move item)
+}
+pub fn ToolResultMetadata.result_id(meta:ToolResultMetadata) -> Option<ProtocolUuid> {
+    match meta.value {
+        .Plain(_) => .None,
+        .Bound { id, .. } => .Some(id),
+    }
+}
+pub fn ToolResultMetadata.captured_value(meta:ToolResultMetadata) -> Option<std.json.Value> {
+    match meta.value {
+        .Plain(value) => value.clone(),
+        .Bound { value, .. } => value.clone(),
+    }
+}
+pub fn ToolResultMetadata.has_observation(meta:ToolResultMetadata) -> bool {
+    !(meta.value is .Plain(.None))
+}
+pub fn ToolResultMetadata.is_none(meta:ToolResultMetadata) -> bool {
+    match meta.value {
+        .Plain(value) => value is .None,
+        .Bound { value, .. } => value is .None,
+    }
+}
+impl std.Show for ToolResultMetadata {
+    fn show(_meta:Self, mut out:str) { out.push("ToolResultMetadata([redacted])") }
+}
+impl std.Json for ToolResultMetadata {
+    fn to_json(x:Self, mut out:[u8], mut at:u64) {
+        match x.value {
+            .Plain(value) => value.to_json(mut out,mut at),
+            .Bound { value, .. } => value.to_json(mut out,mut at),
+        }
+    }
+    fn from_json(bytes:[u8], mut at:u64) -> Self fails { std.json.Bad } {
+        ToolResultMetadata.from_json_at(bytes,mut at,0)?
+    }
+    fn from_json_at(bytes:[u8], mut at:u64, depth:u64) -> Self fails { std.json.Bad } {
+        ToolResultMetadata.plain(std.Json.from_json_at<Option<std.json.Value>>(bytes,mut at,depth)?)
+    }
+    fn absent() -> Self fails { std.json.Bad } { ToolResultMetadata.plain(.None) }
+}
+
+pub fn ContentItemKind.as_str(kind:ContentItemKind) -> view str { kind.value }
+impl std.Default for ContentItemMetadata {
+    fn default() -> Self { ContentItemMetadata { provenance:.Unknown } }
+}
+pub fn ContentItemMetadata.harness() -> ContentItemMetadata { ContentItemMetadata { provenance:.Harness { hook:false } } }
+pub fn ContentItemMetadata.command_hook() -> ContentItemMetadata { ContentItemMetadata { provenance:.Harness { hook:true } } }
+pub fn ContentItemMetadata.developer_instructions(from_additional_requirements:bool) -> ContentItemMetadata {
+    ContentItemMetadata { provenance:.DeveloperInstructions { from_additional_requirements } }
+}
+pub fn ContentItemMetadata.skills() -> ContentItemMetadata { ContentItemMetadata { provenance:.Skills } }
+pub fn ContentItemMetadata.agents_md() -> ContentItemMetadata { ContentItemMetadata { provenance:.AgentsMd } }
+pub fn ContentItemMetadata.user() -> ContentItemMetadata { ContentItemMetadata { provenance:.User } }
+pub fn ContentItemMetadata.tool(move ns:Option<ContentItemNamespace>) -> ContentItemMetadata {
+    ContentItemMetadata { provenance:.Tool { ns:move ns } }
+}

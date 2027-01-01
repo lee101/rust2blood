@@ -1,0 +1,74 @@
+
+pub fn GuardianModelPolicy.review_mode(policy:GuardianModelPolicy, scope:GuardianScope) -> GuardianReviewMode {
+    let mode = match scope {
+        .ComputerUse => policy.computer_use,
+        .Shell => policy.shell,
+        .FileChanges => policy.file_changes,
+        .Mcp => policy.mcp,
+        .Network => policy.network,
+        .Permissions => policy.permissions,
+        .NativeTool => return .Synchronous,
+    }
+    if mode is .Some(value) { return value }
+    .Disabled
+}
+pub fn GuardianModelPolicy.scoring_enabled(policy:GuardianModelPolicy) -> bool {
+    policy.computer_use == .Some(.Adaptive) ||
+        policy.shell == .Some(.Adaptive) ||
+        policy.file_changes == .Some(.Adaptive) ||
+        policy.mcp == .Some(.Adaptive) ||
+        policy.network == .Some(.Adaptive) ||
+        policy.permissions == .Some(.Adaptive)
+}
+pub fn GuardianModelPolicy.disable_scoring(mut policy:GuardianModelPolicy) {
+    if policy.computer_use == .Some(.Adaptive) { policy.computer_use = .Some(.Synchronous) }
+    if policy.shell == .Some(.Adaptive) { policy.shell = .Some(.Synchronous) }
+    if policy.file_changes == .Some(.Adaptive) { policy.file_changes = .Some(.Synchronous) }
+    if policy.mcp == .Some(.Adaptive) { policy.mcp = .Some(.Synchronous) }
+    if policy.network == .Some(.Adaptive) { policy.network = .Some(.Synchronous) }
+    if policy.permissions == .Some(.Adaptive) { policy.permissions = .Some(.Synchronous) }
+    policy.other_tools = .Synchronous
+}
+pub fn GuardianModelPolicy.allows_initial_cua_call(policy:GuardianModelPolicy) -> bool {
+    if policy.initial_cua_call is .Some(allow) { return allow }
+    policy.computer_use == .Some(.Adaptive)
+}
+pub fn GuardianScope.for_mcp_server(server:str) -> GuardianScope {
+    GuardianScope.for_mcp_connector(server,.None)
+}
+pub fn GuardianScope.for_mcp_connector(server:str, connector_id:Option<str>) -> GuardianScope {
+    if is_node_repl_backed_connector(server,connector_id) { return .ComputerUse }
+    .Mcp
+}
+pub fn GuardianScope.for_multi_agent_tool(tool:ToolName, ns:Option<str>) -> Option<GuardianScope> {
+    if ns is .Some(_) {
+        if ns != tool.ns { return .None }
+    } else if !tool.is_default_namespace() { return .None }
+    match tool.name {
+        "spawn_agent" | "send_message" | "followup_task" | "interrupt_agent" | "stop_agent" => .Some(.NativeTool),
+        _ => .None,
+    }
+}
+pub fn GuardianScope.for_tool(tool:ToolName) -> Option<GuardianScope> {
+    if is_node_repl_backed_tool(tool.name,tool.ns) { return .Some(.ComputerUse) }
+    if tool.name.starts_with("mcp__") || (tool.ns is .Some(ns) && ns.starts_with("mcp__")) {
+        return .Some(.Mcp)
+    }
+    if tool.name == "request_permissions" && (tool.is_default_namespace() || tool.ns == .Some("permissions")) {
+        return .Some(.Permissions)
+    }
+    if !tool.is_default_namespace() { return .None }
+    match tool.name {
+        "shell" | "shell_command" | "exec_command" | "write_stdin" | "execve" => .Some(.Shell),
+        "apply_patch" => .Some(.FileChanges),
+        _ => .None,
+    }
+}
+pub fn ModelInfo.guardian_review_mode(model:ModelInfo, scope:GuardianScope) -> Option<GuardianReviewMode> {
+    if model.guardian is .Some(policy) { return .Some(policy.review_mode(scope)) }
+    .None
+}
+pub fn ModelInfo.computer_use_review_required(model:ModelInfo) -> bool {
+    if model.guardian_review_mode(.ComputerUse) is .Some(mode) { return mode != .Disabled }
+    model.node_repl_auto_review_required
+}

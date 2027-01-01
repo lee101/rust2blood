@@ -1,0 +1,70 @@
+
+// Stored text is lossless, even for old rollouts. Validate only on restore.
+@derive(std.Eq)
+pub enum ContextWindowId { Text(str), Generated(@codex-utils-model-facing-id@.ModelFacingId) }
+
+pub fn ContextWindowId.new_uuid_v7() -> ContextWindowId needs { std.sys.Clock, std.sys.Random } fails { std.os.Errno } {
+    .Text(std.Uuid.v7()?.text())
+}
+pub fn ContextWindowId.parse(value: str) -> Option<ContextWindowId> {
+    let .Ok(id) = ThreadId.from_string(value) else { return .None }
+    let uuid = id.as_uuid()
+    if ((uuid.hi >> 12) & 15) != 7 { return .None }
+    .Some(.Text(uuid.text()))
+}
+pub fn ContextWindowId.allocation(x: ContextWindowId) -> Option<@codex-utils-model-facing-id@.ModelFacingId> {
+    if x is .Generated(id) {
+        if id.salt() == "window" { return .Some(id.clone()) }
+    }
+    .None
+}
+pub fn ContextWindowId.validated(x: ContextWindowId) -> Option<ContextWindowId> {
+    match x {
+        .Text(value) => ContextWindowId.parse(value),
+        .Generated(id) => {
+            if id.salt() != "window" { return .None }
+            .Some(x.clone())
+        }
+    }
+}
+impl std.Show for ContextWindowId {
+    fn show(x: Self, mut out: str) {
+        match x {
+            .Text(value) => out.push(value),
+            .Generated(id) => std.Show.show(id,mut out),
+        }
+    }
+}
+impl std.JsonSchema for ContextWindowId {
+    fn json_schema() -> std.json.Value {
+        let alternatives = std.buf.one(std.JsonSchema.json_schema<str>())
+        alternatives.push(std.JsonSchema.json_schema<@codex-utils-model-facing-id@.ModelFacingId>())
+        let schema = std.json.object()
+        schema.push("anyOf",.List { items:move alternatives })
+        std.json.ObjectBuilder.finish(move schema)
+    }
+}
+impl std.Json for ContextWindowId {
+    fn to_json(x: Self, mut out: [u8], mut at: u64) {
+        match x {
+            .Text(value) => value.to_json(mut out,mut at),
+            .Generated(id) => id.to_json(mut out,mut at),
+        }
+    }
+    fn from_json(bytes: [u8], mut at: u64) -> Self fails { std.json.Bad } {
+        ContextWindowId.from_json_at(bytes,mut at,0)?
+    }
+    fn from_json_at(bytes: [u8], mut at: u64, depth: u64) -> Self fails { std.json.Bad } {
+        let pos = std.json.skip_ws(bytes,at)
+        if pos < bytes.len() && bytes[pos] == 34 {
+            return .Text(std.Json.from_json_at<str>(bytes,mut at,depth)?)
+        }
+        if is_sequence(bytes,at) {
+            return .Generated(sequence_record<@codex-utils-model-facing-id@.ModelFacingId>(bytes,mut at,depth,["salt","ordinal","value"],3)?)
+        }
+        .Generated(@codex-utils-model-facing-id@.ModelFacingId.from_json_at(bytes,mut at,depth)?)
+    }
+    fn absent() -> Self fails { std.json.Bad } {
+        fail std.json.Bad { at:0, expected:"ContextWindowId", found:.Missing }
+    }
+}

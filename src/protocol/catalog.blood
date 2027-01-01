@@ -1,0 +1,114 @@
+
+pub fn TruncationPolicyConfig.bytes(limit:i64) -> TruncationPolicyConfig {
+    TruncationPolicyConfig { mode:.Bytes, limit }
+}
+pub fn TruncationPolicyConfig.tokens(limit:i64) -> TruncationPolicyConfig {
+    TruncationPolicyConfig { mode:.Tokens, limit }
+}
+pub fn SkillCatalogLayout.is_grouped(layout:SkillCatalogLayout) -> bool { layout != .Legacy }
+pub fn ModelInfo.resolved_context_window(model:ModelInfo) -> Option<i64> {
+    if model.context_window is .Some(n) { return .Some(n) }
+    model.max_context_window
+}
+pub fn ModelInfo.usable_context_window(model:ModelInfo) -> Option<i64> {
+    let .Some(window) = model.resolved_context_window() else { return .None }
+    .Some(window.saturating_mul(model.effective_context_window_percent)/100)
+}
+pub fn ModelInfo.auto_compact_token_limit(model:ModelInfo) -> Option<i64> {
+    let .Some(window) = model.resolved_context_window() else { return model.auto_compact_token_limit }
+    // Divide first so the 90% calculation also handles the full i64 range.
+    let context_limit = (window/10)*9 + ((window%10)*9)/10
+    if model.auto_compact_token_limit is .Some(limit) && limit < context_limit { return .Some(limit) }
+    .Some(context_limit)
+}
+pub fn ModelInfo.supports_service_tier(model:ModelInfo, tier:str) -> bool {
+    if tier == ServiceTier.Flex.request_value() { return true }
+    for service in model.service_tiers { if service.id == tier { return true } }
+    false
+}
+pub fn ModelInfo.service_tier_for_request(model:ModelInfo, tier:Option<str>) -> Option<str> {
+    let .Some(value) = tier else { return .None }
+    if value == SERVICE_TIER_DEFAULT_REQUEST_VALUE || !model.supports_service_tier(value) { return .None }
+    .Some(value.clone())
+}
+pub fn PersistentTurnBudget.effective_refresh_interval_seconds(budget:PersistentTurnBudget) -> Option<u32> {
+    if budget.refresh_interval_seconds is .Some(seconds) && seconds > 0 { return .Some(seconds) }
+    .None
+}
+pub fn MultiAgentToolMessages.by_name(messages:MultiAgentToolMessages, name:str) -> Option<ToolMessage> {
+    match name {
+        "spawn_agent" => messages.spawn_agent.clone(),
+        "send_message" => messages.send_message.clone(),
+        "followup_task" => messages.followup_task.clone(),
+        "wait_agent" => messages.wait_agent.clone(),
+        "interrupt_agent" => messages.interrupt_agent.clone(),
+        "stop_agent" => messages.stop_agent.clone(),
+        "list_agents" => messages.list_agents.clone(),
+        "create_channel" => messages.create_channel.clone(),
+        "get_channels" => messages.get_channels.clone(),
+        "list_threads" => messages.list_threads.clone(),
+        "search_posts" => messages.search_posts.clone(),
+        "read_thread" => messages.read_thread.clone(),
+        "read_post" => messages.read_post.clone(),
+        "subscribe" => messages.subscribe.clone(),
+        "unsubscribe" => messages.unsubscribe.clone(),
+        "post" => messages.post.clone(),
+        _ => .None,
+    }
+}
+pub fn ModelPreset.supports_fast_mode(preset:ModelPreset) -> bool {
+    if preset.additional_speed_tiers.contains(SPEED_TIER_FAST) { return true }
+    for tier in preset.service_tiers { if tier.id == ServiceTier.Fast.request_value() { return true } }
+    false
+}
+pub fn ModelPreset.filter_by_auth(move models:Vec<ModelPreset>, chatgpt_mode:bool) -> Vec<ModelPreset> {
+    if chatgpt_mode { return move models }
+    let result = Vec.with_capacity<ModelPreset>(models.len())
+    for model in move models { if model.supported_in_api { result.push(move model) } }
+    move result
+}
+pub fn ModelPreset.mark_default_by_picker_visibility(mut models:[ModelPreset]) {
+    let chosen = false
+    for i in 0..models.len() {
+        let pick = !chosen && models[i].show_in_picker
+        models[i].is_default = pick
+        if pick { chosen = true }
+    }
+    if !chosen && !models.is_empty() { models[0].is_default = true }
+}
+pub fn ModelInfo.resolve_reasoning_effort(model:ModelInfo, effort:ReasoningEffort) -> ReasoningEffort {
+    if effort is .Persistent { return .Custom("disabled") }
+    if !(effort is .Ultra) { return effort.clone() }
+    let fallback:ReasoningEffort = .Medium
+    for preset in model.supported_reasoning_levels {
+        if preset.effort is .Ultra { continue }
+        if model.multi_agent_reasoning_effort is .Some(selected) && selected == preset.effort {
+            return selected.clone()
+        }
+        if !(fallback is .Max) { fallback = preset.effort.clone() }
+    }
+    move fallback
+}
+
+pub fn find_model(models:[ModelPreset], requested:str, max_suggestions:u64) -> Result<ModelPreset,Vec<str>> {
+    for item in models { if item.model == requested { return .Ok(item.clone()) } }
+    let suggestions:Vec<str> = []
+    for item in models {
+        if suggestions.len() == max_suggestions { break }
+        if item.show_in_picker { suggestions.push(item.model.clone()) }
+    }
+    .Err(move suggestions)
+}
+pub fn ensure_reasoning_effort_supported(model:str, supported:[ReasoningEffort], requested:ReasoningEffort) -> Result<(),str> {
+    for effort in supported { if requested == effort { return .Ok(()) } }
+    let error = "Reasoning effort `"
+    error.push(requested.as_str())
+    error.push("` is not supported for model `")
+    error.push(model)
+    error.push("`. Supported reasoning efforts: ")
+    for i in 0..supported.len() {
+        if i > 0 { error.push(", ") }
+        error.push(supported[i].as_str())
+    }
+    .Err(move error)
+}

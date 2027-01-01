@@ -1,0 +1,59 @@
+
+@derive(std.Json)
+priv struct StoredInjection {
+    item:ResponseItem
+    retention:ItemRetention
+}
+pub fn InjectedResponseItem.from_item(move item:ResponseItem) -> InjectedResponseItem {
+    InjectedResponseItem { item:move item, retention:.Unspecified }
+}
+pub fn InjectedResponseItem.parse(text:str) -> InjectedResponseItem fails { std.json.Bad } {
+    let raw = std.json.decode<Map<str,std.json.Value>>(text)?
+    if raw.get_view_str("type") is .Some(_) { return InjectedResponseItem.from_item(std.json.decode<ResponseItem>(text)?) }
+    let wrapped = std.json.decode<StoredInjection>(text)?
+    InjectedResponseItem { item:move wrapped.item, retention:wrapped.retention }
+}
+@derive(std.Json)
+priv struct SubmittedContent<I> {
+    content:Vec<I>
+    client_id:Option<str>
+}
+impl<I:std.Json> std.Json for TurnInput<I> {
+    fn to_json(x:Self, mut out:[u8], mut at:u64) {
+        std.json.put(mut out,mut at,"{")
+        let comma = false
+        match x {
+            .UserInput { content, client_id } => {
+                std.json.put(mut out,mut at,"\"UserInput\":{")
+                write_field("content",content,mut comma,mut out,mut at)
+                write_field("client_id",client_id,mut comma,mut out,mut at)
+                std.json.put(mut out,mut at,"}")
+            },
+            .ResponseItem(item) => write_field("ResponseItem",item,mut comma,mut out,mut at),
+            .AnnotatedResponseItem(item) => write_field("AnnotatedResponseItem",item,mut comma,mut out,mut at),
+            .InterAgentCommunication(item) => write_field("InterAgentCommunication",item,mut comma,mut out,mut at),
+        }
+        std.json.put(mut out,mut at,"}")
+    }
+    fn from_json(bytes:[u8], mut at:u64) -> Self fails { std.json.Bad } {
+        std.Json.from_json_at<TurnInput<I>>(bytes,mut at,0)?
+    }
+    fn from_json_at(bytes:[u8], mut at:u64, depth:u64) -> Self fails { std.json.Bad } {
+        let tag = external_variant(bytes,mut at,depth)?
+        let item:TurnInput<I> = match tag {
+            "UserInput" => {
+                let value = if is_sequence(bytes,at) {
+                    sequence_record<SubmittedContent<I>>(bytes,mut at,depth+1,["content","client_id"],2)?
+                } else { std.Json.from_json_at<SubmittedContent<I>>(bytes,mut at,depth+1)? }
+                .UserInput { content:move value.content, client_id:move value.client_id }
+            },
+            "ResponseItem" => .ResponseItem(ResponseItem.from_json_at(bytes,mut at,depth+1)?),
+            "AnnotatedResponseItem" => .AnnotatedResponseItem(AnnotatedResponseItem.from_json_at(bytes,mut at,depth+1)?),
+            "InterAgentCommunication" => .InterAgentCommunication(InterAgentCommunication.from_json_at(bytes,mut at,depth+1)?),
+            _ => fail wire_error(at,"turn input"),
+        }
+        finish_external(bytes,mut at)?
+        move item
+    }
+    fn absent() -> Self fails { std.json.Bad } { fail wire_error(0,"turn input") }
+}

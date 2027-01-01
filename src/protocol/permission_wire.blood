@@ -1,0 +1,149 @@
+
+pub fn NetworkPermissions.is_empty(p:NetworkPermissions) -> bool { p.enabled is .None }
+pub fn NetworkSandboxPolicy.is_enabled(p:NetworkSandboxPolicy) -> bool { p == .Enabled }
+pub fn NetworkPermissions.from_sandbox_policy(p:NetworkSandboxPolicy) -> NetworkPermissions {
+    NetworkPermissions { enabled:.Some(p.is_enabled()) }
+}
+pub fn FileSystemPermissions.is_empty(p:FileSystemPermissions) -> bool { p.entries.is_empty() }
+pub fn FileSystemPermissions.from_read_write_roots(read:Option<Vec<@codex-utils-absolute-path@.AbsolutePathBuf>>, write:Option<Vec<@codex-utils-absolute-path@.AbsolutePathBuf>>) -> FileSystemPermissions fails { std.json.Bad } {
+    let entries:Vec<FileSystemSandboxEntry> = []
+    if read is .Some(paths) {
+        for p in paths { entries.push(FileSystemSandboxEntry.new(.Path { path:absolute_uri(p)? },.Read)) }
+    }
+    if write is .Some(paths) {
+        for p in paths { entries.push(FileSystemSandboxEntry.new(.Path { path:absolute_uri(p)? },.Write)) }
+    }
+    FileSystemPermissions { entries:move entries }
+}
+pub fn FileSystemPermissions.from_read_write_path_uris(read:Option<Vec<@codex-utils-path-uri@.PathUri>>, write:Option<Vec<@codex-utils-path-uri@.PathUri>>) -> FileSystemPermissions {
+    let entries:Vec<FileSystemSandboxEntry> = []
+    if read is .Some(paths) {
+        for p in paths { entries.push(FileSystemSandboxEntry.new(.Path { path:p.clone() },.Read)) }
+    }
+    if write is .Some(paths) {
+        for p in paths { entries.push(FileSystemSandboxEntry.new(.Path { path:p.clone() },.Write)) }
+    }
+    FileSystemPermissions { entries:move entries }
+}
+pub fn FileSystemPermissions.legacy_read_write_roots(p:FileSystemPermissions) -> Option<LegacyReadWriteRoots> {
+    if p.glob_scan_max_depth is .Some(_) { return .None }
+    let read:Vec<@codex-utils-absolute-path@.AbsolutePathBuf> = []
+    let write:Vec<@codex-utils-absolute-path@.AbsolutePathBuf> = []
+    for entry in p.entries {
+        let .Path { path } = entry.path else { return .None }
+        let .Some(native) = native_uri_path(path) else { return .None }
+        match entry.access {
+            .Read => read.push(native.clone()),
+            .Write => write.push(native.clone()),
+            .Deny => { return .None },
+        }
+    }
+    .Some(LegacyReadWriteRoots {
+        read:if read.is_empty() { .None } else { .Some(move read) },
+        write:if write.is_empty() { .None } else { .Some(move write) },
+    })
+}
+
+pub fn FileSystemPermissions.to_wire(x:FileSystemPermissions) -> FileSystemPermissionsDe fails { std.json.Bad } {
+    if x.legacy_read_write_roots() is .Some(legacy) { return .Legacy(legacy.clone()) }
+    .Canonical(CanonicalFileSystemPermissions { entries:raw_entries(x.entries)?, glob_scan_max_depth:x.glob_scan_max_depth })
+}
+// Json.to_json cannot fail. Do not silently drop a deny rule or serialize
+// an invalid permission as null (which would deserialize as absent).
+impl std.Json for FileSystemPermissions {
+    fn to_json(x:Self, mut out:[u8], mut at:u64) {
+        let raw = x.to_wire() catch { _ => { std.json.put(mut out,mut at,"false"); return } }
+        raw.to_json(mut out,mut at)
+    }
+    fn from_json(bytes:[u8], mut at:u64) -> Self fails { std.json.Bad } {
+        FileSystemPermissions.from_json_at(bytes,mut at,0)?
+    }
+    fn from_json_at(bytes:[u8], mut at:u64, depth:u64) -> Self fails { std.json.Bad } {
+        let raw = FileSystemPermissionsDe.from_json_at(bytes,mut at,depth)?
+        match raw {
+            .Canonical(c) => FileSystemPermissions { entries:resolve_entries(c.entries)?, glob_scan_max_depth:c.glob_scan_max_depth },
+            .Legacy(l) => FileSystemPermissions.from_read_write_roots(l.read,l.write)?,
+        }
+    }
+    fn absent() -> Self fails { std.json.Bad } { fail wire_error(0,"FileSystemPermissions") }
+}
+
+pub fn ManagedFileSystemPermissions.to_sandbox_policy(fs:ManagedFileSystemPermissions) -> FileSystemSandboxPolicy {
+    match fs {
+        .Unrestricted => FileSystemSandboxPolicy { kind:.Unrestricted, entries:[] },
+        .Restricted { entries, glob_scan_max_depth } => FileSystemSandboxPolicy {
+            kind:.Restricted,
+            entries:entries.clone(),
+            glob_scan_max_depth:match glob_scan_max_depth { .Some(n) => .Some(n.get()), .None => .None },
+        },
+    }
+}
+pub fn ManagedFileSystemPermissions.to_wire(x:ManagedFileSystemPermissions) -> SerializedManagedFileSystemPermissions fails { std.json.Bad } {
+    match x {
+        .Unrestricted => .Unrestricted,
+        .Restricted { entries, glob_scan_max_depth } => .Restricted { entries:raw_entries(entries)?, glob_scan_max_depth },
+    }
+}
+impl std.Json for ManagedFileSystemPermissions {
+    fn to_json(x:Self, mut out:[u8], mut at:u64) {
+        let raw = x.to_wire() catch { _ => { std.json.put(mut out,mut at,"false"); return } }
+        raw.to_json(mut out,mut at)
+    }
+    fn from_json(bytes:[u8], mut at:u64) -> Self fails { std.json.Bad } {
+        ManagedFileSystemPermissions.from_json_at(bytes,mut at,0)?
+    }
+    fn from_json_at(bytes:[u8], mut at:u64, depth:u64) -> Self fails { std.json.Bad } {
+        let raw = SerializedManagedFileSystemPermissions.from_json_at(bytes,mut at,depth)?
+        match raw {
+            .Unrestricted => .Unrestricted,
+            .Restricted { entries, glob_scan_max_depth } => .Restricted { entries:resolve_entries(entries)?, glob_scan_max_depth },
+        }
+    }
+    fn absent() -> Self fails { std.json.Bad } { fail wire_error(0,"ManagedFileSystemPermissions") }
+}
+
+pub fn PermissionProfile.encode_checked(profile:PermissionProfile) -> str fails { std.json.Bad } {
+    if profile is .Managed { file_system, .. } { let _ = file_system.to_wire()? }
+    std.json.encode(profile)
+}
+impl std.Json for PermissionProfile {
+    fn to_json(x:Self, mut out:[u8], mut at:u64) {
+        std.json.put(mut out,mut at,"{")
+        let comma = false
+        match x {
+            .Managed { file_system, network } => {
+                write_field("type","managed",mut comma,mut out,mut at)
+                write_field("file_system",file_system,mut comma,mut out,mut at)
+                write_field("network",network,mut comma,mut out,mut at)
+            },
+            .Disabled => write_field("type","disabled",mut comma,mut out,mut at),
+            .External { network } => {
+                write_field("type","external",mut comma,mut out,mut at)
+                write_field("network",network,mut comma,mut out,mut at)
+            },
+        }
+        std.json.put(mut out,mut at,"}")
+    }
+    fn from_json(bytes:[u8], mut at:u64) -> Self fails { std.json.Bad } {
+        PermissionProfile.from_json_at(bytes,mut at,0)?
+    }
+    fn from_json_at(bytes:[u8], mut at:u64, depth:u64) -> Self fails { std.json.Bad } {
+        let raw = PermissionProfileDe.from_json_at(bytes,mut at,depth)?
+        match raw {
+            .Tagged(t) => match t {
+                .Managed { file_system, network } => .Managed { file_system:file_system.clone(), network },
+                .External { network } => .External { network },
+                .Disabled => .Disabled,
+            },
+            .Legacy(l) => {
+                let network:NetworkSandboxPolicy = if l.network is .Some(NetworkPermissions { enabled:.Some(true) }) { .Enabled } else { .Restricted }
+                let file_system:ManagedFileSystemPermissions = match l.file_system {
+                    .Some(fs) => .Restricted { entries:fs.entries.clone(), glob_scan_max_depth:fs.glob_scan_max_depth },
+                    .None => .Restricted { entries:[], glob_scan_max_depth:.None },
+                }
+                .Managed { file_system:move file_system, network }
+            },
+        }
+    }
+    fn absent() -> Self fails { std.json.Bad } { fail wire_error(0,"PermissionProfile") }
+}

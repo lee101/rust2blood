@@ -1,0 +1,140 @@
+
+pub fn file_system_root(ctx:FileSystemSandboxPolicyContext) -> Option<@codex-utils-path-uri@.PathUri> {
+    if ctx.cwd.lexical_depth() is .None { return .None }
+    let root = ctx.cwd.clone()
+    while root.parent() is .Some(parent) { root = parent.clone() }
+    .Some(move root)
+}
+
+pub fn FileSystemSandboxPolicy.resolved_entries(fs:FileSystemSandboxPolicy, ctx:FileSystemSandboxPolicyContext) -> Vec<(@codex-utils-path-uri@.PathUri,FileSystemAccessMode)> {
+    let options = ctx.cwd.infer_path_convention()
+    let paths = Vec.new<(@codex-utils-path-uri@.PathUri,FileSystemAccessMode)>()
+    for entry in fs.entries {
+        match entry.path {
+            .Path { path } => {
+                if path.infer_path_convention() == options { paths.push((path.clone(),entry.access)) }
+            },
+            .GlobPattern { .. } => {},
+            .Special { value } => match value {
+                .Root => {
+                    if file_system_root(ctx) is .Some(path) && path.infer_path_convention() == options {
+                        paths.push((path.clone(),entry.access))
+                    }
+                },
+                .ProjectRoots { subpath } => {
+                    for root in ctx.workspace_roots {
+                        let path = if subpath is .Some(name) {
+                            root.join(name) catch { _ => { continue } }
+                        } else { root.clone() }
+                        if path.infer_path_convention() == options { paths.push((move path,entry.access)) }
+                    }
+                },
+                .Tmpdir => {
+                    if ctx.temporary_directories is .Some(dirs) {
+                        for path in dirs {
+                            if path.infer_path_convention() == options { paths.push((path.clone(),entry.access)) }
+                        }
+                    }
+                },
+                .SlashTmp => {
+                    if options == .Some(.Posix) && (try ctx.cwd.join("/tmp")) is .Ok(path) {
+                        paths.push((path.clone(),entry.access))
+                    }
+                },
+                .InheritedMetadata { .. } | .Minimal | .Unknown { .. } => {},
+            },
+        }
+    }
+    move paths
+}
+
+priv struct AccessRule { root:@codex-utils-path-uri@.PathUri, depth:u64, access:FileSystemAccessMode }
+priv struct PathAccessMatcher {
+    restricted:bool,
+    full_write:bool,
+    ambiguous:bool,
+    convention:Option<@codex-utils-path-uri@.PathConvention>,
+    rules:Vec<AccessRule>,
+}
+
+priv fn path_matcher(fs:FileSystemSandboxPolicy, ctx:FileSystemSandboxPolicyContext) -> PathAccessMatcher {
+    let convention = ctx.cwd.infer_path_convention()
+    let ambiguous = convention is .None || ctx.cwd.lexical_depth() is .None
+    let rules = Vec.new<AccessRule>()
+    if fs.kind == .Restricted {
+        for (root,access) in fs.resolved_entries(ctx) {
+            if root.lexical_depth() is .Some(depth) {
+                rules.push(AccessRule { root:root.clone(), depth, access })
+            } else if !root.is_opaque() { ambiguous = true }
+        }
+    }
+    PathAccessMatcher {
+        restricted:fs.kind == .Restricted, full_write:fs.has_full_disk_write_access_for_convention(convention),
+        ambiguous, convention, rules:move rules,
+    }
+}
+
+priv fn access_level(access:FileSystemAccessMode) -> u8 {
+    match access { .Read => 0, .Write => 1, .Deny => 2 }
+}
+priv fn matching_rule(matcher:PathAccessMatcher, path:@codex-utils-path-uri@.PathUri) -> Option<(u64,FileSystemAccessMode)> {
+    let depth = 0u64
+    let best = FileSystemAccessMode.Read
+    let found = false
+    for rule in matcher.rules {
+        if found && (rule.depth < depth || (rule.depth == depth && access_level(rule.access) <= access_level(best))) {
+            continue
+        }
+        if path.starts_with(rule.root) {
+            found = true
+            depth = rule.depth
+            best = rule.access
+        }
+    }
+    if found { .Some((depth,best)) } else { .None }
+}
+
+priv fn access_at(matcher:PathAccessMatcher, path:@codex-utils-path-uri@.PathUri) -> FileSystemAccessMode {
+    if !matcher.restricted { return .Write }
+    if matcher.ambiguous || path.infer_path_convention() != matcher.convention || path.lexical_depth() is .None {
+        return .Deny
+    }
+    if matching_rule(matcher,path) is .Some((_,access)) { return access }
+    .Deny
+}
+priv fn metadata_write_denial(matcher:PathAccessMatcher, path:@codex-utils-path-uri@.PathUri) -> Option<str> {
+    for rule in matcher.rules {
+        if !rule.access.can_write() || !path.starts_with(rule.root) { continue }
+        for name in PROTECTED_METADATA_PATH_NAMES {
+            let protected = rule.root.join_descendant(name) catch { _ => { continue } }
+            if !path.starts_with(protected) { continue }
+            for grant in matcher.rules {
+                if grant.access.can_write() && path.starts_with(grant.root) && grant.root.starts_with(protected) {
+                    return .None
+                }
+            }
+            return .Some(name.clone())
+        }
+    }
+    .None
+}
+priv fn writable_at(matcher:PathAccessMatcher, path:@codex-utils-path-uri@.PathUri) -> bool {
+    access_at(matcher,path).can_write() && (matcher.full_write || metadata_write_denial(matcher,path) is .None)
+}
+pub fn FileSystemSandboxPolicy.resolve_access(fs:FileSystemSandboxPolicy, path:@codex-utils-path-uri@.PathUri, ctx:FileSystemSandboxPolicyContext) -> FileSystemAccessMode {
+    access_at(path_matcher(fs,ctx),path)
+}
+pub fn FileSystemSandboxPolicy.can_read_path(fs:FileSystemSandboxPolicy, path:@codex-utils-path-uri@.PathUri, ctx:FileSystemSandboxPolicyContext) -> bool {
+    fs.resolve_access(path,ctx).can_read()
+}
+pub fn FileSystemSandboxPolicy.can_write_path(fs:FileSystemSandboxPolicy, path:@codex-utils-path-uri@.PathUri, ctx:FileSystemSandboxPolicyContext) -> bool {
+    writable_at(path_matcher(fs,ctx),path)
+}
+pub fn FileSystemSandboxPolicy.has_configured_writable_roots(fs:FileSystemSandboxPolicy, ctx:FileSystemSandboxPolicyContext) -> bool {
+    let matcher = path_matcher(fs,ctx)
+    if matcher.full_write { return false }
+    for rule in matcher.rules {
+        if rule.access.can_write() && writable_at(matcher,rule.root) { return true }
+    }
+    false
+}

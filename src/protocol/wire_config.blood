@@ -1,0 +1,81 @@
+
+@derive(std.Json)
+@std.Json(tag:"mode")
+priv enum WireTruncation {
+    @std.Json(rename:"bytes") Bytes { limit:u64 },
+    @std.Json(rename:"tokens") Tokens { limit:u64 },
+}
+impl std.Json for TruncationPolicy {
+    fn to_json(x:Self, mut out:[u8], mut at:u64) {
+        let raw:WireTruncation = match x {
+            .Bytes(n) => .Bytes { limit:n },
+            .Tokens(n) => .Tokens { limit:n },
+        }
+        raw.to_json(mut out,mut at)
+    }
+    fn from_json(bytes:[u8], mut at:u64) -> Self fails { std.json.Bad } {
+        TruncationPolicy.from_json_at(bytes,mut at,0)?
+    }
+    fn from_json_at(bytes:[u8], mut at:u64, depth:u64) -> Self fails { std.json.Bad } {
+        let raw = if is_sequence(bytes,at) {
+            sequence_record<WireTruncation>(bytes,mut at,depth,["mode","limit"],2)?
+        } else { WireTruncation.from_json_at(bytes,mut at,depth)? }
+        match raw {
+            .Bytes { limit } => .Bytes(limit),
+            .Tokens { limit } => .Tokens(limit),
+        }
+    }
+    fn absent() -> Self fails { std.json.Bad } { fail wire_error(0,"TruncationPolicy") }
+}
+
+impl std.Json for McpServerRequirement {
+    fn to_json(x:Self, mut out:[u8], mut at:u64) {
+        let raw:RawMcpServerIdentity = match x {
+            .Identity { identity } => .Exact(identity.clone()),
+            .Command(command) => .Command(RawMcpServerCommandIdentity { command:command.clone() }),
+            .Url(url) => .Url(RawMcpServerUrlIdentity { url:url.clone() }),
+        }
+        RawMcpServerRequirement { identity:move raw }.to_json(mut out,mut at)
+    }
+    fn from_json(bytes:[u8], mut at:u64) -> Self fails { std.json.Bad } {
+        McpServerRequirement.from_json_at(bytes,mut at,0)?
+    }
+    fn from_json_at(bytes:[u8], mut at:u64, depth:u64) -> Self fails { std.json.Bad } {
+        let raw = RawMcpServerRequirement.from_json_at(bytes,mut at,depth)?
+        match raw.identity {
+            .Exact(identity) => .Identity { identity:identity.clone() },
+            .Command(item) => .Command(item.command.clone()),
+            .Url(item) => .Url(item.url.clone()),
+        }
+    }
+    fn absent() -> Self fails { std.json.Bad } { fail wire_error(0,"McpServerRequirement") }
+}
+
+impl std.Json for EnvironmentPluginsConfig {
+    fn to_json(x:Self, mut out:[u8], mut at:u64) {
+        std.json.put(mut out,mut at,"{")
+        let comma = false
+        if x.default is .Some(value) { write_field("_default",value,mut comma,mut out,mut at) }
+        merge_fields(x.plugins,mut comma,mut out,mut at)
+        std.json.put(mut out,mut at,"}")
+    }
+    fn from_json(bytes:[u8], mut at:u64) -> Self fails { std.json.Bad } {
+        EnvironmentPluginsConfig.from_json_at(bytes,mut at,0)?
+    }
+    fn from_json_at(bytes:[u8], mut at:u64, depth:u64) -> Self fails { std.json.Bad } {
+        let raw = std.Json.from_json_at<Map<str,std.json.Value>>(bytes,mut at,depth)?
+        let prefs:Option<PluginsDefaultConfig> = .None
+        let plugins:Map<str,EnvironmentPluginConfig> = Map.new()
+        let values = raw.values_view()
+        let keys = raw.keys_view()
+        for i in 0..keys.len() {
+            if keys[i] == "_default" {
+                prefs = std.json.decode<Option<PluginsDefaultConfig>>(values[i].encode())?
+            } else {
+                plugins.insert(keys[i].clone(),std.json.decode<EnvironmentPluginConfig>(values[i].encode())?)
+            }
+        }
+        EnvironmentPluginsConfig { default:move prefs, plugins:move plugins, invalid_plugin_ids:[] }
+    }
+    fn absent() -> Self fails { std.json.Bad } { fail wire_error(0,"EnvironmentPluginsConfig") }
+}

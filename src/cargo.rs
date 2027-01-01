@@ -279,7 +279,7 @@ fn translate(
         if program {
             return port.binary(dir, &source, lib, own, namespace);
         }
-        let code = port.translate(&source, target, namespace, entries, libs)?;
+        let code = port.translate(dir, &source, target, namespace, entries, libs)?;
         for &name in port.types {
             types.insert(name.into(), format!("{namespace}.{name}"));
         }

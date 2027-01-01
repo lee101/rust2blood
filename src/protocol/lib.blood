@@ -1,0 +1,51 @@
+
+impl std.Eq for ProfileWorkspaceRoot {
+    // Workspace root identity follows serialized URI spelling even on case-folding filesystems.
+    fn eq(a:Self,b:Self) -> bool { "${a.value}" == "${b.value}" }
+}
+pub fn SandboxPolicy.parse(text:str) -> SandboxPolicy fails { std.json.Bad } {
+    std.json.decode<SandboxPolicy>(text)?
+}
+pub fn NetworkSandboxPolicy.parse(text:str) -> NetworkSandboxPolicy fails { std.json.Bad } {
+    std.json.decode<NetworkSandboxPolicy>(text)?
+}
+pub fn FileSystemSandboxPolicy.parse(text:str) -> FileSystemSandboxPolicy fails { std.json.Bad } {
+    let raw = std.json.decode<RawFileSystemSandboxPolicy>(text)?
+    raw.resolve()?
+}
+pub fn ThreadHistoryMode.parse(text:str) -> Result<ThreadHistoryMode,str> {
+    match text {
+        "legacy" => .Ok(.Legacy),
+        "paginated" => .Ok(.Paginated),
+        _ => .Err("unknown thread history mode `$text`"),
+    }
+}
+pub fn RateLimitReachedType.parse(text:str) -> Result<RateLimitReachedType,str> {
+    match text {
+        "rate_limit_reached" => .Ok(.RateLimitReached),
+        "workspace_owner_credits_depleted" => .Ok(.WorkspaceOwnerCreditsDepleted),
+        "workspace_member_credits_depleted" => .Ok(.WorkspaceMemberCreditsDepleted),
+        "workspace_owner_usage_limit_reached" => .Ok(.WorkspaceOwnerUsageLimitReached),
+        "workspace_member_usage_limit_reached" => .Ok(.WorkspaceMemberUsageLimitReached),
+        _ => .Err("unknown rate limit reached type: $text"),
+    }
+}
+pub fn TruncationPolicy.from_config(config:TruncationPolicyConfig) -> TruncationPolicy {
+    let limit = config.limit.cast_unsigned()
+    match config.mode {
+        .Bytes => .Bytes(limit),
+        .Tokens => .Tokens(limit),
+    }
+}
+priv fn scaled_limit(limit:u64, multiplier:f64) -> u64 {
+    let scaled = (limit.to_f64()*multiplier).ceil()
+    if !(scaled > 0.0) { return 0 }
+    if scaled >= std.u64.MAX.to_f64() { return std.u64.MAX }
+    scaled.to_u64()
+}
+pub fn TruncationPolicy.mul(policy:TruncationPolicy, multiplier:f64) -> TruncationPolicy {
+    match policy {
+        .Bytes(value) => .Bytes(scaled_limit(value,multiplier)),
+        .Tokens(value) => .Tokens(scaled_limit(value,multiplier)),
+    }
+}

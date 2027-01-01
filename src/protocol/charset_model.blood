@@ -1,0 +1,232 @@
+
+// Generic-domain, complete-buffer specialization of Mozilla chardetng 0.1.17.
+// Only consulted when the shell output has already failed UTF-8 validation.
+priv struct ByteModel { ascii:u64, bound:u64, pairs:str, classes:str }
+
+priv fn read_pair(table:str, i:u64) -> u8 {
+    let offset = i*2
+    (table.byte(offset)-48)*64+(table.byte(offset+1)-48)
+}
+priv fn read_triplet(table:str, i:u64) -> u32 {
+    let offset = i*3
+    (table.byte(offset)-48).to_u32()*4096+(table.byte(offset+1)-48).to_u32()*64+
+        (table.byte(offset+2)-48).to_u32()
+}
+
+priv fn byte_probability(model:ByteModel, before:u64, after:u64, french:bool) -> i64 {
+    let limit = model.bound
+    if before < limit && after < limit {
+        let basic = model.ascii
+        if before < basic && after < basic { return 0 }
+        let extended = limit-basic
+        let index = if after >= basic { basic*extended+limit*(after-basic)+before }
+                    else { after*extended+before-basic }
+        let p = read_pair(model.pairs,index)
+        if p == 255 { return -220 }
+        return p.to_i64()
+    }
+    if before >= limit && after >= limit {
+        if before == 100 || after == 100 { return 0 }
+        return -220
+    }
+    let first = before >= limit
+    let outside = if first { before-limit } else { after-limit }
+    let inside = if first { after } else { before }
+    if inside == 0 || (french && inside == 2) { return 0 }
+    match outside {
+        1 => -220,
+        2 => if first { -220 } else { 0 },
+        3 => if first { 0 } else { -220 },
+        4 => if inside < model.ascii { -220 } else { 0 },
+        5 => if inside < model.ascii { 0 } else { -220 },
+        _ => 0,
+    }
+}
+
+priv enum LetterCase { Space, Upper, Lower, Capitals, Initial, Mixed }
+
+priv fn latin_transition(mut state:LetterCase, letter:bool, upper:bool, ascii_pair:bool) -> i64 {
+    if !letter { state = .Space; return 0 }
+    let penalty = if ascii_pair { 0i64 } else { -180i64 }
+    if upper {
+        if state is .Upper || state is .Capitals { state = .Capitals; return 0 }
+        let was_lower = state is .Lower
+        state = .Upper
+        if was_lower { return penalty }
+    } else {
+        let capitals = state is .Capitals
+        state = .Lower
+        if capitals { return penalty }
+    }
+    0
+}
+
+priv enum Ordinal {
+    Other, Space, UpperN, LowerN, Period, Prefix, Digit, Roman, Copyright,
+    Expect { digit:bool, undo:bool },
+}
+
+priv fn ordinal_transition(mut state:Ordinal, b:u8, cls:u64) -> i64 {
+    let number = cls == 100
+    let roman = cls == 9 || cls == 22 || cls == 24
+    let suffix = b == 170 || b == 186
+    if cls == 0 {
+        let bonus:i64 = match state {
+            .Copyright => 222,
+            .Expect { undo, .. } => if undo { 520 } else { 300 },
+            _ => 0,
+        }
+        state = .Space
+        return bonus
+    }
+    if state is .Expect { digit, undo } && digit && number {
+        let bonus = if undo { 520i64 } else { 300i64 }
+        state = .Other
+        return bonus
+    }
+    let next:Ordinal = match state {
+        .Space => {
+            if suffix { .Expect { digit:false, undo:false } }
+            else if b == 77 || b == 68 || b == 83 { .Prefix }
+            else if b == 78 { .UpperN }
+            else if b == 110 { .LowerN }
+            else if number { .Digit }
+            else if roman { .Roman }
+            else if b == 169 { .Copyright }
+            else { .Other }
+        },
+        .UpperN | .LowerN => {
+            if b == 186 { .Expect { digit:true, undo:true } }
+            else if b == 170 && state is .UpperN { .Expect { digit:false, undo:true } }
+            else if b == 46 { .Period }
+            else { .Other }
+        },
+        .Period => if b == 186 { .Expect { digit:true, undo:false } } else { .Other },
+        .Prefix => if b == 170 { .Expect { digit:false, undo:true } } else { .Other },
+        .Digit => {
+            if suffix { .Expect { digit:false, undo:false } }
+            else if number { .Digit }
+            else { .Other }
+        },
+        .Roman => {
+            if suffix { .Expect { digit:false, undo:true } }
+            else if roman { .Roman }
+            else { .Other }
+        },
+        _ => .Other,
+    }
+    state = move next
+    0
+}
+
+priv fn latin_score(model:ByteModel, input:[u8], western:bool) -> Option<i64> {
+    let state = LetterCase.Space
+    let ordinal = Ordinal.Space
+    let prev = 0u64
+    let high = 0u64
+    let score = 0i64
+    // A synthetic final space closes words the same way as a real delimiter.
+    for i in 0..input.len()+1 {
+        let b = if i < input.len() { input[i] } else { 32u8 }
+        let raw = read_pair(model.classes,b.to_u64())
+        if raw == 255 { return .None }
+        let cls = (raw%128).to_u64()
+        let ascii_pair = high == 0 && b < 128
+        score += match high { 0 | 1 | 2 => 0, 3 => -5, 4 => -20, _ => -200 }
+        score += latin_transition(mut state,cls > 0 && cls < model.bound,raw >= 128,ascii_pair)
+        if !ascii_pair && !(b < 128 && prev == 0) && !(cls == 0 && high == 0) {
+            score += byte_probability(model,prev,cls,false)
+        }
+        if western { score += ordinal_transition(mut ordinal,b,cls) }
+        if b < 128 { high = 0 } else { high += 1 }
+        prev = cls
+    }
+    .Some(score)
+}
+
+priv fn terminal_punctuation(b:u8) -> bool {
+    match b { 46 | 44 | 58 | 59 | 63 | 33 => true, _ => false }
+}
+
+priv fn script_score(enc:SingleCharset, model:ByteModel, input:[u8], mut punctuation:u64) -> Option<i64> {
+    let state = LetterCase.Space
+    let prev = 0u64
+    let prev_ascii = true
+    let prev_a0 = false
+    let prev_stop = false
+    let score = 0i64
+    let word_len = 0i64
+    let qualified = false
+    let french = enc is .Windows1256
+    let lower = if french { 2u64 } else { 1u64 }
+    let cased = match enc {
+        .Windows1251 | .Windows1253 | .Iso8859x7 | .Koi8U | .Ibm866 | .Iso8859x5 => true,
+        _ => false,
+    }
+    for i in 0..input.len()+1 {
+        let b = if i < input.len() { input[i] } else { 32u8 }
+        let raw = read_pair(model.classes,b.to_u64())
+        if raw == 255 { return .None }
+        let cls = (raw%128).to_u64()
+        let ascii_pair = prev_ascii && b < 128
+        let letter = cls > lower && cls < model.bound
+        if cased {
+            score += cased_transition(mut state,cls,letter,raw >= 128,word_len,enc is .Koi8U)
+        } else if french {
+            score += latin_transition(mut state,cls == 1,raw >= 128,ascii_pair)
+        }
+        if letter {
+            word_len += 1
+            if word_len >= 2 { qualified = true }
+        } else { word_len = 0 }
+        if !ascii_pair {
+            let blank = enc is .Ibm866 && ((b == 160 && (prev_a0 || prev == 0)) || (cls == 0 && prev_a0))
+            if !blank { score += byte_probability(model,prev,cls,french) }
+            let was_letter = prev > lower && prev < model.bound
+            if (prev == 1 && letter) || (cls == 1 && was_letter) { score -= 50 }
+            if enc is .Windows1255 && cls == 0 && was_letter && terminal_punctuation(b) { punctuation += 1 }
+            if enc is .Iso8859x8 && letter && prev_stop { punctuation += 1 }
+        }
+        prev_ascii = b < 128
+        prev_a0 = b == 160
+        prev_stop = cls == 0 && terminal_punctuation(b)
+        prev = cls
+    }
+    if qualified { .Some(score) } else { .None }
+}
+
+priv fn single_score(enc:SingleCharset, input:[u8], mut punctuation:u64) -> Option<i64> {
+    let model = charset_model(enc)
+    if model.ascii > 2 { return latin_score(model,input,enc is .Windows1252) }
+    script_score(enc,model,input,mut punctuation)
+}
+
+priv fn cased_transition(mut state:LetterCase, cls:u64, letter:bool, upper:bool, len:i64, koi:bool) -> i64 {
+    if cls == 1 { state = .Mixed; return 0 }
+    if !letter {
+        let change:i64 = match state {
+            .Initial => 40,
+            .Capitals => if koi { -40 } else { 0 },
+            .Mixed => -20*len,
+            _ => 0,
+        }
+        state = .Space
+        return change
+    }
+    if upper {
+        match state {
+            .Space => { state = .Upper },
+            .Upper => { state = .Capitals },
+            .Lower | .Initial => { state = .Mixed },
+            _ => {},
+        }
+    } else {
+        match state {
+            .Space => { state = .Lower },
+            .Upper => { state = .Initial },
+            .Capitals => { state = .Mixed },
+            _ => {},
+        }
+    }
+    0
+}

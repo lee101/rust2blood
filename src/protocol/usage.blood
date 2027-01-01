@@ -1,0 +1,66 @@
+
+priv const BASELINE_TOKENS:i64 = 12000
+
+impl std.Default for TokenUsage {
+    fn default() -> Self {
+        TokenUsage {
+            input_tokens:0, cached_input_tokens:0, cache_write_input_tokens:0,
+            output_tokens:0, reasoning_output_tokens:0, total_tokens:0,
+        }
+    }
+}
+pub fn TokenUsage.is_zero(usage:TokenUsage) -> bool { usage.total_tokens == 0 }
+pub fn TokenUsage.cached_input(usage:TokenUsage) -> i64 { std.num.max(usage.cached_input_tokens,0) }
+pub fn TokenUsage.non_cached_input(usage:TokenUsage) -> i64 {
+    std.num.max(usage.input_tokens.wrapping_sub(usage.cached_input()),0)
+}
+pub fn TokenUsage.blended_total(usage:TokenUsage) -> i64 {
+    std.num.max(usage.non_cached_input().wrapping_add(std.num.max(usage.output_tokens,0)),0)
+}
+pub fn TokenUsage.tokens_in_context_window(usage:TokenUsage) -> i64 { usage.total_tokens }
+pub fn TokenUsage.percent_of_context_window_remaining(usage:TokenUsage, context_window:i64) -> i64 {
+    if context_window <= BASELINE_TOKENS { return 0 }
+    let effective = context_window-BASELINE_TOKENS
+    let used = std.num.max(usage.tokens_in_context_window().wrapping_sub(BASELINE_TOKENS),0)
+    let remaining = std.num.max(effective-used,0)
+    (remaining.to_f64()/effective.to_f64()*100.0).clamp(0.0,100.0).round().to_i64()
+}
+pub fn TokenUsage.add_assign(mut usage:TokenUsage, other:TokenUsage) {
+    usage.input_tokens = usage.input_tokens.wrapping_add(other.input_tokens)
+    usage.cached_input_tokens = usage.cached_input_tokens.wrapping_add(other.cached_input_tokens)
+    usage.cache_write_input_tokens = usage.cache_write_input_tokens.wrapping_add(other.cache_write_input_tokens)
+    usage.output_tokens = usage.output_tokens.wrapping_add(other.output_tokens)
+    usage.reasoning_output_tokens = usage.reasoning_output_tokens.wrapping_add(other.reasoning_output_tokens)
+    usage.total_tokens = usage.total_tokens.wrapping_add(other.total_tokens)
+}
+pub fn TokenUsageInfo.new_or_append(info:Option<TokenUsageInfo>, last:TokenUsage, includes_reasoning:bool, window:Option<i64>) -> TokenUsageInfo {
+    let total = TokenUsage.default()
+    let current_window = window
+    if info is .Some(previous) {
+        total = previous.total_token_usage.clone()
+        if window is .None { current_window = previous.model_context_window }
+    }
+    total.add_assign(last)
+    TokenUsageInfo {
+        total_token_usage:move total, last_token_usage:last.clone(),
+        last_usage_includes_reasoning:.Some(includes_reasoning), model_context_window:current_window,
+    }
+}
+pub fn TokenUsageInfo.fill_to_context_window(mut info:TokenUsageInfo, context_window:i64) {
+    let delta = std.num.max(context_window.wrapping_sub(info.total_token_usage.total_tokens),0)
+    info.model_context_window = .Some(context_window)
+    info.total_token_usage = TokenUsage.default()
+    info.total_token_usage.total_tokens = context_window
+    info.last_usage_includes_reasoning = .None
+    info.last_token_usage = TokenUsage.default()
+    info.last_token_usage.total_tokens = delta
+}
+pub fn TokenUsageInfo.full_context_window(context_window:i64) -> TokenUsageInfo {
+    let info = TokenUsageInfo { total_token_usage:TokenUsage.default(), last_token_usage:TokenUsage.default() }
+    info.fill_to_context_window(context_window)
+    move info
+}
+pub fn estimate_compaction_content_length(encoded_len:u64) -> u64 {
+    if encoded_len%3 == 0 { return encoded_len/3 }
+    encoded_len/3+1
+}

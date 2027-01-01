@@ -1,0 +1,119 @@
+
+pub fn ResponseItem.from_input(move item:ResponseInputItem) -> ResponseItem {
+    match move item {
+        .Message { role, content, phase } => .Message {
+            status:.None, encrypted_content:.None, id:.None, role:move role, content:move content,
+            phase:move phase, internal_chat_message_metadata_passthrough:.None,
+        },
+        .FunctionCallOutput { call_id, output } => .FunctionCallOutput {
+            id:.None, call_id:.Some(move call_id), name:.None, ns:.None, output:move output,
+            internal_chat_message_metadata_passthrough:.None,
+        },
+        .McpToolCallOutput { call_id, output } => .FunctionCallOutput {
+            id:.None, call_id:.Some(move call_id), name:.None, ns:.None,
+            output:CallToolResult.into_function_call_output_payload(move output),
+            internal_chat_message_metadata_passthrough:.None,
+        },
+        .CustomToolCallOutput { call_id, name, output } => .CustomToolCallOutput {
+            id:.None, call_id:move call_id, name:move name, output:move output,
+            internal_chat_message_metadata_passthrough:.None,
+        },
+        .ToolSearchOutput { call_id, status, execution, tools } => .ToolSearchOutput {
+            id:.None, call_id:.Some(move call_id), status:move status, execution:move execution,
+            tools:move tools, internal_chat_message_metadata_passthrough:.None,
+        },
+    }
+}
+pub fn FunctionCallOutputContentItem.from_content(move item:ContentItem) -> FunctionCallOutputContentItem {
+    match move item {
+        .InputText { text } | .OutputText { text, .. } => .InputText { text:move text },
+        .InputImage { image, detail } => .InputImage { image:move image, detail:move detail },
+        .InputAudio { audio } => .InputAudio { audio:move audio },
+    }
+}
+pub fn FunctionCallOutputContentItem.from_dynamic(move item:DynamicToolCallOutputContentItem) -> FunctionCallOutputContentItem {
+    match move item {
+        .InputText { text } => .InputText { text:move text },
+        .InputImage { image_url } => .InputImage { image:.Inline { image_url:move image_url }, detail:.Some(DEFAULT_IMAGE_DETAIL) },
+        .InputAudio { audio_url } => FunctionCallOutputContentItem.inline_audio(move audio_url),
+    }
+}
+
+pub fn WebSearchUserLocation.from_location(move location:WebSearchLocation) -> WebSearchUserLocation {
+    WebSearchUserLocation {
+        kind_name:.Approximate, country:move location.country, region_name:move location.region_name,
+        city:move location.city, timezone:move location.timezone,
+    }
+}
+pub fn WebSearchConfig.from_tool(move config:WebSearchToolConfig) -> WebSearchConfig {
+    let location:Option<WebSearchUserLocation> = match move config.location {
+        .Some(value) => .Some(WebSearchUserLocation.from_location(move value)),
+        .None => .None,
+    }
+    let filters:Option<WebSearchFilters> = match move config.allowed_domains {
+        .Some(domains) => .Some(WebSearchFilters { allowed_domains:.Some(move domains) }),
+        .None => .None,
+    }
+    WebSearchConfig { filters:move filters, user_location:move location, search_context_size:move config.context_size }
+}
+pub fn ModelInfoUpgrade.from_upgrade(upgrade:ModelUpgrade) -> ModelInfoUpgrade {
+    ModelInfoUpgrade {
+        model:upgrade.id.clone(), migration_markdown:upgrade.migration_markdown.clone() ?? "",
+        retirement_at:upgrade.retirement_at.clone(),
+    }
+}
+pub fn ModelPreset.from_info(move info:ModelInfo) -> ModelPreset {
+    let upgrade:Option<ModelUpgrade> = match move info.upgrade {
+        .None => .None,
+        .Some(value) => .Some(ModelUpgrade {
+            id:move value.model, migration_config_key:info.slug.clone(),
+            migration_markdown:.Some(move value.migration_markdown), retirement_at:move value.retirement_at,
+        }),
+    }
+    ModelPreset {
+        id:info.slug.clone(), model:move info.slug, display_name:move info.display_name,
+        description:(move info.description) ?? "", model_specialty:move info.model_specialty,
+        default_reasoning_effort:(move info.default_reasoning_level) ?? .None,
+        supported_reasoning_efforts:move info.supported_reasoning_levels, supports_personality:false,
+        additional_speed_tiers:move info.additional_speed_tiers, service_tiers:move info.service_tiers,
+        default_service_tier:move info.default_service_tier, available_access_programs:move info.available_access_programs,
+        is_default:false, upgrade:move upgrade, show_in_picker:info.visibility == .List,
+        multi_agent_version:move info.multi_agent_version, availability_nux:move info.availability_nux,
+        supported_in_api:info.supported_in_api, input_modalities:move info.input_modalities,
+    }
+}
+
+pub fn CommandExecutionStatus.from_exec(status:ExecCommandStatus) -> CommandExecutionStatus {
+    match status { .Completed => .Completed, .Failed => .Failed, .Declined => .Declined }
+}
+pub fn SavedDaybreakChoice.from_enabled(flag:Option<bool>) -> SavedDaybreakChoice {
+    match flag { .Some(true) => .On, .Some(false) => .Off, .None => .Unset }
+}
+pub fn NetworkPermissions.from_policy(network:NetworkSandboxPolicy) -> NetworkPermissions {
+    NetworkPermissions { enabled:.Some(network.is_enabled()) }
+}
+pub fn FileSystemPermissions.from_policy(fs:FileSystemSandboxPolicy) -> FileSystemPermissions {
+    let entries:Vec<FileSystemSandboxEntry> = if fs.kind == .Restricted { fs.entries.clone() }
+        else { [FileSystemSandboxEntry.new(.Special { value:.Root },.Write)] }
+    let depth:Option<Nonzero> = match fs.glob_scan_max_depth { .Some(limit) => Nonzero.new(limit), .None => .None }
+    FileSystemPermissions { entries:move entries, glob_scan_max_depth:move depth }
+}
+pub fn FileSystemPermissions.to_policy(permissions:FileSystemPermissions) -> FileSystemSandboxPolicy {
+    let fs = FileSystemSandboxPolicy.restricted(permissions.entries.clone())
+    if permissions.glob_scan_max_depth is .Some(depth) { fs.glob_scan_max_depth = .Some(depth.get()) }
+    move fs
+}
+pub fn AdditionalPermissionProfile.from_request(move request:RequestPermissionProfile) -> AdditionalPermissionProfile {
+    AdditionalPermissionProfile { network:move request.network, file_system:move request.file_system }
+}
+pub fn RequestPermissionProfile.from_additional(move request:AdditionalPermissionProfile) -> RequestPermissionProfile {
+    RequestPermissionProfile { network:move request.network, file_system:move request.file_system }
+}
+pub fn FileSystemPath.from_uri(move uri:@codex-utils-path-uri@.PathUri) -> FileSystemPath { .Path { path:move uri } }
+pub fn FileSystemPath.from_path(path:@codex-utils-absolute-path@.AbsolutePathBuf) -> FileSystemPath fails { std.json.Bad } {
+    .Path { path:absolute_uri(path)? }
+}
+pub fn ProfileWorkspaceRoot.from_uri(move uri:@codex-utils-path-uri@.PathUri) -> ProfileWorkspaceRoot {
+    ProfileWorkspaceRoot { value:move uri }
+}
+pub fn ByteRange.from_bounds(start:u64, end:u64) -> ByteRange { ByteRange { start, end } }

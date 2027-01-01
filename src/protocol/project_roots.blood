@@ -1,0 +1,91 @@
+
+priv fn scoped_workspace_path(root:@codex-utils-path-uri@.PathUri, subpath:str) -> Option<@codex-utils-path-uri@.PathUri> {
+    let .Some(convention) = root.infer_path_convention() else { return .None }
+    for part in convention.path_segments(subpath) {
+        if part == "." || part == ".." || (convention == .Windows && part.contains(":")) { return .None }
+    }
+    let path = root.join_descendant(subpath) catch { _ => { return .None } }
+    .Some(move path)
+}
+
+priv fn scoped_target(root:@codex-utils-path-uri@.PathUri, subpath:Option<str>, glob:bool) -> Option<@codex-utils-path-uri@.PathUri> {
+    if glob {
+        let .Some(convention) = root.infer_path_convention() else { return .None }
+        if (try root.validate_glob_directory(convention)) is .Err(_) { return .None }
+    }
+    if subpath is .Some(path) { return scoped_workspace_path(root,path) }
+    .Some(root.clone())
+}
+
+priv fn materialize_workspace_rules(fs:FileSystemSandboxPolicy, roots:[@codex-utils-path-uri@.PathUri]) -> Option<FileSystemSandboxPolicy> {
+    let entries = Vec.new<FileSystemSandboxEntry>()
+    for entry in fs.entries {
+        if !workspace_rule(entry.path) { entries.push(entry.clone()); continue }
+        let glob = entry.path is .GlobPattern { .. }
+        let sub:Option<str> = match entry.path {
+            .Special { value:.ProjectRoots { subpath } } => subpath.clone(),
+            .GlobPattern { pattern } => .Some(pattern[PROJECT_GLOB_PREFIX.len()..pattern.len()].clone()),
+            _ => .None,
+        }
+        for root in roots {
+            if entry.access == .Deny && sub is .Some(path) && root.infer_path_convention() is .Some(c) &&
+                c.home_relative_suffix(path) is .Some(_) { return .None }
+            let access = entry.access
+            let path:FileSystemPath = if scoped_target(root,sub,glob) is .Some(target) {
+                if glob { .GlobPattern { pattern:target.inferred_native_path_string() } }
+                else { .Path { path:target.clone() } }
+            } else {
+                // A malformed grant must not broaden scope. A malformed restriction
+                // fails closed at the workspace boundary.
+                if access.can_write() { continue }
+                access = .Deny
+                .Path { path:root.clone() }
+            }
+            entries.push(FileSystemSandboxEntry {
+                path:move path, access, missing_path_behavior:entry.missing_path_behavior,
+            })
+        }
+    }
+    .Some(FileSystemSandboxPolicy { kind:fs.kind, glob_scan_max_depth:fs.glob_scan_max_depth, entries:move entries })
+}
+
+pub fn FileSystemSandboxPolicy.materialize_project_roots_with_path_uris(fs:FileSystemSandboxPolicy, roots:[@codex-utils-path-uri@.PathUri]) -> FileSystemSandboxPolicy {
+    materialize_workspace_rules(fs,roots) ?? FileSystemSandboxPolicy.restricted([])
+}
+priv fn workspace_uris(roots:[@codex-utils-absolute-path@.AbsolutePathBuf]) -> Vec<@codex-utils-path-uri@.PathUri> fails { std.json.Bad } {
+    let result = Vec.new<@codex-utils-path-uri@.PathUri>()
+    for root in roots { result.push(absolute_uri(root)?) }
+    move result
+}
+pub fn FileSystemSandboxPolicy.materialize_project_roots_with_workspace_roots(fs:FileSystemSandboxPolicy, roots:[@codex-utils-absolute-path@.AbsolutePathBuf]) -> FileSystemSandboxPolicy fails { std.json.Bad } {
+    fs.materialize_project_roots_with_path_uris(workspace_uris(roots)?)
+}
+pub fn FileSystemSandboxPolicy.with_materialized_project_roots_for_path_uris(fs:FileSystemSandboxPolicy, roots:[@codex-utils-path-uri@.PathUri]) -> FileSystemSandboxPolicy {
+    let .Some(updated) = materialize_workspace_rules(fs,roots) else { return FileSystemSandboxPolicy.restricted([]) }
+    let result = fs.clone()
+    for entry in updated.entries {
+        if !result.entries.contains(entry) { result.entries.push(entry.clone()) }
+    }
+    move result
+}
+pub fn FileSystemSandboxPolicy.workspace_write_with_path_uris(roots:[@codex-utils-path-uri@.PathUri], exclude_tmpdir_env_var:bool, exclude_slash_tmp:bool) -> FileSystemSandboxPolicy fails { std.json.Bad } {
+    let fs = FileSystemSandboxPolicy.workspace_write_template([],exclude_tmpdir_env_var,exclude_slash_tmp)?
+    fs.with_materialized_project_roots_for_path_uris(roots)
+}
+
+pub fn PermissionProfile.workspace_write_with_path_uris(
+    roots:[@codex-utils-path-uri@.PathUri], network:NetworkSandboxPolicy, exclude_tmpdir_env_var:bool, exclude_slash_tmp:bool
+) -> PermissionProfile fails { std.json.Bad } {
+    let fs = FileSystemSandboxPolicy.workspace_write_with_path_uris(roots,exclude_tmpdir_env_var,exclude_slash_tmp)?
+    PermissionProfile.from_runtime_permissions(fs,network)
+}
+pub fn PermissionProfile.materialize_project_roots_with_path_uris(profile:PermissionProfile, roots:[@codex-utils-path-uri@.PathUri]) -> PermissionProfile {
+    if profile is .Managed { file_system, network } {
+        let fs = file_system.to_sandbox_policy().materialize_project_roots_with_path_uris(roots)
+        return PermissionProfile.from_runtime_permissions(fs,network)
+    }
+    profile.clone()
+}
+pub fn PermissionProfile.materialize_project_roots_with_workspace_roots(profile:PermissionProfile, roots:[@codex-utils-absolute-path@.AbsolutePathBuf]) -> PermissionProfile fails { std.json.Bad } {
+    profile.materialize_project_roots_with_path_uris(workspace_uris(roots)?)
+}

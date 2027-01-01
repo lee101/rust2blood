@@ -1,0 +1,143 @@
+
+pub fn ProfileV2Name.parse(value:str) -> ProfileV2Name fails { ProfileV2NameParseError } {
+    if value.is_empty() { fail ProfileV2NameParseError { value:"" } }
+    for i in 0..value.len() {
+        let b = value.byte(i)
+        if !std.text.is_ascii_alnum(b) && b != 95 && b != 45 { fail ProfileV2NameParseError { value:value.clone() } }
+    }
+    ProfileV2Name { value:value.clone() }
+}
+pub fn ProfileV2Name.as_str(profile:ProfileV2Name) -> view str { profile.value }
+impl std.Show for ProfileV2Name {
+    fn show(profile:Self, mut out:str) { out.push(profile.value) }
+}
+impl std.Show for ProfileV2NameParseError {
+    fn show(error:Self, mut out:str) {
+        out.push("invalid --profile value `")
+        out.push(error.value)
+        out.push("`; pass a plain name such as `work`")
+    }
+}
+
+pub fn WebSearchMode.restrict_to(mode:WebSearchMode, requested:WebSearchMode) -> WebSearchMode {
+    if mode == .Disabled || requested == .Disabled { return .Disabled }
+    if mode == .Cached || requested == .Cached { return .Cached }
+    if mode == .Indexed || requested == .Indexed { return .Indexed }
+    .Live
+}
+
+priv fn override_option<T:std.Clone>(base:Option<T>, replacement:Option<T>) -> Option<T> {
+    if replacement is .Some(_) { return replacement.clone() }
+    base.clone()
+}
+pub fn WebSearchLocation.merge(here:WebSearchLocation, other:WebSearchLocation) -> WebSearchLocation {
+    WebSearchLocation {
+        country:override_option(here.country,other.country),
+        region_name:override_option(here.region_name,other.region_name),
+        city:override_option(here.city,other.city),
+        timezone:override_option(here.timezone,other.timezone),
+    }
+}
+pub fn WebSearchToolConfig.merge(here:WebSearchToolConfig, other:WebSearchToolConfig) -> WebSearchToolConfig {
+    let location:Option<WebSearchLocation> = if here.location is .Some(a) && other.location is .Some(b) {
+        .Some(a.merge(b))
+    } else { override_option(here.location,other.location) }
+    WebSearchToolConfig {
+        context_size:override_option(here.context_size,other.context_size),
+        allowed_domains:override_option(here.allowed_domains,other.allowed_domains),
+        location:move location,
+    }
+}
+pub fn ServiceTier.request_value(tier:ServiceTier) -> str {
+    match tier { .Fast => "priority", .Flex => "flex" }
+}
+pub fn ServiceTier.from_request_value(value:str) -> Option<ServiceTier> {
+    match value { "fast" | "priority" => .Some(.Fast), "flex" => .Some(.Flex), _ => .None }
+}
+pub fn ModeKind.display_name(mode:ModeKind) -> str {
+    match mode { .Plan => "Plan", .Default => "Default" }
+}
+pub fn ModeKind.is_tui_visible(mode:ModeKind) -> bool { mode == .Plan || mode == .Default }
+pub fn ModeKind.allows_request_user_input(mode:ModeKind) -> bool { mode == .Plan }
+
+pub fn CollaborationMode.model(current:CollaborationMode) -> view str { current.settings.model }
+pub fn CollaborationMode.reasoning_effort(current:CollaborationMode) -> Option<ReasoningEffort> {
+    current.settings.reasoning_effort.clone()
+}
+pub fn CollaborationMode.with_updates(current:CollaborationMode, model:Option<str>, effort:Option<Option<ReasoningEffort>>, developer_instructions:Option<Option<str>>) -> CollaborationMode {
+    let updated = Settings {
+        model:match model { .Some(name) => name.clone(), .None => current.settings.model.clone() },
+        reasoning_effort:match effort { .Some(value) => value.clone(), .None => current.settings.reasoning_effort.clone() },
+        developer_instructions:match developer_instructions {
+            .Some(text) => text.clone(),
+            .None => current.settings.developer_instructions.clone(),
+        },
+    }
+    CollaborationMode { mode:current.mode, settings:move updated }
+}
+pub fn CollaborationMode.apply_mask(current:CollaborationMode, mask:CollaborationModeMask) -> CollaborationMode {
+    let updated = current.with_updates(mask.model,mask.reasoning_effort,mask.developer_instructions)
+    if mask.mode is .Some(mode) { updated.mode = mode }
+    move updated
+}
+pub fn SandboxOverride.is_no_override(value:SandboxOverride) -> bool { value == .NoOverride }
+pub fn SandboxType.as_metric_tag(value:SandboxType) -> str {
+    match value {
+        .None => "none",
+        .MacosSeatbelt => "seatbelt",
+        .LinuxSeccomp => "seccomp",
+        .WindowsRestrictedToken => "windows_sandbox",
+        .WindowsMxc => "windows_mxc",
+    }
+}
+pub fn effective_windows_sandbox_type(kind:SandboxType, level:WindowsSandboxLevel) -> SandboxType {
+    if kind == .WindowsMxc { return .WindowsMxc }
+    if level == .Disabled { return .None }
+    .WindowsRestrictedToken
+}
+
+pub fn EnvironmentCapabilityRoots.for_environment(id:str, roots:[SelectedCapabilityRoot]) -> EnvironmentCapabilityRoots {
+    let selected = Vec.new<(u64,SelectedCapabilityRoot)>()
+    for i in 0..roots.len() {
+        if roots[i].location is .Environment { environment_id, .. } && id == environment_id {
+            selected.push((i,roots[i].clone()))
+        }
+    }
+    EnvironmentCapabilityRoots { value:move selected }
+}
+pub fn EnvironmentCapabilityRoots.collect(selections:[EnvironmentCapabilityRoots]) -> Vec<SelectedCapabilityRoot> {
+    let order = Vec.new<(u64,u64,u64)>()
+    for i in 0..selections.len() {
+        for j in 0..selections[i].value.len() {
+            let (index,_) = selections[i].value[j]
+            order.push((index,i,j))
+        }
+    }
+    order.sort_by(|a:(u64,u64,u64), b:(u64,u64,u64)| -> std.Ordering {
+        let (x,_,_) = a
+        let (y,_,_) = b
+        x.cmp(y)
+    })
+    let result = Vec.with_capacity<SelectedCapabilityRoot>(order.len())
+    for (_,i,j) in order {
+        let (_,root) = selections[i].value[j]
+        result.push(root.clone())
+    }
+    move result
+}
+
+pub fn ModelAccessPrograms.daybreak(programs:ModelAccessPrograms) -> Option<CyberAccessProgram> {
+    if programs.cyber.contains(.DaybreakBlue) { return .Some(.DaybreakBlue) }
+    if programs.cyber.contains(.DaybreakRed) { return .Some(.DaybreakRed) }
+    .None
+}
+pub fn ModelAccessPrograms.standard(programs:ModelAccessPrograms) -> Option<CyberAccessProgram> {
+    if programs.cyber.contains(.Standard) { return .Some(.Standard) }
+    .None
+}
+pub fn ModelAccessPrograms.select_saved(programs:ModelAccessPrograms, choice:SavedDaybreakChoice) -> Option<CyberAccessProgram> {
+    match choice { .On => programs.daybreak(), .Off => programs.standard(), .Unset => .None }
+}
+pub fn ModelAccessPrograms.requires_daybreak(programs:ModelAccessPrograms) -> bool {
+    programs.standard() is .None && programs.daybreak() is .Some(_)
+}

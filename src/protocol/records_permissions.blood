@@ -1,0 +1,468 @@
+
+pub struct DenyReadValidator {
+    pub required_entries:Vec<FileSystemSandboxEntry>
+    pub matcher:Option<PreparedReadDenyMatcher> = .None
+}
+
+@derive(std.Eq)
+pub enum DenyReadViolation {
+    MissingRequiredDeny,
+    ReadablePath(@codex-utils-path-uri@.PathUri),
+}
+
+@derive(std.Eq, Copy)
+pub enum FileSystemPolicyProjection {
+    Native,
+    PreserveMutableRoots,
+    LinuxMounts,
+    PreSandboxExecutable,
+}
+
+@derive(std.Eq)
+pub struct ResolvedFileSystemPermissions {
+    pub has_full_disk_read_access:bool
+    pub has_full_disk_write_access:bool
+    pub include_platform_defaults:bool
+    pub readable_roots:Vec<@codex-utils-absolute-path@.AbsolutePathBuf>
+    pub writable_roots:Vec<WritableRoot>
+    pub unreadable_roots:Vec<@codex-utils-absolute-path@.AbsolutePathBuf>
+    pub unreadable_globs:Vec<str>
+    pub glob_scan_max_depth:Option<u64> = .None
+}
+
+pub struct WindowsDenyReadGlobScan {
+    pub root:str
+    pub pattern_suffix:str
+    pub max_depth:Option<u64> = .None
+}
+
+@derive(std.Eq, Copy, std.Hash)
+pub enum NetworkSandboxPolicy {
+    Restricted,
+    Enabled,
+}
+impl std.Json for NetworkSandboxPolicy {
+    fn to_json(x:Self, mut out:[u8], mut at:u64) {
+        x.wire_name().to_json(mut out,mut at)
+    }
+    fn from_json(bytes:[u8], mut at:u64) -> Self fails { std.json.Bad } {
+        NetworkSandboxPolicy.from_json_at(bytes,mut at,0)?
+    }
+    fn from_json_at(bytes:[u8], mut at:u64, depth:u64) -> Self fails { std.json.Bad } {
+        let value = unit_label(bytes,mut at,depth)?
+        match value {
+            "restricted" => .Restricted,
+            "enabled" => .Enabled,
+            _ => fail wire_error(at,"NetworkSandboxPolicy"),
+        }
+    }
+    fn absent() -> Self fails { std.json.Bad } { fail wire_error(0,"NetworkSandboxPolicy") }
+}
+pub fn NetworkSandboxPolicy.wire_name(x:NetworkSandboxPolicy) -> str {
+    match x {
+        .Restricted => "restricted",
+        .Enabled => "enabled",
+    }
+}
+impl std.Default for NetworkSandboxPolicy { fn default() -> Self { .Restricted } }
+
+@derive(std.Eq, Copy, std.Hash)
+pub enum FileSystemAccessMode {
+    Read,
+    Write,
+    Deny,
+}
+impl std.Json for FileSystemAccessMode {
+    fn to_json(x:Self, mut out:[u8], mut at:u64) {
+        x.wire_name().to_json(mut out,mut at)
+    }
+    fn from_json(bytes:[u8], mut at:u64) -> Self fails { std.json.Bad } {
+        FileSystemAccessMode.from_json_at(bytes,mut at,0)?
+    }
+    fn from_json_at(bytes:[u8], mut at:u64, depth:u64) -> Self fails { std.json.Bad } {
+        let value = unit_label(bytes,mut at,depth)?
+        match value {
+            "read" => .Read,
+            "write" => .Write,
+            "deny" | "none" => .Deny,
+            _ => fail wire_error(at,"FileSystemAccessMode"),
+        }
+    }
+    fn absent() -> Self fails { std.json.Bad } { fail wire_error(0,"FileSystemAccessMode") }
+}
+pub fn FileSystemAccessMode.wire_name(x:FileSystemAccessMode) -> str {
+    match x {
+        .Read => "read",
+        .Write => "write",
+        .Deny => "deny",
+    }
+}
+
+@derive(std.Eq)
+pub enum FileSystemSpecialPath {
+    InheritedMetadata { source:@codex-utils-absolute-path@.AbsolutePathBuf },
+    Root,
+    Minimal,
+    ProjectRoots { subpath:Option<str> },
+    Tmpdir,
+    SlashTmp,
+    Unknown { path:str, subpath:Option<str> },
+}
+@derive(std.Json)
+priv struct IncomingFileSystemSpecialPathInheritedMetadata {
+    source:@codex-utils-absolute-path@.AbsolutePathBuf
+}
+@derive(std.Json)
+priv struct IncomingFileSystemSpecialPathProjectRoots {
+    subpath:Option<str>
+}
+@derive(std.Json)
+priv struct IncomingFileSystemSpecialPathUnknown {
+    path:str
+    subpath:Option<str>
+}
+priv fn read_file_system_special_path_inherited_metadata(bytes:[u8], mut at:u64, depth:u64) -> FileSystemSpecialPath fails { std.json.Bad } {
+    let raw = if is_sequence(bytes,at) {
+        sequence_record<IncomingFileSystemSpecialPathInheritedMetadata>(bytes,mut at,depth,["source"],1)?
+    } else { IncomingFileSystemSpecialPathInheritedMetadata.from_json_at(bytes,mut at,depth)? }
+    .InheritedMetadata {
+        source:move raw.source,
+    }
+}
+priv fn read_file_system_special_path_project_roots(bytes:[u8], mut at:u64, depth:u64) -> FileSystemSpecialPath fails { std.json.Bad } {
+    let raw = if is_sequence(bytes,at) {
+        sequence_record<IncomingFileSystemSpecialPathProjectRoots>(bytes,mut at,depth,["subpath"],0)?
+    } else { IncomingFileSystemSpecialPathProjectRoots.from_json_at(bytes,mut at,depth)? }
+    .ProjectRoots {
+        subpath:move raw.subpath,
+    }
+}
+priv fn read_file_system_special_path_unknown(bytes:[u8], mut at:u64, depth:u64) -> FileSystemSpecialPath fails { std.json.Bad } {
+    let raw = if is_sequence(bytes,at) {
+        sequence_record<IncomingFileSystemSpecialPathUnknown>(bytes,mut at,depth,["path","subpath"],1)?
+    } else { IncomingFileSystemSpecialPathUnknown.from_json_at(bytes,mut at,depth)? }
+    .Unknown {
+        path:move raw.path,
+        subpath:move raw.subpath,
+    }
+}
+impl std.Json for FileSystemSpecialPath {
+    fn to_json(x:Self, mut out:[u8], mut at:u64) {
+        match x {
+            .InheritedMetadata { source:f_source } => {
+                std.json.put(mut out,mut at,"{\"kind\":\"inherited_metadata\"")
+                let comma = true
+                write_field("source",f_source,mut comma,mut out,mut at)
+                std.json.put(mut out,mut at,"}")
+            },
+            .Root => std.json.put(mut out,mut at,"{\"kind\":\"root\"}"),
+            .Minimal => std.json.put(mut out,mut at,"{\"kind\":\"minimal\"}"),
+            .ProjectRoots { subpath:f_subpath } => {
+                std.json.put(mut out,mut at,"{\"kind\":\"project_roots\"")
+                let comma = true
+                if f_subpath is .Some(_) { write_field("subpath",f_subpath,mut comma,mut out,mut at) }
+                std.json.put(mut out,mut at,"}")
+            },
+            .Tmpdir => std.json.put(mut out,mut at,"{\"kind\":\"tmpdir\"}"),
+            .SlashTmp => std.json.put(mut out,mut at,"{\"kind\":\"slash_tmp\"}"),
+            .Unknown { path:f_path, subpath:f_subpath } => {
+                std.json.put(mut out,mut at,"{\"kind\":\"unknown\"")
+                let comma = true
+                write_field("path",f_path,mut comma,mut out,mut at)
+                if f_subpath is .Some(_) { write_field("subpath",f_subpath,mut comma,mut out,mut at) }
+                std.json.put(mut out,mut at,"}")
+            },
+        }
+    }
+    fn from_json(bytes:[u8], mut at:u64) -> Self fails { std.json.Bad } {
+        FileSystemSpecialPath.from_json_at(bytes,mut at,0)?
+    }
+    fn from_json_at(bytes:[u8], mut at:u64, depth:u64) -> Self fails { std.json.Bad } {
+        if is_sequence(bytes,at) {
+            let sequence = tagged_sequence(bytes,mut at,depth)?
+            let pos:u64 = 0
+            return match sequence.label {
+                "inherited_metadata" => read_file_system_special_path_inherited_metadata(sequence.payload,mut pos,depth)?,
+                "root" => { require_unit_variant(sequence)?; .Root },
+                "minimal" => { require_unit_variant(sequence)?; .Minimal },
+                "project_roots" | "current_working_directory" => read_file_system_special_path_project_roots(sequence.payload,mut pos,depth)?,
+                "tmpdir" => { require_unit_variant(sequence)?; .Tmpdir },
+                "slash_tmp" => { require_unit_variant(sequence)?; .SlashTmp },
+                "unknown" => read_file_system_special_path_unknown(sequence.payload,mut pos,depth)?,
+                _ => fail wire_error(at,"FileSystemSpecialPath"),
+            }
+        }
+        let pos = at
+        let label = KindTag.from_json_at(bytes,mut at,depth)?.label
+        match label {
+            "inherited_metadata" => read_file_system_special_path_inherited_metadata(bytes,mut pos,depth)?,
+            "root" => .Root,
+            "minimal" => .Minimal,
+            "project_roots" | "current_working_directory" => read_file_system_special_path_project_roots(bytes,mut pos,depth)?,
+            "tmpdir" => .Tmpdir,
+            "slash_tmp" => .SlashTmp,
+            "unknown" => read_file_system_special_path_unknown(bytes,mut pos,depth)?,
+            _ => fail wire_error(at,"FileSystemSpecialPath"),
+        }
+    }
+    fn absent() -> Self fails { std.json.Bad } { fail wire_error(0,"FileSystemSpecialPath") }
+}
+
+@derive(std.Eq)
+pub struct FileSystemSandboxEntry {
+    pub path:FileSystemPath
+    pub access:FileSystemAccessMode
+    pub missing_path_behavior:Option<FileSystemSandboxEntryMissingPathBehavior> = .None
+}
+
+@derive(std.Eq)
+pub struct RawFileSystemSandboxEntry {
+    pub path:RawFileSystemPath
+    pub access:FileSystemAccessMode
+    pub missing_path_behavior:Option<FileSystemSandboxEntryMissingPathBehavior> = .None
+}
+@derive(std.Json)
+priv struct IncomingRawFileSystemSandboxEntry {
+    path:RawFileSystemPath
+    access:FileSystemAccessMode
+    missing_path_behavior:Option<FileSystemSandboxEntryMissingPathBehavior>
+}
+impl std.Json for RawFileSystemSandboxEntry {
+    fn to_json(x:Self, mut out:[u8], mut at:u64) {
+        std.json.put(mut out,mut at,"{")
+        let comma = false
+        write_field("path",x.path,mut comma,mut out,mut at)
+        write_field("access",x.access,mut comma,mut out,mut at)
+        if x.missing_path_behavior is .Some(_) { write_field("missing_path_behavior",x.missing_path_behavior,mut comma,mut out,mut at) }
+        std.json.put(mut out,mut at,"}")
+    }
+    fn from_json(bytes:[u8], mut at:u64) -> Self fails { std.json.Bad } {
+        RawFileSystemSandboxEntry.from_json_at(bytes,mut at,0)?
+    }
+    fn from_json_at(bytes:[u8], mut at:u64, depth:u64) -> Self fails { std.json.Bad } {
+        let raw = if is_sequence(bytes,at) {
+            sequence_record<IncomingRawFileSystemSandboxEntry>(bytes,mut at,depth,["path","access","missing_path_behavior"],2)?
+        } else { IncomingRawFileSystemSandboxEntry.from_json_at(bytes,mut at,depth)? }
+        RawFileSystemSandboxEntry {
+            path:move raw.path,
+            access:move raw.access,
+            missing_path_behavior:move raw.missing_path_behavior,
+        }
+    }
+    fn absent() -> Self fails { std.json.Bad } { fail wire_error(0,"RawFileSystemSandboxEntry") }
+}
+
+@derive(std.Eq, Copy, std.Hash)
+pub enum FileSystemSandboxEntryMissingPathBehavior {
+    Skip,
+}
+impl std.Json for FileSystemSandboxEntryMissingPathBehavior {
+    fn to_json(x:Self, mut out:[u8], mut at:u64) {
+        x.wire_name().to_json(mut out,mut at)
+    }
+    fn from_json(bytes:[u8], mut at:u64) -> Self fails { std.json.Bad } {
+        FileSystemSandboxEntryMissingPathBehavior.from_json_at(bytes,mut at,0)?
+    }
+    fn from_json_at(bytes:[u8], mut at:u64, depth:u64) -> Self fails { std.json.Bad } {
+        let value = unit_label(bytes,mut at,depth)?
+        match value {
+            "skip" => .Skip,
+            _ => fail wire_error(at,"FileSystemSandboxEntryMissingPathBehavior"),
+        }
+    }
+    fn absent() -> Self fails { std.json.Bad } { fail wire_error(0,"FileSystemSandboxEntryMissingPathBehavior") }
+}
+pub fn FileSystemSandboxEntryMissingPathBehavior.wire_name(x:FileSystemSandboxEntryMissingPathBehavior) -> str {
+    match x {
+        .Skip => "skip",
+    }
+}
+
+@derive(std.Eq, Copy, std.Hash)
+pub enum FileSystemSandboxKind {
+    Restricted,
+    Unrestricted,
+    ExternalSandbox,
+}
+impl std.Json for FileSystemSandboxKind {
+    fn to_json(x:Self, mut out:[u8], mut at:u64) {
+        x.wire_name().to_json(mut out,mut at)
+    }
+    fn from_json(bytes:[u8], mut at:u64) -> Self fails { std.json.Bad } {
+        FileSystemSandboxKind.from_json_at(bytes,mut at,0)?
+    }
+    fn from_json_at(bytes:[u8], mut at:u64, depth:u64) -> Self fails { std.json.Bad } {
+        let value = unit_label(bytes,mut at,depth)?
+        match value {
+            "restricted" => .Restricted,
+            "unrestricted" => .Unrestricted,
+            "external-sandbox" => .ExternalSandbox,
+            _ => fail wire_error(at,"FileSystemSandboxKind"),
+        }
+    }
+    fn absent() -> Self fails { std.json.Bad } { fail wire_error(0,"FileSystemSandboxKind") }
+}
+pub fn FileSystemSandboxKind.wire_name(x:FileSystemSandboxKind) -> str {
+    match x {
+        .Restricted => "restricted",
+        .Unrestricted => "unrestricted",
+        .ExternalSandbox => "external-sandbox",
+    }
+}
+impl std.Default for FileSystemSandboxKind { fn default() -> Self { .Restricted } }
+
+@derive(std.Eq)
+pub struct FileSystemSandboxPolicy {
+    pub kind:FileSystemSandboxKind
+    pub glob_scan_max_depth:Option<u64> = .None
+    pub entries:Vec<FileSystemSandboxEntry>
+}
+
+@derive(std.Eq)
+pub struct RawFileSystemSandboxPolicy {
+    pub kind:FileSystemSandboxKind
+    pub glob_scan_max_depth:Option<u64> = .None
+    pub entries:Vec<RawFileSystemSandboxEntry>
+}
+@derive(std.Json)
+priv struct IncomingRawFileSystemSandboxPolicy {
+    kind:FileSystemSandboxKind
+    glob_scan_max_depth:Option<u64>
+    @std.Json(default) entries:Vec<RawFileSystemSandboxEntry>
+}
+impl std.Json for RawFileSystemSandboxPolicy {
+    fn to_json(x:Self, mut out:[u8], mut at:u64) {
+        std.json.put(mut out,mut at,"{")
+        let comma = false
+        write_field("kind",x.kind,mut comma,mut out,mut at)
+        if x.glob_scan_max_depth is .Some(_) { write_field("glob_scan_max_depth",x.glob_scan_max_depth,mut comma,mut out,mut at) }
+        if !x.entries.is_empty() { write_field("entries",x.entries,mut comma,mut out,mut at) }
+        std.json.put(mut out,mut at,"}")
+    }
+    fn from_json(bytes:[u8], mut at:u64) -> Self fails { std.json.Bad } {
+        RawFileSystemSandboxPolicy.from_json_at(bytes,mut at,0)?
+    }
+    fn from_json_at(bytes:[u8], mut at:u64, depth:u64) -> Self fails { std.json.Bad } {
+        let raw = if is_sequence(bytes,at) {
+            sequence_record<IncomingRawFileSystemSandboxPolicy>(bytes,mut at,depth,["kind","glob_scan_max_depth","entries"],1)?
+        } else { IncomingRawFileSystemSandboxPolicy.from_json_at(bytes,mut at,depth)? }
+        RawFileSystemSandboxPolicy {
+            kind:move raw.kind,
+            glob_scan_max_depth:move raw.glob_scan_max_depth,
+            entries:move raw.entries,
+        }
+    }
+    fn absent() -> Self fails { std.json.Bad } { fail wire_error(0,"RawFileSystemSandboxPolicy") }
+}
+
+pub struct FileSystemSandboxPolicyContext {
+    pub cwd:@codex-utils-path-uri@.PathUri
+    pub workspace_roots:Vec<@codex-utils-path-uri@.PathUri>
+    pub user_home_dir:Option<@codex-utils-path-uri@.PathUri> = .None
+    pub temporary_directories:Option<Vec<@codex-utils-path-uri@.PathUri>> = .None
+}
+
+pub struct ReadDenyMatcher {
+    pub native_cwd:Option<@codex-utils-absolute-path@.AbsolutePathBuf> = .None
+    pub user_home_dir:Option<@codex-utils-path-uri@.PathUri> = .None
+    pub temporary_directories:Vec<@codex-utils-path-uri@.PathUri>
+    pub prepared:PreparedReadDenyMatcher
+}
+
+@derive(std.Eq)
+pub enum FileSystemPath {
+    Path { path:@codex-utils-path-uri@.PathUri },
+    GlobPattern { pattern:str },
+    Special { value:FileSystemSpecialPath },
+}
+
+@derive(std.Eq)
+pub enum RawFileSystemPath {
+    Path { path:@codex-utils-path-uri@.LegacyAppPathString },
+    GlobPattern { pattern:str },
+    Special { value:FileSystemSpecialPath },
+}
+@derive(std.Json)
+priv struct IncomingRawFileSystemPathPath {
+    path:@codex-utils-path-uri@.LegacyAppPathString
+}
+@derive(std.Json)
+priv struct IncomingRawFileSystemPathGlobPattern {
+    pattern:str
+}
+@derive(std.Json)
+priv struct IncomingRawFileSystemPathSpecial {
+    value:FileSystemSpecialPath
+}
+priv fn read_raw_file_system_path_path(bytes:[u8], mut at:u64, depth:u64) -> RawFileSystemPath fails { std.json.Bad } {
+    let raw = if is_sequence(bytes,at) {
+        sequence_record<IncomingRawFileSystemPathPath>(bytes,mut at,depth,["path"],1)?
+    } else { IncomingRawFileSystemPathPath.from_json_at(bytes,mut at,depth)? }
+    .Path {
+        path:move raw.path,
+    }
+}
+priv fn read_raw_file_system_path_glob_pattern(bytes:[u8], mut at:u64, depth:u64) -> RawFileSystemPath fails { std.json.Bad } {
+    let raw = if is_sequence(bytes,at) {
+        sequence_record<IncomingRawFileSystemPathGlobPattern>(bytes,mut at,depth,["pattern"],1)?
+    } else { IncomingRawFileSystemPathGlobPattern.from_json_at(bytes,mut at,depth)? }
+    .GlobPattern {
+        pattern:move raw.pattern,
+    }
+}
+priv fn read_raw_file_system_path_special(bytes:[u8], mut at:u64, depth:u64) -> RawFileSystemPath fails { std.json.Bad } {
+    let raw = if is_sequence(bytes,at) {
+        sequence_record<IncomingRawFileSystemPathSpecial>(bytes,mut at,depth,["value"],1)?
+    } else { IncomingRawFileSystemPathSpecial.from_json_at(bytes,mut at,depth)? }
+    .Special {
+        value:move raw.value,
+    }
+}
+impl std.Json for RawFileSystemPath {
+    fn to_json(x:Self, mut out:[u8], mut at:u64) {
+        match x {
+            .Path { path:f_path } => {
+                std.json.put(mut out,mut at,"{\"type\":\"path\"")
+                let comma = true
+                write_field("path",f_path,mut comma,mut out,mut at)
+                std.json.put(mut out,mut at,"}")
+            },
+            .GlobPattern { pattern:f_pattern } => {
+                std.json.put(mut out,mut at,"{\"type\":\"glob_pattern\"")
+                let comma = true
+                write_field("pattern",f_pattern,mut comma,mut out,mut at)
+                std.json.put(mut out,mut at,"}")
+            },
+            .Special { value:f_value } => {
+                std.json.put(mut out,mut at,"{\"type\":\"special\"")
+                let comma = true
+                write_field("value",f_value,mut comma,mut out,mut at)
+                std.json.put(mut out,mut at,"}")
+            },
+        }
+    }
+    fn from_json(bytes:[u8], mut at:u64) -> Self fails { std.json.Bad } {
+        RawFileSystemPath.from_json_at(bytes,mut at,0)?
+    }
+    fn from_json_at(bytes:[u8], mut at:u64, depth:u64) -> Self fails { std.json.Bad } {
+        if is_sequence(bytes,at) {
+            let sequence = tagged_sequence(bytes,mut at,depth)?
+            let pos:u64 = 0
+            return match sequence.label {
+                "path" => read_raw_file_system_path_path(sequence.payload,mut pos,depth)?,
+                "glob_pattern" => read_raw_file_system_path_glob_pattern(sequence.payload,mut pos,depth)?,
+                "special" => read_raw_file_system_path_special(sequence.payload,mut pos,depth)?,
+                _ => fail wire_error(at,"RawFileSystemPath"),
+            }
+        }
+        let pos = at
+        let label = TypeTag.from_json_at(bytes,mut at,depth)?.label
+        match label {
+            "path" => read_raw_file_system_path_path(bytes,mut pos,depth)?,
+            "glob_pattern" => read_raw_file_system_path_glob_pattern(bytes,mut pos,depth)?,
+            "special" => read_raw_file_system_path_special(bytes,mut pos,depth)?,
+            _ => fail wire_error(at,"RawFileSystemPath"),
+        }
+    }
+    fn absent() -> Self fails { std.json.Bad } { fail wire_error(0,"RawFileSystemPath") }
+}

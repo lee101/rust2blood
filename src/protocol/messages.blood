@@ -1,0 +1,88 @@
+
+pub fn GitSha.new(sha:str) -> GitSha { GitSha { value:sha.clone() } }
+pub fn ThreadHistoryMode.as_str(mode:ThreadHistoryMode) -> str {
+    match mode { .Legacy => "legacy", .Paginated => "paginated" }
+}
+pub fn RealtimeVoicesList.builtin() -> RealtimeVoicesList {
+    RealtimeVoicesList {
+        v1:[.Juniper,.Maple,.Spruce,.Ember,.Vale,.Breeze,.Arbor,.Sol,.Cove],
+        v2:[.Alloy,.Ash,.Ballad,.Coral,.Echo,.Sage,.Shimmer,.Verse,.Marin,.Cedar],
+        v3:[.Juniper,.Maple,.Spruce,.Ember,.Vale,.Breeze,.Arbor,.Sol,.Cove,.Marin,.Aube,
+            .Bubbie,.Haetsal,.Hanul,.Himari,.Leher,.Miko,.Neer,.Porto,.Rindo,.Rio,.Rivage,
+            .Selva,.Sonna,.Tinta,.Viola],
+        default_v1:.Cove, default_v2:.Marin,
+    }
+}
+pub fn AdditionalContextEntry.new(value:str, kind:AdditionalContextKind) -> AdditionalContextEntry {
+    AdditionalContextEntry { value:value.clone(), kind }
+}
+pub fn AdditionalContextEntry.with_name(move entry:AdditionalContextEntry, name:str) -> AdditionalContextEntry {
+    entry.name = .Some(name.clone())
+    move entry
+}
+pub fn AdditionalContextEntry.validate(entry:AdditionalContextEntry) -> Result<(),str> {
+    let .Some(name) = entry.name else { return .Ok(()) }
+    if entry.kind == .Application {
+        return .Err("additional context name is only supported for untrusted context")
+    }
+    let invalid = "additional context name must match [a-z][a-z0-9_]{0,63}"
+    if name.is_empty() || name.len() > 64 { return .Err(move invalid) }
+    for i in 0..name.len() {
+        let b = name.byte(i)
+        if b >= 97 && b <= 122 { continue }
+        if i > 0 && (b == 95 || (b >= 48 && b <= 57)) { continue }
+        return .Err(move invalid)
+    }
+    .Ok(())
+}
+pub fn validate_thread_goal_objective(value:str) -> Result<(),str> {
+    if value.is_empty() { return .Err("goal objective must not be empty") }
+    if value.len() <= MAX_THREAD_GOAL_OBJECTIVE_CHARS { return .Ok(()) }
+    let count = 0u64
+    let pos = 0u64
+    while pos < value.len() {
+        if count == MAX_THREAD_GOAL_OBJECTIVE_CHARS {
+            return .Err("goal objective must be at most ${MAX_THREAD_GOAL_OBJECTIVE_CHARS} characters")
+        }
+        count += 1
+        pos += std.text.decode_char(value,pos).len
+    }
+    .Ok(())
+}
+pub fn strip_user_message_prefix(text:str) -> str {
+    let offset = std.text.find(text,USER_MESSAGE_BEGIN) catch { _ => return text.trim().clone() }
+    text[offset+USER_MESSAGE_BEGIN.len()..text.len()].trim().clone()
+}
+priv fn count_optional<T>(items:Option<Vec<T>>) -> u64 {
+    if items is .Some(list) { return list.len() }
+    0
+}
+pub fn UserMessageEvent.has_complete_image_order(user:UserMessageEvent) -> bool {
+    if user.image_order.is_empty() { return false }
+    let inline_count = 0u64
+    for kind in user.image_order { if kind == .Inline { inline_count += 1 } }
+    inline_count == count_optional(user.images) && user.image_order.len()-inline_count == count_optional(user.file_ids)
+}
+pub fn UserMessageEvent.has_complete_audio_order(user:UserMessageEvent) -> bool {
+    if user.audio_order.is_empty() { return false }
+    let inline_count = 0u64
+    for kind in user.audio_order { if kind == .Inline { inline_count += 1 } }
+    if inline_count != count_optional(user.audio) || user.audio_order.len()-inline_count != count_optional(user.audio_references) {
+        return false
+    }
+    if user.audio_references is .Some(list) {
+        for entry in list { if !(entry is .File { .. }) { return false } }
+    }
+    true
+}
+pub fn user_message_preview(user:UserMessageEvent) -> Option<str> {
+    let msg = strip_user_message_prefix(user.message)
+    if !msg.is_empty() { return .Some(move msg) }
+    if count_optional(user.images) > 0 || count_optional(user.file_ids) > 0 || !user.local_images.is_empty() {
+        return .Some("[Image]")
+    }
+    if count_optional(user.audio) > 0 || count_optional(user.audio_references) > 0 || !user.local_audio.is_empty() {
+        return .Some("[Audio]")
+    }
+    .None
+}

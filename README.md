@@ -2,6 +2,29 @@
 
 A small Rust-to-[Blood](https://github.com/anomalyco/blood) source compiler for incremental ports. It parses files with `syn`, selects top-level functions, inlines supported constants, and emits Blood source. The Blood compiler checks ownership and types and produces the native binary.
 
+## Codex protocol on Linux
+
+```sh
+rust2blood libraries "$CODEX_RS" codex-protocol >protocol.json
+```
+
+This emits the compiled graph's sources in dependency order, including
+typed request, response and event codecs, configuration, model metadata,
+usage, approvals, path and sandbox policies, and shell-output decoding.
+The [native lowering](src/protocol/) links the actual workspace packages
+for paths, headers, images, cached strings and other shared types. It does
+not run Rust or a JSON conversion process at runtime. A `// blood unit:`
+comment marks a file boundary for consumers that want to split a single
+namespace back into its constituent Blood files.
+
+The [source pin](src/protocol/sources.sha256) covers Cargo.toml and every
+file under src, including the embedded base prompt. A changed, missing,
+additional or symlinked source fails the package contract. Revalidate the
+port against upstream before updating pins; Cargo feature and linked-path
+checks still apply separately. See the [companion project](https://github.com/lee101/codex-infinity-blood)
+for the Rust/Blood wire and behavior comparisons. These are tested
+contracts, not a general translator for arbitrary serde or Tokio code.
+
 ## Codex HTTP client on Linux
 
 ```sh

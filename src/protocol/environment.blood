@@ -1,0 +1,51 @@
+
+pub fn TurnEnvironmentSelection.new(move request:TurnEnvironmentRequest, roots:[SelectedCapabilityRoot]) -> TurnEnvironmentSelection {
+    let selected = EnvironmentCapabilityRoots.for_environment(request.environment_id,roots)
+    TurnEnvironmentSelection {
+        selected_capability_roots:move selected, environment_id:move request.environment_id,
+        cwd:move request.cwd, workspace_roots:move request.workspace_roots, config:move request.config,
+    }
+}
+pub fn TurnEnvironmentSelection.select_all(move requests:Vec<TurnEnvironmentRequest>, roots:[SelectedCapabilityRoot]) -> Vec<TurnEnvironmentSelection> {
+    let result = Vec.with_capacity<TurnEnvironmentSelection>(requests.len())
+    for item in move requests { result.push(TurnEnvironmentSelection.new(move item,roots)) }
+    result.sort_by(|a:TurnEnvironmentSelection, b:TurnEnvironmentSelection| -> std.Ordering {
+        a.environment_id.cmp(b.environment_id)
+    })
+    move result
+}
+pub fn TurnEnvironmentSelection.has_same_workspace(a:TurnEnvironmentSelection, b:TurnEnvironmentSelection) -> bool {
+    a.environment_id == b.environment_id && a.cwd == b.cwd && a.workspace_roots == b.workspace_roots
+}
+pub fn TurnEnvironmentSelection.into_request(move selected:TurnEnvironmentSelection) -> TurnEnvironmentRequest {
+    TurnEnvironmentRequest {
+        environment_id:move selected.environment_id, cwd:move selected.cwd,
+        workspace_roots:move selected.workspace_roots, config:move selected.config,
+    }
+}
+pub fn TurnEnvironmentSelections.new(move cwd:@codex-utils-absolute-path@.AbsolutePathBuf, move environments:Vec<TurnEnvironmentSelection>) -> TurnEnvironmentSelections {
+    TurnEnvironmentSelections { legacy_fallback_cwd:move cwd, environments:move environments }
+}
+pub fn TurnEnvironmentSelections.into_requests(move selections:TurnEnvironmentSelections) -> TurnEnvironmentRequests {
+    let result = Vec.with_capacity<TurnEnvironmentRequest>(selections.environments.len())
+    for item in move selections.environments { result.push(TurnEnvironmentSelection.into_request(move item)) }
+    TurnEnvironmentRequests.new(move selections.legacy_fallback_cwd,move result)
+}
+pub fn TurnEnvironmentRequests.new(move cwd:@codex-utils-absolute-path@.AbsolutePathBuf, move requests:Vec<TurnEnvironmentRequest>) -> TurnEnvironmentRequests {
+    TurnEnvironmentRequests { legacy_fallback_cwd:move cwd, environment_requests:move requests }
+}
+pub fn TurnEnvironmentRequests.select(move requests:TurnEnvironmentRequests, roots:[SelectedCapabilityRoot]) -> TurnEnvironmentSelections {
+    TurnEnvironmentSelections.new(move requests.legacy_fallback_cwd,TurnEnvironmentSelection.select_all(move requests.environment_requests,roots))
+}
+pub fn has_full_access(approval_policy:AskForApproval, thread_profile:PermissionProfile, environments:[EnvironmentConfigState]) -> bool {
+    if !(approval_policy is .Never) { return false }
+    if environments.is_empty() { return thread_profile is .Disabled }
+    for environment in environments {
+        match environment {
+            .FromThread => { if !(thread_profile is .Disabled) { return false } },
+            .Ready(config) => { if !(config.permission_profile.permission_profile is .Disabled) { return false } },
+            .Pending | .Failed(_) => { return false },
+        }
+    }
+    true
+}

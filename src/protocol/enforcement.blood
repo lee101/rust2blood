@@ -1,0 +1,115 @@
+
+priv fn compatibility_roots(fs:FileSystemSandboxPolicy, cwd:str, projection:FileSystemPolicyProjection) -> Vec<WritableRoot>
+        needs { std.sys.Env, std.sys.Fs } {
+    if fs.has_full_disk_write_access() { return [] }
+    let entries = local_entries(fs,cwd,.None)
+    let .Some(ctx) = local_context(cwd) else { return [] }
+    let matching = fs.prepare_local_matching(ctx)
+    let plan = ProjectionPlan { projection, compatibility:true, scratch:[] }
+    let (roots,_) = writable_roots(fs,cwd,entries,matching,plan) catch { _ => { return [] } }
+    move roots
+}
+pub fn FileSystemSandboxPolicy.get_writable_roots_with_cwd(fs:FileSystemSandboxPolicy, cwd:str) -> Vec<WritableRoot> needs { std.sys.Env, std.sys.Fs } {
+    compatibility_roots(fs,cwd,.Native)
+}
+pub fn FileSystemSandboxPolicy.get_writable_roots_with_cwd_preserving_mutable_paths(fs:FileSystemSandboxPolicy, cwd:str) -> Vec<WritableRoot>
+        needs { std.sys.Env, std.sys.Fs } {
+    compatibility_roots(fs,cwd,.PreserveMutableRoots)
+}
+
+priv fn resolve_roots(fs:FileSystemSandboxPolicy, cwd:str, plan:ProjectionPlan) -> (ResolvedFileSystemPermissions,Vec<@codex-utils-absolute-path@.AbsolutePathBuf>)
+        needs { std.sys.Env, std.sys.Fs } fails { std.sys.IoError } {
+    let result = ResolvedFileSystemPermissions {
+        has_full_disk_read_access:fs.has_full_disk_read_access(),
+        has_full_disk_write_access:fs.has_full_disk_write_access(),
+        include_platform_defaults:fs.include_platform_defaults(),
+        readable_roots:[], writable_roots:[], unreadable_roots:[],
+        unreadable_globs:fs.get_unreadable_globs_with_cwd(cwd),
+        glob_scan_max_depth:fs.glob_scan_max_depth,
+    }
+    if result.has_full_disk_read_access && result.has_full_disk_write_access { return (move result,[]) }
+    let entries = local_entries(fs,cwd,plan.implicit_tmpdir)
+    if entries.is_empty() && plan.scratch.is_empty() { return (move result,[]) }
+    let unassigned = Vec.new<@codex-utils-absolute-path@.AbsolutePathBuf>()
+    let matching:Option<LocalFileSystemPolicyMatcher> = if local_context(cwd) is .Some(ctx) {
+        .Some(fs.prepare_local_matching(ctx))
+    } else { .None }
+    if matching is .Some(matcher) {
+        if !result.has_full_disk_read_access { result.readable_roots = readable_roots(entries,matcher) }
+        if !result.has_full_disk_write_access {
+            let (roots,reads) = writable_roots(fs,cwd,entries,matcher,plan)?
+            result.writable_roots = move roots
+            unassigned = move reads
+        }
+    }
+    result.unreadable_roots = unreadable_roots(entries,matching,plan.projection == .LinuxMounts)
+    (move result,move unassigned)
+}
+
+pub fn FileSystemSandboxPolicy.resolve_for_enforcement(fs:FileSystemSandboxPolicy, cwd:str, projection:FileSystemPolicyProjection)
+        -> ResolvedFileSystemPermissions needs { std.sys.Env, std.sys.Fs } fails { std.sys.IoError } {
+    let plan = ProjectionPlan { projection, scratch:[] }
+    if projection == .PreSandboxExecutable {
+        let policy = fs.clone()
+        for i in 0..policy.entries.len() {
+            if policy.entries[i].access == .Read && policy.entries[i].skips_missing_path() {
+                policy.entries[i].access = .Write
+            }
+        }
+        let (result,_) = resolve_roots(policy,cwd,plan)?
+        return move result
+    }
+    let (result,_) = resolve_roots(fs,cwd,plan)?
+    move result
+}
+
+pub fn FileSystemSandboxPolicy.resolve_for_linux_mounts(fs:FileSystemSandboxPolicy, cwd:str, implicit_tmpdir_root:Option<str>)
+        -> (ResolvedFileSystemPermissions,Vec<@codex-utils-absolute-path@.AbsolutePathBuf>) needs { std.sys.Env, std.sys.Fs } fails { std.sys.IoError } {
+    resolve_roots(fs,cwd,ProjectionPlan {
+        projection:.LinuxMounts, prepare_mounts:true, implicit_tmpdir:implicit_tmpdir_root.clone(), scratch:[],
+    })?
+}
+
+pub fn FileSystemSandboxPolicy.can_write_local_path_with_cwd(fs:FileSystemSandboxPolicy, path:str, cwd:str) -> bool needs { std.sys.Env, std.sys.Fs } {
+    for entry in fs.entries {
+        if entry.inherited_metadata_source() is .None { continue }
+        let plan = fs.resolve_for_enforcement(cwd,.Native) catch { _ => { return false } }
+        let allowed = false
+        for root in plan.writable_roots {
+            if root.is_path_writable(path) { allowed = true; break }
+        }
+        if !allowed { return false }
+        break
+    }
+    let .Some(uri) = local_uri(path,cwd) else { return false }
+    let .Some(ctx) = local_context(cwd) else { return false }
+    fs.prepare_local_matching(ctx).can_write_path(uri)
+}
+pub fn FileSystemSandboxPolicy.with_additional_writable_roots(fs:FileSystemSandboxPolicy, cwd:str, paths:[@codex-utils-absolute-path@.AbsolutePathBuf]) -> FileSystemSandboxPolicy
+        needs { std.sys.Env, std.sys.Fs } fails { std.json.Bad } {
+    let policy = fs.clone()
+    for path in paths {
+        if !policy.can_write_local_path_with_cwd(path.as_path(),cwd) {
+            policy.entries.push(FileSystemSandboxEntry.new(.Path { path:absolute_uri(path)? },.Write))
+        }
+    }
+    move policy
+}
+
+pub fn FileSystemSandboxPolicy.allows_reopening(fs:FileSystemSandboxPolicy, cwd:str, target:str, denied:str, requested:FileSystemAccessMode) -> bool
+        needs { std.sys.Env, std.sys.Fs } {
+    let .Some(parent) = local_absolute(denied) else { return false }
+    let .Some(parent_uri) = uri_from_local(parent) else { return false }
+    let .Some(depth) = parent_uri.lexical_depth() else { return false }
+    let .Some(path) = local_uri(target,cwd) else { return false }
+    if !path.starts_with(parent_uri) { return false }
+    let .Some(ctx) = local_context(cwd) else { return false }
+    let matcher = path_matcher(fs,ctx)
+    let .Some((level,_)) = matching_rule(matcher,path) else { return false }
+    if level <= depth { return false }
+    match requested {
+        .Read => access_at(matcher,path).can_read(),
+        .Write => metadata_write_denial(matcher,path) is .None && fs.can_write_local_path_with_cwd(target,cwd),
+        .Deny => false,
+    }
+}

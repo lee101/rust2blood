@@ -1,0 +1,207 @@
+
+@derive(std.Eq, Copy)
+pub enum AgentErrorContext {
+    ExecutionCapacity,
+    ResidencyCapacity,
+    RegistryCapacity,
+    DuplicatePath,
+    NicknameUnavailable,
+    ManagerUnavailable,
+    RuntimeShutdown,
+    ForkHistory,
+    ChildStartup,
+    InputAdmission,
+}
+
+pub enum SandboxErr {
+    Denied {
+        output:ExecToolCallOutput,
+        network_policy_decision:Option<NetworkPolicyDecisionPayload>,
+    },
+    SeccompInstall(SeccompError),
+    SeccompBackend(SeccompError),
+    Timeout { output:ExecToolCallOutput },
+    Signal(i32),
+}
+
+@derive(std.Eq, Copy)
+pub enum AudioInputErrorKind {
+    Recording,
+    RecordingTooLong,
+    CombinedTooLarge,
+    UnknownSizeLimit,
+}
+
+@derive(std.Eq, Copy)
+pub enum SpendLimitScope {
+    ApiKey,
+    Project,
+    Organization,
+}
+
+@derive(std.Eq, Copy)
+pub enum CodexErrorSubreason {
+    ModelNotInAccessibleCatalog,
+    UnsupportedValue,
+    RouteRateLimitExceeded,
+    RequestAuthorizationDenied,
+}
+impl std.Json for CodexErrorSubreason {
+    fn to_json(x:Self, mut out:[u8], mut at:u64) {
+        x.wire_name().to_json(mut out,mut at)
+    }
+    fn from_json(bytes:[u8], mut at:u64) -> Self fails { std.json.Bad } {
+        CodexErrorSubreason.from_json_at(bytes,mut at,0)?
+    }
+    fn from_json_at(bytes:[u8], mut at:u64, depth:u64) -> Self fails { std.json.Bad } {
+        let value = unit_label(bytes,mut at,depth)?
+        match value {
+            "model_not_in_accessible_catalog" => .ModelNotInAccessibleCatalog,
+            "unsupported_value" => .UnsupportedValue,
+            "route_rate_limit_exceeded" => .RouteRateLimitExceeded,
+            "request_authorization_denied" => .RequestAuthorizationDenied,
+            _ => fail wire_error(at,"CodexErrorSubreason"),
+        }
+    }
+    fn absent() -> Self fails { std.json.Bad } { fail wire_error(0,"CodexErrorSubreason") }
+}
+pub fn CodexErrorSubreason.wire_name(x:CodexErrorSubreason) -> str {
+    match x {
+        .ModelNotInAccessibleCatalog => "model_not_in_accessible_catalog",
+        .UnsupportedValue => "unsupported_value",
+        .RouteRateLimitExceeded => "route_rate_limit_exceeded",
+        .RequestAuthorizationDenied => "request_authorization_denied",
+    }
+}
+
+pub struct CodexErr {
+    priv details:CodexErrorDetails
+    priv subreason:Option<CodexErrorSubreason> = .None
+    priv retry_after:Option<@codex-http-client@.retry_after.RetryAfter> = .None
+    priv agent_context:Option<AgentErrorContext> = .None
+}
+
+@derive(std.Eq)
+pub struct ResponseIncompleteError {
+    pub partial_output:Vec<std.json.Value>
+    pub reason:str
+    pub response_id:Option<str> = .None
+    pub token_usage:Option<TokenUsage> = .None
+}
+
+@derive(std.Eq, Copy)
+pub enum CyberFallbackPolicy {
+    DaybreakBlueV1,
+}
+
+@derive(std.Eq)
+pub struct CyberPolicyContext {
+    pub fallback:Option<CyberFallbackPolicy> = .None
+    pub response_id:Option<str> = .None
+    pub resolved_program:Option<CyberAccessProgram> = .None
+    pub token_usage:Option<TokenUsage> = .None
+}
+
+pub enum CodexErrorDetails {
+    TurnAborted,
+    SessionBudgetExceeded,
+    Stream(str),
+    WebsocketMessageTooLarge,
+    ContentFilter,
+    ResponseIncomplete(ResponseIncompleteError),
+    RateLimitExceeded(str),
+    ContextWindowExceeded,
+    ThreadNotFound(ThreadId),
+    AgentLimitReached { max_threads:u64 },
+    SessionConfiguredNotFirstEvent,
+    Timeout,
+    RequestTimeout,
+    Spawn,
+    Interrupted,
+    WorkspaceAccessDenied(UnexpectedResponseError),
+    AccessProgramNotEnabled(ProviderRejection),
+    StrongSessionRequired(ProviderRejection),
+    UnexpectedStatus(UnexpectedResponseError),
+    InvalidRequest(str),
+    InvalidAudioInput { message:str, kind:AudioInputErrorKind },
+    ModelNotFound { message:str, status:Option<u16> },
+    InvalidPrompt { message:str },
+    InferenceHookDenied { message:str },
+    ContentPolicyViolation { message:str, status:Option<u16> },
+    ToolCollision(str),
+    InvalidImageRequest,
+    UsageLimitReached(UsageLimitReachedError),
+    ServerOverloaded,
+    PolicyCapacityUnavailable,
+    FlexUnavailable,
+    CyberPolicy { message:str, context:CyberPolicyContext },
+    BioPolicy { message:str },
+    MisalignmentPolicyViolation { message:str, misalignment:Option<MisalignmentErrorDetails> },
+    ResponseStreamFailed(ResponseStreamFailed),
+    ConnectionFailed(ConnectionFailedError),
+    QuotaExceeded,
+    APISpendLimitExceeded(SpendLimitScope),
+    GatewaySpendLimitExceeded { message:str, rate_limits:Option<RateLimitSnapshot> },
+    UsageNotIncluded,
+    InternalServerError,
+    RetryLimit(RetryLimitReachedError),
+    InternalAgentDied,
+    Sandbox(SandboxErr),
+    LinuxSandboxExecutableNotProvided,
+    UnsupportedOperation(str),
+    RefreshTokenFailed(RefreshTokenFailedError),
+    GatewayLoginRequired(str),
+    Fatal(str),
+    UsageAccountingFailed(str),
+    Io(std.sys.IoError),
+    Json(std.json.Bad),
+    TokioJoin(JoinFailure),
+    EnvVar(EnvVarError),
+}
+
+pub struct ConnectionFailedError {
+    pub source:@codex-http-client@.http_errors.RequestFailure
+}
+
+pub struct ResponseStreamFailed {
+    pub source:@codex-http-client@.http_errors.RequestFailure
+    pub request_id:Option<str> = .None
+}
+
+pub enum ProviderRejection {
+    Http(UnexpectedResponseError),
+    Stream(str),
+}
+
+pub struct RetryLimitReachedError {
+    pub status:u16
+    pub request_id:Option<str> = .None
+}
+
+pub struct UsageLimitReachedError {
+    pub plan_type:Option<AuthPlanType> = .None
+    pub resets_at:Option<UtcTimestamp> = .None
+    pub limit_window_minutes:Option<u16> = .None
+    pub rate_limits:Option<RateLimitSnapshot> = .None
+    pub promo_message:Option<str> = .None
+    pub rate_limit_reached_type:Option<RateLimitReachedType> = .None
+}
+
+pub struct EnvVarError {
+    pub variable:str
+    pub instructions:Option<str> = .None
+}
+
+pub struct StreamOutput<T> {
+    pub text:T
+    pub truncated_after_lines:Option<u32> = .None
+}
+
+pub struct ExecToolCallOutput {
+    pub exit_code:i32
+    pub stdout:StreamOutput<str>
+    pub stderr:StreamOutput<str>
+    pub aggregated_output:StreamOutput<str>
+    pub duration:Duration
+    pub timed_out:bool
+}

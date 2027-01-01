@@ -1,0 +1,199 @@
+
+pub fn FunctionCallOutputContentItem.inline_audio(move audio_url:str) -> FunctionCallOutputContentItem {
+    .InputAudio { audio:.Inline { audio_url:move audio_url } }
+}
+pub fn function_call_output_content_items_to_text(items:[FunctionCallOutputContentItem]) -> Option<str> {
+    let result = ""
+    for item in items {
+        if item is .InputText { text } && !text.trim().is_empty() {
+            if !result.is_empty() { result.push("\n") }
+            result.push(text)
+        }
+    }
+    if result.is_empty() { return .None }
+    .Some(move result)
+}
+pub fn FunctionCallOutputBody.to_text(body:FunctionCallOutputBody) -> Option<str> {
+    match body {
+        .Text(text) => .Some(text.clone()),
+        .ContentItems(items) => function_call_output_content_items_to_text(items),
+    }
+}
+pub fn FunctionCallOutputPayload.contains_audio(payload:FunctionCallOutputPayload) -> bool {
+    if payload.body is .ContentItems(items) {
+        for part in items { if part is .InputAudio { .. } { return true } }
+    }
+    false
+}
+pub fn FunctionCallOutputPayload.from_text(move text:str) -> FunctionCallOutputPayload {
+    FunctionCallOutputPayload { body:.Text(move text) }
+}
+pub fn FunctionCallOutputPayload.from_content_items(move items:Vec<FunctionCallOutputContentItem>) -> FunctionCallOutputPayload {
+    FunctionCallOutputPayload { body:.ContentItems(move items) }
+}
+pub fn FunctionCallOutputPayload.text_content(payload:FunctionCallOutputPayload) -> Option<view str> from { payload } {
+    if payload.body is .Text(text) { return .Some(text) }
+    .None
+}
+pub fn FunctionCallOutputPayload.content_items(payload:FunctionCallOutputPayload) -> Option<[FunctionCallOutputContentItem]> from { payload } {
+    if payload.body is .ContentItems(items) { return .Some(items.view_of()) }
+    .None
+}
+pub fn FunctionCallOutputPayload.content_items_mut(mut payload:FunctionCallOutputPayload, edit:(mut Vec<FunctionCallOutputContentItem>) -> ()) -> bool {
+    if payload.body is .Text(_) { return false }
+    let old = std.mem.replace(mut payload.body,.Text(""))
+    payload.body = match move old {
+        .ContentItems(items) => {
+            edit(mut items)
+            .ContentItems(move items)
+        },
+        .Text(text) => .Text(move text),
+    }
+    true
+}
+impl std.Show for FunctionCallOutputPayload {
+    fn show(payload:Self, mut out:str) {
+        match payload.body {
+            .Text(text) => out.push(text),
+            .ContentItems(items) => out.push(std.json.encode(items)),
+        }
+    }
+}
+
+priv fn mcp_data_url(block:std.json.Value) -> str fails { std.json.Bad } {
+    let .Some(field) = block.get_view("data") else { fail wire_error(0,"missing media data") }
+    let .Some(data) = field.as_str_view() else { fail wire_error(0,"invalid media data") }
+    let mime = "application/octet-stream"
+    let camel = block.get_view("mimeType")
+    let snake = block.get_view("mime_type")
+    if camel is .Some(_) && snake is .Some(_) { fail wire_error(0,"duplicate MIME type") }
+    for key in ["mimeType","mime_type"] {
+        if block.get_view(key) is .Some(value) && !value.is_null() {
+            let .Some(text) = value.as_str_view() else { fail wire_error(0,"invalid MIME type") }
+            mime = text.to_owned()
+        }
+    }
+    if data.len() >= 5 && data.is_char_boundary(5) && std.text.eq_ignore_ascii_case(data[0..5],"data:") {
+        return data.to_owned()
+    }
+    let url = "data:"
+    url.push(mime)
+    url.push(";base64,")
+    url.push(data)
+    move url
+}
+pub fn McpToolOutput.from_content_block(block:std.json.Value) -> McpToolOutput fails { std.json.Bad } {
+    let .Some(kind) = block.get_view("type") else { fail wire_error(0,"missing MCP content type") }
+    let .Some(label) = kind.as_str_view() else { fail wire_error(0,"invalid MCP content type") }
+    match label {
+        "text" => {
+            let .Some(field) = block.get_view("text") else { fail wire_error(0,"missing text") }
+            let .Some(text) = field.as_str_view() else { fail wire_error(0,"invalid text") }
+            if block.get_view("_meta") is .Some(meta) && meta.get_view("codex/encryptedContent") is .Some(flag) &&
+                    flag.as_bool() == .Some(true) {
+                return .EncryptedText(text.to_owned())
+            }
+            .Text(text.to_owned())
+        },
+        "image" => {
+            let detail = DEFAULT_IMAGE_DETAIL
+            if block.get_view("_meta") is .Some(meta) && meta.get_view("codex/imageDetail") is .Some(hint) &&
+                    hint.as_str_view() is .Some(_) {
+                detail = std.json.decode<ImageDetail>(hint.encode()) catch { _ => DEFAULT_IMAGE_DETAIL }
+            }
+            .Image { image_url:mcp_data_url(block)?, detail }
+        },
+        "audio" => .Audio(mcp_data_url(block)?),
+        "resource_link" => {
+            let text = model_json(block)
+            let _ = std.json.decode<Resource>(text)?
+            .Text(move text)
+        },
+        "resource" => {
+            let .Some(resource) = block.get_view("resource") else { fail wire_error(0,"missing resource") }
+            let _ = std.json.decode<ResourceContent>(resource.encode())?
+            .Text(model_json(block))
+        },
+        _ => fail wire_error(0,"unknown MCP content type"),
+    }
+}
+pub fn FunctionCallOutputContentItem.from_mcp_content_block(block:std.json.Value) -> FunctionCallOutputContentItem fails { std.json.Bad } {
+    let converted = McpToolOutput.from_content_block(block)?
+    match move converted {
+        .Text(text) => .InputText { text:move text },
+        .EncryptedText(text) => .EncryptedContent { encrypted_content:move text },
+        .Image { image_url, detail } => .InputImage { image:.Inline { image_url:move image_url }, detail:.Some(detail) },
+        .Audio(audio_url) => FunctionCallOutputContentItem.inline_audio(move audio_url),
+    }
+}
+
+pub fn CallToolResult.from_result(move result:McpToolResult) -> CallToolResult {
+    match move result { .Ok(value) => move value, .Err(text) => CallToolResult.from_error_text(move text) }
+}
+pub fn CallToolResult.from_error_text(move text:str) -> CallToolResult {
+    let block = std.json.object()
+    block.push("type",.Str { value:"text" })
+    block.push("text",.Str { value:move text })
+    CallToolResult { content:[std.json.ObjectBuilder.finish(move block)], is_error:.Some(true) }
+}
+pub fn CallToolResult.success(result:CallToolResult) -> bool { result.is_error != .Some(true) }
+priv fn without_field(value:std.json.Value, omit:str) -> std.json.Value {
+    let .Object { keys, values } = value else { return value.clone() }
+    let result = std.json.object()
+    let names = std.buf.view_of(keys)
+    let fields = std.buf.view_of(values)
+    for i in 0..names.len() {
+        if names[i] != omit { result.push(names[i],fields[i]) }
+    }
+    std.json.ObjectBuilder.finish(move result)
+}
+pub fn CallToolResult.without_auth_challenge(result:CallToolResult) -> CallToolResult {
+    let meta:Option<std.json.Value> = .None
+    if result.meta is .Some(value) { meta = .Some(without_field(value,"mcp/www_authenticate")) }
+    CallToolResult {
+        content:result.content.clone(), structured_content:result.structured_content.clone(),
+        is_error:result.is_error, meta:move meta,
+    }
+}
+priv fn is_json_fallback(block:std.json.Value, text:str) -> bool {
+    if !block.is_object() || block.len() != 2 { return false }
+    let .Some(kind) = block.get_view("type") else { return false }
+    if kind.as_str() != .Some("text") { return false }
+    let .Some(field) = block.get_view("text") else { return false }
+    let .Some(fallback) = field.as_str_view() else { return false }
+    @codex-utils-json-equality@.equivalent(text,fallback)
+}
+pub fn CallToolResult.as_function_call_output_payload(result:CallToolResult, mode:McpOutputMode) -> FunctionCallOutputPayload {
+    let converted = Vec.with_capacity<FunctionCallOutputContentItem>(result.content.len())
+    let encrypted = false
+    for block in result.content {
+        let item = FunctionCallOutputContentItem.from_mcp_content_block(block) catch {
+            _ => FunctionCallOutputContentItem.InputText { text:model_json(block) }
+        }
+        if item is .EncryptedContent { .. } { encrypted = true }
+        converted.push(move item)
+    }
+    let success:Option<bool> = .Some(result.success())
+    if !encrypted && result.structured_content is .Some(structured) && !structured.is_null() {
+        let text = model_json(structured)
+        if mode == .PreserveBoth && !converted.is_empty() {
+            let items = Vec.with_capacity<FunctionCallOutputContentItem>(converted.len()+1)
+            items.push(.InputText { text:"" })
+            let index = 0u64
+            for item in move converted {
+                let skip = result.success() && is_json_fallback(result.content[index],text)
+                if !skip { items.push(move item) }
+                index += 1
+            }
+            if items.len() > 1 {
+                items[0] = .InputText { text:move text }
+                return FunctionCallOutputPayload { body:.ContentItems(move items), success }
+            }
+        }
+        return FunctionCallOutputPayload { body:.Text(move text), success }
+    }
+    FunctionCallOutputPayload { body:.ContentItems(move converted), success }
+}
+pub fn CallToolResult.into_function_call_output_payload(move result:CallToolResult) -> FunctionCallOutputPayload {
+    result.as_function_call_output_payload(.PreferStructured)
+}

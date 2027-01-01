@@ -1,0 +1,226 @@
+
+priv struct ProjectionPlan {
+    projection:FileSystemPolicyProjection,
+    compatibility:bool = false,
+    prepare_mounts:bool = false,
+    implicit_tmpdir:Option<str> = .None,
+    scratch:Vec<@codex-utils-absolute-path@.AbsolutePathBuf>,
+}
+priv struct PreparedRoot {
+    entry:ResolvedFileSystemEntry,
+    effective:@codex-utils-absolute-path@.AbsolutePathBuf,
+}
+priv fn project_path(path:@codex-utils-absolute-path@.AbsolutePathBuf, projection:FileSystemPolicyProjection) -> @codex-utils-absolute-path@.AbsolutePathBuf needs { std.sys.Env, std.sys.Fs } {
+    if projection == .PreserveMutableRoots { return path.normalize_system_aliases() catch { _ => path.clone() } }
+    normalize_effective(path)
+}
+priv fn has_resolved(entries:[ResolvedFileSystemEntry], path:@codex-utils-absolute-path@.AbsolutePathBuf) -> bool {
+    for item in entries { if item.path == path { return true } }
+    false
+}
+priv fn plan_protects(plan:ProjectionPlan) -> bool {
+    plan.projection != .PreSandboxExecutable && !(plan.compatibility && plan.projection == .Native)
+}
+priv fn prepare_root(mut out:Vec<PreparedRoot>, entry:ResolvedFileSystemEntry, plan:ProjectionPlan) needs { std.sys.Env, std.sys.Fs } {
+    let path = project_path(entry.path,plan.projection)
+    if entry.access.can_write() {
+        if plan.prepare_mounts && !target_exists(path) { return }
+        if plan_protects(plan) && plan.projection == .Native {
+            let info = try std.sys.Fs.stat_follow_os(std.path.OsPath.from_str(path.as_path()))
+            if info is .Err(err) && err.kind is .Other { code:40 } { return }
+        }
+    }
+    out.push(PreparedRoot { entry:entry.clone(), effective:move path })
+}
+
+priv fn resolve_git_pointers(mut prepared:Vec<PreparedRoot>, entries:[ResolvedFileSystemEntry], protect:bool)
+        needs { std.sys.Fs, std.sys.Env } {
+    let count = prepared.len()
+    for i in 0..count {
+        let entry = prepared[i].entry.clone()
+        let dot_git = if entry.access.can_write() && (!protect || !entry.ambient_temp_root) {
+            prepared[i].effective.join_literal(".git")
+        } else if protect && entry.optional_read && leaf_name(entry.path) == ".git" {
+            entry.path.clone()
+        } else { continue }
+        if !regular_file(dot_git) { continue }
+        let .Some(target) = metadata_gitdir(dot_git) else { continue }
+        if has_resolved(entries,target) { continue }
+        let effective = target.canonicalize() catch { _ => normalize_effective(target) }
+        prepared.push(PreparedRoot {
+            entry:ResolvedFileSystemEntry { path:target.clone(), access:.Read, optional_read:false, ambient_temp_root:false },
+            effective:move effective,
+        })
+    }
+}
+priv fn writable_entry(item:PreparedRoot, inherit:bool) -> bool {
+    if !item.entry.access.can_write() { return false }
+    if inherit && item.entry.path.parent() is .Some(parent) && parent.as_path() == "/" {
+        return !is_protected_metadata_name(leaf_name(item.entry.path))
+    }
+    true
+}
+priv fn default_metadata_names(matching:LocalFileSystemPolicyMatcher, root:@codex-utils-absolute-path@.AbsolutePathBuf, aliases:[@codex-utils-absolute-path@.AbsolutePathBuf]) -> Vec<str> {
+    let protected = Vec.new<str>()
+    for name in PROTECTED_METADATA_PATH_NAMES {
+        if local_can_write(matching,root.join_literal(name)) { continue }
+        let allowed = false
+        for alias in aliases {
+            if local_can_write(matching,alias.join_literal(name)) { allowed = true; break }
+        }
+        if !allowed { protected.push(name.clone()) }
+    }
+    move protected
+}
+priv fn carveout(item:PreparedRoot, root:@codex-utils-absolute-path@.AbsolutePathBuf, aliases:[@codex-utils-absolute-path@.AbsolutePathBuf]) -> Option<@codex-utils-absolute-path@.AbsolutePathBuf> {
+    if root.as_path() != "/" {
+        if item.entry.path != root && path_under(item.entry.path,root) { return .Some(item.entry.path.clone()) }
+        for alias in aliases {
+            if item.entry.path != alias && path_under(item.entry.path,alias) {
+                return .Some(rebase_under(item.entry.path,alias,root))
+            }
+        }
+    }
+    if item.effective == root || !path_under(item.effective,root) { return .None }
+    .Some(item.effective.clone())
+}
+
+priv fn build_writable_root(
+    root:@codex-utils-absolute-path@.AbsolutePathBuf, aliases:[@codex-utils-absolute-path@.AbsolutePathBuf], projects:[@codex-utils-absolute-path@.AbsolutePathBuf], prepared:[PreparedRoot], entries:[ResolvedFileSystemEntry],
+    matching:LocalFileSystemPolicyMatcher, plan:ProjectionPlan, protect_codex:bool
+) -> WritableRoot needs { std.sys.Fs, std.sys.Env } {
+    let ambient = plan_protects(plan) && !has_absolute(projects,root)
+    let result = WritableRoot {
+        root:root.clone(), read_only_subpaths:[], protected_entries:[], protected_metadata_names:[],
+    }
+    if plan.projection != .PreSandboxExecutable {
+        result.protected_metadata_names = default_metadata_names(matching,root,aliases)
+        for path in protected_subpaths(root,protect_codex) {
+            if ambient && !path_under(path,root) { continue }
+            if !has_resolved(entries,path) { result.read_only_subpaths.push(path.clone()) }
+        }
+    }
+    if ambient { protect_ambient(mut result,plan.projection,projects) }
+    for item in prepared {
+        if !item.entry.access.can_write() && carveout(item,root,aliases) is .Some(path) {
+            append_unique_absolute(mut result.read_only_subpaths,path)
+        }
+    }
+    move result
+}
+
+priv fn inherited_sources(fs:FileSystemSandboxPolicy, prepared:[PreparedRoot], projects:[@codex-utils-absolute-path@.AbsolutePathBuf]) -> Vec<@codex-utils-absolute-path@.AbsolutePathBuf> {
+    let result = Vec.new<@codex-utils-absolute-path@.AbsolutePathBuf>()
+    for item in prepared {
+        if !item.entry.optional_read || !is_protected_metadata_name(leaf_name(item.entry.path)) { continue }
+        if item.entry.path.parent() is .Some(parent) && has_absolute(projects,parent) { continue }
+        result.push(item.entry.path.clone())
+    }
+    for entry in fs.entries {
+        if entry.inherited_metadata_source() is .Some(path) { result.push(path.clone()) }
+    }
+    move result
+}
+
+priv fn scratch_exclusions(
+    mut roots:Vec<WritableRoot>, prepared:[PreparedRoot], matching:LocalFileSystemPolicyMatcher,
+    scratch:[@codex-utils-absolute-path@.AbsolutePathBuf], projects:[@codex-utils-absolute-path@.AbsolutePathBuf]
+) {
+    let exclusions = Vec.new<@codex-utils-absolute-path@.AbsolutePathBuf>()
+    let metadata = Vec.new<@codex-utils-absolute-path@.AbsolutePathBuf>()
+    for item in prepared {
+        if item.entry.access == .Read || (item.entry.access == .Deny && item.entry.path.as_path() != "/") {
+            exclusions.push(item.entry.path.clone())
+        }
+    }
+    for root in roots {
+        if !has_absolute(projects,root.root) { continue }
+        for path in root.read_only_subpaths { exclusions.push(path.clone()) }
+        for name in root.protected_metadata_names { metadata.push(root.root.join_literal(name)) }
+    }
+    for i in 0..roots.len() {
+        let path = roots[i].root.clone()
+        let project = has_absolute(projects,path)
+        let extra = has_absolute(scratch,path)
+        if project && !extra { continue }
+        if extra && !project && !local_can_write(matching,path) {
+            for exclusion in exclusions { roots[i].read_only_subpaths.push(exclusion.clone()) }
+        }
+        for protected in metadata {
+            if path_under(protected,path) { roots[i].read_only_subpaths.push(protected.clone()) }
+        }
+    }
+}
+priv fn unassigned_reads(items:[PreparedRoot], configured:u64, inherit:bool) -> Vec<@codex-utils-absolute-path@.AbsolutePathBuf> {
+    let unassigned = Vec.new<@codex-utils-absolute-path@.AbsolutePathBuf>()
+    for i in 0..configured {
+        if items[i].entry.access != .Read { continue }
+        let found = false
+        for grant in items {
+            if !writable_entry(grant,inherit) { continue }
+            if path_under(items[i].entry.path,grant.entry.path) || path_under(items[i].entry.path,grant.effective) ||
+                path_under(items[i].effective,grant.effective) { found = true; break }
+        }
+        if !found { unassigned.push(items[i].entry.path.clone()) }
+    }
+    move unassigned
+}
+
+priv fn writable_roots(
+    fs:FileSystemSandboxPolicy, cwd:str, entries:[ResolvedFileSystemEntry], matching:LocalFileSystemPolicyMatcher, plan:ProjectionPlan
+) -> (Vec<WritableRoot>,Vec<@codex-utils-absolute-path@.AbsolutePathBuf>) needs { std.sys.Env, std.sys.Fs } fails { std.sys.IoError } {
+    let projection = plan.projection
+    let prepared = Vec.new<PreparedRoot>()
+    for entry in entries {
+        if entry.access.can_write() == local_can_write(matching,entry.path) {
+            prepare_root(mut prepared,entry,plan)
+        }
+    }
+    for path in plan.scratch {
+        prepare_root(mut prepared,ResolvedFileSystemEntry {
+            path:path.clone(), access:.Write, ambient_temp_root:true, optional_read:false,
+        },plan)
+    }
+    let any_write = false
+    let inherit = false
+    for item in prepared {
+        if !item.entry.access.can_write() { continue }
+        any_write = true
+        if projection == .LinuxMounts && item.entry.path.as_path() == "/" { inherit = true }
+    }
+    if !any_write { return ([],[]) }
+    let configured = prepared.len()
+    let protect = plan_protects(plan)
+    if projection == .Native || projection == .LinuxMounts ||
+        (projection == .PreserveMutableRoots && std.os.target() is .MacOs) {
+        resolve_git_pointers(mut prepared,entries,protect)
+    }
+    let projects = Vec.new<@codex-utils-absolute-path@.AbsolutePathBuf>()
+    let writable = Vec.new<@codex-utils-absolute-path@.AbsolutePathBuf>()
+    for item in prepared {
+        if !writable_entry(item,inherit) { continue }
+        append_unique_absolute(mut writable,item.effective)
+        if !item.entry.ambient_temp_root { append_unique_absolute(mut projects,item.effective) }
+    }
+    let current:Option<@codex-utils-absolute-path@.AbsolutePathBuf> = if local_absolute(cwd) is .Some(base) {
+        .Some(project_path(base,projection))
+    } else { .None }
+    let roots = Vec.new<WritableRoot>()
+    for root in writable {
+        let aliases = Vec.new<@codex-utils-absolute-path@.AbsolutePathBuf>()
+        for item in prepared {
+            if writable_entry(item,inherit) && item.effective == root { aliases.push(item.entry.path.clone()) }
+        }
+        let is_cwd = current is .Some(base) && base == root
+        roots.push(build_writable_root(root,aliases,projects,prepared,entries,matching,plan,is_cwd))
+    }
+    if protect {
+        let inherited = inherited_sources(fs,prepared,projects)
+        protect_targets(mut roots,projection,projects,inherited)?
+        if !plan.scratch.is_empty() || std.os.target() is .MacOs {
+            scratch_exclusions(mut roots,prepared,matching,plan.scratch,projects)
+        }
+    }
+    let reads:Vec<@codex-utils-absolute-path@.AbsolutePathBuf> = if plan.prepare_mounts { unassigned_reads(prepared,configured,inherit) } else { [] }
+    (move roots,move reads)
+}

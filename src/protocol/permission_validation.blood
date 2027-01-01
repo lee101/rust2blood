@@ -1,0 +1,63 @@
+
+pub fn DenyReadValidator.new(required:FileSystemSandboxPolicy, ctx:FileSystemSandboxPolicyContext) -> DenyReadValidator fails { PermissionError } {
+    let matcher:Option<PreparedReadDenyMatcher> = if context_denials(required,ctx) {
+        .Some(prepare_read_deny(required,ctx)?)
+    } else { .None }
+    DenyReadValidator { required_entries:required.entries.clone(), matcher:move matcher }
+}
+pub fn DenyReadValidator.validate(validator:DenyReadValidator, selected:FileSystemSandboxPolicy, ctx:FileSystemSandboxPolicyContext) fails { DenyReadViolation } {
+    if validator.matcher is .Some(deny) {
+        for entry in selected.entries {
+            if entry.access.can_read() && entry.path is .Path { path } &&
+                path.infer_path_convention() == ctx.cwd.infer_path_convention() && matches_deny(path,ctx,deny) {
+                fail DenyReadViolation.ReadablePath(path.clone())
+            }
+        }
+    }
+    for entry in validator.required_entries {
+        if !selected.entries.contains(entry) { fail DenyReadViolation.MissingRequiredDeny }
+    }
+}
+pub fn FileSystemSandboxPolicy.validate_managed_deny_read(fs:FileSystemSandboxPolicy, required:FileSystemSandboxPolicy, ctx:FileSystemSandboxPolicyContext) fails { PermissionError } {
+    let validator = DenyReadValidator.new(required,ctx)?
+    validator.validate(fs,ctx) catch { _ => {
+        fail permission_error("managed filesystem denial is shadowed by a selected profile grant")
+    } }
+}
+
+pub struct ReadPathMatcher {
+    grants:PathAccessMatcher,
+    denials:Option<ReadDenyMatcher>,
+    context:FileSystemSandboxPolicyContext,
+}
+pub fn FileSystemSandboxPolicy.read_path_matcher(fs:FileSystemSandboxPolicy, ctx:FileSystemSandboxPolicyContext) -> ReadPathMatcher {
+    ReadPathMatcher {
+        grants:path_matcher(fs,ctx), denials:ReadDenyMatcher.from_context(fs,ctx), context:ctx.clone(),
+    }
+}
+pub fn ReadPathMatcher.can_read_path(matcher:ReadPathMatcher, path:@codex-utils-path-uri@.PathUri) -> bool {
+    if !access_at(matcher.grants,path).can_read() { return false }
+    if matcher.denials is .Some(deny) { return !deny.is_read_denied_uri(path,matcher.context) }
+    true
+}
+
+pub fn FileSystemSandboxPolicy.for_approved_command(fs:FileSystemSandboxPolicy, ctx:FileSystemSandboxPolicyContext) -> FileSystemSandboxPolicy {
+    if fs.kind != .Restricted { return fs.clone() }
+    let grant = FileSystemSandboxPolicy.restricted([FileSystemSandboxEntry.new(.Special { value:.Root },.Write)])
+    grant.preserve_deny_read_restrictions_from(fs)
+    if ctx.workspace_roots.is_empty() {
+        for entry in grant.entries { if workspace_rule(entry.path) { return fs.clone() } }
+    }
+    let materialized = materialize_workspace_rules(grant,ctx.workspace_roots)
+    let .Some(approved) = move materialized else { return fs.clone() }
+    let .Some(root) = file_system_root(ctx) else { return fs.clone() }
+    let matcher = ReadDenyMatcher.try_new_with_context(approved,ctx) catch { _ => { return fs.clone() } }
+    if !approved.resolve_access(root,ctx).can_write() { return fs.clone() }
+    if matcher is .Some(deny) && deny.is_read_denied_uri(root,ctx) { return fs.clone() }
+    for name in PROTECTED_METADATA_PATH_NAMES {
+        let path = root.join_descendant(name) catch { _ => { return fs.clone() } }
+        if matcher is .Some(deny) && deny.is_read_denied_uri(path,ctx) { continue }
+        approved.entries.push(FileSystemSandboxEntry.new(.Path { path:move path },.Write))
+    }
+    move approved
+}

@@ -1,0 +1,118 @@
+
+pub fn is_node_repl_backed_server(server:str) -> bool {
+    server == "node_repl" || server == "cua_repl"
+}
+pub fn is_node_repl_backed_connector(server:str, connector_id:Option<str>) -> bool {
+    is_node_repl_backed_server(server) || (server == "codex_apps" && connector_id == .Some("connector_openai_browser"))
+}
+pub fn is_node_repl_backed_tool(name:str, ns:Option<str>) -> bool {
+    if ns is .Some(value) {
+        let start = if value.starts_with("mcp__") { 5u64 } else { 0u64 }
+        let end = if value.len() >= start+2 && value.ends_with("__") { value.len()-2 } else { value.len() }
+        return is_node_repl_backed_server(value[start..end])
+    }
+    let start = if name.starts_with("mcp__") { 5u64 } else { 0u64 }
+    let split = std.text.find(name[start..name.len()],"__") catch { _ => return false }
+    is_node_repl_backed_server(name[start..start+split])
+}
+pub fn ClientMcpExtensions.new(move extensions:Map<str,std.json.Value>) -> ClientMcpExtensions {
+    ClientMcpExtensions { extensions:move extensions }
+}
+pub fn ClientMcpExtensions.contains(client:ClientMcpExtensions, id:str) -> bool {
+    client.extensions.contains_str(id)
+}
+pub fn ClientMcpExtensions.get(client:ClientMcpExtensions, id:str) -> Option<view std.json.Value> from { client } {
+    client.extensions.get_view_str(id)
+}
+pub fn ClientMcpExtensions.for_mcp_servers(client:ClientMcpExtensions) -> ClientMcpExtensions {
+    let forwarded = client.extensions.clone()
+    let _ = forwarded.remove(OPENAI_STANDARD_FORM_INPUT_EXTENSION_ID)
+    ClientMcpExtensions.new(move forwarded)
+}
+pub fn ClientMcpExtensions.iter(client:ClientMcpExtensions) -> Vec<(str,std.json.Value)> {
+    let entries = Vec.with_capacity<(str,std.json.Value)>(client.extensions.len())
+    let keys = client.extensions.keys_view()
+    let values = client.extensions.values_view()
+    for i in 0..keys.len() { entries.push((keys[i].clone(),values[i].clone())) }
+    move entries
+}
+
+pub fn plain_output_text(block:std.json.Value) -> Option<str> {
+    if !block.is_object() || block.len() != 2 { return .None }
+    let .Some(kind) = block.get_view("type") else { return .None }
+    if kind.as_str() != .Some("text") { return .None }
+    let .Some(content) = block.get_view("text") else { return .None }
+    let .Some(text) = content.as_str_view() else { return .None }
+    let pos = 0u64
+    while pos < text.len() {
+        let ch = std.text.decode_char(text,pos)
+        if !std.text.is_whitespace(ch.c) && ch.c != '\u{feff}' { break }
+        pos += ch.len
+    }
+    let trimmed = text[pos..text.len()]
+    if trimmed.starts_with("{") || trimmed.starts_with("[") ||
+        trimmed.starts_with("```") || trimmed.starts_with("~~~") { return .None }
+    .Some(text.to_owned())
+}
+
+// MCP servers in the wild send both the spec's camelCase keys and
+// snake_case. Limit these aliases to MCP ingress, not the stored wire format.
+@derive(std.Json)
+priv struct McpIncomingTool {
+    name:str
+    title:Option<str>
+    description:Option<str>
+    @std.Json(rename:"inputSchema", alias:"input_schema") input:Option<std.json.Value>
+    @std.Json(rename:"outputSchema", alias:"output_schema") output:Option<std.json.Value>
+    annotations:Option<std.json.Value>
+    icons:Option<Vec<std.json.Value>>
+    @std.Json(rename:"_meta") meta:Option<std.json.Value>
+}
+pub fn Tool.from_mcp_value(value:std.json.Value) -> Tool fails { std.json.Bad } {
+    let raw = std.json.decode<McpIncomingTool>(value.encode())?
+    let schema:std.json.Value = match raw.input { .None => .Null, .Some(input) => input.clone() }
+    Tool {
+        name:move raw.name, title:move raw.title, description:move raw.description, input_schema:move schema,
+        output_schema:move raw.output, annotations:move raw.annotations, icons:move raw.icons, meta:move raw.meta,
+    }
+}
+@derive(std.Json)
+priv struct McpIncomingResource {
+    annotations:Option<std.json.Value>
+    description:Option<str>
+    @std.Json(rename:"mimeType", alias:"mime_type") mime:Option<str>
+    name:str
+    size:Option<std.json.Value>
+    title:Option<str>
+    uri:str
+    icons:Option<Vec<std.json.Value>>
+    @std.Json(rename:"_meta") meta:Option<std.json.Value>
+}
+pub fn Resource.from_mcp_value(value:std.json.Value) -> Resource fails { std.json.Bad } {
+    let raw = std.json.decode<McpIncomingResource>(value.encode())?
+    let size:Option<i64> = .None
+    if raw.size is .Some(number) {
+        if !number.is_number() { fail wire_error(0,"numeric resource size") }
+        size = number.as_i64()
+    }
+    Resource {
+        annotations:move raw.annotations, description:move raw.description, mime_type:move raw.mime,
+        name:move raw.name, size, title:move raw.title, uri:move raw.uri, icons:move raw.icons, meta:move raw.meta,
+    }
+}
+@derive(std.Json)
+priv struct McpIncomingTemplate {
+    annotations:Option<std.json.Value>
+    @std.Json(rename:"uriTemplate", alias:"uri_template") template: str
+    name:str
+    title:Option<str>
+    description:Option<str>
+    @std.Json(rename:"mimeType", alias:"mime_type") mime:Option<str>
+}
+pub fn ResourceTemplate.from_mcp_value(value:std.json.Value) -> ResourceTemplate fails { std.json.Bad } {
+    let raw = std.json.decode<McpIncomingTemplate>(value.encode())?
+    ResourceTemplate {
+        annotations:move raw.annotations, uri_template:move raw.template, name:move raw.name,
+        title:move raw.title, description:move raw.description, mime_type:move raw.mime,
+    }
+}

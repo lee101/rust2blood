@@ -1,0 +1,137 @@
+
+// Complete-buffer decoders for chardetng's five multibyte candidates.
+// Decoding and scoring share the same state transitions and mapping tables.
+priv enum CjkPage { Gbk, EucJp, EucKr, ShiftJis, Big5 }
+
+priv const INVALID_LEAD:u32 = 0x110000
+priv const INVALID_PAIR:u32 = 0x110001
+priv const INCOMPLETE_INPUT:u32 = 0x110002
+
+priv fn euc_range(b:u8) -> bool { b >= 0xa1 && b <= 0xfe }
+priv fn jis_lead(b:u8) -> bool { (b >= 0x81 && b <= 0x9f) || (b >= 0xe0 && b <= 0xfc) }
+priv fn jis_trail(b:u8) -> bool { b >= 0x40 && b <= 0xfc && b != 0x7f }
+priv fn big5_trail(b:u8) -> bool { (b >= 0x40 && b <= 0x7e) || euc_range(b) }
+priv fn gbk_range(index:u32) -> u32 {
+    if index >= 189000 && index <= 1237575 { return index-189000+0x10000 }
+    if index > 39419 { return INVALID_PAIR }
+    let lo = 0u64
+    let hi = GBK_RANGES.len()/6
+    while lo+1 < hi {
+        let mid = (hi+lo)/2
+        if read_triplet(GBK_RANGES,2*mid) > index { hi = mid }
+        else { lo = mid }
+    }
+    index-read_triplet(GBK_RANGES,2*lo)+read_triplet(GBK_RANGES,2*lo+1)
+}
+
+priv fn gbk_four(lead:u8, second:u8, input:[u8], mut pos:u64) -> u32 {
+    if pos >= input.len() { return INCOMPLETE_INPUT }
+    let third = input[pos]
+    pos += 1
+    if third < 0x81 || third > 0xfe { return INVALID_LEAD }
+    if pos >= input.len() { return INCOMPLETE_INPUT }
+    let last = input[pos]
+    pos += 1
+    if last < 0x30 || last > 0x39 { return INVALID_LEAD }
+    gbk_range((lead-0x81).to_u32()*12600+(second-0x30).to_u32()*1260+
+        (third-0x81).to_u32()*10+(last-0x30).to_u32())
+}
+
+priv fn page_pair(page:CjkPage, a:u8, b:u8) -> u32 {
+    let lead = a.to_u64()
+    let trail = b.to_u64()
+    match page {
+        .Gbk => {
+            if b < 0x40 || b == 0x7f || b > 0xfe { return 0 }
+            read_triplet(CODEPAGE_GBK,(lead-0x81)*190+trail-(if b < 0x7f { 0x40u64 } else { 0x41u64 }))
+        },
+        .Big5 => {
+            if !big5_trail(b) { return 0 }
+            read_triplet(CODEPAGE_BIG5,(lead-0x81)*157+trail-(if b < 0x7f { 0x40u64 } else { 0x62u64 }))
+        },
+        .EucKr => {
+            if b < 0x41 || b > 0xfe { return 0 }
+            read_triplet(CODEPAGE_EUC_KR,(lead-0x81)*190+trail-0x41)
+        },
+        .EucJp => {
+            if !euc_range(b) { return 0 }
+            let row = if a == 0x8e { 0u64 } else { lead-0xa0 }
+            read_triplet(CODEPAGE_EUC_JP,row*94+trail-0xa1)
+        },
+        .ShiftJis => {
+            if !jis_trail(b) { return 0 }
+            let row = if a < 0xa0 { lead-0x81 } else { lead-0xc1 }
+            read_triplet(CODEPAGE_SHIFT_JIS,row*188+trail-(if b < 0x7f { 0x40u64 } else { 0x41u64 }))
+        },
+    }
+}
+
+priv fn page_next(page:CjkPage, input:[u8], mut pos:u64) -> u32 {
+    let a = input[pos]
+    pos += 1
+    if a < 0x80 { return a.to_u32() }
+    if page is .ShiftJis {
+        if a == 0x80 { return 0x80 }
+        if a >= 0xa1 && a <= 0xdf { return a.to_u32()+0xfec0 }
+        if !jis_lead(a) { return INVALID_LEAD }
+    } else if page is .EucJp {
+        if !euc_range(a) && a != 0x8e && a != 0x8f { return INVALID_LEAD }
+    } else {
+        if page is .Gbk && a == 0x80 { return 0x20ac }
+        if a < 0x81 || a > 0xfe { return INVALID_LEAD }
+    }
+    if pos >= input.len() { return INCOMPLETE_INPUT }
+    let b = input[pos]
+    pos += 1
+    if page is .Gbk && b >= 0x30 && b <= 0x39 { return gbk_four(a,b,input,mut pos) }
+    let point = 0u32
+    if page is .EucJp && a == 0x8f {
+        if !euc_range(b) { return INVALID_PAIR }
+        if pos >= input.len() { return INCOMPLETE_INPUT }
+        let c = input[pos]
+        pos += 1
+        if !euc_range(c) { return INVALID_PAIR }
+        point = read_triplet(CODEPAGE_JIS_0212,(b-0xa1).to_u64()*94+(c-0xa1).to_u64())
+    } else { point = page_pair(page,a,b) }
+    if point == 0 {
+        if b < 0x80 { return INVALID_LEAD }
+        return INVALID_PAIR
+    }
+    point
+}
+
+priv fn push_point(mut out:str, scalar:u32) -> bool {
+    let .Some(c) = std.text.Char.check(scalar) else { return false }
+    std.text.push_char(mut out,c)
+    true
+}
+priv fn decode_cjk(page:CjkPage, input:[u8]) -> str {
+    let out = ""
+    let pos = 0u64
+    while pos < input.len() {
+        let point = page_next(page,input,mut pos)
+        if page is .Big5 && point >= 0x30000 && point <= 0x30003 {
+            out.push(if point < 0x30002 { "\u{ca}" } else { "\u{ea}" })
+            out.push(if point%2 == 0 { "\u{304}" } else { "\u{30c}" })
+        } else if !push_point(mut out,point) { return std.text.from_utf8_lossy(input) }
+    }
+    move out
+}
+priv fn decode_single(enc:SingleCharset, input:[u8]) -> str {
+    let out = ""
+    for b in input {
+        let point = if b < 128 { b.to_u32() } else { charset_scalar(enc,(b-128).to_u64()) }
+        if (point == 0 && b != 0) || !push_point(mut out,point) { return std.text.from_utf8_lossy(input) }
+    }
+    move out
+}
+priv fn decode_bom(input:[u8], little:bool) -> str {
+    if input.len()%2 != 0 { return std.text.from_utf8_lossy(input) }
+    let units = Vec.new<u16>()
+    for i in 1..input.len()/2 {
+        let a = input[i*2].to_u16()
+        let b = input[i*2+1].to_u16()
+        units.push(if little { b*256+a } else { a*256+b })
+    }
+    std.utf16.utf16_to_utf8_strict(units) catch { _ => std.text.from_utf8_lossy(input) }
+}

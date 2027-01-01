@@ -1,0 +1,234 @@
+
+priv fn metadata_field_bytes(meta:InternalChatMessageMetadataPassthrough) -> u64 {
+    let size = 0u64
+    if meta.cell_id is .Some(id) { size += "\"cell_id\":".len()+json_bytes(id) }
+    if meta.tool_calls_complete is .Some(complete) {
+        if size > 0 { size += 1 }
+        size += "\"tool_calls_complete\":".len()+json_bytes(complete)
+    }
+    if meta.executed_tool_calls is .Some(_) {
+        if size > 0 { size += 1 }
+        size += "\"executed_tool_calls\":".len()
+    }
+    if size == 0 { return 0 }
+    if meta.turn_id is .Some(_) || meta.create_time is .Some(_) || meta.content_item_kinds is .Some(_) ||
+            meta.content_item_metadata is .Some(_) { return size+1 }
+    size+"\"internal_chat_message_metadata_passthrough\":".len()+3
+}
+pub fn executed_tool_call_metadata_bytes(item:ResponseItem) -> u64 {
+    let .Some(meta) = item.executed_tool_call_metadata() else { return 0 }
+    let size = metadata_field_bytes(meta)
+    if meta.executed_tool_calls is .Some(calls) { return size.saturating_add(json_bytes(calls)) }
+    size
+}
+priv fn remember_cell(mut cells:Set<str>, meta:InternalChatMessageMetadataPassthrough) {
+    if meta.cell_id is .Some(id) { let _ = cells.insert(id.clone()) }
+}
+priv fn complete_inventory(calls:[ExecutedToolCall]) -> bool {
+    for call in calls { if !call.has_complete_inventory() { return false } }
+    true
+}
+priv fn clear_damaged_cells(mut items:[ResponseItem], cells:Set<str>) {
+    if cells.is_empty() { return }
+    for item in mut items {
+        if item.executed_tool_call_metadata() is .Some(meta) && meta.cell_id is .Some(id) && cells.contains(id) {
+            item.clear_tool_calls_complete()
+        }
+    }
+}
+pub fn normalize_executed_tool_call_completeness(mut items:[ResponseItem]) {
+    let cells = Set.new<str>()
+    for item in mut items {
+        if item.executed_tool_call_metadata() is .Some(meta) && meta.executed_tool_calls is .Some(calls) &&
+                !complete_inventory(calls) {
+            remember_cell(mut cells,meta)
+            item.clear_tool_calls_complete()
+        }
+    }
+    clear_damaged_cells(mut items,cells)
+}
+
+// Once over budget, detach only the affected metadata. The presence of the
+// original list remains in meta, so [] and a missing list stay distinct.
+priv struct BudgetRow {
+    index:u64
+    meta:InternalChatMessageMetadataPassthrough
+    calls:Vec<ExecutedToolCall>
+}
+priv fn BudgetRow.size(row:BudgetRow) -> u64 {
+    let fields = metadata_field_bytes(row.meta)
+    if row.meta.executed_tool_calls is .None { return fields }
+    fields.saturating_add(json_bytes(row.calls))
+}
+priv fn total_size(rows:[BudgetRow]) -> u64 {
+    let size = 0u64
+    for row in rows { size = size.saturating_add(row.size()) }
+    size
+}
+priv struct ObservationSize {
+    size:u64
+    row:u64
+    call:u64
+    omitted:bool = false
+}
+priv fn largest_first(a:ObservationSize, b:ObservationSize) -> std.Ordering {
+    if a.omitted != b.omitted { if a.omitted { return .Less }; return .Greater }
+    if a.size != b.size { return b.size.cmp(a.size) }
+    if a.row != b.row { return a.row.cmp(b.row) }
+    a.call.cmp(b.call)
+}
+priv fn observation_sizes(rows:[BudgetRow]) -> Vec<ObservationSize> {
+    let entries = Vec.new<ObservationSize>()
+    for i in 0..rows.len() {
+        for j in 0..rows[i].calls.len() {
+            let result = rows[i].calls[j].tool_result_metadata
+            if result.is_some() { entries.push(ObservationSize { size:json_bytes(result), row:i, call:j }) }
+        }
+    }
+    entries.sort_by(largest_first)
+    move entries
+}
+priv fn trim_observations(mut rows:[BudgetRow], limit:u64, measured:u64, keep_access:bool) -> u64 {
+    let entries = observation_sizes(rows)
+    let size = measured
+    for e in mut entries {
+        if size <= limit { break }
+        let old = e.size
+        if keep_access && keep_resource_access(mut rows[e.row].calls[e.call].tool_result_metadata) {
+            e.size = json_bytes(rows[e.row].calls[e.call].tool_result_metadata)
+        } else {
+            e.size = omit_if_smaller(mut rows[e.row].calls[e.call].tool_result_metadata,old,size-limit)
+        }
+        size = size.saturating_sub(old.saturating_sub(e.size))
+    }
+    if size <= limit { return size }
+    if !keep_access {
+        for e in mut entries { e.omitted = omitted_for_size(rows[e.row].calls[e.call].tool_result_metadata) }
+        entries.sort_by(largest_first)
+    }
+    for e in entries {
+        if size <= limit { break }
+        if keep_access && keep_resource_access(mut rows[e.row].calls[e.call].tool_result_metadata) { continue }
+        if rows[e.row].calls[e.call].tool_result_metadata.is_none() { continue }
+        clear_observation(mut rows[e.row].calls[e.call].tool_result_metadata)
+        size = size.saturating_sub(e.size.saturating_add(",\"tool_result_metadata\":".len()))
+    }
+    size
+}
+priv fn trim_sources(mut rows:[BudgetRow], excess:u64) -> u64 {
+    let remaining = excess
+    for row in mut rows {
+        for call in mut row.calls {
+            if remaining == 0 { return 0 }
+            if call.tool_result_sources is .Some(sources) {
+                remaining = remaining.saturating_sub(json_bytes(sources).saturating_add(",\"tool_result_sources\":".len()))
+                call.tool_result_sources = .None
+            }
+        }
+    }
+    remaining
+}
+priv fn trim_arguments(mut rows:[BudgetRow], excess:u64) {
+    let remaining = excess
+    for row in mut rows {
+        for call in mut row.calls {
+            if remaining == 0 { return }
+            if call.arguments is .Truncated { .. } { continue }
+            let original_bytes = json_bytes(call.arguments)
+            let replacement = ExecutedToolCallArguments.Truncated {
+                truncation:ExecutedToolCallTruncation { original_bytes, max_bytes:original_bytes.saturating_sub(remaining) },
+            }
+            let size = json_bytes(replacement)
+            if size < original_bytes {
+                call.arguments = move replacement
+                remaining = remaining.saturating_sub(original_bytes-size)
+            }
+        }
+    }
+}
+priv fn bound_inventory(mut row:BudgetRow, budget:u64) {
+    let limit = budget.saturating_sub(metadata_field_bytes(row.meta))
+    if row.calls.is_empty() { clear_calls(mut row.meta); return }
+    let count = row.calls.len()
+    for call in row.calls {
+        if call.arguments is .Truncated { truncation } && truncation.omitted_calls is .Some(omitted) {
+            count = count.saturating_add(omitted)
+        }
+    }
+    row.calls.truncate(1)
+    let marker = ExecutedToolCallTruncation { original_bytes:0, max_bytes:limit }
+    if row.calls[0].arguments is .Truncated { truncation } {
+        marker.original_bytes = truncation.original_bytes
+        marker.original_name_bytes = truncation.original_name_bytes
+    } else { marker.original_bytes = json_bytes(row.calls[0].arguments) }
+    if count > 1 { marker.omitted_calls = .Some(count-1) }
+    row.calls[0].arguments = .Truncated { truncation:marker.clone() }
+    if json_bytes(row.calls) <= limit { return }
+    let name_len = row.calls[0].name.len()
+    if marker.original_name_bytes is .None { marker.original_name_bytes = .Some(name_len) }
+    row.calls[0].arguments = .Truncated { truncation:move marker }
+    let excess = json_bytes(row.calls).saturating_sub(limit)
+    let end = row.calls[0].name.floor_char_boundary(name_len.saturating_sub(excess))
+    row.calls[0].name = row.calls[0].name[0..end].clone()
+    if json_bytes(row.calls) > limit { clear_calls(mut row.meta) }
+}
+priv fn distribute_budget(mut rows:[BudgetRow], limit:u64, mut damaged:Set<str>) {
+    let active = 0u64
+    for row in rows { if row.size() > 0 { active += 1 } }
+    let remaining = limit
+    for row in mut rows {
+        let size = row.size()
+        if size == 0 { continue }
+        let budget = remaining/active
+        if size > budget {
+            let cell = row.meta.cell_id.clone()
+            bound_inventory(mut row,budget)
+            if row.meta.executed_tool_calls is .None || !complete_inventory(row.calls) {
+                row.meta.tool_calls_complete = .None
+                if cell is .Some(id) { let _ = damaged.insert(id.clone()) }
+            }
+        }
+        remaining = remaining.saturating_sub(row.size())
+        active -= 1
+    }
+}
+priv fn fit_metadata(mut rows:[BudgetRow], limit:u64, total:u64, mut damaged:Set<str>) {
+    let measured = trim_observations(mut rows,limit,total,true)
+    let actual = total_size(rows)
+    if actual > limit {
+        let overage = trim_sources(mut rows,actual-limit)
+        if overage > 0 { trim_arguments(mut rows,overage) }
+        measured = total_size(rows)
+    }
+    if measured > limit { let _ = trim_observations(mut rows,limit,measured,false) }
+    if total_size(rows) <= limit { return }
+    for row in mut rows {
+        for call in mut row.calls { clear_observation(mut call.tool_result_metadata) }
+    }
+    if total_size(rows) > limit { distribute_budget(mut rows,limit,mut damaged) }
+}
+pub fn bound_executed_tool_calls_for_message(mut items:[ResponseItem], max_metadata_bytes:u64) {
+    let total = 0u64
+    for item in items { total = total.saturating_add(executed_tool_call_metadata_bytes(item)) }
+    if total <= max_metadata_bytes { return }
+    let rows = Vec.new<BudgetRow>()
+    for i in 0..items.len() {
+        if executed_tool_call_metadata_bytes(items[i]) == 0 { continue }
+        let .Some(meta) = move take_metadata(mut items[i]) else { continue }
+        let calls = Vec.new<ExecutedToolCall>()
+        if move std.mem.replace(mut meta.executed_tool_calls,.None) is .Some(original) {
+            calls = move original
+            meta.executed_tool_calls = .Some([])
+        }
+        rows.push(BudgetRow { index:i, meta:move meta, calls:move calls })
+    }
+    let damaged = Set.new<str>()
+    fit_metadata(mut rows,max_metadata_bytes,total,mut damaged)
+    for row in move rows {
+        if row.meta.executed_tool_calls is .Some(_) { row.meta.executed_tool_calls = .Some(move row.calls) }
+        if row.meta != (InternalChatMessageMetadataPassthrough {}) {
+            put_metadata(mut items[row.index],.Some(move row.meta))
+        }
+    }
+    clear_damaged_cells(mut items,damaged)
+}

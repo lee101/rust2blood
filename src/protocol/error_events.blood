@@ -1,0 +1,93 @@
+
+pub fn CodexErr.retry_after(error:CodexErr) -> Option<@codex-http-client@.retry_after.RetryAfter> {
+    error.retry_after.clone()
+}
+pub fn CodexErr.with_retry_after(move error:CodexErr, move retry_after:@codex-http-client@.retry_after.RetryAfter) -> CodexErr {
+    error.retry_after = .Some(move retry_after)
+    move error
+}
+pub fn CodexErr.server_retry_delay_at(error:CodexErr, now_ns:u64) -> Option<Duration> {
+    let .Some(advice) = error.retry_after else { return .None }
+    let time = @codex-http-client@.retry_after.remaining_at(advice,now_ns)
+    .Some(Duration { secs:time.seconds, nanos:time.nanos.to_u32() })
+}
+pub fn CodexErr.server_retry_delay(error:CodexErr) -> Option<Duration> needs { std.sys.Clock } {
+    error.server_retry_delay_at(std.sys.Clock.now())
+}
+pub fn CodexErr.requires_http_fallback(error:CodexErr) -> bool {
+    error.details is .WebsocketMessageTooLarge
+}
+pub fn CodexErr.retry_policy(error:CodexErr) -> ProtocolRetryPolicy {
+    if error.details is .UnexpectedStatus(response) &&
+            is_runtime_auth_denial(response.status.to_u64(),response.body,response.identity_error_code) {
+        return .Never
+    }
+    match error.kind() {
+        .PolicyCapacityUnavailable | .RetryLimit => .ServerDirected,
+        .WebsocketMessageTooLarge => .FallBackToHttp,
+        .ServerOverloaded | .Stream | .ContentFilter | .RateLimitExceeded | .Timeout | .RequestTimeout |
+        .UnexpectedStatus | .ResponseStreamFailed | .ConnectionFailed | .InternalServerError | .InternalAgentDied |
+        .Io | .Json | .TokioJoin => .Backoff,
+        _ => .Never,
+    }
+}
+pub fn CodexErr.retry_delay(error:CodexErr, retry_count:u64) -> Option<Duration>
+        needs { std.sys.Clock, std.sys.Random } fails { std.os.Errno } {
+    match error.retry_policy() {
+        .Never => .None,
+        .ServerDirected => error.server_retry_delay(),
+        .Backoff | .FallBackToHttp => {
+            if error.server_retry_delay() is .Some(delay) { return .Some(delay) }
+            .Some(Duration.from_millis(@codex-async-utils@.backoff(retry_count)?))
+        },
+    }
+}
+
+priv fn request_failure_status(error:@codex-http-client@.http_errors.RequestFailure) -> Option<u16> {
+    if error.status_code is .Some(status) && status >= 100 && status <= 999 { return .Some(status.to_u16()) }
+    .None
+}
+pub fn CodexErr.http_status_code_value(error:CodexErr) -> Option<u16> {
+    match error.details {
+        .FlexUnavailable => .Some(429),
+        .ModelNotFound { status, .. } | .ContentPolicyViolation { status, .. } => status,
+        .RetryLimit(info) => .Some(info.status),
+        .WorkspaceAccessDenied(info) | .AccessProgramNotEnabled(.Http(info)) |
+        .StrongSessionRequired(.Http(info)) | .UnexpectedStatus(info) => .Some(info.status),
+        .ConnectionFailed(err) => request_failure_status(err.source),
+        .ResponseStreamFailed(err) => request_failure_status(err.source),
+        _ => .None,
+    }
+}
+pub fn CodexErr.to_codex_protocol_error(error:CodexErr) -> CodexErrorInfo {
+    match error.details {
+        .ContextWindowExceeded => .ContextWindowExceeded,
+        .SessionBudgetExceeded => .SessionBudgetExceeded,
+        .APISpendLimitExceeded(.ApiKey) => .ApiKeySpendLimitExceeded,
+        .APISpendLimitExceeded(.Project) => .ProjectSpendLimitExceeded,
+        .APISpendLimitExceeded(.Organization) => .OrganizationSpendLimitExceeded,
+        .RateLimitExceeded(_) => .RateLimitExceeded,
+        .GatewaySpendLimitExceeded { .. } => .GatewaySpendLimitExceeded,
+        .UsageLimitReached(_) | .QuotaExceeded | .UsageNotIncluded => .UsageLimitExceeded,
+        .ServerOverloaded => .ServerOverloaded,
+        .PolicyCapacityUnavailable => .PolicyCapacityUnavailable,
+        .FlexUnavailable => .FlexUnavailable,
+        .InferenceHookDenied { .. } => .InferenceHookDenied,
+        .CyberPolicy { .. } => .CyberPolicy,
+        .BioPolicy { .. } => .BioPolicy,
+        .ModelNotFound { .. } => .ModelNotFound,
+        .InvalidPrompt { .. } | .ContentPolicyViolation { .. } => .InvalidPrompt,
+        .MisalignmentPolicyViolation { .. } => .MisalignmentPolicyViolation,
+        .RetryLimit(_) => .ResponseTooManyFailedAttempts { http_status_code:error.http_status_code_value() },
+        .ConnectionFailed(_) | .WorkspaceAccessDenied(_) | .AccessProgramNotEnabled(_) |
+        .StrongSessionRequired(.Http(_)) | .UnexpectedStatus(_) => .HttpConnectionFailed {
+            http_status_code:error.http_status_code_value(),
+        },
+        .ResponseStreamFailed(_) => .ResponseStreamConnectionFailed { http_status_code:error.http_status_code_value() },
+        .RefreshTokenFailed(_) => .Unauthorized,
+        .SessionConfiguredNotFirstEvent | .InternalServerError | .InternalAgentDied => .InternalServerError,
+        .InvalidAudioInput { .. } | .UnsupportedOperation(_) | .ThreadNotFound(_) | .AgentLimitReached { .. } => .BadRequest,
+        .Sandbox(_) => .SandboxError,
+        _ => .Other,
+    }
+}

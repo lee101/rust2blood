@@ -1,0 +1,157 @@
+
+priv fn local_absolute(path:str) -> Option<@codex-utils-absolute-path@.AbsolutePathBuf> needs { std.sys.Env, std.sys.Fs } {
+    let result = @codex-utils-absolute-path@.AbsolutePathBuf.from_absolute_path(path) catch { _ => { return .None } }
+    .Some(move result)
+}
+priv fn local_temp() -> Option<@codex-utils-absolute-path@.AbsolutePathBuf> needs { std.sys.Env, std.sys.Fs } {
+    let .Some(tmp) = std.sys.Env.var("TMPDIR") else { return .None }
+    if tmp.is_empty() { return .None }
+    local_absolute(tmp)
+}
+priv fn slash_temp() -> Option<@codex-utils-absolute-path@.AbsolutePathBuf> needs { std.sys.Fs } {
+    if (try std.sys.Fs.stat_follow_os(std.path.OsPath.from_str("/tmp"))) is .Ok(info) && info.kind is .Dir {
+        return @codex-utils-absolute-path@.AbsolutePathBuf.from_wire_path("/tmp")
+    }
+    .None
+}
+priv fn uri_from_local(path:@codex-utils-absolute-path@.AbsolutePathBuf) -> Option<@codex-utils-path-uri@.PathUri> {
+    let uri = @codex-utils-path-uri@.PathUri.from_abs_path(path) catch { _ => { return .None } }
+    .Some(move uri)
+}
+priv fn local_context(cwd:str) -> Option<FileSystemSandboxPolicyContext> needs { std.sys.Fs, std.sys.Env } {
+    let .Some(base) = local_absolute(cwd) else { return .None }
+    let .Some(uri) = uri_from_local(base) else { return .None }
+    let home:Option<@codex-utils-path-uri@.PathUri> = .None
+    if (try @codex-utils-path-uri@.PathUri.from_host_native_path("~")) is .Ok(user) { home = .Some(user.clone()) }
+    let temp = Vec.new<@codex-utils-path-uri@.PathUri>()
+    if local_temp() is .Some(tmp) && uri_from_local(tmp) is .Some(path) { temp.push(path.clone()) }
+    .Some(FileSystemSandboxPolicyContext {
+        cwd:uri.clone(), workspace_roots:[uri.clone()], user_home_dir:move home, temporary_directories:.Some(move temp),
+    })
+}
+priv fn local_candidate(path:str, cwd:str) -> Option<@codex-utils-absolute-path@.AbsolutePathBuf> needs { std.sys.Fs, std.sys.Env } {
+    if std.path.is_abs(path) { return @codex-utils-absolute-path@.AbsolutePathBuf.from_wire_path(path) }
+    let .Some(base) = local_absolute(cwd) else { return .None }
+    .Some(base.join(path))
+}
+priv fn local_uri(path:str, cwd:str) -> Option<@codex-utils-path-uri@.PathUri> needs { std.sys.Fs, std.sys.Env } {
+    let .Some(absolute) = local_candidate(path,cwd) else { return .None }
+    uri_from_local(absolute)
+}
+
+pub fn ReadDenyMatcher.try_new_for_local_paths(fs:FileSystemSandboxPolicy, cwd:str) -> Option<ReadDenyMatcher>
+        needs { std.sys.Env, std.sys.Fs } fails { PermissionError } {
+    if !fs.has_denied_read_restrictions() { return .None }
+    let .Some(ctx) = local_context(cwd) else { fail permission_error("invalid read-deny cwd") }
+    .Some(ReadDenyMatcher {
+        native_cwd:native_uri_path(ctx.cwd), user_home_dir:ctx.user_home_dir.clone(),
+        temporary_directories:ctx.temporary_directories.clone() ?? [], prepared:prepare_read_deny(fs,ctx)?,
+    })
+}
+pub fn ReadDenyMatcher.is_local_path_read_denied(matcher:ReadDenyMatcher, path:str) -> bool needs { std.sys.Env } {
+    let .Some(cwd) = matcher.native_cwd else { return true }
+    let .Some(root) = uri_from_local(cwd) else { return true }
+    let .Some(candidate) = uri_from_local(cwd.join(path)) else { return true }
+    matcher.is_read_denied_uri(candidate,FileSystemSandboxPolicyContext {
+        cwd:root.clone(), workspace_roots:[root.clone()], user_home_dir:matcher.user_home_dir.clone(),
+        temporary_directories:.Some(matcher.temporary_directories.clone()),
+    })
+}
+pub fn ReadDenyMatcher.is_local_path_read_denied_with_canonical_path(
+    matcher:ReadDenyMatcher, path:str, canonical:str
+) -> bool needs { std.sys.Env } {
+    matcher.is_local_path_read_denied(path) || matcher.is_local_path_read_denied(canonical)
+}
+
+pub struct LocalFileSystemPolicyMatcher { matching:PathAccessMatcher }
+pub fn FileSystemSandboxPolicy.prepare_local_matching(fs:FileSystemSandboxPolicy, ctx:FileSystemSandboxPolicyContext) -> LocalFileSystemPolicyMatcher {
+    LocalFileSystemPolicyMatcher { matching:path_matcher(fs,ctx) }
+}
+pub fn LocalFileSystemPolicyMatcher.can_write_path(matcher:LocalFileSystemPolicyMatcher, path:@codex-utils-path-uri@.PathUri) -> bool {
+    writable_at(matcher.matching,path)
+}
+priv fn local_can_write(matcher:LocalFileSystemPolicyMatcher, path:@codex-utils-absolute-path@.AbsolutePathBuf) -> bool {
+    let .Some(uri) = uri_from_local(path) else { return false }
+    matcher.can_write_path(uri)
+}
+priv fn local_can_read(matcher:LocalFileSystemPolicyMatcher, path:@codex-utils-absolute-path@.AbsolutePathBuf) -> bool {
+    let .Some(uri) = uri_from_local(path) else { return false }
+    access_at(matcher.matching,uri).can_read()
+}
+pub fn FileSystemSandboxPolicy.resolve_access_for_local_path_with_cwd(fs:FileSystemSandboxPolicy, path:str, cwd:str) -> FileSystemAccessMode needs { std.sys.Env, std.sys.Fs } {
+    let .Some(uri) = local_uri(path,cwd) else { return .Deny }
+    let .Some(ctx) = local_context(cwd) else { return .Deny }
+    fs.resolve_access(uri,ctx)
+}
+pub fn FileSystemSandboxPolicy.can_read_local_path_with_cwd(fs:FileSystemSandboxPolicy, path:str, cwd:str) -> bool needs { std.sys.Env, std.sys.Fs } {
+    fs.resolve_access_for_local_path_with_cwd(path,cwd).can_read()
+}
+
+pub struct LocalReadPathMatcher {
+    cwd:@codex-utils-absolute-path@.AbsolutePathBuf, access:LocalFileSystemPolicyMatcher, deny:Option<ReadDenyMatcher>,
+}
+pub fn FileSystemSandboxPolicy.local_read_path_matcher(fs:FileSystemSandboxPolicy, cwd:str) -> LocalReadPathMatcher
+        needs { std.sys.Env, std.sys.Fs } fails { PermissionError } {
+    let .Some(ctx) = local_context(cwd) else { fail permission_error("invalid read-deny cwd") }
+    let .Some(root) = native_uri_path(ctx.cwd) else { fail permission_error("invalid read-deny cwd") }
+    LocalReadPathMatcher {
+        cwd:root.clone(), access:fs.prepare_local_matching(ctx), deny:ReadDenyMatcher.try_new_for_local_paths(fs,cwd)?,
+    }
+}
+pub fn LocalReadPathMatcher.can_read_path(matcher:LocalReadPathMatcher, path:str) -> bool needs { std.sys.Env } {
+    if !local_can_read(matcher.access,matcher.cwd.join(path)) { return false }
+    if matcher.deny is .Some(deny) { return !deny.is_local_path_read_denied(path) }
+    true
+}
+
+pub fn forbidden_agent_metadata_write(path:str, cwd:str, fs:FileSystemSandboxPolicy) -> Option<str> needs { std.sys.Env, std.sys.Fs } {
+    if fs.kind != .Restricted { return .None }
+    let .Some(uri) = local_uri(path,cwd) else { return .None }
+    let .Some(ctx) = local_context(cwd) else { return .None }
+    let matcher = path_matcher(fs,ctx)
+    if writable_at(matcher,uri) { return .None }
+    metadata_write_denial(matcher,uri)
+}
+
+priv fn rooted_at(path:str, base:str) -> bool {
+    if path == base { return true }
+    if base == "/" { return path.starts_with("/") }
+    path.len() > base.len() && path.starts_with(base) && path.byte(base.len()) == 47
+}
+pub fn WritableRoot.is_path_writable(writable:WritableRoot, path:str) -> bool {
+    if !std.path.is_abs(path) { return false }
+    let root = writable.root.as_path()
+    let normalized = std.path.normalize(path)
+    if !rooted_at(normalized,root) { return false }
+    for protected in writable.read_only_subpaths {
+        if rooted_at(normalized,protected.as_path()) { return false }
+    }
+    for protected in writable.protected_entries {
+        if normalized == protected.as_path() { return false }
+    }
+    if normalized == root { return true }
+    let start = if root == "/" { 1u64 } else { root.len()+1 }
+    let end = normalized.find_from("/",start) ?? normalized.len()
+    for name in writable.protected_metadata_names {
+        if name == normalized[start..end] { return false }
+    }
+    true
+}
+
+pub fn SandboxPolicy.get_writable_roots_with_cwd(policy:SandboxPolicy, cwd:str) -> Vec<WritableRoot> needs { std.sys.Env, std.sys.Fs } {
+    let .WorkspaceWrite { writable_roots, exclude_tmpdir_env_var, exclude_slash_tmp, .. } = policy else { return [] }
+    let roots = writable_roots.clone()
+    let current = local_absolute(cwd)
+    if current is .Some(path) { roots.push(path.clone()) }
+    if !exclude_slash_tmp && slash_temp() is .Some(path) { roots.push(path.clone()) }
+    if !exclude_tmpdir_env_var && local_temp() is .Some(path) { roots.push(path.clone()) }
+    let result = Vec.new<WritableRoot>()
+    for root in roots {
+        let protect = current is .Some(path) && root == path
+        result.push(WritableRoot {
+            root:root.clone(), read_only_subpaths:protected_subpaths(root,protect),
+            protected_entries:[], protected_metadata_names:[],
+        })
+    }
+    move result
+}

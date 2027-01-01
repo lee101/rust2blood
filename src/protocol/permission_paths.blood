@@ -1,0 +1,99 @@
+
+pub const PROTECTED_METADATA_PATH_NAMES:[str;4] = [".git",".agents",".codex",".aws"]
+
+pub fn is_protected_metadata_name(name:str) -> bool {
+    for base in PROTECTED_METADATA_PATH_NAMES {
+        if name == base { return true }
+    }
+    false
+}
+
+pub fn FileSystemAccessMode.can_write(mode:FileSystemAccessMode) -> bool { mode == .Write }
+pub fn FileSystemAccessMode.can_read(mode:FileSystemAccessMode) -> bool { mode != .Deny }
+
+priv fn absolute_uri(path:@codex-utils-absolute-path@.AbsolutePathBuf) -> @codex-utils-path-uri@.PathUri fails { std.json.Bad } {
+    @codex-utils-path-uri@.PathUri.from_abs_path(path) catch { _ => fail wire_error(0,"absolute permission path") }
+}
+priv fn native_uri_path(path:@codex-utils-path-uri@.PathUri) -> Option<@codex-utils-absolute-path@.AbsolutePathBuf> {
+    let bytes = path.to_abs_bytes() catch { _ => { return .None } }
+    let native = std.text.from_utf8_slice(bytes) catch { _ => { return .None } }
+    @codex-utils-absolute-path@.AbsolutePathBuf.from_wire_path(native)
+}
+priv fn permission_path(raw:@codex-utils-path-uri@.LegacyAppPathString) -> @codex-utils-path-uri@.PathUri fails { std.json.Bad } {
+    let native = raw.into_string()
+    let converted = @codex-utils-absolute-path@.AbsolutePathBuf.from_wire_path(native)
+    if converted is .Some(abs) {
+        return absolute_uri(abs)?
+    }
+    let .Some(path) = raw.to_inferred_path_uri() else { fail wire_error(0,"absolute permission path") }
+    path.clone()
+}
+pub fn RawFileSystemPath.to_path(raw:RawFileSystemPath) -> FileSystemPath fails { std.json.Bad } {
+    match raw {
+        .Path { path } => .Path { path:permission_path(path)? },
+        .GlobPattern { pattern } => .GlobPattern { pattern:pattern.clone() },
+        .Special { value } => .Special { value:value.clone() },
+    }
+}
+pub fn FileSystemPath.to_raw(src:FileSystemPath) -> RawFileSystemPath fails { std.json.Bad } {
+    match src {
+        .Path { path } => {
+            let raw = @codex-utils-path-uri@.LegacyAppPathString.from_string(path.inferred_native_path_string())
+            let decoded = permission_path(raw)?
+            if path != decoded { fail wire_error(0,"permission path cannot be represented losslessly") }
+            .Path { path:move raw }
+        },
+        .GlobPattern { pattern } => .GlobPattern { pattern:pattern.clone() },
+        .Special { value } => .Special { value:value.clone() },
+    }
+}
+
+pub fn FileSystemSandboxEntry.new(move path:FileSystemPath, access:FileSystemAccessMode) -> FileSystemSandboxEntry {
+    FileSystemSandboxEntry { path:move path, access }
+}
+pub fn FileSystemSandboxEntry.skip_missing_path(move path:FileSystemPath, access:FileSystemAccessMode) -> FileSystemSandboxEntry {
+    FileSystemSandboxEntry { path:move path, access, missing_path_behavior:.Some(.Skip) }
+}
+pub fn FileSystemSandboxEntry.skips_missing_path(entry:FileSystemSandboxEntry) -> bool {
+    entry.missing_path_behavior == .Some(.Skip)
+}
+pub fn FileSystemSandboxEntry.inherited_metadata_source(entry:FileSystemSandboxEntry) -> Option<@codex-utils-absolute-path@.AbsolutePathBuf> {
+    if entry.path is .Special { value:.InheritedMetadata { source } } { return .Some(source.clone()) }
+    .None
+}
+pub fn FileSystemSandboxEntry.legacy_writable_path(entry:FileSystemSandboxEntry) -> Option<@codex-utils-absolute-path@.AbsolutePathBuf> fails { std.json.Bad } {
+    if entry.access.can_write() && entry.path is .Path { path } {
+        let .Some(value) = native_uri_path(path) else { fail wire_error(0,"host permission path") }
+        return .Some(value.clone())
+    }
+    .None
+}
+pub fn FileSystemSandboxEntry.to_raw(entry:FileSystemSandboxEntry) -> RawFileSystemSandboxEntry fails { std.json.Bad } {
+    RawFileSystemSandboxEntry { path:entry.path.to_raw()?, access:entry.access, missing_path_behavior:entry.missing_path_behavior }
+}
+pub fn RawFileSystemSandboxEntry.resolve(raw:RawFileSystemSandboxEntry) -> FileSystemSandboxEntry fails { std.json.Bad } {
+    let entry = FileSystemSandboxEntry { path:raw.path.to_path()?, access:raw.access, missing_path_behavior:raw.missing_path_behavior }
+    if entry.inherited_metadata_source() is .Some(source) {
+        let name = std.path.file_name(source.as_path()) catch { _ => { "" } }
+        if raw.access != .Deny || raw.missing_path_behavior is .Some(_) || !is_protected_metadata_name(name) {
+            fail wire_error(0,"invalid or unsupported inherited metadata boundary")
+        }
+    }
+    move entry
+}
+priv fn resolve_entries(raw:Vec<RawFileSystemSandboxEntry>) -> Vec<FileSystemSandboxEntry> fails { std.json.Bad } {
+    let result:Vec<FileSystemSandboxEntry> = []
+    for entry in raw { result.push(entry.resolve()?) }
+    move result
+}
+priv fn raw_entries(entries:Vec<FileSystemSandboxEntry>) -> Vec<RawFileSystemSandboxEntry> fails { std.json.Bad } {
+    let result:Vec<RawFileSystemSandboxEntry> = []
+    for entry in entries { result.push(entry.to_raw()?) }
+    move result
+}
+pub fn RawFileSystemSandboxPolicy.resolve(raw:RawFileSystemSandboxPolicy) -> FileSystemSandboxPolicy fails { std.json.Bad } {
+    FileSystemSandboxPolicy { kind:raw.kind, entries:resolve_entries(raw.entries)?, glob_scan_max_depth:raw.glob_scan_max_depth }
+}
+pub fn FileSystemSandboxPolicy.to_raw(policy:FileSystemSandboxPolicy) -> RawFileSystemSandboxPolicy fails { std.json.Bad } {
+    RawFileSystemSandboxPolicy { kind:policy.kind, entries:raw_entries(policy.entries)?, glob_scan_max_depth:policy.glob_scan_max_depth }
+}

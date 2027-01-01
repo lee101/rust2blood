@@ -1,0 +1,152 @@
+
+pub fn SandboxPermissions.requires_escalated_permissions(mode:SandboxPermissions) -> bool {
+    mode == .RequireEscalated
+}
+pub fn SandboxPermissions.requests_sandbox_override(mode:SandboxPermissions) -> bool { mode != .UseDefault }
+pub fn SandboxPermissions.uses_additional_permissions(mode:SandboxPermissions) -> bool {
+    mode == .WithAdditionalPermissions
+}
+pub fn AdditionalPermissionProfile.is_empty(profile:AdditionalPermissionProfile) -> bool {
+    profile.network is .None && profile.file_system is .None
+}
+pub fn input_text(text:str) -> ContentItem { .InputText { text:text.clone() } }
+pub fn ContentItem.into_text(move item:ContentItem) -> Option<str> {
+    match move item {
+        .InputText { text } | .OutputText { text, .. } => .Some(move text),
+        _ => .None,
+    }
+}
+pub fn plaintext_agent_message_content(content:[AgentMessageInputContent]) -> Option<str> {
+    let result = ""
+    for i in 0..content.len() {
+        let .InputText { text } = content[i] else { return .None }
+        if i > 0 { result.push("\n") }
+        result.push(text)
+    }
+    if result.trim().is_empty() { return .None }
+    .Some(move result)
+}
+
+priv fn prefix_length(prefix:[str]) -> u64 {
+    let n = 0u64
+    for word in prefix { n += word.len() }
+    n
+}
+priv fn order_prefixes(a:Vec<str>, b:Vec<str>) -> std.Ordering {
+    if a.len() != b.len() { return a.len().cmp(b.len()) }
+    let by_length = prefix_length(a).cmp(prefix_length(b))
+    if by_length != .Equal { return by_length }
+    for i in 0..a.len() {
+        if a[i] != b[i] { return a[i].cmp(b[i]) }
+    }
+    .Equal
+}
+pub fn format_allow_prefixes(move prefixes:Vec<Vec<str>>) -> Option<str> {
+    prefixes.sort_by(order_prefixes)
+    let result = ""
+    let truncated = prefixes.len() > 100
+    for i in 0..std.num.min(prefixes.len(),100) {
+        if i > 0 { result.push("\n") }
+        result.push("- [")
+        for j in 0..prefixes[i].len() {
+            if j > 0 { result.push(", ") }
+            result.push(std.json.encode(prefixes[i][j]))
+            if result.len() > 20000 { break }
+        }
+        result.push("]")
+        if result.len() > 20000 { break }
+    }
+    // Upstream counts Unicode scalars despite the byte-oriented constant name.
+    if result.len() > 5000 {
+        let pos = 0u64
+        for _ in 0..5000 {
+            if pos == result.len() { break }
+            pos += std.text.decode_char(result,pos).len
+        }
+        if pos < result.len() {
+            result = result[0..pos].clone()
+            truncated = true
+        }
+    }
+    if truncated { result.push("...\n[Some commands were truncated]") }
+    .Some(move result)
+}
+
+pub fn image_open_tag_text() -> str { "<image>" }
+pub fn image_close_tag_text() -> str { "</image>" }
+pub fn local_image_label_text(label_number:u64) -> str { "[Image #${label_number}]" }
+pub fn local_image_open_tag_text_with_path(label_number:u64, path:str) -> str {
+    let label = local_image_label_text(label_number)
+    "<image name=${label} path=\"${path}\">"
+}
+pub fn is_local_image_open_tag_text(text:str) -> bool {
+    text.starts_with("<image name=") && text.ends_with(">")
+}
+pub fn is_local_image_close_tag_text(text:str) -> bool { is_image_close_tag_text(text) }
+pub fn is_image_open_tag_text(text:str) -> bool { text == "<image>" }
+pub fn is_image_close_tag_text(text:str) -> bool { text == "</image>" }
+
+pub fn audio_open_tag_text() -> str { "<audio>" }
+pub fn audio_close_tag_text() -> str { "</audio>" }
+pub fn local_audio_label_text(label_number:u64) -> str { "[Audio #${label_number}]" }
+pub fn local_audio_open_tag_text_with_path(label_number:u64, path:str) -> str {
+    let label = local_audio_label_text(label_number)
+    "<audio name=${label} path=\"${path}\">"
+}
+pub fn is_local_audio_open_tag_text(text:str) -> bool {
+    text.starts_with("<audio name=") && text.ends_with(">")
+}
+pub fn is_local_audio_close_tag_text(text:str) -> bool { is_audio_close_tag_text(text) }
+pub fn is_audio_open_tag_text(text:str) -> bool { text == "<audio>" }
+pub fn is_audio_close_tag_text(text:str) -> bool { text == "</audio>" }
+pub fn is_opening_media_label(text:str, media:ContentItem) -> bool {
+    match media {
+        .InputImage { .. } => is_local_image_open_tag_text(text) || is_image_open_tag_text(text),
+        .InputAudio { .. } => is_local_audio_open_tag_text(text) || is_audio_open_tag_text(text),
+        _ => false,
+    }
+}
+pub fn is_closing_media_label(text:str, media:ContentItem) -> bool {
+    match media {
+        .InputImage { .. } => is_image_close_tag_text(text),
+        .InputAudio { .. } => is_audio_close_tag_text(text),
+        _ => false,
+    }
+}
+pub fn local_image_content_items(path:str, move image_url:str, label_number:Option<u64>, detail:ImageDetail) -> Vec<ContentItem> {
+    let items = Vec.with_capacity<ContentItem>(3)
+    if label_number is .Some(n) { items.push(.InputText { text:local_image_open_tag_text_with_path(n,path) }) }
+    items.push(.InputImage { image:.Inline { image_url:move image_url }, detail:.Some(detail) })
+    if label_number is .Some(_) { items.push(.InputText { text:image_close_tag_text() }) }
+    move items
+}
+
+priv fn prompt_image_error(path:str, error:@codex-utils-image@.ImageProcessingError) -> ContentItem {
+    let description = match error {
+        .Read { source, .. } => "failed to read image at ${path}: ${source}",
+        .Decode { source, .. } => {
+            return input_text("Image located at `${path}` is invalid: failed to decode image at ${path}: ${source}")
+        },
+        .Encode { format, source } => "failed to encode image as ${format}: ${source}",
+        .UnsupportedImageFormat { mime } => {
+            return input_text("Codex cannot attach image at `${path}`: unsupported image `${mime}`.")
+        },
+        .InvalidDataUrl { reason } => "invalid image data URL: ${reason}",
+        .ImageTooManyPixels { pixels, max } => "image has too many decoded pixels (${pixels}; max ${max})",
+        .ImageTooLarge { representation, size, max } => "image ${representation} is too large (${size} bytes; max ${max} bytes)",
+    }
+    input_text("Codex could not read the local image at `${path}`: ${description}")
+}
+pub fn local_image_content_items_with_cache(mut cache:@codex-utils-image@.ImageCache, path:str, move bytes:Vec<u8>, label_number:Option<u64>, detail:ImageDetail) -> Vec<ContentItem> {
+    let mode:@codex-utils-image@.PromptImageMode = if detail == .Original { .Original } else { .ResizeToFit }
+    let loaded = @codex-utils-image@.load_for_prompt_bytes(mut cache,path,move bytes,mode) catch {
+        error => { return [prompt_image_error(path,error)] }
+    }
+    local_image_content_items(path,@codex-utils-image@.EncodedImage.into_data_url(move loaded),label_number,detail)
+}
+pub fn local_image_content_items_with_label_number(path:str, move bytes:Vec<u8>, label_number:Option<u64>, detail:ImageDetail) -> Vec<ContentItem> {
+    let cache = @codex-utils-image@.ImageCache.new()
+    let items = local_image_content_items_with_cache(mut cache,path,move bytes,label_number,detail)
+    @codex-utils-image@.ImageCache.close(move cache)
+    move items
+}

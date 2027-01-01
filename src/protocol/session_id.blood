@@ -1,0 +1,38 @@
+
+// Keep the two identities distinct without parsing or formatting on conversion.
+@derive(Copy, std.Eq, std.Hash)
+pub struct SessionId { priv thread: ThreadId }
+
+pub fn SessionId.new() -> SessionId needs { std.sys.Clock, std.sys.Random } fails { std.os.Errno } {
+    SessionId.from_thread(ThreadId.new()?)
+}
+pub fn SessionId.default() -> SessionId needs { std.sys.Clock, std.sys.Random } fails { std.os.Errno } {
+    SessionId.new()?
+}
+pub fn SessionId.from_thread(thread: ThreadId) -> SessionId { SessionId { thread } }
+pub fn SessionId.to_thread(id: SessionId) -> ThreadId { id.thread }
+
+pub struct InvalidSessionId {}
+pub fn SessionId.from_string(text: str) -> Result<SessionId, InvalidSessionId> {
+    let .Ok(thread) = ThreadId.from_string(text) else { return .Err(InvalidSessionId {}) }
+    .Ok(SessionId.from_thread(thread))
+}
+
+impl std.Show for SessionId {
+    fn show(id: Self, mut out: str) { std.Show.show(id.thread,mut out) }
+}
+impl std.JsonSchema for SessionId {
+    fn json_schema() -> std.json.Value { std.JsonSchema.json_schema<str>() }
+}
+impl std.Json for SessionId {
+    fn to_json(id: Self, mut out: [u8], mut at: u64) { id.thread.to_json(mut out,mut at) }
+    fn from_json(bytes: [u8], mut at: u64) -> Self fails { std.json.Bad } {
+        SessionId.from_json_at(bytes,mut at,0)?
+    }
+    fn from_json_at(bytes: [u8], mut at: u64, depth: u64) -> Self fails { std.json.Bad } {
+        SessionId.from_thread(ThreadId.from_json_at(bytes,mut at,depth)?)
+    }
+    fn absent() -> Self fails { std.json.Bad } {
+        fail std.json.Bad { at:0, expected:"SessionId", found:.Missing }
+    }
+}

@@ -1,0 +1,86 @@
+
+priv fn ordinal_suffix(day:u8) -> str {
+    if day >= 11 && day <= 13 { return "th" }
+    match day%10 { 1 => "st", 2 => "nd", 3 => "rd", _ => "th" }
+}
+priv fn local_parts(ts:UtcTimestamp, offset_seconds:i32) -> (i64,u32) {
+    let seconds = ts.ns/1000000000 + offset_seconds.to_i64()
+    if ts.ns%1000000000 < 0 { seconds -= 1 }
+    let days = seconds/86400
+    let within = seconds%86400
+    if within < 0 { days -= 1; within += 86400 }
+    (days,within.to_u32())
+}
+priv fn append_reset(mut out:str, reset:UtcTimestamp, now:Option<UtcTimestamp>, reset_offset:i32, now_offset:i32) {
+    let (day,sec) = local_parts(reset,reset_offset)
+    let today = if now is .Some(current) {
+        let (current_day,_) = local_parts(current,now_offset)
+        day == current_day
+    } else { false }
+    if !today {
+        if day < std.time.CIVIL_MIN_DAY || day > std.time.CIVIL_MAX_DAY { return }
+        let date = std.time.civil_from_days(day)
+        out.push(std.time.month_short(date.month))
+        out.push(" ")
+        let number:u8 = date.day
+        out.push(std.text.show(number))
+        out.push(ordinal_suffix(date.day))
+        out.push(", ")
+        out.push(std.text.show(date.year))
+        out.push(" ")
+    }
+    let hour = sec/3600
+    let minute = sec/60%60
+    out.push(std.text.show((hour+11)%12+1))
+    out.push(":")
+    if minute < 10 { out.push("0") }
+    out.push(std.text.show(minute))
+    out.push(if hour < 12 { " AM" } else { " PM" })
+}
+priv fn usage_lead(limit:UsageLimitReachedError) -> (str,bool) {
+    if limit.rate_limits is .Some(snapshot) && snapshot.limit_name is .Some(name) {
+        let label = name.trim()
+        if !label.is_empty() && !std.text.eq_ignore_ascii_case(label,"codex") && !std.text.eq_ignore_ascii_case(label,"gpt-reserve") {
+            return ("You\u{2019}ve hit your usage limit for ${label}. Switch to another model now,",true)
+        }
+    }
+    if limit.rate_limit_reached_type is .Some(kind) {
+        match kind {
+            .WorkspaceOwnerCreditsDepleted => return ("Your workspace is out of credits. Add credits to continue.",false),
+            .WorkspaceMemberCreditsDepleted => return ("Your workspace is out of credits. Ask your workspace owner to refill in order to continue.",false),
+            .WorkspaceOwnerUsageLimitReached => return ("You hit your spend cap set in your workspace. Increase your spend cap to continue.",false),
+            .WorkspaceMemberUsageLimitReached => return ("You hit your spend cap set by the owner of your workspace. Ask an owner to increase your spend cap to continue.",false),
+            .RateLimitReached => {},
+        }
+    }
+    if limit.promo_message is .Some(promo) { return ("You\u{2019}ve hit your usage limit. ${promo},",true) }
+    if limit.plan_type is .Some(.Known(plan)) {
+        match plan {
+            .Plus => return ("You\u{2019}ve hit your usage limit. Upgrade to Pro (https://chatgpt.com/explore/pro), visit https://chatgpt.com/settings/usage to purchase more credits",true),
+            .Team | .SelfServeBusinessProLite | .SelfServeBusinessUsageBased | .Business | .Ent26 |
+            .HcConsumption | .Law | .FinServ | .EnterpriseCbpAutomation | .EnterpriseCbpUsageBased |
+            .Sci | .SciPlus => return ("You\u{2019}ve hit your usage limit. To get more access now, send a request to your admin",true),
+            .Free | .Go => return ("You\u{2019}ve hit your usage limit. Upgrade to Plus to continue using Codex (https://chatgpt.com/explore/plus),",true),
+            .Pro | .ProLite | .ProMax => return ("You\u{2019}ve hit your usage limit. Visit https://chatgpt.com/settings/usage to purchase more credits",true),
+            .Enterprise | .Edu | .EduPlus | .EduPro => {},
+        }
+    }
+    ("You\u{2019}ve hit your usage limit.",true)
+}
+// Take separate offsets for the two timestamps so callers can account
+// for daylight-saving transitions without global process state.
+pub fn UsageLimitReachedError.render_at(limit:UsageLimitReachedError, now:Option<UtcTimestamp>, reset_offset:i32, now_offset:i32) -> str {
+    let (message,retry) = usage_lead(limit)
+    if !retry { return move message }
+    if message == "You\u{2019}ve hit your usage limit." { message.push(" Try again") }
+    else { message.push(" or try again") }
+    if limit.resets_at is .Some(reset) {
+        message.push(" at ")
+        append_reset(mut message,reset,now,reset_offset,now_offset)
+        message.push(".")
+    } else { message.push(" later.") }
+    move message
+}
+impl std.Show for UsageLimitReachedError {
+    fn show(limit:Self, mut out:str) { out.push(limit.render_at(.None,0,0)) }
+}

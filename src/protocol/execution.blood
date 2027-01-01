@@ -1,0 +1,79 @@
+
+pub fn StreamOutput.new(move text:str) -> StreamOutput<str> { StreamOutput<str> { text:move text } }
+impl std.Default for ExecToolCallOutput {
+    fn default() -> Self {
+        ExecToolCallOutput {
+            exit_code:0, stdout:StreamOutput.new(""), stderr:StreamOutput.new(""), aggregated_output:StreamOutput.new(""),
+            duration:Duration { secs:0, nanos:0 }, timed_out:false,
+        }
+    }
+}
+
+priv enum ShellCharset { Byte(SingleCharset), Multi(CjkPage) }
+
+priv fn prefer_windows_quotes(input:[u8]) -> bool {
+    let extended = false
+    let word = false
+    for b in input {
+        if b >= 128 {
+            if (b < 0x91 || b > 0x97) && b != 0x99 { return false }
+            extended = true
+        } else if ascii_word_byte(b) { word = true }
+    }
+    extended && word
+}
+
+priv fn legacy_encoding(input:[u8]) -> ShellCharset {
+    let best = ShellCharset.Byte(.Windows1252)
+    let highest = 0i64
+    for page in [CjkPage.Gbk,.EucJp,.EucKr,.ShiftJis,.Big5] {
+        if page_score(page,input) is .Some(score) && score > highest {
+            highest = score
+            best = .Multi(page.clone())
+        }
+    }
+    let logical = 0u64
+    for enc in [
+        SingleCharset.Windows1252,.Windows1251,.Windows1250,.Iso8859x2,.Windows1256,
+        .Icelandic,.Windows1254,.Windows874,.Windows1255,.Windows1253,.Iso8859x7,
+        .Windows1257,.Iso8859x13,.Koi8U,.Ibm866,.Iso8859x6,.Windows1258,.Iso8859x4,.Iso8859x5,
+    ] {
+        if single_score(enc,input,mut logical) is .Some(score) && score > highest {
+            highest = score
+            best = .Byte(enc.clone())
+        }
+    }
+    let visual = 0u64
+    if single_score(.Iso8859x8,input,mut visual) is .Some(score) && visual > logical {
+        if score > highest || best is .Byte(.Windows1255) { return .Byte(.Iso8859x8) }
+    }
+    move best
+}
+
+pub fn bytes_to_string_smart(bytes:[u8]) -> str {
+    std.text.from_utf8_slice(bytes) catch { _ => legacy_text(bytes) }
+}
+
+priv fn legacy_text(bytes:[u8]) -> str {
+    if bytes.len() >= 2 {
+        if bytes[0] == 0xff && bytes[1] == 0xfe { return decode_bom(bytes,true) }
+        if bytes[0] == 0xfe && bytes[1] == 0xff { return decode_bom(bytes,false) }
+        if bytes.len() >= 3 && bytes[0] == 0xef && bytes[1] == 0xbb && bytes[2] == 0xbf {
+            return std.text.from_utf8_lossy(bytes)
+        }
+    }
+    // Retain two context bytes before the first non-ASCII byte or ESC.
+    let first = 0u64
+    while first < bytes.len() && bytes[first] < 128 && bytes[first] != 27 { first += 1 }
+    let start = if first < 2 { 0u64 } else { first-2 }
+    match legacy_encoding(bytes[start..bytes.len()]) {
+        .Byte(enc) => {
+            if enc is .Ibm866 && prefer_windows_quotes(bytes) { return decode_single(.Windows1252,bytes) }
+            decode_single(enc,bytes)
+        },
+        .Multi(page) => decode_cjk(page,bytes),
+    }
+}
+pub fn StreamOutput.from_utf8_lossy(stream:StreamOutput<Vec<u8>>) -> StreamOutput<str> {
+    StreamOutput<str> { text:bytes_to_string_smart(stream.text), truncated_after_lines:stream.truncated_after_lines }
+}

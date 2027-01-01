@@ -1,0 +1,129 @@
+
+// Resolve a locale once for repeated display. Do not cache it globally:
+// different requests may provide different environment capabilities.
+pub struct NumberFormat {
+    negative:str,
+    separator:str,
+    secondary:u64,
+    threshold:u64,
+    zero:u32,
+}
+
+priv fn number_format(negative:str, separator:str, secondary:u64, threshold:u64, zero:u32) -> NumberFormat {
+    NumberFormat { negative:negative.clone(), separator:separator.clone(), secondary, threshold, zero }
+}
+
+priv fn decimal_base() -> NumberFormat { number_format("-",",",3,4,48) }
+
+priv fn decimal_alphabetic(part:str) -> bool {
+    for i in 0..part.len() {
+        let b = part.byte(i)
+        if b < 97 || b > 122 { return false }
+    }
+    true
+}
+
+priv fn decimal_region(part:str) -> bool {
+    if part.len() == 2 { return decimal_alphabetic(part) }
+    if part.len() != 3 { return false }
+    for i in 0..3 {
+        let b = part.byte(i)
+        if b < 48 || b > 57 { return false }
+    }
+    true
+}
+
+priv fn decimal_preferences(lang:str, tag:str, system:str) -> NumberFormat {
+    if digit_zero(system) is .Some(zero) {
+        if decimal_style("${tag}-u-nu-${system}") is .Some(format) { return format.clone() }
+        if tag != lang && decimal_style("${lang}-u-nu-${system}") is .Some(format) { return format.clone() }
+        let result = decimal_style(tag) ?? (decimal_style(lang) ?? decimal_base())
+        result.zero = zero
+        return move result
+    }
+    decimal_style(tag) ?? (decimal_style(lang) ?? decimal_base())
+}
+
+pub fn NumberFormat.for_locale(locale:str) -> NumberFormat {
+    let end = 0u64
+    while end < locale.len() {
+        let c = locale.byte(end)
+        if c == 46 || c == 64 || c == 58 { break }
+        end += 1
+    }
+    if end < 2 || end > 255 { return decimal_base() }
+    let key = std.text.ascii_lower_str(locale[0..end].clone()).replace("_","-")
+    if key == "en-us" || key == "en" { return decimal_base() }
+    let parts = key.split("-")
+    if parts.is_empty() || parts[0].len() < 2 || parts[0].len() > 3 || !decimal_alphabetic(parts[0]) {
+        return decimal_base()
+    }
+    let lang = parts[0].clone()
+    let index = 1u64
+    if index < parts.len() && parts[index].len() == 4 && decimal_alphabetic(parts[index]) {
+        let script = "${lang}-${parts[index]}"
+        if script == "ff-adlm" { lang = script.clone() }
+        else if !decimal_script(script) { lang = "und" }
+        index += 1
+    }
+    let tag = lang.clone()
+    if index < parts.len() && decimal_region(parts[index]) {
+        tag.push("-")
+        tag.push(parts[index])
+        index += 1
+    }
+    let extension = false
+    let unicode = false
+    let system = ""
+    while index < parts.len() {
+        let part = parts[index].clone()
+        if part.is_empty() || part.len() > 8 { return decimal_base() }
+        if part.len() == 1 {
+            if index+1 == parts.len() { return decimal_base() }
+            if part == "x" { break }
+            extension = true
+            unicode = part == "u"
+        } else if !extension && part.len() < 4 { return decimal_base() }
+        else if unicode && part == "nu" && index+1 < parts.len() {
+            system = parts[index+1].clone()
+        }
+        index += 1
+    }
+    decimal_preferences(lang,tag,system)
+}
+
+pub fn NumberFormat.local() -> NumberFormat needs { std.sys.Env } {
+    for key in ["LANGUAGE","LC_ALL","LC_MESSAGES","LANG"] {
+        if std.sys.Env.var(key) is .Some(locale) && !locale.is_empty() {
+            return NumberFormat.for_locale(locale)
+        }
+    }
+    decimal_base()
+}
+
+pub fn NumberFormat.format(fmt:NumberFormat, n:i64) -> str {
+    // Keep the magnitude as text so i64::MIN never has to be negated.
+    let digits = std.text.show(n)
+    let start = if n < 0 { 1u64 } else { 0u64 }
+    let grouped = fmt.secondary > 0 && digits.len() - start >= fmt.threshold
+    if !grouped && fmt.zero == 48 && (start == 0 || fmt.negative == "-") { return move digits }
+    let out = if start > 0 { fmt.negative.clone() } else { "" }
+    for i in start..digits.len() {
+        let left = digits.len()-i
+        if grouped && i > start && left >= 3 && (left-3)%fmt.secondary == 0 { out.push(fmt.separator) }
+        if fmt.zero == 48 { out.push(digits[i..i+1]) }
+        else {
+            let digit = digits.byte(i)-48
+            let point = if fmt.zero == 0 { han_digit(digit) } else { fmt.zero+digit.to_u32() }
+            if std.text.Char.check(point) is .Some(c) { std.text.push_char(mut out,c) }
+        }
+    }
+    move out
+}
+
+pub fn format_with_separators_for_locale(n:i64, locale:str) -> str {
+    NumberFormat.for_locale(locale).format(n)
+}
+pub fn format_with_separators(n:i64) -> str needs { std.sys.Env } {
+    NumberFormat.local().format(n)
+}

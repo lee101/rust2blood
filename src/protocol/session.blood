@@ -1,0 +1,86 @@
+
+pub fn SessionSource.from_startup_arg(value:str) -> Result<SessionSource,str> {
+    let normalized = std.text.ascii_lower_str(value.trim())
+    match normalized {
+        "" => .Err("session source must not be empty"),
+        "cli" => .Ok(.Cli),
+        "vscode" => .Ok(.VSCode),
+        "exec" => .Ok(.Exec),
+        "mcp" | "appserver" | "app-server" | "app_server" => .Ok(.Mcp),
+        "unknown" => .Ok(.Unknown),
+        _ => .Ok(.Custom(move normalized)),
+    }
+}
+pub fn SessionSource.is_internal(source:SessionSource) -> bool { source is .Internal(_) }
+pub fn SessionSource.is_non_root_agent(source:SessionSource) -> bool {
+    source.is_internal() || source is .SubAgent(_)
+}
+pub fn SessionSource.get_nickname(source:SessionSource) -> Option<str> {
+    if source is .SubAgent(.ThreadSpawn { agent_nickname, .. }) { return agent_nickname.clone() }
+    .None
+}
+pub fn SessionSource.get_agent_role(source:SessionSource) -> Option<str> {
+    if source is .SubAgent(.ThreadSpawn { agent_role, .. }) { return agent_role.clone() }
+    .None
+}
+pub fn SessionSource.get_agent_path(source:SessionSource) -> Option<AgentPath> {
+    if source is .SubAgent(.ThreadSpawn { agent_path, .. }) { return agent_path.clone() }
+    .None
+}
+pub fn SessionSource.restriction_product(source:SessionSource) -> Option<Product> {
+    match source {
+        .Custom(name) => Product.from_session_source_name(name),
+        .Internal(_) | .SubAgent(_) => .None,
+        _ => .Some(.Codex),
+    }
+}
+pub fn SessionSource.matches_product_restriction(source:SessionSource, products:[Product]) -> bool {
+    if products.is_empty() { return true }
+    if source.restriction_product() is .Some(product) { return product.matches_product_restriction(products) }
+    false
+}
+pub fn SessionSource.parent_thread_id(source:SessionSource) -> Option<ThreadId> {
+    if source is .SubAgent(agent) { return agent.parent_thread_id() }
+    .None
+}
+pub fn SubAgentSource.kind(agent:SubAgentSource) -> str {
+    match agent {
+        .Review => "review", .Compact => "compact", .ThreadSpawn { .. } => "thread_spawn",
+        .MemoryConsolidation => "memory_consolidation", .Other(other) => other.clone(),
+    }
+}
+pub fn SubAgentSource.parent_thread_id(agent:SubAgentSource) -> Option<ThreadId> {
+    if agent is .ThreadSpawn { parent_thread_id, .. } { return .Some(parent_thread_id.clone()) }
+    .None
+}
+pub fn MultiAgentVersion.uses_v2_runtime(version:MultiAgentVersion) -> bool {
+    version == .V2 || version == .V3
+}
+pub fn Product.to_app_platform(product:Product) -> str {
+    match product { .Chatgpt => "chat", .Codex => "codex", .Atlas => "atlas" }
+}
+pub fn Product.from_session_source_name(value:str) -> Option<Product> {
+    match std.text.ascii_lower_str(value.trim()) {
+        "chatgpt" => .Some(.Chatgpt), "codex" => .Some(.Codex), "atlas" => .Some(.Atlas), _ => .None,
+    }
+}
+pub fn Product.matches_product_restriction(product:Product, products:[Product]) -> bool {
+    if products.is_empty() { return true }
+    for allowed in products { if allowed == product { return true } }
+    false
+}
+pub fn SessionContextWindow.new(move window_id:ContextWindowId) -> SessionContextWindow {
+    SessionContextWindow { window_id:move window_id }
+}
+pub fn WorldStateItem.full(move state:Map<str,std.json.Value>) -> WorldStateItem {
+    WorldStateItem { full:true, state:move state }
+}
+pub fn WorldStateItem.patch(move state:Map<str,std.json.Value>) -> WorldStateItem {
+    WorldStateItem { full:false, state:move state }
+}
+pub fn TruncationPolicy.token_budget(policy:TruncationPolicy) -> u64 {
+    match policy { .Bytes(n) => @codex-utils-string@.approx_tokens_from_byte_count(n), .Tokens(n) => n }
+}
+pub fn TruncationPolicy.byte_budget(policy:TruncationPolicy) -> u64 {
+    match policy { .Bytes(n) => n, .Tokens(n) => @codex-utils-string@.approx_bytes_for_tokens(n) }
+}

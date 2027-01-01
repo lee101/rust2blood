@@ -1,0 +1,142 @@
+
+@derive(std.Eq, std.Json, std.JsonSchema)
+pub struct ResponseItemIdAllocation {
+    @std.Json(omit_empty: true) pub prefix: Option<str>
+    @std.Json(flatten: true) pub model_id: @codex-utils-model-facing-id@.ModelFacingId
+    @std.Json(omit_empty: true) pub suffix: Option<str>
+}
+
+pub struct ResponseItemId {
+    priv id: str
+    priv id_allocation: Option<ResponseItemIdAllocation>
+}
+
+pub fn ResponseItemId.from_server(value: str) -> ResponseItemId {
+    ResponseItemId { id:value.clone(), id_allocation:.None }
+}
+pub fn ResponseItemId.with_suffix<T: std.Show>(prefix: str, suffix: T) -> ResponseItemId {
+    ResponseItemId.from_server("${prefix}_$suffix")
+}
+pub fn ResponseItemId.for_admitted_user_input(uuid: std.Uuid) -> ResponseItemId {
+    ResponseItemId.with_suffix("msg_input",uuid)
+}
+pub fn ResponseItemId.as_str(x: ResponseItemId) -> view str { x.id }
+pub fn ResponseItemId.is_admitted_user_input(x: ResponseItemId) -> bool { x.id.starts_with("msg_input_") }
+pub fn ResponseItemId.user_message_item_id(x: ResponseItemId) -> view str {
+    if x.is_admitted_user_input() { return x.id[10..x.id.len()] }
+    x.id
+}
+pub fn ResponseItemId.is_prefixed(x: ResponseItemId) -> bool {
+    let i = std.text.find(x.id,"_") catch { _ => { return false } }
+    i > 0 && i+1 < x.id.len()
+}
+pub fn ResponseItemId.generated(kind: str, model_id: @codex-utils-model-facing-id@.ModelFacingId) -> ResponseItemId {
+    let bare = kind == model_id.salt()
+    let id = if bare { "$model_id" } else { "${kind}_$model_id" }
+    let prefix: Option<str> = if bare { .None } else { .Some(kind.clone()) }
+    let alloc = ResponseItemIdAllocation { prefix:move prefix, model_id:model_id.clone(), suffix:.None }
+    ResponseItemId { id:move id, id_allocation:.Some(move alloc) }
+}
+pub fn ResponseItemId.with_allocation(x: ResponseItemId, allocation: ResponseItemIdAllocation) -> ResponseItemId {
+    ResponseItemId { id:x.id.clone(), id_allocation:.Some(allocation.clone()) }
+}
+pub fn ResponseItemId.allocation(x: ResponseItemId) -> Option<ResponseItemIdAllocation> {
+    x.id_allocation.clone()
+}
+pub fn ResponseItemId.with_generation_prefix(x: ResponseItemId, reservation: ResponseItemId) -> ResponseItemId {
+    let .Some(known) = reservation.id_allocation else { return x.clone() }
+    let alloc = known.clone()
+    let kind: Option<str> = .None
+    let offset:u64 = 0
+    if (try std.text.split_once(x.id,"_")) is .Ok(pair) {
+        if !pair.before.is_empty() && pair.before != reservation.id {
+            kind = .Some(pair.before.clone())
+            offset = pair.before.len()+1
+        }
+    }
+    // Opaque server IDs retain the reservation unchanged, even on a partial match.
+    let end = offset+reservation.id.len()
+    if end < x.id.len() && x.id.byte(end) == 95 && x.id[offset..end] == reservation.id {
+        alloc.prefix = move kind
+        alloc.suffix = .Some(x.id[end..x.id.len()].clone())
+    }
+    ResponseItemId { id:x.id.clone(), id_allocation:.Some(move alloc) }
+}
+
+// Provenance is persisted, but lookups and wire IDs depend only on the string.
+impl std.Eq for ResponseItemId {
+    fn eq(a: Self, b: Self) -> bool { a.id == b.id }
+}
+impl std.Ord for ResponseItemId {
+    fn cmp(a: Self, b: Self) -> std.Ordering { a.id.cmp(b.id) }
+    fn unordered(x: Self) -> bool { false }
+}
+impl std.Hash for ResponseItemId {
+    fn hash(x: Self) -> u64 { std.Hash.hash(x.id) }
+}
+impl std.Show for ResponseItemId {
+    fn show(x: Self, mut out: str) { out.push(x.id) }
+}
+
+@derive(std.Json, std.JsonSchema)
+priv struct StoredResponseItemId {
+    id:str
+    id_allocation:ResponseItemIdAllocation
+}
+impl std.JsonSchema for ResponseItemId {
+    fn json_schema() -> std.json.Value {
+        let alternatives = std.buf.one(std.JsonSchema.json_schema<str>())
+        alternatives.push(std.JsonSchema.json_schema<StoredResponseItemId>())
+        let schema = std.json.object()
+        schema.push("anyOf", .List { items:move alternatives })
+        std.json.ObjectBuilder.finish(move schema)
+    }
+}
+impl std.Json for ResponseItemId {
+    fn to_json(x: Self, mut out:[u8], mut at:u64) {
+        if x.id_allocation is .Some(alloc) {
+            std.json.put(mut out,mut at,"{\"id\":")
+            x.id.to_json(mut out,mut at)
+            std.json.put(mut out,mut at,",\"id_allocation\":")
+            alloc.to_json(mut out,mut at)
+            std.json.put(mut out,mut at,"}")
+        } else { x.id.to_json(mut out,mut at) }
+    }
+    fn from_json(bytes:[u8], mut at:u64) -> Self fails { std.json.Bad } {
+        ResponseItemId.from_json_at(bytes,mut at,0)?
+    }
+    fn from_json_at(bytes:[u8], mut at:u64, depth:u64) -> Self fails { std.json.Bad } {
+        let pos = std.json.skip_ws(bytes,at)
+        if pos < bytes.len() && bytes[pos] == 34 {
+            let id = std.Json.from_json_at<str>(bytes,mut at,depth)?
+            return ResponseItemId { id:move id, id_allocation:.None }
+        }
+        let item = StoredResponseItemId.from_json_at(bytes,mut at,depth)?
+        ResponseItemId { id:move item.id, id_allocation:.Some(move item.id_allocation) }
+    }
+    fn absent() -> Self fails { std.json.Bad } {
+        fail std.json.Bad { at:0, expected:"response item ID", found:.Missing }
+    }
+}
+
+pub struct OptionalWireItemId { pub value:Option<ResponseItemId> }
+impl std.JsonSchema for OptionalWireItemId {
+    fn json_schema() -> std.json.Value { std.JsonSchema.json_schema<Option<str>>() }
+}
+impl std.Json for OptionalWireItemId {
+    fn to_json(x: Self, mut out:[u8], mut at:u64) {
+        if x.value is .Some(id) { id.id.to_json(mut out,mut at) }
+        else { std.json.put(mut out,mut at,"null") }
+    }
+    fn from_json(bytes:[u8], mut at:u64) -> Self fails { std.json.Bad } {
+        OptionalWireItemId.from_json_at(bytes,mut at,0)?
+    }
+    fn from_json_at(bytes:[u8], mut at:u64, depth:u64) -> Self fails { std.json.Bad } {
+        let value = std.Json.from_json_at<Option<str>>(bytes,mut at,depth)?
+        if move value is .Some(id) {
+            return OptionalWireItemId { value:.Some(ResponseItemId { id:move id, id_allocation:.None }) }
+        }
+        OptionalWireItemId { value:.None }
+    }
+    fn absent() -> Self fails { std.json.Bad } { OptionalWireItemId { value:.None } }
+}

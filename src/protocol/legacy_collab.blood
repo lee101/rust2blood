@@ -1,0 +1,91 @@
+
+priv fn receiver_identity(item:CollabAgentToolCallItem, id:ThreadId) -> (Option<str>,Option<str>) {
+    for agent in item.receiver_agents {
+        if agent.thread_id == id { return (agent.agent_nickname.clone(),agent.agent_role.clone()) }
+    }
+    (.None,.None)
+}
+priv fn receiver_status(item:CollabAgentToolCallItem, id:ThreadId) -> AgentStatus {
+    if item.agents_states.get_view(id) is .Some(status) { return status.to_owned() }
+    .NotFound
+}
+priv fn collab_effort(item:CollabAgentToolCallItem) -> ReasoningEffort {
+    if item.reasoning_effort is .Some(effort) { return effort.clone() }
+    ReasoningEffort.default()
+}
+priv fn collab_begin(item:CollabAgentToolCallItem, started_at_ms:i64) -> Option<EventMsg> {
+    let sender_thread_id = item.sender_thread_id
+    match item.tool {
+        .SpawnAgent => return .Some(.CollabAgentSpawnBegin(CollabAgentSpawnBeginEvent {
+            call_id:item.id.clone(), started_at_ms, sender_thread_id, prompt:string_or_empty(item.prompt),
+            model:string_or_empty(item.model), reasoning_effort:collab_effort(item),
+        })),
+        .Wait => return .Some(.CollabWaitingBegin(CollabWaitingBeginEvent {
+            started_at_ms, sender_thread_id, receiver_thread_ids:item.receiver_thread_ids.clone(),
+            receiver_agents:item.receiver_agents.clone(), call_id:item.id.clone(),
+        })),
+        .SendInput | .ResumeAgent | .CloseAgent => {},
+        _ => return .None,
+    }
+    if item.receiver_thread_ids.is_empty() { return .None }
+    let receiver_thread_id = item.receiver_thread_ids[0]
+    match item.tool {
+        .SendInput => .Some(.CollabAgentInteractionBegin(CollabAgentInteractionBeginEvent {
+            call_id:item.id.clone(), started_at_ms, sender_thread_id, receiver_thread_id, prompt:string_or_empty(item.prompt),
+        })),
+        .ResumeAgent => {
+            let (nick,role) = receiver_identity(item,receiver_thread_id)
+            .Some(.CollabResumeBegin(CollabResumeBeginEvent {
+                call_id:item.id.clone(), started_at_ms, sender_thread_id, receiver_thread_id,
+                receiver_agent_nickname:move nick, receiver_agent_role:move role,
+            }))
+        },
+        .CloseAgent => .Some(.CollabCloseBegin(CollabCloseBeginEvent {
+            call_id:item.id.clone(), started_at_ms, sender_thread_id, receiver_thread_id,
+        })),
+        _ => .None,
+    }
+}
+priv fn collab_end(item:CollabAgentToolCallItem, completed_at_ms:i64) -> Option<EventMsg> {
+    if item.status == .InProgress { return .None }
+    let sender_thread_id = item.sender_thread_id
+    if item.tool == .Wait {
+        let entries = Vec.with_capacity<CollabAgentStatusEntry>(item.receiver_agents.len())
+        for agent in item.receiver_agents {
+            entries.push(CollabAgentStatusEntry {
+                thread_id:agent.thread_id, agent_nickname:agent.agent_nickname.clone(),
+                agent_role:agent.agent_role.clone(), status:receiver_status(item,agent.thread_id),
+            })
+        }
+        return .Some(.CollabWaitingEnd(CollabWaitingEndEvent {
+            call_id:item.id.clone(), sender_thread_id, completed_at_ms, agent_statuses:move entries,
+            statuses:item.agents_states.clone(),
+        }))
+    }
+    let receiver:Option<ThreadId> = if item.receiver_thread_ids.is_empty() { .None } else { .Some(item.receiver_thread_ids[0]) }
+    let (nick,role):(Option<str>,Option<str>) = match receiver { .Some(id) => receiver_identity(item,id), .None => (.None,.None) }
+    let status:AgentStatus = match receiver { .Some(id) => receiver_status(item,id), .None => .NotFound }
+    if item.tool == .SpawnAgent {
+        return .Some(.CollabAgentSpawnEnd(CollabAgentSpawnEndEvent {
+            call_id:item.id.clone(), completed_at_ms, sender_thread_id, new_thread_id:receiver,
+            new_agent_nickname:move nick, new_agent_role:move role, prompt:string_or_empty(item.prompt),
+            model:string_or_empty(item.model), reasoning_effort:collab_effort(item), status:move status,
+        }))
+    }
+    let .Some(receiver_thread_id) = receiver else { return .None }
+    match item.tool {
+        .SendInput => .Some(.CollabAgentInteractionEnd(CollabAgentInteractionEndEvent {
+            call_id:item.id.clone(), completed_at_ms, sender_thread_id, receiver_thread_id,
+            receiver_agent_nickname:move nick, receiver_agent_role:move role, prompt:string_or_empty(item.prompt), status:move status,
+        })),
+        .ResumeAgent => .Some(.CollabResumeEnd(CollabResumeEndEvent {
+            call_id:item.id.clone(), completed_at_ms, sender_thread_id, receiver_thread_id,
+            receiver_agent_nickname:move nick, receiver_agent_role:move role, status:move status,
+        })),
+        .CloseAgent => .Some(.CollabCloseEnd(CollabCloseEndEvent {
+            call_id:item.id.clone(), completed_at_ms, sender_thread_id, receiver_thread_id,
+            receiver_agent_nickname:move nick, receiver_agent_role:move role, status:move status,
+        })),
+        _ => .None,
+    }
+}

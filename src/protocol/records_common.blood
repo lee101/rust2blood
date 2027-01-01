@@ -1,0 +1,875 @@
+
+@derive(std.Eq, Copy)
+pub enum TranscriptFormat {
+    Line,
+    Json,
+}
+impl std.Json for TranscriptFormat {
+    fn to_json(x:Self, mut out:[u8], mut at:u64) {
+        x.wire_name().to_json(mut out,mut at)
+    }
+    fn from_json(bytes:[u8], mut at:u64) -> Self fails { std.json.Bad } {
+        TranscriptFormat.from_json_at(bytes,mut at,0)?
+    }
+    fn from_json_at(bytes:[u8], mut at:u64, depth:u64) -> Self fails { std.json.Bad } {
+        let value = unit_label(bytes,mut at,depth)?
+        match value {
+            "line" => .Line,
+            "json" => .Json,
+            _ => fail wire_error(at,"TranscriptFormat"),
+        }
+    }
+    fn absent() -> Self fails { std.json.Bad } { fail wire_error(0,"TranscriptFormat") }
+}
+pub fn TranscriptFormat.wire_name(x:TranscriptFormat) -> str {
+    match x {
+        .Line => "line",
+        .Json => "json",
+    }
+}
+impl std.Default for TranscriptFormat { fn default() -> Self { .Line } }
+
+@derive(std.Eq)
+pub struct MemoryCitation {
+    pub entries:Vec<MemoryCitationEntry>
+    pub rollout_ids:Vec<str>
+}
+@derive(std.Json)
+priv struct IncomingMemoryCitation {
+    entries:Vec<MemoryCitationEntry>
+    @std.Json(rename:"rolloutIds") rollout_ids:Vec<str>
+}
+impl std.Json for MemoryCitation {
+    fn to_json(x:Self, mut out:[u8], mut at:u64) {
+        std.json.put(mut out,mut at,"{")
+        let comma = false
+        write_field("entries",x.entries,mut comma,mut out,mut at)
+        write_field("rolloutIds",x.rollout_ids,mut comma,mut out,mut at)
+        std.json.put(mut out,mut at,"}")
+    }
+    fn from_json(bytes:[u8], mut at:u64) -> Self fails { std.json.Bad } {
+        MemoryCitation.from_json_at(bytes,mut at,0)?
+    }
+    fn from_json_at(bytes:[u8], mut at:u64, depth:u64) -> Self fails { std.json.Bad } {
+        let raw = if is_sequence(bytes,at) {
+            sequence_record<IncomingMemoryCitation>(bytes,mut at,depth,["entries","rolloutIds"],2)?
+        } else { IncomingMemoryCitation.from_json_at(bytes,mut at,depth)? }
+        MemoryCitation {
+            entries:move raw.entries,
+            rollout_ids:move raw.rollout_ids,
+        }
+    }
+    fn absent() -> Self fails { std.json.Bad } { fail wire_error(0,"MemoryCitation") }
+}
+
+@derive(std.Eq)
+pub struct MemoryCitationEntry {
+    pub path:str
+    pub line_start:u32
+    pub line_end:u32
+    pub note:str
+}
+@derive(std.Json)
+priv struct IncomingMemoryCitationEntry {
+    path:str
+    @std.Json(rename:"lineStart") line_start:u32
+    @std.Json(rename:"lineEnd") line_end:u32
+    note:str
+}
+impl std.Json for MemoryCitationEntry {
+    fn to_json(x:Self, mut out:[u8], mut at:u64) {
+        std.json.put(mut out,mut at,"{")
+        let comma = false
+        write_field("path",x.path,mut comma,mut out,mut at)
+        write_field("lineStart",x.line_start,mut comma,mut out,mut at)
+        write_field("lineEnd",x.line_end,mut comma,mut out,mut at)
+        write_field("note",x.note,mut comma,mut out,mut at)
+        std.json.put(mut out,mut at,"}")
+    }
+    fn from_json(bytes:[u8], mut at:u64) -> Self fails { std.json.Bad } {
+        MemoryCitationEntry.from_json_at(bytes,mut at,0)?
+    }
+    fn from_json_at(bytes:[u8], mut at:u64, depth:u64) -> Self fails { std.json.Bad } {
+        let raw = if is_sequence(bytes,at) {
+            sequence_record<IncomingMemoryCitationEntry>(bytes,mut at,depth,["path","lineStart","lineEnd","note"],4)?
+        } else { IncomingMemoryCitationEntry.from_json_at(bytes,mut at,depth)? }
+        MemoryCitationEntry {
+            path:move raw.path,
+            line_start:move raw.line_start,
+            line_end:move raw.line_end,
+            note:move raw.note,
+        }
+    }
+    fn absent() -> Self fails { std.json.Bad } { fail wire_error(0,"MemoryCitationEntry") }
+}
+
+@derive(std.Eq, Copy)
+pub enum MemoryVersion {
+    V1,
+    V2,
+}
+impl std.Json for MemoryVersion {
+    fn to_json(x:Self, mut out:[u8], mut at:u64) {
+        x.wire_name().to_json(mut out,mut at)
+    }
+    fn from_json(bytes:[u8], mut at:u64) -> Self fails { std.json.Bad } {
+        MemoryVersion.from_json_at(bytes,mut at,0)?
+    }
+    fn from_json_at(bytes:[u8], mut at:u64, depth:u64) -> Self fails { std.json.Bad } {
+        let value = unit_label(bytes,mut at,depth)?
+        match value {
+            "v1" => .V1,
+            "v2" => .V2,
+            _ => fail wire_error(at,"MemoryVersion"),
+        }
+    }
+    fn absent() -> Self fails { std.json.Bad } { fail wire_error(0,"MemoryVersion") }
+}
+pub fn MemoryVersion.wire_name(x:MemoryVersion) -> str {
+    match x {
+        .V1 => "v1",
+        .V2 => "v2",
+    }
+}
+impl std.Default for MemoryVersion { fn default() -> Self { .V1 } }
+
+@derive(std.Eq)
+pub enum ParsedCommand {
+    Read { cmd:str, name:str, path:str },
+    ListFiles { cmd:str, path:Option<str> },
+    Search { cmd:str, query:Option<str>, path:Option<str> },
+    Unknown { cmd:str },
+}
+@derive(std.Json)
+priv struct IncomingParsedCommandRead {
+    cmd:str
+    name:str
+    path:str
+}
+@derive(std.Json)
+priv struct IncomingParsedCommandListFiles {
+    cmd:str
+    path:Option<str>
+}
+@derive(std.Json)
+priv struct IncomingParsedCommandSearch {
+    cmd:str
+    query:Option<str>
+    path:Option<str>
+}
+@derive(std.Json)
+priv struct IncomingParsedCommandUnknown {
+    cmd:str
+}
+priv fn read_parsed_command_read(bytes:[u8], mut at:u64, depth:u64) -> ParsedCommand fails { std.json.Bad } {
+    let raw = if is_sequence(bytes,at) {
+        sequence_record<IncomingParsedCommandRead>(bytes,mut at,depth,["cmd","name","path"],3)?
+    } else { IncomingParsedCommandRead.from_json_at(bytes,mut at,depth)? }
+    .Read {
+        cmd:move raw.cmd,
+        name:move raw.name,
+        path:move raw.path,
+    }
+}
+priv fn read_parsed_command_list_files(bytes:[u8], mut at:u64, depth:u64) -> ParsedCommand fails { std.json.Bad } {
+    let raw = if is_sequence(bytes,at) {
+        sequence_record<IncomingParsedCommandListFiles>(bytes,mut at,depth,["cmd","path"],2)?
+    } else { IncomingParsedCommandListFiles.from_json_at(bytes,mut at,depth)? }
+    .ListFiles {
+        cmd:move raw.cmd,
+        path:move raw.path,
+    }
+}
+priv fn read_parsed_command_search(bytes:[u8], mut at:u64, depth:u64) -> ParsedCommand fails { std.json.Bad } {
+    let raw = if is_sequence(bytes,at) {
+        sequence_record<IncomingParsedCommandSearch>(bytes,mut at,depth,["cmd","query","path"],3)?
+    } else { IncomingParsedCommandSearch.from_json_at(bytes,mut at,depth)? }
+    .Search {
+        cmd:move raw.cmd,
+        query:move raw.query,
+        path:move raw.path,
+    }
+}
+priv fn read_parsed_command_unknown(bytes:[u8], mut at:u64, depth:u64) -> ParsedCommand fails { std.json.Bad } {
+    let raw = if is_sequence(bytes,at) {
+        sequence_record<IncomingParsedCommandUnknown>(bytes,mut at,depth,["cmd"],1)?
+    } else { IncomingParsedCommandUnknown.from_json_at(bytes,mut at,depth)? }
+    .Unknown {
+        cmd:move raw.cmd,
+    }
+}
+impl std.Json for ParsedCommand {
+    fn to_json(x:Self, mut out:[u8], mut at:u64) {
+        match x {
+            .Read { cmd:f_cmd, name:f_name, path:f_path } => {
+                std.json.put(mut out,mut at,"{\"type\":\"read\"")
+                let comma = true
+                write_field("cmd",f_cmd,mut comma,mut out,mut at)
+                write_field("name",f_name,mut comma,mut out,mut at)
+                write_field("path",f_path,mut comma,mut out,mut at)
+                std.json.put(mut out,mut at,"}")
+            },
+            .ListFiles { cmd:f_cmd, path:f_path } => {
+                std.json.put(mut out,mut at,"{\"type\":\"list_files\"")
+                let comma = true
+                write_field("cmd",f_cmd,mut comma,mut out,mut at)
+                write_field("path",f_path,mut comma,mut out,mut at)
+                std.json.put(mut out,mut at,"}")
+            },
+            .Search { cmd:f_cmd, query:f_query, path:f_path } => {
+                std.json.put(mut out,mut at,"{\"type\":\"search\"")
+                let comma = true
+                write_field("cmd",f_cmd,mut comma,mut out,mut at)
+                write_field("query",f_query,mut comma,mut out,mut at)
+                write_field("path",f_path,mut comma,mut out,mut at)
+                std.json.put(mut out,mut at,"}")
+            },
+            .Unknown { cmd:f_cmd } => {
+                std.json.put(mut out,mut at,"{\"type\":\"unknown\"")
+                let comma = true
+                write_field("cmd",f_cmd,mut comma,mut out,mut at)
+                std.json.put(mut out,mut at,"}")
+            },
+        }
+    }
+    fn from_json(bytes:[u8], mut at:u64) -> Self fails { std.json.Bad } {
+        ParsedCommand.from_json_at(bytes,mut at,0)?
+    }
+    fn from_json_at(bytes:[u8], mut at:u64, depth:u64) -> Self fails { std.json.Bad } {
+        if is_sequence(bytes,at) {
+            let sequence = tagged_sequence(bytes,mut at,depth)?
+            let pos:u64 = 0
+            return match sequence.label {
+                "read" => read_parsed_command_read(sequence.payload,mut pos,depth)?,
+                "list_files" => read_parsed_command_list_files(sequence.payload,mut pos,depth)?,
+                "search" => read_parsed_command_search(sequence.payload,mut pos,depth)?,
+                "unknown" => read_parsed_command_unknown(sequence.payload,mut pos,depth)?,
+                _ => fail wire_error(at,"ParsedCommand"),
+            }
+        }
+        let pos = at
+        let label = TypeTag.from_json_at(bytes,mut at,depth)?.label
+        match label {
+            "read" => read_parsed_command_read(bytes,mut pos,depth)?,
+            "list_files" => read_parsed_command_list_files(bytes,mut pos,depth)?,
+            "search" => read_parsed_command_search(bytes,mut pos,depth)?,
+            "unknown" => read_parsed_command_unknown(bytes,mut pos,depth)?,
+            _ => fail wire_error(at,"ParsedCommand"),
+        }
+    }
+    fn absent() -> Self fails { std.json.Bad } { fail wire_error(0,"ParsedCommand") }
+}
+
+pub enum PermissionIntersectionError {
+    ExternalSandbox,
+    PlatformDefaults,
+    UnsupportedPath(str),
+}
+
+pub struct ProfileWorkspaceRoot {
+    pub value:@codex-utils-path-uri@.PathUri
+}
+
+@derive(std.Eq)
+pub struct PermissionProfileSnapshot {
+    pub permission_profile:PermissionProfile
+    pub active_permission_profile:Option<ActivePermissionProfile> = .None
+    pub profile_workspace_roots:Vec<ProfileWorkspaceRoot>
+}
+
+@derive(std.Eq)
+pub struct RealtimeItem {
+    pub id:str
+    pub realtime_session_id:str
+    pub observed_at_ms:Option<i64> = .None
+    pub content:RealtimeItemContent
+}
+@derive(std.Json)
+priv struct IncomingRealtimeItem {
+    id:str
+    realtime_session_id:str
+    observed_at_ms:Option<i64>
+}
+impl std.Json for RealtimeItem {
+    fn to_json(x:Self, mut out:[u8], mut at:u64) {
+        std.json.put(mut out,mut at,"{")
+        let comma = false
+        write_field("id",x.id,mut comma,mut out,mut at)
+        write_field("realtime_session_id",x.realtime_session_id,mut comma,mut out,mut at)
+        if x.observed_at_ms is .Some(_) { write_field("observed_at_ms",x.observed_at_ms,mut comma,mut out,mut at) }
+        merge_fields(x.content,mut comma,mut out,mut at)
+        std.json.put(mut out,mut at,"}")
+    }
+    fn from_json(bytes:[u8], mut at:u64) -> Self fails { std.json.Bad } {
+        RealtimeItem.from_json_at(bytes,mut at,0)?
+    }
+    fn from_json_at(bytes:[u8], mut at:u64, depth:u64) -> Self fails { std.json.Bad } {
+        let origin = at
+        let raw = IncomingRealtimeItem.from_json_at(bytes,mut at,depth)?
+        RealtimeItem {
+            id:move raw.id,
+            realtime_session_id:move raw.realtime_session_id,
+            observed_at_ms:move raw.observed_at_ms,
+            content:std.Json.from_json_at<RealtimeItemContent>(bytes,mut origin,depth)?,
+        }
+    }
+    fn absent() -> Self fails { std.json.Bad } { fail wire_error(0,"RealtimeItem") }
+}
+
+@derive(std.Eq)
+pub struct RealtimeFrameChannels {
+    pub voice_transcript:RealtimeVoiceTranscript
+}
+@derive(std.Json)
+priv struct IncomingRealtimeFrameChannels {
+    voice_transcript:RealtimeVoiceTranscript
+}
+impl std.Json for RealtimeFrameChannels {
+    fn to_json(x:Self, mut out:[u8], mut at:u64) {
+        std.json.put(mut out,mut at,"{")
+        let comma = false
+        write_field("voice_transcript",x.voice_transcript,mut comma,mut out,mut at)
+        std.json.put(mut out,mut at,"}")
+    }
+    fn from_json(bytes:[u8], mut at:u64) -> Self fails { std.json.Bad } {
+        RealtimeFrameChannels.from_json_at(bytes,mut at,0)?
+    }
+    fn from_json_at(bytes:[u8], mut at:u64, depth:u64) -> Self fails { std.json.Bad } {
+        let raw = if is_sequence(bytes,at) {
+            sequence_record<IncomingRealtimeFrameChannels>(bytes,mut at,depth,["voice_transcript"],1)?
+        } else { IncomingRealtimeFrameChannels.from_json_at(bytes,mut at,depth)? }
+        RealtimeFrameChannels {
+            voice_transcript:move raw.voice_transcript,
+        }
+    }
+    fn absent() -> Self fails { std.json.Bad } { fail wire_error(0,"RealtimeFrameChannels") }
+}
+
+@derive(std.Eq)
+pub struct RealtimeVoiceTranscript {
+    pub role:RealtimeTranscriptRole
+    pub text:str
+}
+@derive(std.Json)
+priv struct IncomingRealtimeVoiceTranscript {
+    role:RealtimeTranscriptRole
+    text:str
+}
+impl std.Json for RealtimeVoiceTranscript {
+    fn to_json(x:Self, mut out:[u8], mut at:u64) {
+        std.json.put(mut out,mut at,"{")
+        let comma = false
+        write_field("role",x.role,mut comma,mut out,mut at)
+        write_field("text",x.text,mut comma,mut out,mut at)
+        std.json.put(mut out,mut at,"}")
+    }
+    fn from_json(bytes:[u8], mut at:u64) -> Self fails { std.json.Bad } {
+        RealtimeVoiceTranscript.from_json_at(bytes,mut at,0)?
+    }
+    fn from_json_at(bytes:[u8], mut at:u64, depth:u64) -> Self fails { std.json.Bad } {
+        let raw = if is_sequence(bytes,at) {
+            sequence_record<IncomingRealtimeVoiceTranscript>(bytes,mut at,depth,["role","text"],2)?
+        } else { IncomingRealtimeVoiceTranscript.from_json_at(bytes,mut at,depth)? }
+        RealtimeVoiceTranscript {
+            role:move raw.role,
+            text:move raw.text,
+        }
+    }
+    fn absent() -> Self fails { std.json.Bad } { fail wire_error(0,"RealtimeVoiceTranscript") }
+}
+
+@derive(std.Eq)
+pub enum RealtimeItemContent {
+    RealtimeSessionStarted,
+    Frame { channels:RealtimeFrameChannels },
+    TranscriptSegment { role:RealtimeTranscriptRole, text:str },
+    BemItemPromoted { turn_id:str, item_id:str, presentation:BemItemPresentation },
+    RealtimeSessionClosed { outcome:RealtimeSessionOutcome, final_frame_sequence:Option<u64> },
+    TurnInputAccepted {
+        handoff_id:str,
+        turn_id:str,
+        mode:RealtimeHandoffMode,
+        source_event_ids:Vec<str>,
+        input_item_id:str,
+        input:str,
+    },
+    SessionInputSaved {
+        reason:SessionInputReason,
+        source_event_ids:Vec<str>,
+        input_item_id:str,
+        input:str,
+    },
+}
+@derive(std.Json)
+priv struct IncomingRealtimeItemContentFrame {
+    channels:RealtimeFrameChannels
+}
+@derive(std.Json)
+priv struct IncomingRealtimeItemContentTranscriptSegment {
+    role:RealtimeTranscriptRole
+    text:str
+}
+@derive(std.Json)
+priv struct IncomingRealtimeItemContentBemItemPromoted {
+    turn_id:str
+    item_id:str
+    presentation:BemItemPresentation
+}
+@derive(std.Json)
+priv struct IncomingRealtimeItemContentRealtimeSessionClosed {
+    outcome:RealtimeSessionOutcome
+    final_frame_sequence:Option<u64>
+}
+@derive(std.Json)
+priv struct IncomingRealtimeItemContentTurnInputAccepted {
+    handoff_id:str
+    turn_id:str
+    mode:RealtimeHandoffMode
+    source_event_ids:Vec<str>
+    input_item_id:str
+    input:str
+}
+@derive(std.Json)
+priv struct IncomingRealtimeItemContentSessionInputSaved {
+    reason:SessionInputReason
+    source_event_ids:Vec<str>
+    input_item_id:str
+    input:str
+}
+priv fn read_realtime_item_content_frame(bytes:[u8], mut at:u64, depth:u64) -> RealtimeItemContent fails { std.json.Bad } {
+    let raw = if is_sequence(bytes,at) {
+        sequence_record<IncomingRealtimeItemContentFrame>(bytes,mut at,depth,["channels"],1)?
+    } else { IncomingRealtimeItemContentFrame.from_json_at(bytes,mut at,depth)? }
+    .Frame {
+        channels:move raw.channels,
+    }
+}
+priv fn read_realtime_item_content_transcript_segment(bytes:[u8], mut at:u64, depth:u64) -> RealtimeItemContent fails { std.json.Bad } {
+    let raw = if is_sequence(bytes,at) {
+        sequence_record<IncomingRealtimeItemContentTranscriptSegment>(bytes,mut at,depth,["role","text"],2)?
+    } else { IncomingRealtimeItemContentTranscriptSegment.from_json_at(bytes,mut at,depth)? }
+    .TranscriptSegment {
+        role:move raw.role,
+        text:move raw.text,
+    }
+}
+priv fn read_realtime_item_content_bem_item_promoted(bytes:[u8], mut at:u64, depth:u64) -> RealtimeItemContent fails { std.json.Bad } {
+    let raw = if is_sequence(bytes,at) {
+        sequence_record<IncomingRealtimeItemContentBemItemPromoted>(bytes,mut at,depth,["turn_id","item_id","presentation"],3)?
+    } else { IncomingRealtimeItemContentBemItemPromoted.from_json_at(bytes,mut at,depth)? }
+    .BemItemPromoted {
+        turn_id:move raw.turn_id,
+        item_id:move raw.item_id,
+        presentation:move raw.presentation,
+    }
+}
+priv fn read_realtime_item_content_realtime_session_closed(bytes:[u8], mut at:u64, depth:u64) -> RealtimeItemContent fails { std.json.Bad } {
+    let raw = if is_sequence(bytes,at) {
+        sequence_record<IncomingRealtimeItemContentRealtimeSessionClosed>(bytes,mut at,depth,["outcome","final_frame_sequence"],1)?
+    } else { IncomingRealtimeItemContentRealtimeSessionClosed.from_json_at(bytes,mut at,depth)? }
+    .RealtimeSessionClosed {
+        outcome:move raw.outcome,
+        final_frame_sequence:move raw.final_frame_sequence,
+    }
+}
+priv fn read_realtime_item_content_turn_input_accepted(bytes:[u8], mut at:u64, depth:u64) -> RealtimeItemContent fails { std.json.Bad } {
+    let raw = if is_sequence(bytes,at) {
+        sequence_record<IncomingRealtimeItemContentTurnInputAccepted>(bytes,mut at,depth,["handoff_id","turn_id","mode","source_event_ids","input_item_id","input"],6)?
+    } else { IncomingRealtimeItemContentTurnInputAccepted.from_json_at(bytes,mut at,depth)? }
+    .TurnInputAccepted {
+        handoff_id:move raw.handoff_id,
+        turn_id:move raw.turn_id,
+        mode:move raw.mode,
+        source_event_ids:move raw.source_event_ids,
+        input_item_id:move raw.input_item_id,
+        input:move raw.input,
+    }
+}
+priv fn read_realtime_item_content_session_input_saved(bytes:[u8], mut at:u64, depth:u64) -> RealtimeItemContent fails { std.json.Bad } {
+    let raw = if is_sequence(bytes,at) {
+        sequence_record<IncomingRealtimeItemContentSessionInputSaved>(bytes,mut at,depth,["reason","source_event_ids","input_item_id","input"],4)?
+    } else { IncomingRealtimeItemContentSessionInputSaved.from_json_at(bytes,mut at,depth)? }
+    .SessionInputSaved {
+        reason:move raw.reason,
+        source_event_ids:move raw.source_event_ids,
+        input_item_id:move raw.input_item_id,
+        input:move raw.input,
+    }
+}
+impl std.Json for RealtimeItemContent {
+    fn to_json(x:Self, mut out:[u8], mut at:u64) {
+        match x {
+            .RealtimeSessionStarted => std.json.put(mut out,mut at,"{\"type\":\"realtime_session_started\"}"),
+            .Frame { channels:f_channels } => {
+                std.json.put(mut out,mut at,"{\"type\":\"frame\"")
+                let comma = true
+                write_field("channels",f_channels,mut comma,mut out,mut at)
+                std.json.put(mut out,mut at,"}")
+            },
+            .TranscriptSegment { role:f_role, text:f_text } => {
+                std.json.put(mut out,mut at,"{\"type\":\"transcript_segment\"")
+                let comma = true
+                write_field("role",f_role,mut comma,mut out,mut at)
+                write_field("text",f_text,mut comma,mut out,mut at)
+                std.json.put(mut out,mut at,"}")
+            },
+            .BemItemPromoted { turn_id:f_turn_id, item_id:f_item_id, presentation:f_presentation } => {
+                std.json.put(mut out,mut at,"{\"type\":\"bem_item_promoted\"")
+                let comma = true
+                write_field("turn_id",f_turn_id,mut comma,mut out,mut at)
+                write_field("item_id",f_item_id,mut comma,mut out,mut at)
+                write_field("presentation",f_presentation,mut comma,mut out,mut at)
+                std.json.put(mut out,mut at,"}")
+            },
+            .RealtimeSessionClosed { outcome:f_outcome, final_frame_sequence:f_final_frame_sequence } => {
+                std.json.put(mut out,mut at,"{\"type\":\"realtime_session_closed\"")
+                let comma = true
+                write_field("outcome",f_outcome,mut comma,mut out,mut at)
+                if f_final_frame_sequence is .Some(_) { write_field("final_frame_sequence",f_final_frame_sequence,mut comma,mut out,mut at) }
+                std.json.put(mut out,mut at,"}")
+            },
+            .TurnInputAccepted { handoff_id:f_handoff_id, turn_id:f_turn_id, mode:f_mode, source_event_ids:f_source_event_ids, input_item_id:f_input_item_id, input:f_input } => {
+                std.json.put(mut out,mut at,"{\"type\":\"turn_input_accepted\"")
+                let comma = true
+                write_field("handoff_id",f_handoff_id,mut comma,mut out,mut at)
+                write_field("turn_id",f_turn_id,mut comma,mut out,mut at)
+                write_field("mode",f_mode,mut comma,mut out,mut at)
+                write_field("source_event_ids",f_source_event_ids,mut comma,mut out,mut at)
+                write_field("input_item_id",f_input_item_id,mut comma,mut out,mut at)
+                write_field("input",f_input,mut comma,mut out,mut at)
+                std.json.put(mut out,mut at,"}")
+            },
+            .SessionInputSaved { reason:f_reason, source_event_ids:f_source_event_ids, input_item_id:f_input_item_id, input:f_input } => {
+                std.json.put(mut out,mut at,"{\"type\":\"session_input_saved\"")
+                let comma = true
+                write_field("reason",f_reason,mut comma,mut out,mut at)
+                write_field("source_event_ids",f_source_event_ids,mut comma,mut out,mut at)
+                write_field("input_item_id",f_input_item_id,mut comma,mut out,mut at)
+                write_field("input",f_input,mut comma,mut out,mut at)
+                std.json.put(mut out,mut at,"}")
+            },
+        }
+    }
+    fn from_json(bytes:[u8], mut at:u64) -> Self fails { std.json.Bad } {
+        RealtimeItemContent.from_json_at(bytes,mut at,0)?
+    }
+    fn from_json_at(bytes:[u8], mut at:u64, depth:u64) -> Self fails { std.json.Bad } {
+        if is_sequence(bytes,at) {
+            let sequence = tagged_sequence(bytes,mut at,depth)?
+            let pos:u64 = 0
+            return match sequence.label {
+                "realtime_session_started" => { require_unit_variant(sequence)?; .RealtimeSessionStarted },
+                "frame" => read_realtime_item_content_frame(sequence.payload,mut pos,depth)?,
+                "transcript_segment" => read_realtime_item_content_transcript_segment(sequence.payload,mut pos,depth)?,
+                "bem_item_promoted" => read_realtime_item_content_bem_item_promoted(sequence.payload,mut pos,depth)?,
+                "realtime_session_closed" => read_realtime_item_content_realtime_session_closed(sequence.payload,mut pos,depth)?,
+                "turn_input_accepted" => read_realtime_item_content_turn_input_accepted(sequence.payload,mut pos,depth)?,
+                "session_input_saved" => read_realtime_item_content_session_input_saved(sequence.payload,mut pos,depth)?,
+                _ => fail wire_error(at,"RealtimeItemContent"),
+            }
+        }
+        let pos = at
+        let label = TypeTag.from_json_at(bytes,mut at,depth)?.label
+        match label {
+            "realtime_session_started" => .RealtimeSessionStarted,
+            "frame" => read_realtime_item_content_frame(bytes,mut pos,depth)?,
+            "transcript_segment" => read_realtime_item_content_transcript_segment(bytes,mut pos,depth)?,
+            "bem_item_promoted" => read_realtime_item_content_bem_item_promoted(bytes,mut pos,depth)?,
+            "realtime_session_closed" => read_realtime_item_content_realtime_session_closed(bytes,mut pos,depth)?,
+            "turn_input_accepted" => read_realtime_item_content_turn_input_accepted(bytes,mut pos,depth)?,
+            "session_input_saved" => read_realtime_item_content_session_input_saved(bytes,mut pos,depth)?,
+            _ => fail wire_error(at,"RealtimeItemContent"),
+        }
+    }
+    fn absent() -> Self fails { std.json.Bad } { fail wire_error(0,"RealtimeItemContent") }
+}
+
+@derive(std.Eq, Copy)
+pub enum SessionInputReason {
+    Chunk,
+    SessionEnd,
+}
+impl std.Json for SessionInputReason {
+    fn to_json(x:Self, mut out:[u8], mut at:u64) {
+        x.wire_name().to_json(mut out,mut at)
+    }
+    fn from_json(bytes:[u8], mut at:u64) -> Self fails { std.json.Bad } {
+        SessionInputReason.from_json_at(bytes,mut at,0)?
+    }
+    fn from_json_at(bytes:[u8], mut at:u64, depth:u64) -> Self fails { std.json.Bad } {
+        let value = unit_label(bytes,mut at,depth)?
+        match value {
+            "chunk" => .Chunk,
+            "session_end" => .SessionEnd,
+            _ => fail wire_error(at,"SessionInputReason"),
+        }
+    }
+    fn absent() -> Self fails { std.json.Bad } { fail wire_error(0,"SessionInputReason") }
+}
+pub fn SessionInputReason.wire_name(x:SessionInputReason) -> str {
+    match x {
+        .Chunk => "chunk",
+        .SessionEnd => "session_end",
+    }
+}
+
+@derive(std.Eq, Copy)
+pub enum RealtimeHandoffMode {
+    Start,
+    Steer,
+}
+impl std.Json for RealtimeHandoffMode {
+    fn to_json(x:Self, mut out:[u8], mut at:u64) {
+        x.wire_name().to_json(mut out,mut at)
+    }
+    fn from_json(bytes:[u8], mut at:u64) -> Self fails { std.json.Bad } {
+        RealtimeHandoffMode.from_json_at(bytes,mut at,0)?
+    }
+    fn from_json_at(bytes:[u8], mut at:u64, depth:u64) -> Self fails { std.json.Bad } {
+        let value = unit_label(bytes,mut at,depth)?
+        match value {
+            "start" => .Start,
+            "steer" => .Steer,
+            _ => fail wire_error(at,"RealtimeHandoffMode"),
+        }
+    }
+    fn absent() -> Self fails { std.json.Bad } { fail wire_error(0,"RealtimeHandoffMode") }
+}
+pub fn RealtimeHandoffMode.wire_name(x:RealtimeHandoffMode) -> str {
+    match x {
+        .Start => "start",
+        .Steer => "steer",
+    }
+}
+
+@derive(std.Eq, Copy)
+pub enum RealtimeSessionOutcome {
+    Ended,
+    Failed,
+}
+impl std.Json for RealtimeSessionOutcome {
+    fn to_json(x:Self, mut out:[u8], mut at:u64) {
+        x.wire_name().to_json(mut out,mut at)
+    }
+    fn from_json(bytes:[u8], mut at:u64) -> Self fails { std.json.Bad } {
+        RealtimeSessionOutcome.from_json_at(bytes,mut at,0)?
+    }
+    fn from_json_at(bytes:[u8], mut at:u64, depth:u64) -> Self fails { std.json.Bad } {
+        let value = unit_label(bytes,mut at,depth)?
+        match value {
+            "ended" => .Ended,
+            "failed" => .Failed,
+            _ => fail wire_error(at,"RealtimeSessionOutcome"),
+        }
+    }
+    fn absent() -> Self fails { std.json.Bad } { fail wire_error(0,"RealtimeSessionOutcome") }
+}
+pub fn RealtimeSessionOutcome.wire_name(x:RealtimeSessionOutcome) -> str {
+    match x {
+        .Ended => "ended",
+        .Failed => "failed",
+    }
+}
+
+@derive(std.Eq, Copy)
+pub enum RealtimeTranscriptRole {
+    User,
+    Assistant,
+}
+impl std.Json for RealtimeTranscriptRole {
+    fn to_json(x:Self, mut out:[u8], mut at:u64) {
+        x.wire_name().to_json(mut out,mut at)
+    }
+    fn from_json(bytes:[u8], mut at:u64) -> Self fails { std.json.Bad } {
+        RealtimeTranscriptRole.from_json_at(bytes,mut at,0)?
+    }
+    fn from_json_at(bytes:[u8], mut at:u64, depth:u64) -> Self fails { std.json.Bad } {
+        let value = unit_label(bytes,mut at,depth)?
+        match value {
+            "user" => .User,
+            "assistant" => .Assistant,
+            _ => fail wire_error(at,"RealtimeTranscriptRole"),
+        }
+    }
+    fn absent() -> Self fails { std.json.Bad } { fail wire_error(0,"RealtimeTranscriptRole") }
+}
+pub fn RealtimeTranscriptRole.wire_name(x:RealtimeTranscriptRole) -> str {
+    match x {
+        .User => "user",
+        .Assistant => "assistant",
+    }
+}
+
+@derive(std.Eq)
+pub enum BemItemPresentation {
+    WholeItem,
+    InlineMarkdown,
+    InlineVisualization { index:u32 },
+}
+@derive(std.Json)
+priv struct IncomingBemItemPresentationInlineVisualization {
+    index:u32
+}
+priv fn read_bem_item_presentation_inline_visualization(bytes:[u8], mut at:u64, depth:u64) -> BemItemPresentation fails { std.json.Bad } {
+    let raw = if is_sequence(bytes,at) {
+        sequence_record<IncomingBemItemPresentationInlineVisualization>(bytes,mut at,depth,["index"],1)?
+    } else { IncomingBemItemPresentationInlineVisualization.from_json_at(bytes,mut at,depth)? }
+    .InlineVisualization {
+        index:move raw.index,
+    }
+}
+impl std.Json for BemItemPresentation {
+    fn to_json(x:Self, mut out:[u8], mut at:u64) {
+        match x {
+            .WholeItem => std.json.put(mut out,mut at,"{\"type\":\"whole_item\"}"),
+            .InlineMarkdown => std.json.put(mut out,mut at,"{\"type\":\"inline_markdown\"}"),
+            .InlineVisualization { index:f_index } => {
+                std.json.put(mut out,mut at,"{\"type\":\"inline_visualization\"")
+                let comma = true
+                write_field("index",f_index,mut comma,mut out,mut at)
+                std.json.put(mut out,mut at,"}")
+            },
+        }
+    }
+    fn from_json(bytes:[u8], mut at:u64) -> Self fails { std.json.Bad } {
+        BemItemPresentation.from_json_at(bytes,mut at,0)?
+    }
+    fn from_json_at(bytes:[u8], mut at:u64, depth:u64) -> Self fails { std.json.Bad } {
+        if is_sequence(bytes,at) {
+            let sequence = tagged_sequence(bytes,mut at,depth)?
+            let pos:u64 = 0
+            return match sequence.label {
+                "whole_item" => { require_unit_variant(sequence)?; .WholeItem },
+                "inline_markdown" => { require_unit_variant(sequence)?; .InlineMarkdown },
+                "inline_visualization" => read_bem_item_presentation_inline_visualization(sequence.payload,mut pos,depth)?,
+                _ => fail wire_error(at,"BemItemPresentation"),
+            }
+        }
+        let pos = at
+        let label = TypeTag.from_json_at(bytes,mut at,depth)?.label
+        match label {
+            "whole_item" => .WholeItem,
+            "inline_markdown" => .InlineMarkdown,
+            "inline_visualization" => read_bem_item_presentation_inline_visualization(bytes,mut pos,depth)?,
+            _ => fail wire_error(at,"BemItemPresentation"),
+        }
+    }
+    fn absent() -> Self fails { std.json.Bad } { fail wire_error(0,"BemItemPresentation") }
+}
+
+@derive(std.Eq, Copy)
+pub struct InvalidRequestCountry {
+
+}
+
+@derive(std.Eq)
+pub struct ResponseUsageMetadata {
+    pub amount:Option<str> = .None
+    pub metadata:Option<std.json.Value> = .None
+}
+@derive(std.Json)
+priv struct IncomingResponseUsageMetadata {
+    amount:Option<str>
+    metadata:Option<std.json.Value>
+}
+impl std.Json for ResponseUsageMetadata {
+    fn to_json(x:Self, mut out:[u8], mut at:u64) {
+        std.json.put(mut out,mut at,"{")
+        let comma = false
+        write_field("amount",x.amount,mut comma,mut out,mut at)
+        write_field("metadata",x.metadata,mut comma,mut out,mut at)
+        std.json.put(mut out,mut at,"}")
+    }
+    fn from_json(bytes:[u8], mut at:u64) -> Self fails { std.json.Bad } {
+        ResponseUsageMetadata.from_json_at(bytes,mut at,0)?
+    }
+    fn from_json_at(bytes:[u8], mut at:u64, depth:u64) -> Self fails { std.json.Bad } {
+        let raw = if is_sequence(bytes,at) {
+            sequence_record<IncomingResponseUsageMetadata>(bytes,mut at,depth,["amount","metadata"],2)?
+        } else { IncomingResponseUsageMetadata.from_json_at(bytes,mut at,depth)? }
+        ResponseUsageMetadata {
+            amount:move raw.amount,
+            metadata:move raw.metadata,
+        }
+    }
+    fn absent() -> Self fails { std.json.Bad } { fail wire_error(0,"ResponseUsageMetadata") }
+}
+
+@derive(std.Eq)
+pub struct SanitizedGitUrl {
+    priv value:str
+}
+
+@derive(std.Eq)
+pub struct SecurityRiskScore {
+    pub scores:Map<str,f64>
+    pub call_id:Option<str> = .None
+    pub action:Option<std.json.Value> = .None
+    pub sampled_at:Option<UtcTimestamp> = .None
+}
+@derive(std.Json)
+priv struct IncomingSecurityRiskScore {
+    scores:Map<str,f64>
+    call_id:Option<str>
+    action:Option<std.json.Value>
+    sampled_at:Option<UtcTimestamp>
+}
+impl std.Json for SecurityRiskScore {
+    fn to_json(x:Self, mut out:[u8], mut at:u64) {
+        std.json.put(mut out,mut at,"{")
+        let comma = false
+        write_field("scores",x.scores,mut comma,mut out,mut at)
+        if x.call_id is .Some(_) { write_field("call_id",x.call_id,mut comma,mut out,mut at) }
+        if x.action is .Some(_) { write_field("action",x.action,mut comma,mut out,mut at) }
+        if x.sampled_at is .Some(_) { write_field("sampled_at",x.sampled_at,mut comma,mut out,mut at) }
+        std.json.put(mut out,mut at,"}")
+    }
+    fn from_json(bytes:[u8], mut at:u64) -> Self fails { std.json.Bad } {
+        SecurityRiskScore.from_json_at(bytes,mut at,0)?
+    }
+    fn from_json_at(bytes:[u8], mut at:u64, depth:u64) -> Self fails { std.json.Bad } {
+        let raw = if is_sequence(bytes,at) {
+            sequence_record<IncomingSecurityRiskScore>(bytes,mut at,depth,["scores","call_id","action","sampled_at"],1)?
+        } else { IncomingSecurityRiskScore.from_json_at(bytes,mut at,depth)? }
+        SecurityRiskScore {
+            scores:move raw.scores,
+            call_id:move raw.call_id,
+            action:move raw.action,
+            sampled_at:move raw.sampled_at,
+        }
+    }
+    fn absent() -> Self fails { std.json.Bad } { fail wire_error(0,"SecurityRiskScore") }
+}
+
+@derive(std.Eq)
+pub struct ToolName {
+    pub name:str
+    pub ns:Option<str> = .None
+}
+@derive(std.Json)
+priv struct IncomingToolName {
+    name:str
+    @std.Json(rename:"namespace") ns:Option<str>
+}
+impl std.Json for ToolName {
+    fn to_json(x:Self, mut out:[u8], mut at:u64) {
+        std.json.put(mut out,mut at,"{")
+        let comma = false
+        write_field("name",x.name,mut comma,mut out,mut at)
+        write_field("namespace",x.ns,mut comma,mut out,mut at)
+        std.json.put(mut out,mut at,"}")
+    }
+    fn from_json(bytes:[u8], mut at:u64) -> Self fails { std.json.Bad } {
+        ToolName.from_json_at(bytes,mut at,0)?
+    }
+    fn from_json_at(bytes:[u8], mut at:u64, depth:u64) -> Self fails { std.json.Bad } {
+        let raw = if is_sequence(bytes,at) {
+            sequence_record<IncomingToolName>(bytes,mut at,depth,["name","namespace"],2)?
+        } else { IncomingToolName.from_json_at(bytes,mut at,depth)? }
+        ToolName {
+            name:move raw.name,
+            ns:move raw.ns,
+        }
+    }
+    fn absent() -> Self fails { std.json.Bad } { fail wire_error(0,"ToolName") }
+}

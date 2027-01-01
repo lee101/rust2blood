@@ -1,0 +1,142 @@
+
+priv struct ProtectedTargets { source:@codex-utils-absolute-path@.AbsolutePathBuf, paths:Vec<ProtectedPath> }
+
+priv fn leaf_name(path:@codex-utils-absolute-path@.AbsolutePathBuf) -> str { std.path.file_name(path.as_path()) catch { _ => "" } }
+priv fn regular_file(path:@codex-utils-absolute-path@.AbsolutePathBuf) -> bool needs { std.sys.Fs } {
+    if (try std.sys.Fs.stat_follow_os(std.path.OsPath.from_str(path.as_path()))) is .Ok(info) { return info.kind is .File }
+    false
+}
+priv fn git_pointer_target(file:@codex-utils-absolute-path@.AbsolutePathBuf) -> Option<str> needs { std.sys.Fs } fails { std.sys.IoError } {
+    let raw = std.sys.Fs.read_regular_bounded(file.to_path_buf(),1048576)?
+    let text = raw.to_str() catch { _ => fail std.sys.io(.Invalid,file.to_path_buf()) }
+    let pair = std.text.split_once(text,":") catch { _ => { return .None } }
+    if pair.before.trim() != "gitdir" || pair.after.trim().is_empty() { return .None }
+    let .Some(parent) = file.parent() else { return .None }
+    .Some(spelled_join(parent.to_path_buf(),pair.after.trim().clone()))
+}
+
+priv fn collect_protections(source:@codex-utils-absolute-path@.AbsolutePathBuf, retained:bool, mut out:Vec<ProtectedTargets>)
+        needs { std.sys.Fs, std.sys.Env } fails { std.sys.IoError } {
+    let paths = Vec.new<ProtectedPath>()
+    if retained {
+        let .Some(parent) = source.parent() else { fail std.sys.io(.Invalid,source.to_path_buf()) }
+        let name = leaf_name(source)
+        paths.push(ProtectedPath { path:physical_path(parent)?.join_literal(name), entry_only:false })
+        if name == ".git" && regular_file(source) && git_pointer_target(source)? is .Some(target) {
+            let linked = protected_link_paths(target,.Some(source.clone()))?
+            for item in move linked { paths.push(move item) }
+        }
+    }
+    match try std.sys.Fs.lstat(source.to_path_buf()) {
+        .Ok(info) => {
+            if info.kind is .Symlink {
+                let .Some(parent) = source.parent() else { fail std.sys.io(.Invalid,source.to_path_buf()) }
+                let directory = parent.canonicalize()?
+                let link = directory.join_literal(leaf_name(source))
+                let target = std.sys.Fs.read_link(link.to_path_buf())?
+                let linked = protected_link_paths(spelled_join(directory.to_path_buf(),target),.Some(move link))?
+                for item in move linked { paths.push(move item) }
+            }
+        },
+        .Err(err) => { if !missing_target(err) { fail err.clone() } },
+    }
+    if !paths.is_empty() { out.push(ProtectedTargets { source:source.clone(), paths:move paths }) }
+}
+
+priv fn append_unique_absolute(mut paths:Vec<@codex-utils-absolute-path@.AbsolutePathBuf>, path:@codex-utils-absolute-path@.AbsolutePathBuf) {
+    if !paths.contains(path) { paths.push(path.clone()) }
+}
+priv fn has_absolute(paths:[@codex-utils-absolute-path@.AbsolutePathBuf], name:@codex-utils-absolute-path@.AbsolutePathBuf) -> bool {
+    for path in paths { if path == name { return true } }
+    false
+}
+priv fn inside_any(path:@codex-utils-absolute-path@.AbsolutePathBuf, roots:[@codex-utils-absolute-path@.AbsolutePathBuf]) -> bool {
+    for root in roots { if path_under(path,root) { return true } }
+    false
+}
+priv fn protect_targets(
+    mut roots:Vec<WritableRoot>, projection:FileSystemPolicyProjection, projects:[@codex-utils-absolute-path@.AbsolutePathBuf], inherited:[@codex-utils-absolute-path@.AbsolutePathBuf]
+) needs { std.sys.Fs, std.sys.Env } fails { std.sys.IoError } {
+    let protected = Vec.new<ProtectedTargets>()
+    for root in roots {
+        if !has_absolute(projects,root.root) { continue }
+        for name in root.protected_metadata_names {
+            collect_protections(root.root.join_literal(name),false,mut protected)?
+        }
+    }
+    for source in inherited { collect_protections(source,true,mut protected)? }
+    if protected.is_empty() { return }
+    let physical = Vec.new<@codex-utils-absolute-path@.AbsolutePathBuf>()
+    for root in roots { physical.push(physical_path(root.root)?) }
+    let mounts = projection == .LinuxMounts
+    for i in 0..roots.len() {
+        let logical = roots[i].root.clone()
+        let project = has_absolute(projects,logical)
+        for group in protected {
+            if project && path_under(logical,group.source) { continue }
+            for item in group.paths {
+                let below = path_under(item.path,physical[i])
+                let exclusion = if below { rebase_under(item.path,physical[i],logical) }
+                    else if path_under(physical[i],item.path) {
+                        if mounts && item.entry_only && !inside_any(item.path,physical) { continue }
+                        logical.clone()
+                    } else { continue }
+                if item.entry_only && !mounts {
+                    if below { append_unique_absolute(mut roots[i].protected_entries,exclusion) }
+                    append_unique_absolute(mut roots[i].protected_entries,item.path)
+                } else { append_unique_absolute(mut roots[i].read_only_subpaths,exclusion) }
+            }
+        }
+        roots[i].protected_entries.sort()
+    }
+}
+
+priv fn symlink_ancestor(path:@codex-utils-absolute-path@.AbsolutePathBuf, base:@codex-utils-absolute-path@.AbsolutePathBuf) -> bool needs { std.sys.Fs } {
+    let current = path.clone()
+    while current != base {
+        if (try std.sys.Fs.lstat(current.as_path())) is .Ok(info) && info.kind is .Symlink { return true }
+        let .Some(parent) = current.parent() else { break }
+        current = parent.clone()
+    }
+    false
+}
+priv fn physical_or_logical(path:@codex-utils-absolute-path@.AbsolutePathBuf) -> @codex-utils-absolute-path@.AbsolutePathBuf needs { std.sys.Fs } {
+    path.canonicalize() catch { _ => path.clone() }
+}
+priv fn nested_project_path(path:@codex-utils-absolute-path@.AbsolutePathBuf, logical:@codex-utils-absolute-path@.AbsolutePathBuf, physical:@codex-utils-absolute-path@.AbsolutePathBuf, projects:[@codex-utils-absolute-path@.AbsolutePathBuf]) -> bool {
+    if path_under(path,logical) { return inside_any(rebase_under(path,logical,physical),projects) }
+    inside_any(path,projects)
+}
+priv fn protect_ambient(mut root:WritableRoot, projection:FileSystemPolicyProjection, projects:[@codex-utils-absolute-path@.AbsolutePathBuf])
+        needs { std.sys.Fs, std.sys.Env } {
+    let single:Vec<WritableRoot> = [root.clone()]
+    let denied = (try protect_targets(mut single,projection,[root.root.clone()],[])) is .Err(_)
+    if projection == .LinuxMounts {
+        for path in single[0].read_only_subpaths {
+            if symlink_ancestor(path,root.root) { denied = true; break }
+        }
+    }
+    if denied {
+        root.read_only_subpaths = [root.root.clone()]
+        root.protected_metadata_names.clear()
+        return
+    }
+    let physical = physical_or_logical(root.root)
+    let nested = Vec.new<@codex-utils-absolute-path@.AbsolutePathBuf>()
+    for project in projects {
+        let real = physical_or_logical(project)
+        if real != physical && path_under(real,physical) { nested.push(move real) }
+    }
+    let entries = Vec.new<@codex-utils-absolute-path@.AbsolutePathBuf>()
+    for path in single[0].protected_entries {
+        if !nested_project_path(path,root.root,physical,nested) { entries.push(path.clone()) }
+    }
+    let paths = Vec.new<@codex-utils-absolute-path@.AbsolutePathBuf>()
+    for path in single[0].read_only_subpaths {
+        if nested_project_path(path,root.root,physical,nested) { continue }
+        if (try path.canonicalize()) is .Ok(real) && nested_project_path(real,root.root,physical,nested) { continue }
+        paths.push(path.clone())
+    }
+    root.protected_entries = move entries
+    root.read_only_subpaths = move paths
+}

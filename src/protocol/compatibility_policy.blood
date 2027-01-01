@@ -1,0 +1,171 @@
+
+priv fn unrestricted_policy(network:NetworkSandboxPolicy) -> SandboxPolicy {
+    if network.is_enabled() { .DangerFullAccess } else { .ExternalSandbox { network_access:.Restricted } }
+}
+
+priv fn legacy_projection(fs:FileSystemSandboxPolicy, network:NetworkSandboxPolicy, cwd:Option<str>, base:Option<@codex-utils-absolute-path@.AbsolutePathBuf>, remote:bool) -> SandboxPolicy
+        needs { std.sys.Env } fails { PermissionError } {
+    match fs.kind {
+        .ExternalSandbox => return .ExternalSandbox {
+            network_access:if network.is_enabled() { .Enabled } else { .Restricted },
+        },
+        .Unrestricted => return unrestricted_policy(network),
+        .Restricted => {},
+    }
+    let workspace = false
+    let tmpdir = false
+    let slash_tmp = false
+    let roots = Vec.new<@codex-utils-absolute-path@.AbsolutePathBuf>()
+    for entry in fs.entries {
+        if entry.path is .Special { value:.InheritedMetadata { .. } } {
+            fail permission_error("legacy policy cannot represent an inherited metadata boundary")
+        }
+        if !entry.access.can_write() { continue }
+        match entry.path {
+            .Path { path } => {
+                let .Some(local) = native_uri_path(path) else { fail permission_error("host permission path") }
+                if base is .Some(root) && root == local { workspace = true }
+                else if cwd is .None || !roots.contains(local) { roots.push(local.clone()) }
+            },
+            .GlobPattern { .. } => {},
+            .Special { value } => match value {
+                .ProjectRoots { subpath } => {
+                    if subpath is .None { workspace = true }
+                    else if base is .Some(root) && subpath is .Some(name) {
+                        append_unique_absolute(mut roots,root.join(name))
+                    }
+                },
+                .Tmpdir => { tmpdir = true },
+                .SlashTmp => { slash_tmp = true },
+                _ => {},
+            },
+        }
+    }
+    if fs.has_full_disk_write_access() { return unrestricted_policy(network) }
+    if workspace || (remote && !roots.is_empty()) {
+        return .WorkspaceWrite {
+            writable_roots:move roots, network_access:network.is_enabled(),
+            exclude_tmpdir_env_var:!tmpdir, exclude_slash_tmp:!slash_tmp,
+        }
+    }
+    if cwd is .Some(path) && fs.has_legacy_write_intent(path) {
+        fail permission_error("permissions profile requests filesystem writes outside the workspace root, which is not supported until the runtime enforces FileSystemSandboxPolicy directly")
+    }
+    .ReadOnly { network_access:network.is_enabled() }
+}
+
+pub fn FileSystemSandboxPolicy.to_legacy_sandbox_policy(fs:FileSystemSandboxPolicy, network:NetworkSandboxPolicy, cwd:str) -> SandboxPolicy
+        needs { std.sys.Env, std.sys.Fs } fails { PermissionError } {
+    legacy_projection(fs,network,.Some(cwd.clone()),local_absolute(cwd),false)?
+}
+pub fn PermissionProfile.to_legacy_sandbox_policy(profile:PermissionProfile, cwd:str) -> SandboxPolicy
+        needs { std.sys.Env, std.sys.Fs } fails { PermissionError } {
+    let (fs,network) = profile.to_runtime_permissions()
+    fs.to_legacy_sandbox_policy(network,cwd)?
+}
+pub fn PermissionProfile.to_legacy_sandbox_policy_template(profile:PermissionProfile) -> SandboxPolicy fails { PermissionError } {
+    let (fs,network) = profile.to_runtime_permissions()
+    let policy = provide { std.sys.Env.Empty } {
+        legacy_projection(fs,network,.None,.None,false)?
+    }
+    let message = "permission profile cannot be represented by a legacy sandbox template"
+    let projected = PermissionProfile.from_legacy_sandbox_policy_template(policy) catch { _ => fail permission_error(message) }
+    if projected != profile { fail permission_error(message) }
+    move policy
+}
+
+priv fn temp_access(fs:FileSystemSandboxPolicy, cwd:str, tmp:bool) -> (Option<bool>,bool) needs { std.sys.Fs, std.sys.Env } {
+    let value = if tmp { FileSystemSpecialPath.Tmpdir } else { FileSystemSpecialPath.SlashTmp }
+    let granted = fs.entries.contains(FileSystemSandboxEntry.new(.Special { value:move value },.Write))
+    let path = if tmp { local_temp() } else { slash_temp() }
+    if path is .Some(target) { return (.Some(fs.can_write_local_path_with_cwd(target.as_path(),cwd)),granted) }
+    if granted { return (.None,true) }
+    (.Some(false),false)
+}
+priv fn materialized_default_policy(fs:FileSystemSandboxPolicy, tmp:bool, slash:bool) -> bool {
+    let roots = Vec.new<@codex-utils-path-uri@.PathUri>()
+    for entry in fs.entries {
+        if entry.access.can_write() && entry.path is .Path { path } { roots.push(path.clone()) }
+    }
+    let template = FileSystemSandboxPolicy.workspace_write_template([],!tmp,!slash) catch { _ => { return false } }
+    let defaults = template.materialize_project_roots_with_path_uris(roots)
+    if fs.kind != defaults.kind || fs.glob_scan_max_depth != defaults.glob_scan_max_depth { return false }
+    for entry in fs.entries { if !defaults.entries.contains(entry) { return false } }
+    for entry in defaults.entries { if !fs.entries.contains(entry) { return false } }
+    true
+}
+priv fn temp_grant(entry:FileSystemSandboxEntry) -> bool {
+    entry.access.can_write() && (entry.path is .Special { value:.Tmpdir } || entry.path is .Special { value:.SlashTmp })
+}
+pub fn compatibility_sandbox_policy_for_permission_profile(profile:PermissionProfile, cwd:str)
+        -> SandboxPolicy needs { std.sys.Env, std.sys.Fs } {
+    if (try profile.to_legacy_sandbox_policy(cwd)) is .Ok(policy) { return policy.clone() }
+    let (fs,network) = profile.to_runtime_permissions()
+    let (tmp,granted) = temp_access(fs,cwd,true)
+    let (slash,slash_granted) = temp_access(fs,cwd,false)
+    let preserve = (tmp is .None || slash is .None) && materialized_default_policy(fs,granted,slash_granted)
+    fs.entries.retain(|entry| !temp_grant(entry))
+    let base = local_absolute(cwd)
+    let roots = Vec.new<@codex-utils-absolute-path@.AbsolutePathBuf>()
+    for root in fs.get_writable_roots_with_cwd(cwd) {
+        if base is .Some(path) && path == root.root { continue }
+        roots.push(root.root.clone())
+    }
+    .WorkspaceWrite {
+        writable_roots:move roots, network_access:network.is_enabled(),
+        exclude_tmpdir_env_var:!(tmp ?? preserve), exclude_slash_tmp:!(slash ?? preserve),
+    }
+}
+pub fn remote_compatibility_sandbox_policy(profile:PermissionProfile, cwd:str) -> SandboxPolicy needs { std.sys.Env, std.sys.Fs } {
+    let (fs,network) = profile.to_runtime_permissions()
+    legacy_projection(fs,network,.Some(cwd.clone()),local_absolute(cwd),true) catch { _ => compatibility_sandbox_policy_for_permission_profile(profile,cwd) }
+}
+pub fn compatibility_writable_roots_for_permission_profile(profile:PermissionProfile, cwd:str) -> Vec<WritableRoot>
+        needs { std.sys.Env, std.sys.Fs } {
+    compatibility_sandbox_policy_for_permission_profile(profile,cwd).get_writable_roots_with_cwd(cwd)
+}
+
+priv fn semantic_signature(fs:FileSystemSandboxPolicy, cwd:str) -> ResolvedFileSystemPermissions
+        needs { std.sys.Env, std.sys.Fs } fails { std.sys.IoError } {
+    let plan = fs.resolve_for_enforcement(cwd,.Native)?
+    plan.readable_roots.sort()
+    plan.unreadable_roots.sort()
+    for i in 0..plan.writable_roots.len() {
+        plan.writable_roots[i].read_only_subpaths.sort()
+        plan.writable_roots[i].protected_metadata_names.sort()
+    }
+    plan.writable_roots.sort_by(|a:WritableRoot,b:WritableRoot| -> std.Ordering { a.root.cmp(b.root) })
+    plan.glob_scan_max_depth = .None
+    move plan
+}
+pub fn FileSystemSandboxPolicy.is_semantically_equivalent_to(fs:FileSystemSandboxPolicy, other:FileSystemSandboxPolicy, cwd:str) -> bool needs { std.sys.Env, std.sys.Fs } {
+    let a = semantic_signature(fs,cwd) catch { _ => { return false } }
+    let b = semantic_signature(other,cwd) catch { _ => { return false } }
+    a == b
+}
+priv fn legacy_runtime(policy:SandboxPolicy,cwd:str) -> FileSystemSandboxPolicy needs { std.sys.Env, std.sys.Fs } fails { std.json.Bad } {
+    let fs = FileSystemSandboxPolicy.legacy_template(policy)?
+    if policy is .WorkspaceWrite { writable_roots, .. } {
+        fs.remove_skip_missing_path_entries()
+        if local_absolute(cwd) is .Some(root) { add_read_only_paths(mut fs,protected_subpaths(root,true))? }
+        for path in writable_roots { add_read_only_paths(mut fs,protected_subpaths(path,false))? }
+    }
+    move fs
+}
+pub fn FileSystemSandboxPolicy.needs_direct_runtime_enforcement(fs:FileSystemSandboxPolicy, network:NetworkSandboxPolicy, cwd:str) -> bool needs { std.sys.Env, std.sys.Fs } {
+    if fs.kind != .Restricted { return false }
+    let policy = fs.to_legacy_sandbox_policy(network,cwd) catch { _ => { return true } }
+    let legacy = policy.get_writable_roots_with_cwd(cwd)
+    for root in fs.get_writable_roots_with_cwd(cwd) {
+        for name in root.protected_metadata_names {
+            let protected = root.root.join_literal(name)
+            let covered = false
+            for candidate in legacy {
+                if candidate.root == root.root { covered = candidate.read_only_subpaths.contains(protected); break }
+            }
+            if !covered { return true }
+        }
+    }
+    let original = legacy_runtime(policy,cwd) catch { _ => { return true } }
+    !fs.is_semantically_equivalent_to(original,cwd)
+}

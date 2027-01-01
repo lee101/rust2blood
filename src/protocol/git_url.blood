@@ -1,0 +1,145 @@
+
+pub struct InvalidGitRemote {}
+impl std.Show for InvalidGitRemote {
+    fn show(_e:Self, mut out:str) { out.push("invalid git remote URL") }
+}
+
+priv fn helper_end(s:str) -> u64 {
+    let start = 0u64
+    while start < s.len() {
+        let i = start
+        while i < s.len() {
+            let c = s.byte(i)
+            if !std.text.is_ascii_alnum(c) && c != 43 && c != 45 && c != 46 { break }
+            i += 1
+        }
+        if i == start || i+2 > s.len() || s.byte(i) != 58 || s.byte(i+1) != 58 { break }
+        start = i+2
+    }
+    start
+}
+priv fn contains_space(s:str) -> bool {
+    let i = 0u64
+    while i < s.len() {
+        let ch = std.text.decode_char(s,i)
+        if std.text.is_whitespace(ch.c) { return true }
+        i += ch.len
+    }
+    false
+}
+priv fn valid_host(host:str, optional:bool, strict:bool, allow_ipv6:bool) -> bool {
+    if host.is_empty() { return optional }
+    if contains_space(host) || host.contains("\\") || host.contains("@") { return false }
+    if allow_ipv6 && host.contains(":") && (try std.sys.Ipv6Addr.parse(host)) is .Ok(_) { return true }
+    let suffix = 0u64
+    if host.starts_with("[") {
+        let close = std.text.find(host,"]") catch { _ => return false }
+        if strict && (try std.sys.Ipv6Addr.parse(host[1..close])) is .Err(_) { return false }
+        suffix = close+1
+        if suffix == host.len() { return true }
+        if host.byte(suffix) != 58 { return false }
+    } else {
+        if host.contains("[") || host.contains("]") || host.starts_with(":") { return false }
+        suffix = std.text.find(host,":") catch { _ => return true }
+    }
+    let port = 0u64
+    for i in suffix+1..host.len() {
+        let b = host.byte(i)
+        if b < 48 || b > 57 { return false }
+        port = port*10+(b-48).to_u64()
+        if port > 65535 { return false }
+    }
+    true
+}
+
+pub fn SanitizedGitUrl.parse(input:str) -> SanitizedGitUrl fails { InvalidGitRemote } {
+    let prefix = helper_end(input)
+    let address = input[prefix..input.len()]
+    if address.is_empty() || (prefix != 0 && contains_space(address)) { fail InvalidGitRemote {} }
+    let keep = input[0..prefix].clone()
+    if (try std.text.find(address,"://")) is .Ok(mark) {
+        if mark == 0 || mark > 1024 || !std.text.is_ascii_alpha(address.byte(0)) { fail InvalidGitRemote {} }
+        for i in 1..mark {
+            let c = address.byte(i)
+            if !std.text.is_ascii_alnum(c) && c != 43 && c != 45 && c != 46 { fail InvalidGitRemote {} }
+        }
+        let scheme = address[0..mark]
+        let http = scheme == "https" || scheme == "http"
+        let ssh = scheme == "ssh" || scheme == "git+ssh" || scheme == "ssh+git"
+        let file = scheme == "file"
+        if !file {
+            if contains_space(address) { fail InvalidGitRemote {} }
+            if address.contains("%") {
+                let decoded = ""
+                std.url.decode_component(address,mut decoded) catch { _ => fail InvalidGitRemote {} }
+            }
+        }
+        let begin = mark+3
+        let end = begin
+        while end < address.len() {
+            let ch = address.byte(end)
+            if ch == 47 || (http && (ch == 63 || ch == 35)) { break }
+            end += 1
+        }
+        if end == address.len() && (file || ssh || scheme == "git") { fail InvalidGitRemote {} }
+        if !file && end-begin > 1024 { fail InvalidGitRemote {} }
+        let authority = address[begin..end]
+        if !file && authority.contains("\\") { fail InvalidGitRemote {} }
+        let start = 0u64
+        let git = false
+        if (try std.text.rfind(authority,"@")) is .Ok(split) {
+            let user = authority[0..split]
+            if ssh {
+                let colon = std.text.find(user,":") ?? user.len()
+                let decoded = ""
+                std.url.decode_component(user[0..colon],mut decoded) catch { _ => fail InvalidGitRemote {} }
+                git = decoded == "git"
+                if git && colon+1 >= user.len() { return SanitizedGitUrl { value:input.clone() } }
+            }
+            start = split+1
+        }
+        let host = authority[start..authority.len()]
+        let required = http || scheme == "git" || scheme == "ssh" || scheme == "ftp" || scheme == "ftps"
+        if !file && !valid_host(host,!required,http,ssh || scheme == "git") { fail InvalidGitRemote {} }
+        keep.push(address[0..begin])
+        if git { keep.push("git@") }
+        keep.push(host)
+        keep.push(address[end..address.len()])
+        return SanitizedGitUrl { value:move keep }
+    }
+    // Only the part before the SCP separator can be a username. Preserve
+    // opaque paths, including spaces and percent-escaped non-UTF-8 bytes.
+    let colon = std.text.find(address,":") ?? address.len()
+    let slash = std.text.find(address,"/") ?? address.len()
+    if colon < slash {
+        let at = std.text.rfind(address[0..colon],"@") ?? address.len()
+        let begin = if at == address.len() { 0u64 } else { at+1 }
+        let tail = address[begin..address.len()]
+        let split = if tail.starts_with("[") {
+            let close = std.text.find(tail,"]:") catch { _ => fail InvalidGitRemote {} }
+            close+1
+        } else { colon-begin }
+        if split+1 >= tail.len() || !valid_host(tail[0..split],false,false,false) { fail InvalidGitRemote {} }
+        if address[0..at] == "git" { keep.push("git@") }
+        keep.push(tail)
+    } else { keep.push(address) }
+    SanitizedGitUrl { value:move keep }
+}
+pub fn SanitizedGitUrl.as_str(url:SanitizedGitUrl) -> view str { url.value }
+impl std.Show for SanitizedGitUrl {
+    fn show(url:Self, mut out:str) { out.push(url.value) }
+}
+impl std.Json for SanitizedGitUrl {
+    fn to_json(x:Self, mut out:[u8], mut at:u64) { x.value.to_json(mut out,mut at) }
+    fn from_json(bytes:[u8], mut at:u64) -> Self fails { std.json.Bad } { SanitizedGitUrl.from_json_at(bytes,mut at,0)? }
+    fn from_json_at(bytes:[u8], mut at:u64, depth:u64) -> Self fails { std.json.Bad } {
+        let value = std.Json.from_json_at<str>(bytes,mut at,depth)?
+        SanitizedGitUrl.parse(value) catch { _ => fail wire_error(at,"git remote") }
+    }
+    fn absent() -> Self fails { std.json.Bad } { fail wire_error(0,"git remote") }
+}
+priv fn optional_remote(value:Option<str>) -> Option<SanitizedGitUrl> {
+    let .Some(text) = value else { return .None }
+    let url = SanitizedGitUrl.parse(text) catch { _ => return .None }
+    .Some(move url)
+}

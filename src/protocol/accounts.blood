@@ -1,0 +1,115 @@
+
+pub fn AuthMode.has_chatgpt_account(mode:AuthMode) -> bool {
+    mode == .Chatgpt || mode == .ChatgptAuthTokens || mode == .PersonalAccessToken
+}
+pub fn AuthMode.uses_codex_backend(mode:AuthMode) -> bool {
+    mode.has_chatgpt_account() || mode == .Headers || mode == .AgentIdentity
+}
+pub fn RefreshTokenFailedError.new(reason:RefreshTokenFailedReason, message:str) -> RefreshTokenFailedError {
+    RefreshTokenFailedError { reason, message:message.clone() }
+}
+impl std.Show for RefreshTokenFailedError {
+    fn show(error:Self, mut out:str) { out.push(error.message) }
+}
+
+pub fn AuthPlanType.from_raw_value(raw:str) -> AuthPlanType {
+    match std.text.ascii_lower_str(raw) {
+        "free" => .Known(.Free),
+        "go" => .Known(.Go),
+        "plus" => .Known(.Plus),
+        "pro" => .Known(.Pro),
+        "prolite" => .Known(.ProLite),
+        "promax" => .Known(.ProMax),
+        "team" => .Known(.Team),
+        "self_serve_business_prolite" => .Known(.SelfServeBusinessProLite),
+        "self_serve_business_usage_based" => .Known(.SelfServeBusinessUsageBased),
+        "business" => .Known(.Business),
+        "ent26" => .Known(.Ent26),
+        "hc_consumption" => .Known(.HcConsumption),
+        "law" => .Known(.Law),
+        "finserv" => .Known(.FinServ),
+        "enterprise_cbp_automation" => .Known(.EnterpriseCbpAutomation),
+        "enterprise_cbp_usage_based" => .Known(.EnterpriseCbpUsageBased),
+        "enterprise" | "hc" => .Known(.Enterprise),
+        "edu" | "education" => .Known(.Edu),
+        "edu_plus" => .Known(.EduPlus),
+        "edu_pro" => .Known(.EduPro),
+        "sci" => .Known(.Sci),
+        "sci_plus" => .Known(.SciPlus),
+        _ => .Unknown(raw.clone()),
+    }
+}
+pub fn KnownPlan.raw_value(plan:KnownPlan) -> str { plan.wire_name() }
+pub fn KnownPlan.display_name(plan:KnownPlan) -> str {
+    match plan {
+        .Free => "Free",
+        .Go => "Go",
+        .Plus => "Plus",
+        .Pro => "Pro (More)",
+        .ProLite => "Pro",
+        .ProMax => "Pro (Max)",
+        .Team => "Team",
+        .SelfServeBusinessProLite => "Self Serve Business ProLite",
+        .SelfServeBusinessUsageBased => "Self Serve Business Usage Based",
+        .Business => "Business",
+        .EnterpriseCbpAutomation => "Enterprise (Automation)",
+        .EnterpriseCbpUsageBased => "Enterprise CBP Usage Based",
+        .Enterprise | .HcConsumption | .Law | .FinServ | .Ent26 => "Enterprise",
+        .Edu => "Edu",
+        .EduPlus => "Edu Plus",
+        .EduPro => "Edu Pro",
+        .Sci => "Academic Researchers",
+        .SciPlus => "Academic Researchers Plus",
+    }
+}
+pub fn KnownPlan.is_workspace_account(plan:KnownPlan) -> bool {
+    PlanType.from_known(plan).is_workspace_account()
+}
+pub fn PlanType.from_auth(plan:AuthPlanType) -> PlanType {
+    match plan { .Known(known) => PlanType.from_known(known), .Unknown(_) => .Unknown }
+}
+pub fn PlanType.from_known(plan:KnownPlan) -> PlanType {
+    match plan {
+        .Free => .Free,
+        .Go => .Go,
+        .Plus => .Plus,
+        .Pro => .Pro,
+        .ProLite => .ProLite,
+        .ProMax => .ProMax,
+        .Team => .Team,
+        .SelfServeBusinessProLite => .SelfServeBusinessProLite,
+        .SelfServeBusinessUsageBased => .SelfServeBusinessUsageBased,
+        .Business => .Business,
+        .Ent26 => .Ent26,
+        .HcConsumption => .HcConsumption,
+        .Law => .Law,
+        .FinServ => .FinServ,
+        .EnterpriseCbpAutomation => .EnterpriseCbpAutomation,
+        .EnterpriseCbpUsageBased => .EnterpriseCbpUsageBased,
+        .Enterprise => .Enterprise,
+        .Edu => .Edu,
+        .EduPlus => .EduPlus,
+        .EduPro => .EduPro,
+        .Sci => .Sci,
+        .SciPlus => .SciPlus,
+    }
+}
+pub fn PlanType.has_native_usd_thread_usage(plan:PlanType) -> bool {
+    match plan { .Ent26 | .HcConsumption | .Law | .FinServ => true, _ => false }
+}
+pub fn PlanType.supports_thread_usage(plan:PlanType) -> bool {
+    match plan {
+        .Business | .EnterpriseCbpUsageBased | .EnterpriseCbpAutomation => true,
+        _ => plan.has_native_usd_thread_usage(),
+    }
+}
+pub fn PlanType.is_team_like(plan:PlanType) -> bool {
+    match plan { .Team | .SelfServeBusinessProLite | .SelfServeBusinessUsageBased => true, _ => false }
+}
+pub fn PlanType.is_business_like(plan:PlanType) -> bool { plan.supports_thread_usage() }
+pub fn PlanType.is_education_like(plan:PlanType) -> bool {
+    match plan { .Edu | .EduPlus | .EduPro => true, _ => false }
+}
+pub fn PlanType.is_workspace_account(plan:PlanType) -> bool {
+    match plan { .Enterprise | .Sci | .SciPlus => true, _ => plan.is_team_like() || plan.is_business_like() || plan.is_education_like() }
+}

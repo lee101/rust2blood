@@ -1,0 +1,205 @@
+
+impl std.Default for FileSystemSandboxPolicy {
+    fn default() -> Self { FileSystemSandboxPolicy.read_only() }
+}
+
+priv const PROJECT_GLOB_PREFIX:str = "codex-project-roots://"
+pub fn project_roots_glob_pattern(subpath:str) -> str { "${PROJECT_GLOB_PREFIX}${subpath}" }
+
+priv fn workspace_rule(path:FileSystemPath) -> bool {
+    match path {
+        .Special { value:.ProjectRoots { .. } } => true,
+        .GlobPattern { pattern } => pattern.starts_with(PROJECT_GLOB_PREFIX),
+        _ => false,
+    }
+}
+pub fn PermissionProfile.has_workspace_root_rules(profile:PermissionProfile) -> bool {
+    if profile is .Managed { file_system:.Restricted { entries, .. }, .. } {
+        for entry in entries { if workspace_rule(entry.path) { return true } }
+    }
+    false
+}
+
+priv fn matches_special(value:FileSystemSpecialPath, path:@codex-utils-path-uri@.PathUri) -> bool {
+    match value {
+        .Root => path.lexical_depth() is .Some(_) && path.parent() is .None,
+        .SlashTmp => path.infer_path_convention() == .Some(.Posix) &&
+            path.lexical_depth() == .Some(1) && path.basename() == .Some("tmp"),
+        _ => false,
+    }
+}
+priv fn same_target(left:FileSystemPath, right:FileSystemPath, convention:@codex-utils-path-uri@.PathConvention) -> bool {
+    if left is .Special { value:.InheritedMetadata { .. } } { return false }
+    if left == right { return true }
+    if left is .Path { path } && right is .Special { value } {
+        return path.infer_path_convention() == .Some(convention) && matches_special(value,path)
+    }
+    if right is .Path { path } && left is .Special { value } {
+        return path.infer_path_convention() == .Some(convention) && matches_special(value,path)
+    }
+    false
+}
+
+pub fn grants_root_write(entries:[FileSystemSandboxEntry]) -> bool {
+    for entry in entries {
+        if !entry.access.can_write() { continue }
+        let root = match entry.path {
+            .Special { value:.Root } => true,
+            .Path { path } => matches_special(.Root,path),
+            _ => false,
+        }
+        if !root { continue }
+        let denied = false
+        for other in entries {
+            if other.access != .Deny { continue }
+            if entry.path == other.path || same_target(entry.path,other.path,.Posix) {
+                denied = true
+                break
+            }
+            if entry.path is .Path { path } && other.path is .Special { value:.Root } && path.to_url().host.is_empty() {
+                denied = true
+                break
+            }
+        }
+        if !denied { return true }
+    }
+    false
+}
+pub fn FileSystemSandboxPolicy.remove_skip_missing_path_entries(mut fs:FileSystemSandboxPolicy) {
+    fs.entries.retain(|entry| !entry.skips_missing_path())
+}
+pub fn FileSystemSandboxPolicy.preserve_deny_read_restrictions_from(mut fs:FileSystemSandboxPolicy, existing:FileSystemSandboxPolicy) {
+    if fs.kind == .Unrestricted {
+        for entry in existing.entries {
+            if entry.access == .Deny {
+                fs = FileSystemSandboxPolicy.restricted([FileSystemSandboxEntry.new(.Special { value:.Root },.Write)])
+                break
+            }
+        }
+    }
+    if fs.kind != .Restricted { return }
+    if fs.glob_scan_max_depth is .None { fs.glob_scan_max_depth = existing.glob_scan_max_depth }
+    for entry in existing.entries {
+        if entry.access == .Deny && !fs.entries.contains(entry) { fs.entries.push(entry.clone()) }
+    }
+}
+pub fn FileSystemSandboxPolicy.from_legacy_sandbox_policy_preserving_deny_entries(
+    policy:SandboxPolicy, cwd:@codex-utils-absolute-path@.AbsolutePathBuf, existing:FileSystemSandboxPolicy
+) -> FileSystemSandboxPolicy needs { std.sys.Fs } fails { std.json.Bad } {
+    let fs = FileSystemSandboxPolicy.from_legacy_sandbox_policy_for_cwd(policy,cwd)?
+    if fs.kind == .Restricted {
+        fs.glob_scan_max_depth = existing.glob_scan_max_depth
+        fs.preserve_deny_read_restrictions_from(existing)
+    }
+    move fs
+}
+pub fn FileSystemSandboxPolicy.has_denied_read_restrictions_for_convention(fs:FileSystemSandboxPolicy, convention:Option<@codex-utils-path-uri@.PathConvention>) -> bool {
+    if fs.kind != .Restricted { return false }
+    for entry in fs.entries {
+        if entry.access != .Deny || entry.path is .Special { value:.InheritedMetadata { .. } } { continue }
+        if convention == .Some(.Windows) && entry.path is .Special { value:.SlashTmp } { continue }
+        return true
+    }
+    false
+}
+pub fn FileSystemSandboxPolicy.has_denied_read_restrictions(fs:FileSystemSandboxPolicy) -> bool {
+    fs.has_denied_read_restrictions_for_convention(.Some(@codex-utils-path-uri@.PathConvention.native()))
+}
+priv fn root_access(fs:FileSystemSandboxPolicy, write:bool) -> bool {
+    for entry in fs.entries {
+        if entry.path is .Special { value:.Root } && entry.access.can_read() && (!write || entry.access.can_write()) {
+            return true
+        }
+    }
+    false
+}
+priv fn narrows_write(fs:FileSystemSandboxPolicy, convention:@codex-utils-path-uri@.PathConvention) -> bool {
+    for entry in fs.entries {
+        if entry.access == .Write { continue }
+        match entry.path {
+            .GlobPattern { .. } => return true,
+            .Special { value } => match value {
+                .Root => { if entry.access == .Deny { return true }; continue },
+                .SlashTmp => { if convention == .Windows { continue } },
+                .InheritedMetadata { .. } => return true,
+                .Minimal | .Unknown { .. } => { continue },
+                _ => {},
+            },
+            _ => {},
+        }
+        // FileSystemAccessMode is ordered Read < Write < Deny. A grant can replace a
+        // same-target read, never a denial at the same specificity.
+        if entry.access == .Deny { return true }
+        let overridden = false
+        for candidate in fs.entries {
+            if candidate.access.can_write() && same_target(candidate.path,entry.path,convention) {
+                overridden = true
+                break
+            }
+        }
+        if !overridden { return true }
+    }
+    false
+}
+pub fn FileSystemSandboxPolicy.has_full_disk_read_access_for_convention(fs:FileSystemSandboxPolicy, convention:Option<@codex-utils-path-uri@.PathConvention>) -> bool {
+    fs.kind != .Restricted || (root_access(fs,false) && !fs.has_denied_read_restrictions_for_convention(convention))
+}
+pub fn FileSystemSandboxPolicy.has_full_disk_read_access(fs:FileSystemSandboxPolicy) -> bool {
+    fs.has_full_disk_read_access_for_convention(.Some(@codex-utils-path-uri@.PathConvention.native()))
+}
+pub fn FileSystemSandboxPolicy.has_full_disk_write_access_for_convention(fs:FileSystemSandboxPolicy, convention:Option<@codex-utils-path-uri@.PathConvention>) -> bool {
+    if fs.kind != .Restricted { return true }
+    let .Some(c) = convention else { return false }
+    root_access(fs,true) && !narrows_write(fs,c)
+}
+pub fn FileSystemSandboxPolicy.has_full_disk_write_access(fs:FileSystemSandboxPolicy) -> bool {
+    fs.has_full_disk_write_access_for_convention(.Some(@codex-utils-path-uri@.PathConvention.native()))
+}
+pub fn FileSystemSandboxPolicy.has_full_disk_write_access_with_context(fs:FileSystemSandboxPolicy, ctx:FileSystemSandboxPolicyContext) -> bool {
+    fs.has_full_disk_write_access_for_convention(ctx.cwd.infer_path_convention())
+}
+pub fn FileSystemSandboxPolicy.include_platform_defaults(fs:FileSystemSandboxPolicy) -> bool {
+    if fs.has_full_disk_read_access() || fs.kind != .Restricted { return false }
+    for entry in fs.entries {
+        if entry.access.can_read() && entry.path is .Special { value:.Minimal } { return true }
+    }
+    false
+}
+
+pub fn FileSystemSandboxPolicy.has_legacy_full_disk_write_access(fs:FileSystemSandboxPolicy) -> bool {
+    if !fs.has_full_disk_write_access() { return false }
+    for entry in fs.entries {
+        if (try entry.legacy_writable_path()) is .Err(_) { return false }
+    }
+    true
+}
+pub fn FileSystemSandboxPolicy.has_legacy_write_intent(fs:FileSystemSandboxPolicy, cwd:str) -> bool {
+    for entry in fs.entries {
+        if !entry.access.can_write() { continue }
+        match entry.path {
+            .Path { .. } => return true,
+            .Special { value } => match value {
+                .Root | .Tmpdir | .SlashTmp => return true,
+                .ProjectRoots { subpath } => {
+                    if subpath is .None || @codex-utils-absolute-path@.AbsolutePathBuf.from_wire_path(cwd) is .Some(_) { return true }
+                },
+                _ => {},
+            },
+            _ => {},
+        }
+    }
+    false
+}
+pub fn PermissionProfile.legacy_sandbox_policy_label(profile:PermissionProfile, cwd:str) -> str {
+    match profile {
+        .Disabled => "danger-full-access",
+        .External { .. } => "external-sandbox",
+        .Managed { network, .. } => {
+            let fs = profile.file_system_sandbox_policy()
+            if fs.has_legacy_full_disk_write_access() {
+                if network.is_enabled() { "danger-full-access" } else { "external-sandbox" }
+            } else if fs.has_legacy_write_intent(cwd) { "workspace-write" }
+            else { "read-only" }
+        },
+    }
+}

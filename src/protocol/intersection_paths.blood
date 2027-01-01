@@ -1,0 +1,136 @@
+
+impl std.Show for PermissionIntersectionError {
+    fn show(error:Self, mut out:str) {
+        match error {
+            .ExternalSandbox => out.push("externally enforced filesystem permissions cannot be intersected safely"),
+            .PlatformDefaults => out.push("platform-default filesystem permissions cannot be intersected safely"),
+            .UnsupportedPath(reason) => { out.push("unsupported permission path: "); out.push(reason) },
+        }
+    }
+}
+priv fn unsupported_path(reason:str) -> PermissionIntersectionError {
+    PermissionIntersectionError.UnsupportedPath(reason.clone())
+}
+
+priv fn check_effective(fs:FileSystemSandboxPolicy) fails { PermissionIntersectionError } {
+    for entry in fs.entries {
+        if entry.path is .Path { path } && native_uri_path(path) is .None {
+            fail unsupported_path("expected a host-native permission path")
+        }
+        if workspace_rule(entry.path) {
+            if entry.path is .GlobPattern { pattern } { fail unsupported_path(pattern) }
+            fail unsupported_path("workspace permissions must already be materialized")
+        }
+    }
+}
+priv fn intersection_uri(path:@codex-utils-absolute-path@.AbsolutePathBuf) -> FileSystemPath fails { PermissionIntersectionError } {
+    let .Some(uri) = uri_from_local(path) else { fail unsupported_path(path.to_path_buf()) }
+    .Path { path:uri.clone() }
+}
+priv fn metadata_name(path:@codex-utils-absolute-path@.AbsolutePathBuf) -> bool { is_protected_metadata_name(leaf_name(path)) }
+priv fn is_link(path:@codex-utils-absolute-path@.AbsolutePathBuf) -> bool needs { std.sys.Fs } {
+    if (try std.sys.Fs.lstat(path.as_path())) is .Ok(info) { return info.kind is .Symlink }
+    false
+}
+priv fn nearest_physical(path:@codex-utils-absolute-path@.AbsolutePathBuf) -> @codex-utils-absolute-path@.AbsolutePathBuf needs { std.sys.Fs } fails { PermissionIntersectionError } {
+    for prefix in path.ancestors() {
+        if (try prefix.canonicalize()) is .Ok(real) { return rebase_under(path,prefix,real) }
+    }
+    fail unsupported_path(path.to_path_buf())
+}
+priv fn tmp_physical() -> @codex-utils-absolute-path@.AbsolutePathBuf needs { std.sys.Fs } fails { PermissionIntersectionError } {
+    let .Some(tmp) = @codex-utils-absolute-path@.AbsolutePathBuf.from_wire_path("/tmp") else { fail unsupported_path("/tmp") }
+    nearest_physical(tmp)?
+}
+priv fn strict_existing(path:@codex-utils-absolute-path@.AbsolutePathBuf) -> @codex-utils-absolute-path@.AbsolutePathBuf needs { std.sys.Fs } fails { PermissionIntersectionError } {
+    path.canonicalize() catch { e => fail unsupported_path("${path}: ${e.path}") }
+}
+priv fn restriction_exists(path:@codex-utils-absolute-path@.AbsolutePathBuf) -> bool needs { std.sys.Fs } {
+    match try std.sys.Fs.stat_follow_os(std.path.OsPath.from_str(path.as_path())) {
+        .Ok(_) => true,
+        .Err(error) => !missing_target(error),
+    }
+}
+
+priv fn intersect_literal(path:@codex-utils-path-uri@.PathUri, entry:FileSystemSandboxEntry) -> FileSystemPath needs { std.sys.Fs, std.sys.Env } fails { PermissionIntersectionError } {
+    let .Some(name) = native_uri_path(path) else { fail unsupported_path("expected a host-native permission path") }
+    if std.os.target() is .MacOs && entry.access.can_write() {
+        let normalized = name.normalize_system_aliases() catch { e => fail unsupported_path(e.path) }
+        return intersection_uri(normalized)?
+    }
+    if entry.access == .Read && metadata_name(name) && is_link(name) && name.parent() is .Some(parent) &&
+        (try parent.canonicalize()) is .Ok(real) && normalize_effective(parent) == real {
+        return intersection_uri(real.join_literal(leaf_name(name)))?
+    }
+    let physical = if entry.access.can_write() || (entry.access == .Read && !entry.skips_missing_path() && restriction_exists(name)) {
+        strict_existing(name)?
+    } else { nearest_physical(name)? }
+    if !entry.access.can_write() && normalize_effective(name) != physical {
+        fail unsupported_path("symlinked restriction: ${name}")
+    }
+    intersection_uri(physical)?
+}
+
+priv fn normalize_intersection(
+    mut fs:FileSystemSandboxPolicy, shared_defaults:bool, minimal:FileSystemSandboxEntry, mut boundaries:Vec<@codex-utils-absolute-path@.AbsolutePathBuf>
+) needs { std.sys.Env, std.sys.Fs } fails { PermissionIntersectionError } {
+    for entry in fs.entries {
+        if entry.inherited_metadata_source() is .Some(source) { append_unique_absolute(mut boundaries,source) }
+    }
+    fs.entries.retain(|entry| entry.inherited_metadata_source() is .None && (!shared_defaults || entry != minimal))
+    if fs.include_platform_defaults() { fail PermissionIntersectionError.PlatformDefaults }
+    for i in 0..fs.entries.len() {
+        let entry = fs.entries[i].clone()
+        match entry.path {
+            .Path { path } => { fs.entries[i].path = intersect_literal(path,entry)? },
+            .GlobPattern { pattern } => {
+                if entry.access != .Deny || entry.skips_missing_path() {
+                    fail unsupported_path("glob permissions: ${pattern}")
+                }
+            },
+            .Special { value } => match value {
+                .Root | .Tmpdir => {},
+                .SlashTmp => { if !entry.access.can_write() { fs.entries[i].path = intersection_uri(tmp_physical()?)? } },
+                .Minimal => fail PermissionIntersectionError.PlatformDefaults,
+                _ => fail unsupported_path(std.json.encode(value)),
+            },
+        }
+    }
+}
+
+priv fn extract_temp(mut fs:FileSystemSandboxPolicy) -> bool fails { PermissionIntersectionError } {
+    let granted = false
+    for entry in fs.entries {
+        if !(entry.path is .Special { value:.Tmpdir }) { continue }
+        if granted || !entry.access.can_write() || entry.skips_missing_path() {
+            fail unsupported_path(":tmpdir restrictions require executor-local bindings")
+        }
+        granted = true
+    }
+    fs.entries.retain(|entry| !(entry.path is .Special { value:.Tmpdir }))
+    granted
+}
+priv fn intersection_root(entry:FileSystemSandboxEntry) -> Option<@codex-utils-absolute-path@.AbsolutePathBuf> {
+    match entry.path {
+        .Path { path } => native_uri_path(path),
+        .Special { value:.Root } => @codex-utils-absolute-path@.AbsolutePathBuf.from_wire_path("/"),
+        _ => .None,
+    }
+}
+
+priv fn effective_mode(fs:FileSystemSandboxPolicy, deny:Option<ReadDenyMatcher>, path:@codex-utils-absolute-path@.AbsolutePathBuf, cwd:str) -> FileSystemAccessMode
+        needs { std.sys.Env, std.sys.Fs } {
+    if deny is .Some(matcher) && matcher.is_local_path_read_denied(path.as_path()) { return .Deny }
+    if fs.can_write_local_path_with_cwd(path.as_path(),cwd) { return .Write }
+    if fs.can_read_local_path_with_cwd(path.as_path(),cwd) { return .Read }
+    .Deny
+}
+priv fn intersect_mode(a:FileSystemAccessMode, b:FileSystemAccessMode) -> FileSystemAccessMode {
+    if a == .Deny || b == .Deny { return .Deny }
+    if a == .Write && b == .Write { return .Write }
+    .Read
+}
+priv fn intersection_denials(fs:FileSystemSandboxPolicy, cwd:str) -> Option<ReadDenyMatcher>
+        needs { std.sys.Env, std.sys.Fs } fails { PermissionIntersectionError } {
+    ReadDenyMatcher.try_new_for_local_paths(fs,cwd) catch { err => fail unsupported_path(err.message) }
+}

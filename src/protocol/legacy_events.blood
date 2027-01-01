@@ -1,0 +1,220 @@
+
+priv fn agent_message_event(item:AgentMessageItem, move message:str, move moderation:Option<TargetedAnswerModeration>) -> EventMsg {
+    .AgentMessage(AgentMessageEvent {
+        message:move message, moderation:move moderation, phase:item.phase.clone(),
+        memory_citation:item.memory_citation.clone(), delivery:item.delivery, questions:item.questions.clone(),
+        file_environment:item.file_environment.clone(),
+    })
+}
+pub fn AgentMessageItem.as_legacy_events(item:AgentMessageItem) -> Vec<EventMsg> {
+    if item.moderation is .Some(decision) {
+        let moderation = TargetedAnswerModeration {
+            item_id:item.id.clone(), moderated:decision.moderated, display:decision.display.clone(),
+            prompt_wellbeing_results:decision.prompt_wellbeing_results.clone(),
+        }
+        return [agent_message_event(item,item.source_text(),.Some(move moderation))]
+    }
+    let events = Vec.with_capacity<EventMsg>(item.content.len())
+    for part in item.content {
+        match part { .Text { text } => events.push(agent_message_event(item,text.clone(),.None)) }
+    }
+    move events
+}
+pub fn EnteredReviewModeItem.as_legacy_event(item:EnteredReviewModeItem, turn_id:str) -> EventMsg {
+    .EnteredReviewMode(EnteredReviewModeEvent {
+        target:item.target.clone(), user_facing_hint:.Some(item.user_facing_hint.clone()),
+        turn_id:.Some(turn_id.clone()), item_id:.Some(item.id.clone()),
+    })
+}
+pub fn ExitedReviewModeItem.as_legacy_event(item:ExitedReviewModeItem, turn_id:str) -> EventMsg {
+    .ExitedReviewMode(ExitedReviewModeEvent {
+        turn_id:.Some(turn_id.clone()), item_id:.Some(item.id.clone()), review_output:item.review_output.clone(),
+    })
+}
+pub fn ReasoningItem.as_legacy_events(item:ReasoningItem, show_raw:bool) -> Vec<EventMsg> {
+    let events = Vec.new<EventMsg>()
+    for summary in item.summary_text { events.push(.AgentReasoning(AgentReasoningEvent { text:summary.clone() })) }
+    if show_raw {
+        for text in item.raw_content {
+            events.push(.AgentReasoningRawContent(AgentReasoningRawContentEvent { text:text.clone() }))
+        }
+    }
+    move events
+}
+priv fn string_or_empty(value:Option<str>) -> str {
+    if value is .Some(text) { return text.clone() }
+    ""
+}
+priv fn duration_or_zero(value:Option<Duration>) -> Duration {
+    if value is .Some(d) { return d }
+    Duration { secs:0, nanos:0 }
+}
+pub fn CommandExecutionItem.as_legacy_begin_event(item:CommandExecutionItem, turn_id:str, started_at_ms:i64) -> EventMsg {
+    .ExecCommandBegin(ExecCommandBeginEvent {
+        call_id:item.id.clone(), plugin_id:item.plugin_id.clone(), script_path:item.script_path.clone(),
+        process_id:item.process_id.clone(), turn_id:turn_id.clone(), command:item.command.clone(),
+        cwd:item.cwd.clone(), parsed_cmd:item.parsed_cmd.clone(), source:item.source, interaction_input:item.interaction_input.clone(),
+        started_at_ms,
+    })
+}
+priv fn command_end(item:CommandExecutionItem, turn_id:str, completed_at_ms:i64) -> Option<EventMsg> {
+    let status:ExecCommandStatus = match item.status {
+        .InProgress => return .None, .Completed => .Completed, .Failed => .Failed, .Declined => .Declined,
+    }
+    .Some(.ExecCommandEnd(ExecCommandEndEvent {
+        call_id:item.id.clone(), plugin_id:item.plugin_id.clone(), script_path:item.script_path.clone(),
+        process_id:item.process_id.clone(), turn_id:turn_id.clone(), command:item.command.clone(),
+        cwd:item.cwd.clone(), parsed_cmd:item.parsed_cmd.clone(), source:item.source, interaction_input:item.interaction_input.clone(),
+        completed_at_ms, aggregated_output:string_or_empty(item.aggregated_output), status,
+        exit_code:match item.exit_code { .Some(code) => code, .None => 0 },
+        duration:duration_or_zero(item.duration),
+    }))
+}
+priv fn dynamic_begin(item:DynamicToolCallItem, turn_id:str, started_at_ms:i64) -> EventMsg {
+    .DynamicToolCallRequest(DynamicToolCallRequest {
+        call_id:item.id.clone(), turn_id:turn_id.clone(), started_at_ms, ns:item.ns.clone(),
+        tool:item.tool.clone(), arguments:item.arguments.clone(),
+    })
+}
+priv fn dynamic_end(item:DynamicToolCallItem, turn_id:str, completed_at_ms:i64) -> Option<EventMsg> {
+    if item.status == .InProgress { return .None }
+    .Some(.DynamicToolCallResponse(DynamicToolCallResponseEvent {
+        call_id:item.id.clone(), turn_id:turn_id.clone(), completed_at_ms, ns:item.ns.clone(),
+        tool:item.tool.clone(), arguments:item.arguments.clone(),
+        content_items:match item.content_items { .Some(items) => items.clone(), .None => [] },
+        success:item.success == .Some(true), error:item.error.clone(), duration:duration_or_zero(item.duration),
+    }))
+}
+priv fn activity_event(item:SubAgentActivityItem, occurred_at_ms:i64) -> EventMsg {
+    .SubAgentActivity(SubAgentActivityEvent {
+        model:item.model.clone(), reasoning_effort:item.reasoning_effort.clone(), event_id:item.id.clone(), occurred_at_ms,
+        agent_thread_id:item.agent_thread_id, agent_path:item.agent_path.clone(), kind:item.kind,
+    })
+}
+pub fn WebSearchItem.as_legacy_event(item:WebSearchItem) -> EventMsg {
+    .WebSearchEnd(WebSearchEndEvent {
+        call_id:item.id.clone(), query:item.query.clone(), action:item.action.clone(), results:item.results.clone(),
+    })
+}
+pub fn ImageGenerationItem.as_legacy_event(item:ImageGenerationItem) -> EventMsg {
+    let path:Option<@codex-utils-path-uri@.LegacyAppPathString> = .None
+    if item.saved_path is .Some(saved) { path = .Some(@codex-utils-path-uri@.LegacyAppPathString.from_path(saved.as_path().to_owned())) }
+    .ImageGenerationEnd(ImageGenerationEndEvent {
+        call_id:item.id.clone(), status:item.status.clone(), revised_prompt:item.revised_prompt.clone(),
+        image:.Inline { result:item.result.clone() }, saved_path:move path, input_images:[], image_metadata:Map.new(),
+    })
+}
+pub fn FileChangeItem.as_legacy_begin_event(item:FileChangeItem, turn_id:str) -> EventMsg {
+    .PatchApplyBegin(PatchApplyBeginEvent {
+        environment_cwd:item.environment_cwd.clone(), call_id:item.id.clone(), turn_id:turn_id.clone(),
+        auto_approved:item.auto_approved == .Some(true), changes:item.changes.clone(),
+    })
+}
+pub fn FileChangeItem.as_legacy_end_event(item:FileChangeItem, turn_id:str) -> Option<EventMsg> {
+    let .Some(status) = item.status else { return .None }
+    .Some(.PatchApplyEnd(PatchApplyEndEvent {
+        environment_cwd:item.environment_cwd.clone(), call_id:item.id.clone(), turn_id:turn_id.clone(),
+        stdout:string_or_empty(item.stdout), stderr:string_or_empty(item.stderr),
+        success:status == .Completed, changes:item.changes.clone(), status,
+    }))
+}
+priv fn invocation(item:McpToolCallItem) -> McpInvocation {
+    McpInvocation {
+        server:item.server.clone(), environment_id:item.environment_id.clone(), tool:item.tool.clone(),
+        arguments:if item.arguments.is_null() { .None } else { .Some(item.arguments.clone()) },
+    }
+}
+pub fn McpToolCallItem.as_legacy_begin_event(item:McpToolCallItem, turn_id:str) -> EventMsg {
+    .McpToolCallBegin(McpToolCallBeginEvent {
+        call_id:item.id.clone(), turn_id:turn_id.clone(), invocation:invocation(item),
+        connector_id:item.connector_id.clone(), mcp_app_resource_uri:item.mcp_app_resource_uri.clone(),
+        mcp_app_ui:item.mcp_app_ui.clone(), link_id:item.link_id.clone(), app_name:item.app_name.clone(),
+        action_name:item.action_name.clone(), plugin_id:item.plugin_id.clone(), read_only_hint:item.read_only_hint,
+    })
+}
+pub fn McpToolCallItem.as_legacy_end_event(item:McpToolCallItem, turn_id:str) -> Option<EventMsg> {
+    let .Some(duration) = item.duration else { return .None }
+    let result:McpToolResult = if item.result is .Some(value) { .Ok(value.clone()) }
+        else if item.error is .Some(error) { .Err(error.message.clone()) } else { return .None }
+    .Some(.McpToolCallEnd(McpToolCallEndEvent {
+        call_id:item.id.clone(), turn_id:turn_id.clone(), invocation:invocation(item),
+        connector_id:item.connector_id.clone(), mcp_app_resource_uri:item.mcp_app_resource_uri.clone(),
+        mcp_app_ui:item.mcp_app_ui.clone(), link_id:item.link_id.clone(), app_name:item.app_name.clone(),
+        action_name:item.action_name.clone(), plugin_id:item.plugin_id.clone(), read_only_hint:item.read_only_hint,
+        duration, result:move result,
+    }))
+}
+priv fn single_event(move event:Option<EventMsg>) -> Vec<EventMsg> {
+    if move event is .Some(value) { return [move value] }
+    []
+}
+pub fn TurnItem.as_legacy_events(item:TurnItem, show_raw:bool) -> Vec<EventMsg> {
+    match item {
+        .UserMessage(data) => [data.as_legacy_event()],
+        .AgentMessage(data) => data.as_legacy_events(),
+        .WebSearch(data) => [data.as_legacy_event()],
+        .ImageView(data) => [.ViewImageToolCall(ViewImageToolCallEvent {
+            environment_id:data.environment_id.clone(), call_id:data.id.clone(), path:data.path.clone(),
+        })],
+        .ImageGeneration(data) => [data.as_legacy_event()],
+        .FileChange(data) => single_event(data.as_legacy_end_event("")),
+        .McpToolCall(data) => single_event(data.as_legacy_end_event("")),
+        .Reasoning(data) => data.as_legacy_events(show_raw),
+        .ContextCompaction(data) => [data.as_legacy_event()],
+        _ => [],
+    }
+}
+
+pub trait HasLegacyEvent {
+    fn as_legacy_events(event:Self, show_raw:bool) -> Vec<EventMsg>
+}
+impl HasLegacyEvent for ItemStartedEvent {
+    fn as_legacy_events(event:Self, _show_raw:bool) -> Vec<EventMsg> {
+        match event.item {
+            .WebSearch(item) => [.WebSearchBegin(WebSearchBeginEvent { call_id:item.id.clone() })],
+            .ImageGeneration(item) => [.ImageGenerationBegin(ImageGenerationBeginEvent { call_id:item.id.clone() })],
+            .FileChange(item) => [item.as_legacy_begin_event(event.turn_id)],
+            .McpToolCall(item) => [item.as_legacy_begin_event(event.turn_id)],
+            .CommandExecution(item) => [item.as_legacy_begin_event(event.turn_id,event.started_at_ms)],
+            .DynamicToolCall(item) => [dynamic_begin(item,event.turn_id,event.started_at_ms)],
+            .CollabAgentToolCall(item) => single_event(collab_begin(item,event.started_at_ms)),
+            _ => [],
+        }
+    }
+}
+impl HasLegacyEvent for ItemCompletedEvent {
+    fn as_legacy_events(event:Self, show_raw:bool) -> Vec<EventMsg> {
+        match event.item {
+            .McpToolCall(item) => single_event(item.as_legacy_end_event(event.turn_id)),
+            .FileChange(item) => single_event(item.as_legacy_end_event(event.turn_id)),
+            .CommandExecution(item) => single_event(command_end(item,event.turn_id,event.completed_at_ms)),
+            .DynamicToolCall(item) => single_event(dynamic_end(item,event.turn_id,event.completed_at_ms)),
+            .CollabAgentToolCall(item) => single_event(collab_end(item,event.completed_at_ms)),
+            .SubAgentActivity(item) => [activity_event(item,event.completed_at_ms)],
+            .EnteredReviewMode(item) => [item.as_legacy_event(event.turn_id)],
+            .ExitedReviewMode(item) => [item.as_legacy_event(event.turn_id)],
+            _ => event.item.as_legacy_events(show_raw),
+        }
+    }
+}
+impl HasLegacyEvent for AgentMessageContentDeltaEvent {
+    fn as_legacy_events(_event:Self, _show_raw:bool) -> Vec<EventMsg> { [] }
+}
+impl HasLegacyEvent for ReasoningContentDeltaEvent {
+    fn as_legacy_events(_event:Self, _show_raw:bool) -> Vec<EventMsg> { [] }
+}
+impl HasLegacyEvent for ReasoningRawContentDeltaEvent {
+    fn as_legacy_events(_event:Self, _show_raw:bool) -> Vec<EventMsg> { [] }
+}
+impl HasLegacyEvent for EventMsg {
+    fn as_legacy_events(event:Self, show_raw:bool) -> Vec<EventMsg> {
+        match event {
+            .ItemStarted(e) => e.as_legacy_events(show_raw),
+            .ItemCompleted(e) => e.as_legacy_events(show_raw),
+            .AgentMessageContentDelta(e) => e.as_legacy_events(show_raw),
+            .ReasoningContentDelta(e) => e.as_legacy_events(show_raw),
+            .ReasoningRawContentDelta(e) => e.as_legacy_events(show_raw),
+            _ => [],
+        }
+    }
+}

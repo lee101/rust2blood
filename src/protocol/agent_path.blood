@@ -1,0 +1,82 @@
+
+// Agent paths are protocol identifiers, not filesystem paths.
+@derive(std.Eq, std.Ord, std.Hash)
+pub struct AgentPath { priv value:str }
+pub struct AgentPathError { pub message:str }
+
+impl std.Show for AgentPathError {
+    fn show(e:Self, mut out:str) { out.push(e.message) }
+}
+impl std.Show for AgentPath {
+    fn show(p:Self, mut out:str) { out.push(p.value) }
+}
+
+pub fn AgentPath.root() -> AgentPath { AgentPath { value:"/root" } }
+pub fn AgentPath.morpheus() -> AgentPath { AgentPath { value:"/morpheus" } }
+pub fn AgentPath.as_str(p:AgentPath) -> view str { p.value }
+pub fn AgentPath.is_root(p:AgentPath) -> bool { p.value == "/root" }
+pub fn AgentPath.name(p:AgentPath) -> view str {
+    let at = std.text.rfind(p.value,"/") catch { _ => { return p.value } }
+    p.value[at+1..p.value.len()]
+}
+
+priv fn validate_agent_name(name:str) fails { AgentPathError } {
+    if name.is_empty() { fail AgentPathError { message:"agent_name must not be empty" } }
+    if name == "root" || name == "." || name == ".." {
+        fail AgentPathError { message:"agent_name `$name` is reserved" }
+    }
+    if name.contains("/") { fail AgentPathError { message:"agent_name must not contain `/`" } }
+    for c in name.chars() {
+        if !(c >= 97 && c <= 122 || c >= 48 && c <= 57 || c == 95) {
+            fail AgentPathError { message:"agent_name must use only lowercase letters, digits, and underscores" }
+        }
+    }
+}
+
+priv fn validate_segments(path:str) fails { AgentPathError } {
+    for part in path.split("/") { validate_agent_name(part)? }
+}
+
+pub fn AgentPath.from_string(path:str) -> AgentPath fails { AgentPathError } {
+    if path == "/morpheus" { return AgentPath.morpheus() }
+    if path == "/root" { return AgentPath.root() }
+    if !path.starts_with("/root/") {
+        fail AgentPathError { message:"absolute agent paths must start with `/root` or be `/morpheus`" }
+    }
+    if path.ends_with("/") { fail AgentPathError { message:"absolute agent path must not end with `/`" } }
+    validate_segments(path[6..path.len()])?
+    AgentPath { value:path.clone() }
+}
+
+pub fn AgentPath.join(p:AgentPath, name:str) -> AgentPath fails { AgentPathError } {
+    validate_agent_name(name)?
+    AgentPath.from_string("$p/$name")?
+}
+
+pub fn AgentPath.resolve(p:AgentPath, reference:str) -> AgentPath fails { AgentPathError } {
+    if reference.is_empty() { fail AgentPathError { message:"agent path must not be empty" } }
+    if reference.starts_with("/") { return AgentPath.from_string(reference)? }
+    if reference.ends_with("/") { fail AgentPathError { message:"relative agent path must not end with `/`" } }
+    validate_segments(reference)?
+    AgentPath.from_string("$p/$reference")?
+}
+
+impl std.JsonSchema for AgentPath {
+    fn json_schema() -> std.json.Value { std.JsonSchema.json_schema<str>() }
+}
+
+impl std.Json for AgentPath {
+    fn to_json(p:Self, mut out:[u8], mut at:u64) { p.value.to_json(mut out,mut at) }
+    fn from_json(bytes:[u8], mut at:u64) -> Self fails { std.json.Bad } {
+        AgentPath.from_json_at(bytes,mut at,0)?
+    }
+    fn from_json_at(bytes:[u8], mut at:u64, depth:u64) -> Self fails { std.json.Bad } {
+        let value = std.Json.from_json_at<str>(bytes,mut at,depth)?
+        AgentPath.from_string(value) catch {
+            _ => { fail std.json.Bad { at, expected:"absolute agent path", found:.Str } }
+        }
+    }
+    fn absent() -> Self fails { std.json.Bad } {
+        fail std.json.Bad { at:0, expected:"absolute agent path", found:.Missing }
+    }
+}

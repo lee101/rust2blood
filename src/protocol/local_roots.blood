@@ -1,0 +1,166 @@
+
+priv struct ResolvedFileSystemEntry {
+    path:@codex-utils-absolute-path@.AbsolutePathBuf,
+    access:FileSystemAccessMode,
+    ambient_temp_root:bool,
+    optional_read:bool,
+}
+priv fn local_entry_path(rule:FileSystemPath, cwd:Option<@codex-utils-absolute-path@.AbsolutePathBuf>) -> Option<@codex-utils-absolute-path@.AbsolutePathBuf> needs { std.sys.Env, std.sys.Fs } {
+    match rule {
+        .Path { path } => native_uri_path(path),
+        .GlobPattern { .. } => .None,
+        .Special { value } => match value {
+            .Root => if cwd is .Some(_) { @codex-utils-absolute-path@.AbsolutePathBuf.from_wire_path("/") } else { .None },
+            .ProjectRoots { subpath } => {
+                let .Some(root) = cwd else { return .None }
+                if subpath is .Some(path) { return .Some(root.join(path)) }
+                .Some(root.clone())
+            },
+            .Tmpdir => local_temp(),
+            .SlashTmp => slash_temp(),
+            .Unknown { .. } | .InheritedMetadata { .. } | .Minimal => .None,
+        },
+    }
+}
+priv fn local_entries(fs:FileSystemSandboxPolicy, cwd:str, bound:Option<str>) -> Vec<ResolvedFileSystemEntry> needs { std.sys.Env, std.sys.Fs } {
+    let base = local_absolute(cwd)
+    let out = Vec.new<ResolvedFileSystemEntry>()
+    for entry in fs.entries {
+        let .Some(path) = local_entry_path(entry.path,base) else { continue }
+        let ambient = match entry.path {
+            .Special { value:.Tmpdir } | .Special { value:.SlashTmp } => true,
+            .Path { .. } => bound is .Some(name) && path.as_path() == name,
+            _ => false,
+        }
+        out.push(ResolvedFileSystemEntry {
+            path:path.clone(), access:entry.access, ambient_temp_root:ambient,
+            optional_read:entry.access == .Read && entry.skips_missing_path(),
+        })
+    }
+    move out
+}
+
+pub fn FileSystemSandboxPolicy.has_explicit_non_write_entry_for_local_path_with_cwd(fs:FileSystemSandboxPolicy, path:str, cwd:str) -> bool
+        needs { std.sys.Env, std.sys.Fs } {
+    let .Some(candidate) = local_candidate(path,cwd) else { return false }
+    let base = local_absolute(cwd)
+    for entry in fs.entries {
+        if entry.skips_missing_path() || entry.access.can_write() { continue }
+        if local_entry_path(entry.path,base) is .Some(root) && root == candidate { return true }
+    }
+    false
+}
+
+priv fn normalize_effective(path:@codex-utils-absolute-path@.AbsolutePathBuf) -> @codex-utils-absolute-path@.AbsolutePathBuf needs { std.sys.Fs, std.sys.Env } {
+    let current = path.clone()
+    loop {
+        if (try std.sys.Fs.lstat(current.as_path())) is .Ok(_) {
+            if (try @codex-utils-absolute-path@.canonicalize_preserving_symlinks(current.to_path_buf())) is .Ok(real) &&
+                @codex-utils-absolute-path@.AbsolutePathBuf.from_wire_path(real) is .Some(resolved) {
+                if current == resolved { return path.clone() }
+                let raw = path.as_path()
+                let start = current.as_path().len()
+                while start < raw.len() && raw.byte(start) == 47 { start += 1 }
+                return resolved.join_literal(raw[start..raw.len()].clone())
+            }
+        }
+        let .Some(parent) = current.parent() else { break }
+        current = parent.clone()
+    }
+    path.clone()
+}
+priv fn unique_effective(mut out:Vec<@codex-utils-absolute-path@.AbsolutePathBuf>, path:@codex-utils-absolute-path@.AbsolutePathBuf) needs { std.sys.Fs, std.sys.Env } {
+    let normalized = normalize_effective(path)
+    if !out.contains(normalized) { out.push(move normalized) }
+}
+
+priv fn readable_roots(entries:[ResolvedFileSystemEntry], matching:LocalFileSystemPolicyMatcher) -> Vec<@codex-utils-absolute-path@.AbsolutePathBuf>
+        needs { std.sys.Env, std.sys.Fs } {
+    let out = Vec.new<@codex-utils-absolute-path@.AbsolutePathBuf>()
+    for entry in entries {
+        if !entry.access.can_read() { continue }
+        if entry.optional_read && entry.path.parent() is .Some(parent) && local_can_read(matching,parent) { continue }
+        if local_can_read(matching,entry.path) { unique_effective(mut out,entry.path) }
+    }
+    move out
+}
+pub fn FileSystemSandboxPolicy.get_configured_readable_roots_with_cwd(fs:FileSystemSandboxPolicy, cwd:str) -> Vec<@codex-utils-absolute-path@.AbsolutePathBuf> needs { std.sys.Env, std.sys.Fs } {
+    let .Some(ctx) = local_context(cwd) else { return [] }
+    readable_roots(local_entries(fs,cwd,.None),fs.prepare_local_matching(ctx))
+}
+pub fn FileSystemSandboxPolicy.get_readable_roots_with_cwd(fs:FileSystemSandboxPolicy, cwd:str) -> Vec<@codex-utils-absolute-path@.AbsolutePathBuf> needs { std.sys.Env, std.sys.Fs } {
+    if fs.has_full_disk_read_access() { return [] }
+    fs.get_configured_readable_roots_with_cwd(cwd)
+}
+pub fn FileSystemSandboxPolicy.has_configured_writable_roots_with_cwd(fs:FileSystemSandboxPolicy, cwd:str) -> bool needs { std.sys.Env, std.sys.Fs } {
+    let .Some(ctx) = local_context(cwd) else { return false }
+    fs.has_configured_writable_roots(ctx)
+}
+pub fn FileSystemSandboxPolicy.configured_writable_roots_with_cwd(fs:FileSystemSandboxPolicy, cwd:str) -> Vec<@codex-utils-absolute-path@.AbsolutePathBuf> needs { std.sys.Env, std.sys.Fs } {
+    if fs.has_full_disk_write_access() { return [] }
+    let .Some(ctx) = local_context(cwd) else { return [] }
+    let matching = fs.prepare_local_matching(ctx)
+    let out = Vec.new<@codex-utils-absolute-path@.AbsolutePathBuf>()
+    for entry in local_entries(fs,cwd,.None) {
+        if entry.access.can_write() && local_can_write(matching,entry.path) { unique_effective(mut out,entry.path) }
+    }
+    move out
+}
+
+priv fn unreadable_roots(entries:[ResolvedFileSystemEntry], matching:Option<LocalFileSystemPolicyMatcher>, preserve:bool) -> Vec<@codex-utils-absolute-path@.AbsolutePathBuf>
+        needs { std.sys.Env, std.sys.Fs } {
+    let out = Vec.new<@codex-utils-absolute-path@.AbsolutePathBuf>()
+    let aliases = Vec.new<@codex-utils-absolute-path@.AbsolutePathBuf>()
+    for entry in entries {
+        if entry.access != .Deny || entry.path.as_path() == "/" { continue }
+        if matching is .Some(matcher) && local_can_read(matcher,entry.path) { continue }
+        unique_effective(mut out,entry.path)
+        if preserve { aliases.push(entry.path.clone()) }
+    }
+    for path in aliases { if !out.contains(path) { out.push(path.clone()) } }
+    move out
+}
+priv fn unreadable_paths(fs:FileSystemSandboxPolicy, cwd:str, preserve:bool) -> Vec<@codex-utils-absolute-path@.AbsolutePathBuf> needs { std.sys.Fs, std.sys.Env } {
+    if fs.kind != .Restricted { return [] }
+    let matching:Option<LocalFileSystemPolicyMatcher> = if local_context(cwd) is .Some(ctx) {
+        .Some(fs.prepare_local_matching(ctx))
+    } else { .None }
+    unreadable_roots(local_entries(fs,cwd,.None),matching,preserve)
+}
+pub fn FileSystemSandboxPolicy.get_unreadable_roots_with_cwd(fs:FileSystemSandboxPolicy, cwd:str) -> Vec<@codex-utils-absolute-path@.AbsolutePathBuf> needs { std.sys.Env, std.sys.Fs } {
+    unreadable_paths(fs,cwd,false)
+}
+pub fn FileSystemSandboxPolicy.get_unreadable_roots_with_cwd_preserving_symlinks(fs:FileSystemSandboxPolicy, cwd:str) -> Vec<@codex-utils-absolute-path@.AbsolutePathBuf> needs { std.sys.Env, std.sys.Fs } {
+    unreadable_paths(fs,cwd,true)
+}
+
+pub fn FileSystemSandboxPolicy.get_unreadable_globs_with_cwd(fs:FileSystemSandboxPolicy, cwd:str) -> Vec<str> needs { std.sys.Env } {
+    if fs.kind != .Restricted { return [] }
+    let out = Vec.new<str>()
+    for entry in fs.entries {
+        if entry.access == .Deny && entry.path is .GlobPattern { pattern } {
+            let name = @codex-utils-absolute-path@.AbsolutePathBuf.resolve_path_against_base(pattern,cwd).to_path_buf()
+            if !out.contains(name) { out.push(move name) }
+        }
+    }
+    out.sort()
+    move out
+}
+pub fn FileSystemSandboxPolicy.with_expanded_deny_globs(fs:FileSystemSandboxPolicy, paths:[@codex-utils-absolute-path@.AbsolutePathBuf]) -> FileSystemSandboxPolicy fails { std.json.Bad } {
+    let result = fs.clone()
+    result.entries.retain(|entry| !(entry.path is .GlobPattern { .. }))
+    for path in paths { result.entries.push(FileSystemSandboxEntry.new(.Path { path:absolute_uri(path)? },.Deny)) }
+    move result
+}
+pub fn FileSystemSandboxPolicy.with_additional_readable_roots(fs:FileSystemSandboxPolicy, cwd:str, paths:[@codex-utils-absolute-path@.AbsolutePathBuf]) -> FileSystemSandboxPolicy
+        needs { std.sys.Fs, std.sys.Env } fails { std.json.Bad } {
+    let result = fs.clone()
+    if !fs.has_full_disk_read_access() {
+        for path in paths {
+            if !result.can_read_local_path_with_cwd(path.as_path(),cwd) {
+                result.entries.push(FileSystemSandboxEntry.new(.Path { path:absolute_uri(path)? },.Read))
+            }
+        }
+    }
+    move result
+}

@@ -1,0 +1,327 @@
+
+// Blood enum payloads are immutable while borrowed. Rebuild the selected
+// variant once, moving the (potentially large) message and media buffers.
+priv struct ResponseChange {
+    set_id:bool = false
+    id:Option<ResponseItemId> = .None
+    clear_encrypted:bool = false
+    swap_metadata:bool = false
+    metadata:Option<InternalChatMessageMetadataPassthrough> = .None
+}
+priv fn change_id(move id:Option<ResponseItemId>, mut change:ResponseChange) -> Option<ResponseItemId> {
+    if change.set_id { return std.mem.replace(mut change.id,.None) }
+    move id
+}
+priv fn exchange_metadata(move meta:Option<InternalChatMessageMetadataPassthrough>, mut change:ResponseChange) -> Option<InternalChatMessageMetadataPassthrough> {
+    if change.swap_metadata { return std.mem.replace(mut change.metadata,move meta) }
+    move meta
+}
+priv fn edit_response(mut item:ResponseItem, mut change:ResponseChange) {
+    let clear = change.clear_encrypted
+    let old = std.mem.replace(mut item,.Other)
+    item = match move old {
+        .AdditionalTools { id, role, tools } => .AdditionalTools {
+            id:change_id(move id,mut change),
+            role:move role,
+            tools:move tools,
+        },
+        .Message { encrypted_content, status, id, role, content, phase, internal_chat_message_metadata_passthrough:meta } => .Message {
+            encrypted_content:if clear { .None } else { move encrypted_content },
+            status:move status,
+            id:change_id(move id,mut change),
+            role:move role,
+            content:move content,
+            phase:move phase,
+            internal_chat_message_metadata_passthrough:exchange_metadata(move meta,mut change),
+        },
+        .AgentMessage { id, author, recipient, content, internal_chat_message_metadata_passthrough:meta } => .AgentMessage {
+            id:change_id(move id,mut change),
+            author:move author,
+            recipient:move recipient,
+            content:move content,
+            internal_chat_message_metadata_passthrough:exchange_metadata(move meta,mut change),
+        },
+        .Reasoning { id, summary, content, encrypted_content, internal_chat_message_metadata_passthrough:meta } => .Reasoning {
+            id:change_id(move id,mut change),
+            summary:move summary,
+            content:move content,
+            encrypted_content:if clear { .None } else { move encrypted_content },
+            internal_chat_message_metadata_passthrough:exchange_metadata(move meta,mut change),
+        },
+        .LocalShellCall { encrypted_content, id, call_id, status, action, internal_chat_message_metadata_passthrough:meta } => .LocalShellCall {
+            encrypted_content:if clear { .None } else { move encrypted_content },
+            id:change_id(move id,mut change),
+            call_id:move call_id,
+            status:move status,
+            action:move action,
+            internal_chat_message_metadata_passthrough:exchange_metadata(move meta,mut change),
+        },
+        .FunctionCall { encrypted_content, status, id, name, ns, arguments, encrypted_function_args, call_id, internal_chat_message_metadata_passthrough:meta } => .FunctionCall {
+            encrypted_content:if clear { .None } else { move encrypted_content },
+            status:move status,
+            id:change_id(move id,mut change),
+            name:move name,
+            ns:move ns,
+            arguments:move arguments,
+            encrypted_function_args:move encrypted_function_args,
+            call_id:move call_id,
+            internal_chat_message_metadata_passthrough:exchange_metadata(move meta,mut change),
+        },
+        .ToolSearchCall { encrypted_content, id, call_id, status, execution, arguments, internal_chat_message_metadata_passthrough:meta } => .ToolSearchCall {
+            encrypted_content:if clear { .None } else { move encrypted_content },
+            id:change_id(move id,mut change),
+            call_id:move call_id,
+            status:move status,
+            execution:move execution,
+            arguments:move arguments,
+            internal_chat_message_metadata_passthrough:exchange_metadata(move meta,mut change),
+        },
+        .FunctionCallOutput { id, call_id, name, ns, output, internal_chat_message_metadata_passthrough:meta } => .FunctionCallOutput {
+            id:change_id(move id,mut change),
+            call_id:move call_id,
+            name:move name,
+            ns:move ns,
+            output:move output,
+            internal_chat_message_metadata_passthrough:exchange_metadata(move meta,mut change),
+        },
+        .CustomToolCall { encrypted_content, id, status, call_id, name, ns, input, internal_chat_message_metadata_passthrough:meta } => .CustomToolCall {
+            encrypted_content:if clear { .None } else { move encrypted_content },
+            id:change_id(move id,mut change),
+            status:move status,
+            call_id:move call_id,
+            name:move name,
+            ns:move ns,
+            input:move input,
+            internal_chat_message_metadata_passthrough:exchange_metadata(move meta,mut change),
+        },
+        .CustomToolCallOutput { id, call_id, name, output, internal_chat_message_metadata_passthrough:meta } => .CustomToolCallOutput {
+            id:change_id(move id,mut change),
+            call_id:move call_id,
+            name:move name,
+            output:move output,
+            internal_chat_message_metadata_passthrough:exchange_metadata(move meta,mut change),
+        },
+        .ToolSearchOutput { id, call_id, status, execution, tools, internal_chat_message_metadata_passthrough:meta } => .ToolSearchOutput {
+            id:change_id(move id,mut change),
+            call_id:move call_id,
+            status:move status,
+            execution:move execution,
+            tools:move tools,
+            internal_chat_message_metadata_passthrough:exchange_metadata(move meta,mut change),
+        },
+        .WebSearchCall { encrypted_content, id, status, action, internal_chat_message_metadata_passthrough:meta } => .WebSearchCall {
+            encrypted_content:if clear { .None } else { move encrypted_content },
+            id:change_id(move id,mut change),
+            status:move status,
+            action:move action,
+            internal_chat_message_metadata_passthrough:exchange_metadata(move meta,mut change),
+        },
+        .ImageGenerationCall { encrypted_content, id, status, revised_prompt, result, internal_chat_message_metadata_passthrough:meta } => .ImageGenerationCall {
+            encrypted_content:if clear { .None } else { move encrypted_content },
+            id:change_id(move id,mut change),
+            status:move status,
+            revised_prompt:move revised_prompt,
+            result:move result,
+            internal_chat_message_metadata_passthrough:exchange_metadata(move meta,mut change),
+        },
+        .Compaction { id, encrypted_content, internal_chat_message_metadata_passthrough:meta } => .Compaction {
+            id:change_id(move id,mut change),
+            encrypted_content:if clear { "" } else { move encrypted_content },
+            internal_chat_message_metadata_passthrough:exchange_metadata(move meta,mut change),
+        },
+        .ConfigurationUpdate { reasoning } => .ConfigurationUpdate { reasoning:move reasoning },
+        .CompactionTrigger => .CompactionTrigger,
+        .ContextCompaction { id, encrypted_content, internal_chat_message_metadata_passthrough:meta } => .ContextCompaction {
+            id:change_id(move id,mut change),
+            encrypted_content:if clear { .None } else { move encrypted_content },
+            internal_chat_message_metadata_passthrough:exchange_metadata(move meta,mut change),
+        },
+        .Other => .Other,
+    }
+}
+priv fn take_metadata(mut item:ResponseItem) -> Option<InternalChatMessageMetadataPassthrough> {
+    let change = ResponseChange { swap_metadata:true }
+    edit_response(mut item,mut change)
+    move change.metadata
+}
+priv fn put_metadata(mut item:ResponseItem, move value:Option<InternalChatMessageMetadataPassthrough>) {
+    let change = ResponseChange { swap_metadata:true, metadata:move value }
+    edit_response(mut item,mut change)
+}
+pub fn ResponseItem.set_id(mut item:ResponseItem, move new_id:Option<ResponseItemId>) {
+    let change = ResponseChange { set_id:true, id:move new_id }
+    edit_response(mut item,mut change)
+}
+pub fn ResponseItem.clear_encrypted_content(mut item:ResponseItem) {
+    let change = ResponseChange { clear_encrypted:true }
+    edit_response(mut item,mut change)
+}
+pub fn ResponseItem.item_type(item:ResponseItem) -> str {
+    match item {
+        .AdditionalTools { .. } => "additional_tools",
+        .Message { .. } => "message",
+        .AgentMessage { .. } => "agent_message",
+        .Reasoning { .. } => "reasoning",
+        .LocalShellCall { .. } => "local_shell_call",
+        .FunctionCall { .. } => "function_call",
+        .ToolSearchCall { .. } => "tool_search_call",
+        .FunctionCallOutput { .. } => "function_call_output",
+        .CustomToolCall { .. } => "custom_tool_call",
+        .CustomToolCallOutput { .. } => "custom_tool_call_output",
+        .ToolSearchOutput { .. } => "tool_search_output",
+        .WebSearchCall { .. } => "web_search_call",
+        .ImageGenerationCall { .. } => "image_generation_call",
+        .Compaction { .. } => "compaction",
+        .ConfigurationUpdate { .. } => "configuration_update",
+        .CompactionTrigger => "compaction_trigger",
+        .ContextCompaction { .. } => "context_compaction",
+        .Other => "other",
+    }
+}
+pub fn ResponseItem.id_prefix(item:ResponseItem) -> Option<str> {
+    match item {
+        .AdditionalTools { .. } => .Some("at"),
+        .Message { .. } => .Some("msg"),
+        .AgentMessage { .. } => .Some("amsg"),
+        .Reasoning { .. } => .Some("rs"),
+        .LocalShellCall { .. } => .Some("lsh"),
+        .FunctionCall { .. } => .Some("fc"),
+        .ToolSearchCall { .. } => .Some("tsc"),
+        .FunctionCallOutput { .. } => .Some("fco"),
+        .CustomToolCall { .. } => .Some("ctc"),
+        .CustomToolCallOutput { .. } => .Some("ctco"),
+        .ToolSearchOutput { .. } => .Some("tso"),
+        .WebSearchCall { .. } => .Some("ws"),
+        .ImageGenerationCall { .. } => .Some("ig"),
+        .Compaction { .. } => .Some("cmp"),
+        .ConfigurationUpdate { .. } => .None,
+        .CompactionTrigger => .None,
+        .ContextCompaction { .. } => .Some("cmp"),
+        .Other => .None,
+    }
+}
+pub fn ResponseItem.is_user_message(item:ResponseItem) -> bool {
+    item is .Message { role, .. } && role == "user"
+}
+pub fn ResponseItem.id(item:ResponseItem) -> Option<view ResponseItemId> from { item } {
+    match item {
+        .AdditionalTools { id:.Some(value), .. } => .Some(value),
+        .Message { id:.Some(value), .. } => .Some(value),
+        .AgentMessage { id:.Some(value), .. } => .Some(value),
+        .Reasoning { id:.Some(value), .. } => .Some(value),
+        .LocalShellCall { id:.Some(value), .. } => .Some(value),
+        .FunctionCall { id:.Some(value), .. } => .Some(value),
+        .ToolSearchCall { id:.Some(value), .. } => .Some(value),
+        .FunctionCallOutput { id:.Some(value), .. } => .Some(value),
+        .CustomToolCall { id:.Some(value), .. } => .Some(value),
+        .CustomToolCallOutput { id:.Some(value), .. } => .Some(value),
+        .ToolSearchOutput { id:.Some(value), .. } => .Some(value),
+        .WebSearchCall { id:.Some(value), .. } => .Some(value),
+        .ImageGenerationCall { id:.Some(value), .. } => .Some(value),
+        .Compaction { id:.Some(value), .. } => .Some(value),
+        .ContextCompaction { id:.Some(value), .. } => .Some(value),
+        _ => .None,
+    }
+}
+pub fn ResponseItem.internal_chat_message_metadata_passthrough(item:ResponseItem) -> Option<view InternalChatMessageMetadataPassthrough> from { item } {
+    match item {
+        .Message { internal_chat_message_metadata_passthrough:.Some(value), .. } => .Some(value),
+        .AgentMessage { internal_chat_message_metadata_passthrough:.Some(value), .. } => .Some(value),
+        .Reasoning { internal_chat_message_metadata_passthrough:.Some(value), .. } => .Some(value),
+        .LocalShellCall { internal_chat_message_metadata_passthrough:.Some(value), .. } => .Some(value),
+        .FunctionCall { internal_chat_message_metadata_passthrough:.Some(value), .. } => .Some(value),
+        .ToolSearchCall { internal_chat_message_metadata_passthrough:.Some(value), .. } => .Some(value),
+        .FunctionCallOutput { internal_chat_message_metadata_passthrough:.Some(value), .. } => .Some(value),
+        .CustomToolCall { internal_chat_message_metadata_passthrough:.Some(value), .. } => .Some(value),
+        .CustomToolCallOutput { internal_chat_message_metadata_passthrough:.Some(value), .. } => .Some(value),
+        .ToolSearchOutput { internal_chat_message_metadata_passthrough:.Some(value), .. } => .Some(value),
+        .WebSearchCall { internal_chat_message_metadata_passthrough:.Some(value), .. } => .Some(value),
+        .ImageGenerationCall { internal_chat_message_metadata_passthrough:.Some(value), .. } => .Some(value),
+        .Compaction { internal_chat_message_metadata_passthrough:.Some(value), .. } => .Some(value),
+        .ContextCompaction { internal_chat_message_metadata_passthrough:.Some(value), .. } => .Some(value),
+        _ => .None,
+    }
+}
+pub fn ResponseItem.turn_id(item:ResponseItem) -> Option<view str> from { item } {
+    if item.internal_chat_message_metadata_passthrough() is .Some(meta) &&
+            meta.turn_id is .Some(id) && !id.is_empty() { return .Some(id) }
+    .None
+}
+pub fn ResponseItem.set_turn_id_if_missing(mut item:ResponseItem, turn_id:str) {
+    if turn_id.is_empty() || item.turn_id() is .Some(_) { return }
+    let meta = take_metadata(mut item)
+    set_missing_turn(mut meta,turn_id)
+    put_metadata(mut item,move meta)
+}
+pub fn ResponseItem.set_create_time_if_missing(mut item:ResponseItem, move when:std.json.Number) {
+    match item {
+        .Message { role, .. } => { if role != "user" && role != "developer" { return } },
+        .AgentMessage { .. } | .FunctionCallOutput { .. } | .CustomToolCallOutput { .. } | .ToolSearchOutput { .. } => {},
+        _ => return,
+    }
+    let meta = match move take_metadata(mut item) {
+        .Some(value) => move value,
+        .None => InternalChatMessageMetadataPassthrough {},
+    }
+    if meta.create_time is .None { meta.create_time = .Some(move when) }
+    put_metadata(mut item,.Some(move meta))
+}
+pub fn ResponseItem.clear_internal_chat_message_metadata_passthrough(mut item:ResponseItem) {
+    put_metadata(mut item,.None)
+}
+priv fn clear_content_metadata(mut item:ResponseItem, clear_kinds:bool) {
+    let .Some(value) = move take_metadata(mut item) else { return }
+    value.content_item_metadata = .None
+    if clear_kinds { value.content_item_kinds = .None }
+    if value != (InternalChatMessageMetadataPassthrough {}) { put_metadata(mut item,.Some(move value)) }
+}
+pub fn ResponseItem.clear_content_item_kinds(mut item:ResponseItem) { clear_content_metadata(mut item,true) }
+pub fn ResponseItem.clear_content_item_metadata(mut item:ResponseItem) { clear_content_metadata(mut item,false) }
+
+// Indexing the original content avoids cloning large inline URLs when only
+// file IDs or positions are needed.
+pub fn ResponseItem.media_slots(item:ResponseItem) -> u64 {
+    match item {
+        .Message { content, .. } => content.len(),
+        .FunctionCallOutput { output, .. } | .CustomToolCallOutput { output, .. } => {
+            if output.body is .ContentItems(parts) { return parts.len() }
+            0
+        },
+        _ => 0,
+    }
+}
+pub fn ResponseItem.audio_at(item:ResponseItem, index:u64) -> Option<view AudioReference> from { item } {
+    match item {
+        .Message { content, .. } => {
+            if index < content.len() && content[index] is .InputAudio { audio } { return .Some(audio) }
+        },
+        .FunctionCallOutput { output, .. } | .CustomToolCallOutput { output, .. } => {
+            if output.body is .ContentItems(parts) && index < parts.len() && parts[index] is .InputAudio { audio } {
+                return .Some(audio)
+            }
+        },
+        _ => {},
+    }
+    .None
+}
+pub fn ResponseItem.audio_parts(item:ResponseItem) -> Vec<(u64,AudioReference)> {
+    let result = Vec.new<(u64,AudioReference)>()
+    for i in 0..item.media_slots() {
+        if item.audio_at(i) is .Some(audio) { result.push((i,audio.to_owned())) }
+    }
+    move result
+}
+pub fn ResponseItem.audio_references(item:ResponseItem) -> Vec<AudioReference> {
+    let result = Vec.new<AudioReference>()
+    for i in 0..item.media_slots() {
+        if item.audio_at(i) is .Some(audio) { result.push(audio.to_owned()) }
+    }
+    move result
+}
+pub fn ResponseItem.file_audio_ids(item:ResponseItem) -> Vec<str> {
+    let result = Vec.new<str>()
+    for i in 0..item.media_slots() {
+        if item.audio_at(i) is .Some(.File { file_id }) { result.push(file_id.clone()) }
+    }
+    move result
+}

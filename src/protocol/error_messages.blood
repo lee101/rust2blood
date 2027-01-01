@@ -1,0 +1,130 @@
+
+impl std.Show for EnvVarError {
+    fn show(error:Self, mut out:str) {
+        out.push("Missing environment variable: `${error.variable}`.")
+        if error.instructions is .Some(instructions) { out.push(" "); out.push(instructions) }
+    }
+}
+impl std.Show for ProviderRejection {
+    fn show(error:Self, mut out:str) {
+        match error { .Http(response) => response.show(mut out), .Stream(text) => out.push(text) }
+    }
+}
+impl std.Show for ResponseIncompleteError {
+    fn show(error:Self, mut out:str) { out.push("Incomplete response returned, reason: ${error.reason}") }
+}
+impl std.Show for RetryLimitReachedError {
+    fn show(error:Self, mut out:str) {
+        out.push("exceeded retry limit, last status: ${error.status} ${reason(error.status)}")
+        if error.request_id is .Some(id) { out.push(", request id: ${id}") }
+    }
+}
+impl std.Show for ResponseStreamFailed {
+    fn show(error:Self, mut out:str) {
+        out.push("Error while reading the server response: ${error.source.reason}")
+        if error.request_id is .Some(id) { out.push(", request id: ${id}") }
+    }
+}
+impl std.Show for ConnectionFailedError {
+    fn show(error:Self, mut out:str) { out.push("Connection failed: ${error.source.reason}") }
+}
+impl std.Show for SandboxErr {
+    fn show(error:Self, mut out:str) {
+        match error {
+            .Denied { output, .. } => out.push("sandbox denied exec error, exit code: ${output.exit_code}, stdout: ${output.stdout.text}, stderr: ${output.stderr.text}"),
+            .SeccompInstall(_) => out.push("seccomp setup error"),
+            .SeccompBackend(_) => out.push("seccomp backend error"),
+            .Timeout { .. } => out.push("command timed out"),
+            .Signal(_) => out.push("command was killed by a signal"),
+        }
+    }
+}
+impl std.Show for CodexErrorDetails {
+    fn show(details:Self, mut out:str) {
+        match details {
+            .TurnAborted => out.push("turn aborted. Something went wrong? Hit `/feedback` to report the issue."),
+            .SessionBudgetExceeded => out.push("budget reached"),
+            .Stream(message) => out.push("stream disconnected before completion: ${message}"),
+            .WebsocketMessageTooLarge => out.push("websocket request exceeds the peer's message size limit"),
+            .ContentFilter => out.push("stream disconnected before completion: Incomplete response returned, reason: content_filter"),
+            .ResponseIncomplete(error) => error.show(mut out),
+            .RateLimitExceeded(message) => out.push("rate limit exceeded: ${message}"),
+            .ContextWindowExceeded => out.push("Codex ran out of room in the model's context window. Start a new thread or clear earlier history before retrying."),
+            .ThreadNotFound(id) => out.push("no thread with id: ${id}"),
+            .AgentLimitReached { .. } => out.push("agent thread limit reached"),
+            .SessionConfiguredNotFirstEvent => out.push("session configured event was not the first event in the stream"),
+            .Timeout => out.push("timeout waiting for child process to exit"),
+            .RequestTimeout => out.push("request timed out"),
+            .Spawn => out.push("spawn failed: child stdout/stderr not captured"),
+            .Interrupted => out.push("interrupted (Ctrl-C). Something went wrong? Hit `/feedback` to report the issue."),
+            .WorkspaceAccessDenied(error) | .UnexpectedStatus(error) => error.show(mut out),
+            .AccessProgramNotEnabled(error) | .StrongSessionRequired(error) => error.show(mut out),
+            .InvalidRequest(message) | .GatewayLoginRequired(message) | .UsageAccountingFailed(message) => out.push(message),
+            .InvalidAudioInput { message, .. } | .ModelNotFound { message, .. } |
+            .InvalidPrompt { message } | .InferenceHookDenied { message } |
+            .ContentPolicyViolation { message, .. } | .CyberPolicy { message, .. } | .BioPolicy { message } |
+            .MisalignmentPolicyViolation { message, .. } | .GatewaySpendLimitExceeded { message, .. } => out.push(message),
+            .ToolCollision(name) => out.push("duplicate tool: ${name}"),
+            .InvalidImageRequest => out.push("Image poisoning"),
+            .UsageLimitReached(error) => error.show(mut out),
+            .ServerOverloaded => out.push("Selected model is at capacity. Please try a different model."),
+            .PolicyCapacityUnavailable => out.push("Policy-restricted capacity is unavailable. Please try again later."),
+            .FlexUnavailable => out.push("Flex capacity unavailable."),
+            .ResponseStreamFailed(error) => error.show(mut out),
+            .ConnectionFailed(error) => error.show(mut out),
+            .QuotaExceeded => out.push("Quota exceeded. Check your plan and billing details."),
+            .APISpendLimitExceeded(scope) => {
+                let label = match scope { .ApiKey => "key", .Project => "project", .Organization => "organization" }
+                out.push("Your API ${label} has reached its spend limit.")
+            },
+            .UsageNotIncluded => out.push("To use Codex with your ChatGPT plan, upgrade to Plus: https://chatgpt.com/explore/plus."),
+            .InternalServerError => out.push("We\u{2019}re currently experiencing high demand, which may cause temporary errors."),
+            .RetryLimit(error) => error.show(mut out),
+            .InternalAgentDied => out.push("internal error; agent loop died unexpectedly"),
+            .Sandbox(error) => out.push("sandbox error: ${error}"),
+            .LinuxSandboxExecutableNotProvided => out.push("codex-linux-sandbox was required but not provided"),
+            .UnsupportedOperation(text) => out.push("unsupported operation: ${text}"),
+            .RefreshTokenFailed(error) => error.show(mut out),
+            .Fatal(text) => out.push("Fatal error: ${text}"),
+            .Io(error) => out.push(std.text.show(error)),
+            .Json(error) => out.push(std.text.show(error)),
+            .TokioJoin(.Cancelled) => out.push("task was cancelled"),
+            .TokioJoin(.Panicked(text)) => out.push(text),
+            .EnvVar(error) => error.show(mut out),
+        }
+    }
+}
+impl std.Show for CodexErr {
+    fn show(error:Self, mut out:str) { error.details.show(mut out) }
+}
+pub fn CodexErr.message_at(error:CodexErr, now:UtcTimestamp, reset_offset:i32, now_offset:i32) -> str {
+    if error.details is .UsageLimitReached(info) { return info.render_at(.Some(now),reset_offset,now_offset) }
+    std.text.show(error)
+}
+pub fn CodexErr.to_error_event_at(error:CodexErr, prefix:Option<str>, now:UtcTimestamp, reset_offset:i32, now_offset:i32) -> ErrorEvent {
+    let message = error.message_at(now,reset_offset,now_offset)
+    if prefix is .Some(label) { message = "${label}: ${message}" }
+    let misalignment:Option<MisalignmentErrorDetails> = .None
+    if error.details is .MisalignmentPolicyViolation { misalignment:context, .. } { misalignment = context.clone() }
+    ErrorEvent { message:move message, codex_error_info:.Some(error.to_codex_protocol_error()), misalignment:move misalignment }
+}
+pub fn CodexErr.to_error_event(error:CodexErr, prefix:Option<str>) -> ErrorEvent needs { std.sys.Clock } {
+    error.to_error_event_at(prefix,UtcTimestamp { ns:std.sys.Clock.wall().ns },0,0)
+}
+priv fn sandbox_summary(output:ExecToolCallOutput) -> str {
+    if !output.aggregated_output.text.trim().is_empty() { return output.aggregated_output.text.clone() }
+    let stderr = output.stderr.text.trim()
+    let stdout = output.stdout.text.trim()
+    if !stderr.is_empty() && !stdout.is_empty() { return "${stderr}\n${stdout}" }
+    if !stderr.is_empty() { return output.stderr.text.clone() }
+    if !stdout.is_empty() { return output.stdout.text.clone() }
+    "command failed inside sandbox with exit code ${output.exit_code}"
+}
+pub fn get_error_message_ui(error:CodexErr) -> str needs { std.sys.Clock } {
+    let message = match error.details {
+        .Sandbox(.Denied { output, .. }) => sandbox_summary(output),
+        .Sandbox(.Timeout { output }) => "error: command timed out after ${output.duration.as_millis()} ms",
+        _ => error.message_at(UtcTimestamp { ns:std.sys.Clock.wall().ns },0,0),
+    }
+    @codex-utils-string@.truncate_middle_chars(message,2048)
+}

@@ -1,0 +1,157 @@
+
+priv const INVALID_DENIAL_PATH:str = "managed filesystem denial cannot be materialized safely"
+
+priv fn home_pattern(pattern:str, windows:bool) -> bool {
+    pattern.starts_with("~/") || (windows && pattern.starts_with("~\\"))
+}
+priv fn resolved_deny_glob(raw:str, ctx:FileSystemSandboxPolicyContext) -> str fails { PermissionError } {
+    let windows = ctx.cwd.infer_path_convention() == .Some(.Windows)
+    let convention = if windows { @codex-utils-path-uri@.PathConvention.Windows } else { @codex-utils-path-uri@.PathConvention.Posix }
+    let start = 0u64
+    let root = ctx.cwd.clone()
+    if home_pattern(raw,windows) {
+        let .Some(home) = ctx.user_home_dir else {
+            fail permission_error("unable to resolve deny-read glob pattern `${raw}` without executor home")
+        }
+        root = home.clone()
+        start = 2
+        while start < raw.len() && (raw.byte(start) == 47 || (windows && raw.byte(start) == 92)) { start += 1 }
+    }
+    let pattern = raw[start..raw.len()].clone()
+    let legacy = @codex-utils-path-uri@.LegacyAppPathString.from_string(pattern)
+    if (try legacy.to_path_uri(convention)) is .Err(_) {
+        root.validate_glob_directory(convention) catch { e => fail permission_error(e.reason) }
+    }
+    let path = root.join(pattern) catch { _ => fail permission_error("unable to resolve deny-read glob pattern `${pattern}`") }
+    path.inferred_native_path_string()
+}
+
+pub fn FileSystemSandboxPolicy.get_unreadable_globs_with_context(fs:FileSystemSandboxPolicy, ctx:FileSystemSandboxPolicyContext) -> Vec<str> fails { PermissionError } {
+    let patterns = Vec.new<str>()
+    for entry in fs.entries {
+        if entry.access == .Deny && entry.path is .GlobPattern { pattern } {
+            patterns.push(resolved_deny_glob(pattern,ctx)?)
+        }
+    }
+    move patterns
+}
+
+priv fn denied_paths(fs:FileSystemSandboxPolicy, ctx:FileSystemSandboxPolicyContext) -> Vec<@codex-utils-path-uri@.PathUri> {
+    let paths = Vec.new<@codex-utils-path-uri@.PathUri>()
+    let root = file_system_root(ctx)
+    for (path,access) in fs.resolved_entries(ctx) {
+        if access != .Deny { continue }
+        if root is .Some(base) && path.starts_with(base) && base.starts_with(path) { continue }
+        if !paths.contains(path) { paths.push(path.clone()) }
+    }
+    move paths
+}
+pub fn FileSystemSandboxPolicy.get_unreadable_roots_with_context(fs:FileSystemSandboxPolicy, ctx:FileSystemSandboxPolicyContext) -> Vec<@codex-utils-path-uri@.PathUri> fails { PermissionError } {
+    if fs.kind != .Restricted { return [] }
+    if ctx.temporary_directories is .None {
+        for entry in fs.entries {
+            if entry.access == .Deny && entry.path is .Special { value:.Tmpdir } {
+                fail permission_error("executor did not report its denied temporary directories")
+            }
+        }
+    }
+    denied_paths(fs,ctx)
+}
+
+priv fn invalid_read_deny() -> PreparedReadDenyMatcher {
+    PreparedReadDenyMatcher { invalid_pattern:true, denied_roots:[], deny_globs:[] }
+}
+priv fn prepare_read_deny(fs:FileSystemSandboxPolicy, ctx:FileSystemSandboxPolicyContext) -> PreparedReadDenyMatcher fails { PermissionError } {
+    let .Some(conv) = ctx.cwd.infer_path_convention() else { return invalid_read_deny() }
+    let programs = Vec.new<DenyProgram>()
+    for raw in fs.get_unreadable_globs_with_context(ctx)? {
+        let compiled = compile_deny_pattern(raw,conv) catch { err => {
+            fail permission_error("invalid deny-read glob pattern `${raw}`: ${err.message}")
+        } }
+        programs.push(move compiled)
+    }
+    PreparedReadDenyMatcher { invalid_pattern:false, denied_roots:denied_paths(fs,ctx), deny_globs:move programs }
+}
+
+priv fn matches_deny(path:@codex-utils-path-uri@.PathUri, ctx:FileSystemSandboxPolicyContext, deny:PreparedReadDenyMatcher) -> bool {
+    let .Some(conv) = ctx.cwd.infer_path_convention() else { return true }
+    if deny.invalid_pattern || path.infer_path_convention() != .Some(conv) ||
+        path.lexical_depth() is .None || ctx.cwd.lexical_depth() is .None { return true }
+    for root in deny.denied_roots {
+        if path.starts_with(root) { return true }
+    }
+    if deny.deny_globs.is_empty() { return false }
+    let bytes = if conv == .Windows {
+        let data = Vec.new<u8>()
+        data.push_str(path.inferred_native_path_string().replace("\\","/"))
+        move data
+    } else { path.decoded_path_bytes() }
+    for program in deny.deny_globs { if deny_pattern_matches(program,bytes) { return true } }
+    false
+}
+pub fn ReadDenyMatcher.is_read_denied_uri(matcher:ReadDenyMatcher, path:@codex-utils-path-uri@.PathUri, ctx:FileSystemSandboxPolicyContext) -> bool {
+    matches_deny(path,ctx,matcher.prepared)
+}
+pub fn ReadDenyMatcher.from_context(fs:FileSystemSandboxPolicy, ctx:FileSystemSandboxPolicyContext) -> Option<ReadDenyMatcher> {
+    for entry in fs.entries {
+        if entry.access == .Deny {
+            let prepared = prepare_read_deny(fs,ctx) catch { _ => invalid_read_deny() }
+            return .Some(ReadDenyMatcher { temporary_directories:[], prepared:move prepared })
+        }
+    }
+    .None
+}
+
+priv fn context_denials(fs:FileSystemSandboxPolicy, ctx:FileSystemSandboxPolicyContext) -> bool {
+    if fs.kind != .Restricted { return false }
+    for entry in fs.entries {
+        if entry.access != .Deny { continue }
+        if ctx.cwd.infer_path_convention() != .Some(.Posix) && entry.path is .Special { value:.SlashTmp } { continue }
+        return true
+    }
+    false
+}
+priv fn valid_context_path(path:@codex-utils-path-uri@.PathUri, conv:@codex-utils-path-uri@.PathConvention) -> bool {
+    path.infer_path_convention() == .Some(conv) && path.lexical_depth() is .Some(_)
+}
+priv fn validate_context_paths(fs:FileSystemSandboxPolicy, ctx:FileSystemSandboxPolicyContext) fails { PermissionError } {
+    let .Some(conv) = ctx.cwd.infer_path_convention() else { fail permission_error(INVALID_DENIAL_PATH) }
+    if !valid_context_path(ctx.cwd,conv) { fail permission_error(INVALID_DENIAL_PATH) }
+    for root in ctx.workspace_roots {
+        if !valid_context_path(root,conv) { fail permission_error(INVALID_DENIAL_PATH) }
+    }
+    for entry in fs.entries {
+        match entry.path {
+            .Path { path } => {
+                if !valid_context_path(path,conv) { fail permission_error(INVALID_DENIAL_PATH) }
+            },
+            .Special { value:.Tmpdir } => {
+                let .Some(dirs) = ctx.temporary_directories else {
+                    fail permission_error("executor temporary-directory metadata is unavailable for managed filesystem denials")
+                }
+                for dir in dirs {
+                    if !valid_context_path(dir,conv) {
+                        fail permission_error("executor temporary-directory metadata cannot be materialized safely")
+                    }
+                }
+            },
+            .Special { value:.ProjectRoots { subpath:.Some(name) } } => {
+                for root in ctx.workspace_roots {
+                    if (try root.join(name)) is .Err(_) { fail permission_error(INVALID_DENIAL_PATH) }
+                }
+            },
+            .GlobPattern { pattern } => {
+                if home_pattern(pattern,conv == .Windows) {
+                    let .Some(home) = ctx.user_home_dir else { fail permission_error(INVALID_DENIAL_PATH) }
+                    if !valid_context_path(home,conv) { fail permission_error(INVALID_DENIAL_PATH) }
+                }
+            },
+            _ => {},
+        }
+    }
+}
+pub fn ReadDenyMatcher.try_new_with_context(fs:FileSystemSandboxPolicy, ctx:FileSystemSandboxPolicyContext) -> Option<ReadDenyMatcher> fails { PermissionError } {
+    if !context_denials(fs,ctx) { return .None }
+    validate_context_paths(fs,ctx)?
+    .Some(ReadDenyMatcher { temporary_directories:[], prepared:prepare_read_deny(fs,ctx)? })
+}

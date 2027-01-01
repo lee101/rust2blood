@@ -1,0 +1,206 @@
+
+pub struct PermissionError { pub message:str }
+impl std.Show for PermissionError {
+    fn show(e:Self, mut out:str) { out.push(e.message) }
+}
+priv fn permission_error(msg:str) -> PermissionError { PermissionError { message:msg.clone() } }
+
+// Glob matching runs on path bytes, including opaque POSIX components.
+// Branches and stars form a small NFA. Each instruction is visited at most
+// once per input byte, even for overlapping nested alternatives.
+priv struct DenyRange { start:u8, end:u8 }
+priv enum DenyStep {
+    Byte(u8), Class { negative:bool, ranges:Vec<DenyRange> }, Any,
+    Star { slash:bool }, Branch(u64), Jump(u64), Stop,
+}
+priv struct DenyProgram { steps:Vec<DenyStep>, windows:bool }
+pub struct PreparedReadDenyMatcher {
+    denied_roots:Vec<@codex-utils-path-uri@.PathUri>,
+    deny_globs:Vec<DenyProgram>,
+    invalid_pattern:bool,
+}
+priv struct GlobGroup { branch:u64, jumps:u64 }
+
+priv fn compile_class(pattern:str, mut pos:u64, mut open:bool) -> DenyStep fails { PermissionError } {
+    let i = pos
+    let negative = i < pattern.len() && (pattern.byte(i) == 33 || pattern.byte(i) == 94)
+    if negative { i += 1 }
+    let ranges = Vec.new<DenyRange>()
+    let pending = false
+    while i < pattern.len() {
+        let b = pattern.byte(i)
+        i += 1
+        if !ranges.is_empty() && b == 93 {
+            if pending { ranges.push(DenyRange { start:45, end:45 }) }
+            pos = i
+            return .Class { negative, ranges:move ranges }
+        }
+        if pending {
+            let last = ranges.len()-1
+            if b < ranges[last].start { fail permission_error("invalid character range") }
+            ranges[last].end = b
+            pending = false
+        } else if b == 45 && !ranges.is_empty() { pending = true }
+        else { ranges.push(DenyRange { start:b, end:b }) }
+    }
+    // With allow_unclosed_class, '[' and all subsequent '[' are literal.
+    open = false
+    .Byte(91)
+}
+
+priv fn glob_star(mut steps:Vec<DenyStep>, pattern:str, mut pos:u64, branch_start:u64, in_group:bool) {
+    let star = pos-1
+    if pos >= pattern.len() || pattern.byte(pos) != 42 {
+        steps.push(.Star { slash:false })
+        return
+    }
+    pos += 1
+    let end = pos == pattern.len()
+    let sep = !end && pattern.byte(pos) == 47
+    let at_start = steps.len() == branch_start
+    let trailing = !end && in_group && (pattern.byte(pos) == 44 || pattern.byte(pos) == 125)
+    let component = at_start || (star > 0 && pattern.byte(star-1) == 47)
+    if !component || (!end && !sep && (!trailing || at_start)) {
+        steps.push(.Star { slash:false })
+        return
+    }
+    if sep { pos += 1 }
+    if (!at_start && (end || trailing)) || (at_start && !in_group && pos == pattern.len()) {
+        steps.push(.Star { slash:true })
+        return
+    }
+    // A recursive prefix consumes zero or more complete directory names.
+    // The mandatory preceding slash, if any, is already in the program.
+    let after = steps.len()+3
+    steps.push(.Branch(after))
+    steps.push(.Star { slash:true })
+    steps.push(.Byte(47))
+}
+
+priv fn compile_deny_pattern(raw:str, convention:@codex-utils-path-uri@.PathConvention) -> DenyProgram fails { PermissionError } {
+    let windows = convention == .Windows
+    let pattern = if windows { raw.replace("\\","/") } else { raw.clone() }
+    let steps = Vec.new<DenyStep>()
+    let groups = Vec.new<GlobGroup>()
+    let jumps = Vec.new<u64>()
+    let pos = 0u64
+    let open = true
+    while pos < pattern.len() {
+        let b = pattern.byte(pos)
+        pos += 1
+        if b == 123 {
+            groups.push(GlobGroup { branch:steps.len(), jumps:jumps.len() })
+            steps.push(.Branch(0))
+        } else if b == 44 && !groups.is_empty() {
+            let idx = groups.len()-1
+            let branch = groups[idx].branch
+            if branch+1 == steps.len() { continue }
+            jumps.push(steps.len())
+            steps.push(.Jump(0))
+            let next = steps.len()
+            steps[branch] = .Branch(next)
+            groups[idx].branch = next
+            steps.push(.Branch(0))
+        } else if b == 125 {
+            let group = groups.pop() catch { _ => fail permission_error("unopened alternate group") }
+            if group.branch+1 == steps.len() {
+                if group.jumps == jumps.len() { steps.truncate(group.branch) }
+                else { steps[group.branch] = .Stop }
+            } else { steps[group.branch] = .Jump(group.branch+1) }
+            let end = steps.len()
+            for i in group.jumps..jumps.len() { steps[jumps[i]] = .Jump(end) }
+            jumps.truncate(group.jumps)
+        } else if b == 42 {
+            let start = if groups.is_empty() { 0u64 } else { groups[groups.len()-1].branch+1 }
+            glob_star(mut steps,pattern,mut pos,start,!groups.is_empty())
+        } else if b == 63 { steps.push(.Any) }
+        else if b == 91 && open { steps.push(compile_class(pattern,mut pos,mut open)?) }
+        else if b == 92 && !windows {
+            if pos == pattern.len() { fail permission_error("dangling escape") }
+            steps.push(.Byte(pattern.byte(pos)))
+            pos += 1
+        } else { steps.push(.Byte(b)) }
+    }
+    if !groups.is_empty() { fail permission_error("unclosed alternate group") }
+    DenyProgram { steps:move steps, windows }
+}
+
+priv fn swap_case_byte(b:u8) -> u8 {
+    if b >= 65 && b <= 90 { return b+32 }
+    if b >= 97 && b <= 122 { return b-32 }
+    b
+}
+priv fn class_has_byte(ranges:[DenyRange], b:u8, other:u8) -> bool {
+    for item in ranges {
+        if (b >= item.start && b <= item.end) || (other >= item.start && other <= item.end) { return true }
+    }
+    false
+}
+
+priv fn deny_pattern_matches(program:DenyProgram, bytes:[u8]) -> bool {
+    let visited = Vec.filled(program.steps.len()+1,0u64)
+    let active:Vec<u64> = [0]
+    let next = Vec.new<u64>()
+    for i in 0..bytes.len()+1 {
+        if active.is_empty() { return false }
+        let at_end = i == bytes.len()
+        let b = if at_end { 0u8 } else { bytes[i] }
+        let other = if program.windows { swap_case_byte(b) } else { b }
+        let index = 0u64
+        while index < active.len() {
+            let pc = active[index]
+            index += 1
+            if visited[pc] == i+1 { continue }
+            visited[pc] = i+1
+            if pc == program.steps.len() {
+                if at_end { return true }
+                continue
+            }
+            match program.steps[pc] {
+                .Byte(value) => { if b == value || other == value { next.push(pc+1) } },
+                .Class { negative, ranges } => {
+                    if class_has_byte(ranges,b,other) != negative { next.push(pc+1) }
+                },
+                .Any => { if b != 47 { next.push(pc+1) } },
+                .Star { slash } => {
+                    active.push(pc+1)
+                    if slash || b != 47 { next.push(pc) }
+                },
+                .Branch(to) => { active.push(to); active.push(pc+1) },
+                .Jump(to) => active.push(to),
+                .Stop => {},
+            }
+        }
+        active.clear()
+        let swap = move active
+        active = move next
+        next = move swap
+    }
+    false
+}
+
+pub fn windows_deny_read_glob_scan(pattern:str, configured_max_depth:Option<u64>) -> WindowsDenyReadGlobScan {
+    let root = "."
+    let suffix = 0u64
+    for i in 0..pattern.len() {
+        let c = pattern.byte(i)
+        if c == 42 || c == 63 || c == 91 { break }
+        if c == 47 || c == 92 { suffix = i+1 }
+    }
+    if suffix > 0 {
+        let end = if suffix == 1 || pattern.byte(suffix-2) == 58 { suffix } else { suffix-1 }
+        root = pattern[0..end].clone()
+    }
+    let rest = pattern[suffix..pattern.len()].clone()
+    let depth = 0u64
+    let recursive = false
+    for name in @codex-utils-path-uri@.PathConvention.Windows.path_segments(rest) {
+        if name == "**" { recursive = true; break }
+        if !name.is_empty() { depth += 1 }
+    }
+    let max_depth = configured_max_depth
+    if !recursive && (configured_max_depth is .None || (configured_max_depth ?? 0) > depth) {
+        max_depth = .Some(depth)
+    }
+    WindowsDenyReadGlobScan { root:move root, pattern_suffix:move rest, max_depth }
+}

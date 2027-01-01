@@ -1,0 +1,57 @@
+
+// The default serde_json Value map orders keys, while Blood keeps input
+// order. That distinction is observable when JSON itself becomes model text.
+priv fn write_model_value(mut out:str, value:std.json.Value) {
+    match value {
+        .List { items } => {
+            let values = std.buf.view_of(items)
+            out.push("[")
+            for i in 0..values.len() {
+                if i > 0 { out.push(",") }
+                write_model_value(mut out,values[i])
+            }
+            out.push("]")
+        },
+        .Object { keys, values } => {
+            let names = std.buf.view_of(keys)
+            let fields = std.buf.view_of(values)
+            let sorted = true
+            for i in 1..names.len() {
+                if names[i] <= names[i-1] { sorted = false; break }
+            }
+            out.push("{")
+            if sorted {
+                for i in 0..names.len() {
+                    if i > 0 { out.push(",") }
+                    out.push(std.json.encode(names[i]))
+                    out.push(":")
+                    write_model_value(mut out,fields[i])
+                }
+            } else {
+                let index = Map.new<str,u64>()
+                for i in 0..names.len() { index.insert(names[i].clone(),i) }
+                let order = index.keys()
+                order.sort()
+                for i in 0..order.len() {
+                    if i > 0 { out.push(",") }
+                    out.push(std.json.encode(order[i]))
+                    out.push(":")
+                    if index.get_view_str(order[i]) is .Some(j) { write_model_value(mut out,fields[j]) }
+                }
+            }
+            out.push("}")
+        },
+        .Number { value:number } => {
+            if number.text != "-0" && (value.as_i64() is .Some(_) || value.as_u64() is .Some(_)) {
+                out.push(number.text)
+            } else if value.as_f64() is .Some(f) { out.push(std.json.encode(f)) }
+            else { out.push(value.encode()) }
+        },
+        _ => out.push(value.encode()),
+    }
+}
+priv fn model_json(value:std.json.Value) -> str {
+    let text = ""
+    write_model_value(mut text,value)
+    move text
+}

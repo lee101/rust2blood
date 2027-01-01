@@ -1,0 +1,77 @@
+
+pub fn InterAgentCommunication.new(move author:AgentPath, move recipient:AgentPath, move others:Vec<AgentPath>, content:str, trigger_turn:bool) -> InterAgentCommunication {
+    InterAgentCommunication {
+        author:move author, recipient:move recipient, other_recipients:move others,
+        content:content.clone(), trigger_turn,
+    }
+}
+pub fn InterAgentCommunication.new_encrypted(move author:AgentPath, move recipient:AgentPath, move others:Vec<AgentPath>, ciphertext:str, trigger_turn:bool) -> InterAgentCommunication {
+    InterAgentCommunication {
+        author:move author, recipient:move recipient, other_recipients:move others,
+        content:"", encrypted_content:.Some(ciphertext.clone()), trigger_turn,
+    }
+}
+priv fn set_missing_turn(mut metadata:Option<InternalChatMessageMetadataPassthrough>, turn_id:str) {
+    if turn_id.is_empty() { return }
+    if metadata is .Some(previous) && previous.turn_id is .Some(id) && !id.is_empty() { return }
+    let value = match move std.mem.replace(mut metadata,.None) {
+        .Some(meta) => move meta,
+        .None => InternalChatMessageMetadataPassthrough {},
+    }
+    value.turn_id = .Some(turn_id.clone())
+    metadata = .Some(move value)
+}
+pub fn InterAgentCommunication.set_turn_id_if_missing(mut communication:InterAgentCommunication, turn_id:str) {
+    set_missing_turn(mut communication.internal_chat_message_metadata_passthrough,turn_id)
+}
+pub fn InterAgentCommunication.to_response_input_item(communication:InterAgentCommunication) -> ResponseInputItem {
+    let msg = communication.clone()
+    msg.id = .None
+    msg.internal_chat_message_metadata_passthrough = .None
+    .Message {
+        role:"assistant", phase:.Some(.Commentary),
+        content:[.OutputText { text:std.json.encode(msg), annotations:.None, logprobs:.None }],
+    }
+}
+priv fn render_inter_agent(communication:InterAgentCommunication, kind:str) -> ResponseItem {
+    let author = communication.author.as_str().to_owned()
+    let recipient = communication.recipient.as_str().to_owned()
+    let content:Vec<AgentMessageInputContent> = []
+    if communication.encrypted_content is .Some(ciphertext) {
+        let header = "Message Type: "
+        header.push(kind)
+        header.push("\nTask name: ")
+        header.push(recipient)
+        header.push("\nSender: ")
+        header.push(author)
+        header.push("\nPayload:\n")
+        content.push(.InputText { text:move header })
+        content.push(.EncryptedContent { encrypted_content:ciphertext.clone() })
+    } else {
+        content.push(.InputText { text:communication.content.clone() })
+    }
+    .AgentMessage {
+        id:communication.id.clone(), author:move author, recipient:move recipient, content:move content,
+        internal_chat_message_metadata_passthrough:communication.internal_chat_message_metadata_passthrough.clone(),
+    }
+}
+pub fn InterAgentCommunication.to_model_input_item(communication:InterAgentCommunication) -> ResponseItem {
+    if communication.trigger_turn { return render_inter_agent(communication,"NEW_TASK") }
+    communication.to_model_input_item_as_message()
+}
+pub fn InterAgentCommunication.to_model_input_item_as_message(communication:InterAgentCommunication) -> ResponseItem {
+    render_inter_agent(communication,"MESSAGE")
+}
+pub fn InterAgentCommunication.is_message_content(content:[ContentItem]) -> bool {
+    InterAgentCommunication.from_message_content(content) is .Some(_)
+}
+pub fn InterAgentCommunication.from_message_content(content:[ContentItem]) -> Option<InterAgentCommunication> {
+    if content.len() != 1 { return .None }
+    match content[0] {
+        .InputText { text } | .OutputText { text, .. } => {
+            let msg = std.json.decode<InterAgentCommunication>(text) catch { _ => return .None }
+            .Some(move msg)
+        },
+        _ => .None,
+    }
+}

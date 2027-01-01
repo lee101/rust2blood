@@ -1,0 +1,350 @@
+
+@derive(std.Eq)
+pub enum SuspendTurnOutcome {
+    Suspended { turn_id:str },
+    NotActive,
+    UnsupportedTask,
+}
+
+@derive(std.Eq)
+pub enum TurnInput<I> {
+    UserInput { content:Vec<I>, client_id:Option<str> },
+    ResponseItem(ResponseItem),
+    AnnotatedResponseItem(AnnotatedResponseItem),
+    InterAgentCommunication(InterAgentCommunication),
+}
+
+@derive(std.Eq)
+pub struct AnnotatedResponseItem {
+    pub item:ResponseItem
+    pub annotations:ResponseItemAnnotations
+}
+@derive(std.Json)
+priv struct IncomingAnnotatedResponseItem {
+    item:ResponseItem
+    @std.Json(default) annotations:ResponseItemAnnotations
+}
+impl std.Json for AnnotatedResponseItem {
+    fn to_json(x:Self, mut out:[u8], mut at:u64) {
+        std.json.put(mut out,mut at,"{")
+        let comma = false
+        write_field("item",x.item,mut comma,mut out,mut at)
+        write_field("annotations",x.annotations,mut comma,mut out,mut at)
+        std.json.put(mut out,mut at,"}")
+    }
+    fn from_json(bytes:[u8], mut at:u64) -> Self fails { std.json.Bad } {
+        AnnotatedResponseItem.from_json_at(bytes,mut at,0)?
+    }
+    fn from_json_at(bytes:[u8], mut at:u64, depth:u64) -> Self fails { std.json.Bad } {
+        let raw = if is_sequence(bytes,at) {
+            sequence_record<IncomingAnnotatedResponseItem>(bytes,mut at,depth,["item","annotations"],1)?
+        } else { IncomingAnnotatedResponseItem.from_json_at(bytes,mut at,depth)? }
+        AnnotatedResponseItem {
+            item:move raw.item,
+            annotations:move raw.annotations,
+        }
+    }
+    fn absent() -> Self fails { std.json.Bad } { fail wire_error(0,"AnnotatedResponseItem") }
+}
+
+@derive(std.Eq)
+pub struct ResponseItemAnnotations {
+    pub retain:bool
+    pub kind:Option<FunctionCallOutputKind> = .None
+}
+@derive(std.Json)
+priv struct IncomingResponseItemAnnotations {
+    @std.Json(default) retain:bool
+    kind:Option<FunctionCallOutputKind>
+}
+impl std.Json for ResponseItemAnnotations {
+    fn to_json(x:Self, mut out:[u8], mut at:u64) {
+        std.json.put(mut out,mut at,"{")
+        let comma = false
+        if x.retain { write_field("retain",x.retain,mut comma,mut out,mut at) }
+        if x.kind is .Some(_) { write_field("kind",x.kind,mut comma,mut out,mut at) }
+        std.json.put(mut out,mut at,"}")
+    }
+    fn from_json(bytes:[u8], mut at:u64) -> Self fails { std.json.Bad } {
+        ResponseItemAnnotations.from_json_at(bytes,mut at,0)?
+    }
+    fn from_json_at(bytes:[u8], mut at:u64, depth:u64) -> Self fails { std.json.Bad } {
+        let raw = if is_sequence(bytes,at) {
+            sequence_record<IncomingResponseItemAnnotations>(bytes,mut at,depth,["retain","kind"],0)?
+        } else { IncomingResponseItemAnnotations.from_json_at(bytes,mut at,depth)? }
+        ResponseItemAnnotations {
+            retain:move raw.retain,
+            kind:move raw.kind,
+        }
+    }
+    fn absent() -> Self fails { std.json.Bad } { fail wire_error(0,"ResponseItemAnnotations") }
+}
+
+pub struct InjectedResponseItem {
+    pub item:ResponseItem
+    pub retention:ItemRetention
+}
+
+@derive(std.Eq, Copy)
+pub enum ItemRetention {
+    Unspecified,
+    Default,
+    Always,
+    AlwaysInThread,
+    AlwaysInChildren,
+}
+impl std.Json for ItemRetention {
+    fn to_json(x:Self, mut out:[u8], mut at:u64) {
+        x.wire_name().to_json(mut out,mut at)
+    }
+    fn from_json(bytes:[u8], mut at:u64) -> Self fails { std.json.Bad } {
+        ItemRetention.from_json_at(bytes,mut at,0)?
+    }
+    fn from_json_at(bytes:[u8], mut at:u64, depth:u64) -> Self fails { std.json.Bad } {
+        let value = unit_label(bytes,mut at,depth)?
+        match value {
+            "default" => .Default,
+            "always" => .Always,
+            "alwaysInThread" => .AlwaysInThread,
+            "alwaysInChildren" => .AlwaysInChildren,
+            _ => fail wire_error(at,"ItemRetention"),
+        }
+    }
+    fn absent() -> Self fails { std.json.Bad } { fail wire_error(0,"ItemRetention") }
+}
+pub fn ItemRetention.wire_name(x:ItemRetention) -> str {
+    match x {
+        .Unspecified => "unspecified",
+        .Default => "default",
+        .Always => "always",
+        .AlwaysInThread => "alwaysInThread",
+        .AlwaysInChildren => "alwaysInChildren",
+    }
+}
+
+pub struct TurnInputRequest<I> {
+    pub input:TurnInput<I>
+    pub user_input_extension_data:Map<str,std.json.Value>
+    pub thread_settings:ThreadSettingsOverrides
+    pub start:TurnStartOptions
+    pub additional_context:Option<Map<str,AdditionalContextEntry>> = .None
+    pub responsesapi_client_metadata:ResponsesApiClientMetadataUpdate
+    pub trace:Option<W3cTraceContext> = .None
+}
+
+pub struct ResponsesApiClientMetadataUpdate {
+    pub replacement:Option<Map<str,str>> = .None
+    pub patch:Option<Map<str,str>> = .None
+}
+
+@derive(std.Eq)
+pub struct TurnAttribution {
+    pub turn_id:str
+    pub client_turn_id:Option<str> = .None
+    pub turn_trigger:Option<str> = .None
+    pub parent_turn_id:Option<str> = .None
+    pub initiating_agent_path:Option<AgentPath> = .None
+    pub root_turn_id:Option<str> = .None
+}
+@derive(std.Json)
+priv struct IncomingTurnAttribution {
+    turn_id:str
+    client_turn_id:Option<str>
+    turn_trigger:Option<str>
+    parent_turn_id:Option<str>
+    initiating_agent_path:Option<AgentPath>
+    root_turn_id:Option<str>
+}
+impl std.Json for TurnAttribution {
+    fn to_json(x:Self, mut out:[u8], mut at:u64) {
+        std.json.put(mut out,mut at,"{")
+        let comma = false
+        write_field("turn_id",x.turn_id,mut comma,mut out,mut at)
+        if x.client_turn_id is .Some(_) { write_field("client_turn_id",x.client_turn_id,mut comma,mut out,mut at) }
+        write_field("turn_trigger",x.turn_trigger,mut comma,mut out,mut at)
+        write_field("parent_turn_id",x.parent_turn_id,mut comma,mut out,mut at)
+        write_field("initiating_agent_path",x.initiating_agent_path,mut comma,mut out,mut at)
+        write_field("root_turn_id",x.root_turn_id,mut comma,mut out,mut at)
+        std.json.put(mut out,mut at,"}")
+    }
+    fn from_json(bytes:[u8], mut at:u64) -> Self fails { std.json.Bad } {
+        TurnAttribution.from_json_at(bytes,mut at,0)?
+    }
+    fn from_json_at(bytes:[u8], mut at:u64, depth:u64) -> Self fails { std.json.Bad } {
+        let raw = if is_sequence(bytes,at) {
+            sequence_record<IncomingTurnAttribution>(bytes,mut at,depth,["turn_id","client_turn_id","turn_trigger","parent_turn_id","initiating_agent_path","root_turn_id"],6)?
+        } else { IncomingTurnAttribution.from_json_at(bytes,mut at,depth)? }
+        TurnAttribution {
+            turn_id:move raw.turn_id,
+            client_turn_id:move raw.client_turn_id,
+            turn_trigger:move raw.turn_trigger,
+            parent_turn_id:move raw.parent_turn_id,
+            initiating_agent_path:move raw.initiating_agent_path,
+            root_turn_id:move raw.root_turn_id,
+        }
+    }
+    fn absent() -> Self fails { std.json.Bad } { fail wire_error(0,"TurnAttribution") }
+}
+
+pub struct RecoverTurnRequest {
+    pub turn_id:str
+    pub thread_settings:ThreadSettingsOverrides
+    pub trace:Option<W3cTraceContext> = .None
+    pub prompt_cache_ttl:Option<PromptCacheTtl> = .None
+    pub cyber_access_program:Option<CyberAccessProgram> = .None
+}
+
+@derive(std.Eq)
+pub enum TurnInputMode {
+    StartOrSteer,
+    StartIfIdle,
+    ContinueIfIdle { expected_previous_turn_id:str },
+    Steer { expected_turn_id:str },
+}
+
+@derive(std.Eq, Copy)
+pub enum CyberAccessProgram {
+    Standard,
+    DaybreakBlue,
+    DaybreakRed,
+}
+impl std.Json for CyberAccessProgram {
+    fn to_json(x:Self, mut out:[u8], mut at:u64) {
+        x.wire_name().to_json(mut out,mut at)
+    }
+    fn from_json(bytes:[u8], mut at:u64) -> Self fails { std.json.Bad } {
+        CyberAccessProgram.from_json_at(bytes,mut at,0)?
+    }
+    fn from_json_at(bytes:[u8], mut at:u64, depth:u64) -> Self fails { std.json.Bad } {
+        let value = unit_label(bytes,mut at,depth)?
+        match value {
+            "standard" => .Standard,
+            "daybreak_blue" => .DaybreakBlue,
+            "daybreak_red" => .DaybreakRed,
+            _ => fail wire_error(at,"CyberAccessProgram"),
+        }
+    }
+    fn absent() -> Self fails { std.json.Bad } { fail wire_error(0,"CyberAccessProgram") }
+}
+pub fn CyberAccessProgram.wire_name(x:CyberAccessProgram) -> str {
+    match x {
+        .Standard => "standard",
+        .DaybreakBlue => "daybreak_blue",
+        .DaybreakRed => "daybreak_red",
+    }
+}
+
+pub struct CyberFallbackRequest {
+    pub mode:CyberFallbackMode
+    pub progress:std.sync.Channel<CyberFallbackProgress>
+}
+
+@derive(std.Eq, Copy)
+pub enum CyberFallbackMode {
+    Offer,
+    Auto,
+}
+
+@derive(std.Eq)
+pub struct CyberFallbackProgress {
+    pub turn_id:str
+    pub recovery_id:str
+    pub from_model:str
+    pub to_model:str
+    pub to_program:CyberAccessProgram
+    pub phase:CyberFallbackPhase
+}
+
+@derive(std.Eq, Copy)
+pub enum CyberFallbackPhase {
+    Offer,
+    Started,
+    Finished { outcome:CyberFallbackOutcome },
+}
+
+@derive(std.Eq, Copy)
+pub enum CyberFallbackOutcome {
+    Answered,
+    Refused,
+    Failed,
+    Cancelled,
+}
+
+@derive(std.Eq, Copy)
+pub enum PromptCacheTtl {
+    ThirtyMinutes,
+    TwelveHours,
+}
+impl std.Json for PromptCacheTtl {
+    fn to_json(x:Self, mut out:[u8], mut at:u64) {
+        x.wire_name().to_json(mut out,mut at)
+    }
+    fn from_json(bytes:[u8], mut at:u64) -> Self fails { std.json.Bad } {
+        PromptCacheTtl.from_json_at(bytes,mut at,0)?
+    }
+    fn from_json_at(bytes:[u8], mut at:u64, depth:u64) -> Self fails { std.json.Bad } {
+        let value = unit_label(bytes,mut at,depth)?
+        match value {
+            "30m" => .ThirtyMinutes,
+            "12h" => .TwelveHours,
+            _ => fail wire_error(at,"PromptCacheTtl"),
+        }
+    }
+    fn absent() -> Self fails { std.json.Bad } { fail wire_error(0,"PromptCacheTtl") }
+}
+pub fn PromptCacheTtl.wire_name(x:PromptCacheTtl) -> str {
+    match x {
+        .ThirtyMinutes => "30m",
+        .TwelveHours => "12h",
+    }
+}
+
+pub struct TurnStartOptions {
+    pub client_turn_id:Option<str> = .None
+    pub inferred_workspace_kind:Option<str> = .None
+    pub turn_trigger:Option<str> = .None
+    pub final_output_json_schema:Option<std.json.Value> = .None
+    pub direct_only_tool_namespaces:Option<Vec<str>> = .None
+    pub service_tier:Option<str> = .None
+    pub prompt_cache_ttl:Option<PromptCacheTtl> = .None
+    pub parent_turn_id:Option<str> = .None
+    pub initiating_agent_path:Option<AgentPath> = .None
+    pub root_turn_id:Option<str> = .None
+    pub cyber_access_program:Option<CyberAccessProgram> = .None
+    pub cyber_fallback:Option<CyberFallbackRequest> = .None
+    pub inherited_client_metadata:Map<str,str>
+}
+
+@derive(std.Eq)
+pub enum TurnInputSubmission {
+    Accepted,
+    Started { turn_id:str, root_turn_id:str, user_item_uuid:Option<ProtocolUuid> },
+    Steered { turn_id:str, root_turn_id:str, user_item_uuid:Option<ProtocolUuid> },
+    NotSubmitted { reason:NotSubmittedReason },
+}
+
+@derive(std.Eq)
+pub enum StartIfIdleSubmission {
+    Started { turn_id:str, root_turn_id:str, user_item_uuid:Option<ProtocolUuid> },
+    NotSubmitted { reason:NotSubmittedReason },
+}
+
+@derive(std.Eq)
+pub enum SteerSubmission {
+    Steered { turn_id:str, user_item_uuid:Option<ProtocolUuid> },
+    NotSubmitted { reason:NotSubmittedReason },
+}
+
+@derive(std.Eq)
+pub enum NotSubmittedReason {
+    Superseded,
+    ServerDraining,
+    NotIdle,
+    PendingTriggerTurn,
+    PlanMode,
+    NoActiveTurn,
+    ExpectedTurnMismatch { expected:str, actual:str },
+    ActiveTurnNotSteerable { turn_kind:NonSteerableTurnKind },
+    ActiveTurnOutputSchemaMismatch,
+    EmptyInput,
+}

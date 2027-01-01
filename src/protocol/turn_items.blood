@@ -1,0 +1,183 @@
+
+pub fn FunctionCallOutputKind.is_prompt(kind:FunctionCallOutputKind) -> bool {
+    kind == .Delegation || kind == .Automation
+}
+pub fn AgentMessageItem.source_text(item:AgentMessageItem) -> str {
+    let result = ""
+    for part in item.content { match part { .Text { text } => result.push(text) } }
+    move result
+}
+pub fn is_safe_plugin_relative_path(path:str) -> bool {
+    if path.is_empty() || path.starts_with("/") || path.contains("\\") { return false }
+    let start = 0u64
+    for i in 0..path.len()+1 {
+        if i < path.len() && path.byte(i) != 47 { continue }
+        let part = path[start..i]
+        if part.is_empty() || part == "." || part == ".." { return false }
+        if part.len() > 1 && part.byte(1) == 58 {
+            let first = part.byte(0)
+            if (first >= 65 && first <= 90) || (first >= 97 && first <= 122) { return false }
+        }
+        start = i+1
+    }
+    true
+}
+
+priv fn new_item_id() -> str needs { std.sys.Clock, std.sys.Random } fails { std.os.Errno } {
+    std.text.show(std.Uuid.v7()?)
+}
+pub fn ContextCompactionItem.new() -> ContextCompactionItem needs { std.sys.Clock, std.sys.Random } fails { std.os.Errno } {
+    ContextCompactionItem { id:new_item_id()? }
+}
+pub fn UserMessageItem.new(content:[UserInput]) -> UserMessageItem needs { std.sys.Clock, std.sys.Random } fails { std.os.Errno } {
+    let inputs = Vec.with_capacity<UserInput>(content.len())
+    for input in content { inputs.push(input.clone()) }
+    UserMessageItem { id:new_item_id()?, content:move inputs }
+}
+pub fn UserMessageItem.message(item:UserMessageItem) -> str {
+    let result = ""
+    for input in item.content { if input is .Text { text, .. } { result.push(text) } }
+    move result
+}
+pub fn UserMessageItem.text_elements(item:UserMessageItem) -> Vec<TextElement> {
+    let out = Vec.new<TextElement>()
+    let offset = 0u64
+    for input in item.content {
+        if input is .Text { text, text_elements } {
+            for element in text_elements {
+                let range = ByteRange {
+                    start:offset.wrapping_add(element.byte_range.start),
+                    end:offset.wrapping_add(element.byte_range.end),
+                }
+                out.push(TextElement.new(range,element.placeholder(text)))
+            }
+            offset += text.len()
+        }
+    }
+    move out
+}
+priv fn trim_image_details(mut details:Vec<Option<ImageDetail>>) {
+    while !details.is_empty() && details[details.len()-1] is .None { details.truncate(details.len()-1) }
+}
+pub fn UserMessageItem.image_urls(item:UserMessageItem) -> Vec<str> {
+    let result = Vec.new<str>()
+    for input in item.content {
+        if input is .Image { image:.Inline { image_url }, .. } { result.push(image_url.clone()) }
+    }
+    move result
+}
+pub fn UserMessageItem.image_details(item:UserMessageItem) -> Vec<Option<ImageDetail>> {
+    let result = Vec.new<Option<ImageDetail>>()
+    for input in item.content {
+        if input is .Image { image:.Inline { .. }, detail } { result.push(detail) }
+    }
+    trim_image_details(mut result)
+    move result
+}
+pub fn UserMessageItem.local_image_paths(item:UserMessageItem) -> Vec<str> {
+    let result = Vec.new<str>()
+    for input in item.content {
+        if input is .LocalImage { path, .. } { result.push(path.clone()) }
+    }
+    move result
+}
+pub fn UserMessageItem.local_image_details(item:UserMessageItem) -> Vec<Option<ImageDetail>> {
+    let result = Vec.new<Option<ImageDetail>>()
+    for input in item.content {
+        if input is .LocalImage { detail, .. } { result.push(detail) }
+    }
+    trim_image_details(mut result)
+    move result
+}
+pub fn UserMessageItem.audio_urls(item:UserMessageItem) -> Vec<str> {
+    let result = Vec.new<str>()
+    for input in item.content {
+        if input is .Audio { audio:.Inline { audio_url } } { result.push(audio_url.clone()) }
+    }
+    move result
+}
+pub fn UserMessageItem.local_audio_paths(item:UserMessageItem) -> Vec<str> {
+    let result = Vec.new<str>()
+    for input in item.content {
+        if input is .LocalAudio { path } { result.push(path.clone()) }
+    }
+    move result
+}
+pub fn UserMessageItem.audio_references(item:UserMessageItem) -> Option<Vec<AudioReference>> {
+    let result = Vec.new<AudioReference>()
+    for input in item.content {
+        if input is .Audio { audio } && audio is .File { .. } { result.push(audio.clone()) }
+    }
+    if result.is_empty() { return .None }
+    .Some(move result)
+}
+pub fn UserMessageItem.audio_order(item:UserMessageItem) -> Vec<UserMessageAudioKind> {
+    let result = Vec.new<UserMessageAudioKind>()
+    let has_file = false
+    for input in item.content {
+        if input is .Audio { audio } {
+            match audio {
+                .Inline { .. } => result.push(.Inline),
+                .File { .. } => { result.push(.File); has_file = true },
+            }
+        }
+    }
+    if !has_file { return [] }
+    move result
+}
+pub fn TurnItem.id(item:TurnItem) -> str {
+    match item {
+        .UserMessage(value) => value.id.clone(),
+        .FunctionCallOutput(value) => value.id.clone(),
+        .HookPrompt(value) => value.id.clone(),
+        .AgentMessage(value) => value.id.clone(),
+        .Plan(value) => value.id.clone(),
+        .Reasoning(value) => value.id.clone(),
+        .CommandExecution(value) => value.id.clone(),
+        .DynamicToolCall(value) => value.id.clone(),
+        .CollabAgentToolCall(value) => value.id.clone(),
+        .SubAgentActivity(value) => value.id.clone(),
+        .WebSearch(value) => value.id.clone(),
+        .ImageView(value) => value.id.clone(),
+        .Extension(value) => value.id(),
+        .ImageGeneration(value) => value.id.clone(),
+        .EnteredReviewMode(value) => value.id.clone(),
+        .ExitedReviewMode(value) => value.id.clone(),
+        .FileChange(value) => value.id.clone(),
+        .McpToolCall(value) => value.id.clone(),
+        .ContextCompaction(value) => value.id.clone(),
+    }
+}
+pub fn ContextCompactionItem.as_legacy_event(_item:ContextCompactionItem) -> EventMsg {
+    .ContextCompacted(ContextCompactedEvent {})
+}
+pub fn UserMessageItem.as_legacy_user_message_event(item:UserMessageItem) -> UserMessageEvent {
+    let files = Vec.new<str>()
+    let details = Vec.new<Option<ImageDetail>>()
+    let order = Vec.new<UserMessageImageKind>()
+    for input in item.content {
+        if input is .Image { image, detail } {
+            match image {
+                .Inline { .. } => order.push(.Inline),
+                .File { file_id } => {
+                    order.push(.File)
+                    files.push(file_id.clone())
+                    details.push(detail)
+                },
+            }
+        }
+    }
+    trim_image_details(mut details)
+    UserMessageEvent {
+        client_id:item.client_id.clone(), message:item.message(),
+        images:.Some(item.image_urls()), image_details:item.image_details(),
+        file_ids:if files.is_empty() { .None } else { .Some(move files) },
+        file_id_details:move details, image_order:move order,
+        local_images:item.local_image_paths(), local_image_details:item.local_image_details(),
+        audio:.Some(item.audio_urls()), audio_references:item.audio_references(), audio_order:item.audio_order(),
+        local_audio:item.local_audio_paths(), text_elements:item.text_elements(),
+    }
+}
+pub fn UserMessageItem.as_legacy_event(item:UserMessageItem) -> EventMsg {
+    .UserMessage(item.as_legacy_user_message_event())
+}

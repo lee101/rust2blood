@@ -1,0 +1,158 @@
+
+priv const MAX_TOOL_RESULT_BYTES:u64 = 1048576
+priv const RESOURCE_ACCESS_METADATA_KEY:str = "openai/resource_access"
+
+// Use the codecs' counting pass, without allocating a second copy of the payload.
+priv fn json_bytes<T:std.Json>(data:T) -> u64 {
+    let scratch:[u8;1] = [0]
+    let at = 0u64
+    data.to_json(mut scratch,mut at)
+    at
+}
+priv fn within_result_depth(value:std.json.Value, remaining:u64) -> bool {
+    if remaining == 0 { return false }
+    match value {
+        .List { items } => {
+            for child in std.buf.view_of(items) { if !within_result_depth(child,remaining-1) { return false } }
+        },
+        .Object { values, .. } => {
+            for child in std.buf.view_of(values) { if !within_result_depth(child,remaining-1) { return false } }
+        },
+        _ => {},
+    }
+    true
+}
+pub fn ToolResultBody.from_mcp_result(result:CallToolResult) -> Option<ToolResultBody> {
+    if !result.success() || result.content.len() > MAX_TOOL_RESULT_BYTES / 25 { return .None }
+    let json = "{\"content\":["
+    for i in 0..result.content.len() {
+        let block = result.content[i]
+        let .Some(kind) = block.get_view("type") else { return .None }
+        if kind.as_str() != .Some("text") { return .None }
+        if block.get_view("_meta") is .Some(meta) && meta.get_view("codex/encryptedContent") is .Some(flag) &&
+                flag.as_bool() == .Some(true) { return .None }
+        let .Some(field) = block.get_view("text") else { return .None }
+        let .Some(text) = field.as_str_view() else { return .None }
+        if i > 0 { json.push(",") }
+        json.push("{\"type\":\"text\",\"text\":")
+        if text.len() > MAX_TOOL_RESULT_BYTES || json.len()+json_bytes(field)+3 > MAX_TOOL_RESULT_BYTES { return .None }
+        json.push(field.encode())
+        json.push("}")
+    }
+    json.push("]")
+    if result.structured_content is .Some(structured) {
+        if !structured.is_object() || !within_result_depth(structured,64) { return .None }
+        json.push(",\"structuredContent\":")
+        if json.len()+json_bytes(structured)+1 > MAX_TOOL_RESULT_BYTES { return .None }
+        write_model_value(mut json,structured)
+        if json.len()+1 > MAX_TOOL_RESULT_BYTES { return .None }
+    }
+    json.push("}")
+    .Some(ToolResultBody { json:move json })
+}
+pub fn ToolResultBody.set_nested_call_id(mut body:ToolResultBody, id:str) {
+    body.nested_call_id_json = .Some(std.json.encode(id))
+}
+pub fn ToolResultBody.nested_call_id_json(body:ToolResultBody) -> Option<view str> from { body } {
+    if body.nested_call_id_json is .Some(id) { return .Some(id) }
+    .None
+}
+pub fn ToolResultBody.compact_bytes(body:ToolResultBody) -> u64 {
+    if body.nested_call_id_json is .Some(id) { return body.json.len()+id.len() }
+    body.json.len()
+}
+pub fn ToolResultBody.as_json(body:ToolResultBody) -> view str { body.json }
+impl std.Show for ToolResultBody {
+    fn show(_body:Self, mut out:str) { out.push("ToolResultBody([redacted])") }
+}
+
+pub fn ToolResultSources.new(move sources:Vec<ToolResultSource>) -> ToolResultSources {
+    let unique = Vec.new<ToolResultSource>()
+    for source in move sources {
+        if unique.contains(source) { continue }
+        if unique.len() == 32 || source.kind_name.len() > MAX_TOOL_RESULT_SOURCE_FIELD_BYTES ||
+                source.id.len() > MAX_TOOL_RESULT_SOURCE_FIELD_BYTES { return ToolResultSources {} }
+        unique.push(move source)
+    }
+    ToolResultSources { value:.Some(move unique) }
+}
+pub fn ToolResultSources.parse_failed() -> ToolResultSources {
+    ToolResultSources { value:.Some([ToolResultSource { kind_name:"parse_failed", id:"" }]) }
+}
+pub fn ToolResultMetadata.is_some(meta:ToolResultMetadata) -> bool { !meta.is_none() }
+priv fn metadata_value(meta:ToolResultMetadata) -> Option<view std.json.Value> from { meta } {
+    match meta.value {
+        .Plain(.Some(value)) | .Bound { value:.Some(value), .. } => .Some(value),
+        _ => .None,
+    }
+}
+priv fn clear_observation(mut meta:ToolResultMetadata) {
+    meta = ToolResultMetadata.with_result_id(ToolResultMetadata.default(),meta.result_id())
+}
+priv fn keep_resource_access(mut meta:ToolResultMetadata) -> bool {
+    let .Some(value) = metadata_value(meta) else { return false }
+    let .Some(access) = value.get_view(RESOURCE_ACCESS_METADATA_KEY) else { return false }
+    if value.len() == 1 { return true }
+    let object = std.json.object()
+    object.push(RESOURCE_ACCESS_METADATA_KEY,access)
+    let kept = ToolResultMetadata.plain(.Some(std.json.ObjectBuilder.finish(move object)))
+    meta = ToolResultMetadata.with_result_id(move kept,meta.result_id())
+    true
+}
+priv fn omitted_for_size(meta:ToolResultMetadata) -> bool {
+    let .Some(value) = metadata_value(meta) else { return false }
+    let .Some(text) = value.as_str_view() else { return false }
+    if text == "omitted_due_to_size_limit" { return true }
+    let prefix = "omitted_due_to_size_limit (overage_bytes="
+    if !text.starts_with(prefix) || !text.ends_with(")") { return false }
+    let _ = std.num.parse_u64(text[prefix.len()..text.len()-1]) catch { _ => return false }
+    true
+}
+priv fn omit_if_smaller(mut meta:ToolResultMetadata, original_bytes:u64, overage:u64) -> u64 {
+    if meta.is_none() || omitted_for_size(meta) { return original_bytes }
+    let text = "omitted_due_to_size_limit (overage_bytes="
+    text.push(std.text.show(overage))
+    text.push(")")
+    let length = text.len()+2
+    if length >= original_bytes { return original_bytes }
+    let marker = ToolResultMetadata.plain(.Some(.Str { value:move text }))
+    meta = ToolResultMetadata.with_result_id(move marker,meta.result_id())
+    length
+}
+
+pub fn ExecutedToolCall.new(move name:str, move arguments:std.json.Value) -> ExecutedToolCall {
+    if arguments.get_view("_codex_executed_tool_call_truncated") is .Some(_) {
+        arguments = .Object { keys:std.buf.one("_codex_executed_tool_call_raw"), values:std.buf.one(move arguments) }
+    }
+    ExecutedToolCall { name:move name, arguments:.Raw(move arguments), tool_result_metadata:ToolResultMetadata.default() }
+}
+pub fn ExecutedToolCall.tool_result_id(call:ExecutedToolCall) -> Option<ProtocolUuid> {
+    call.tool_result_metadata.result_id()
+}
+pub fn ExecutedToolCall.clear_tool_result_id(mut call:ExecutedToolCall) {
+    let meta = std.mem.replace(mut call.tool_result_metadata,ToolResultMetadata.default())
+    call.tool_result_metadata = ToolResultMetadata.with_result_id(move meta,.None)
+}
+pub fn ExecutedToolCall.truncated(move name:str, original_bytes:u64, max_bytes:u64) -> ExecutedToolCall {
+    ExecutedToolCall {
+        name:move name, tool_result_metadata:ToolResultMetadata.default(),
+        arguments:.Truncated { truncation:ExecutedToolCallTruncation { original_bytes, max_bytes } },
+    }
+}
+pub fn ExecutedToolCall.arguments(call:ExecutedToolCall) -> view ExecutedToolCallArguments { call.arguments }
+pub fn ExecutedToolCall.has_tool_result_metadata(call:ExecutedToolCall) -> bool {
+    call.tool_result_metadata.has_observation()
+}
+pub fn ExecutedToolCall.set_tool_result_sources(mut call:ExecutedToolCall, move sources:ToolResultSources) -> bool {
+    call.tool_result_sources = move sources.value
+    call.tool_result_sources is .Some(_)
+}
+pub fn ExecutedToolCall.set_tool_result_metadata(mut call:ExecutedToolCall, move metadata:ToolResultMetadata) {
+    call.tool_result_metadata = move metadata
+}
+pub fn ExecutedToolCall.has_complete_inventory(call:ExecutedToolCall) -> bool {
+    if call.arguments is .Truncated { truncation } {
+        return truncation.original_name_bytes is .None && (truncation.omitted_calls is .None || truncation.omitted_calls == .Some(0))
+    }
+    true
+}

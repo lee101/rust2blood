@@ -1,0 +1,149 @@
+
+pub const BUILT_IN_PERMISSION_PROFILE_READ_ONLY:str = ":read-only"
+pub const BUILT_IN_PERMISSION_PROFILE_WORKSPACE:str = ":workspace"
+pub const BUILT_IN_PERMISSION_PROFILE_DANGER_FULL_ACCESS:str = ":danger-full-access"
+
+pub fn ActivePermissionProfile.new(id:str) -> ActivePermissionProfile {
+    ActivePermissionProfile { id:id.clone() }
+}
+pub fn ActivePermissionProfile.read_only() -> ActivePermissionProfile {
+    ActivePermissionProfile.new(BUILT_IN_PERMISSION_PROFILE_READ_ONLY)
+}
+pub fn NetworkAccess.is_enabled(value:NetworkAccess) -> bool { value == .Enabled }
+pub fn SandboxPolicy.new_read_only_policy() -> SandboxPolicy { .ReadOnly { network_access:false } }
+pub fn SandboxPolicy.new_workspace_write_policy() -> SandboxPolicy {
+    .WorkspaceWrite { writable_roots:[], network_access:false, exclude_tmpdir_env_var:false, exclude_slash_tmp:false }
+}
+pub fn SandboxPolicy.has_full_disk_read_access(_policy:SandboxPolicy) -> bool { true }
+pub fn SandboxPolicy.has_full_disk_write_access(policy:SandboxPolicy) -> bool {
+    policy is .DangerFullAccess || policy is .ExternalSandbox { .. }
+}
+pub fn SandboxPolicy.has_full_network_access(policy:SandboxPolicy) -> bool {
+    match policy {
+        .DangerFullAccess => true,
+        .ExternalSandbox { network_access } => network_access.is_enabled(),
+        .ReadOnly { network_access } => network_access,
+        .WorkspaceWrite { network_access, .. } => network_access,
+    }
+}
+pub fn SandboxEnforcement.from_legacy_sandbox_policy(policy:SandboxPolicy) -> SandboxEnforcement {
+    match policy {
+        .DangerFullAccess => .Disabled,
+        .ExternalSandbox { .. } => .External,
+        _ => .Managed,
+    }
+}
+pub fn NetworkSandboxPolicy.from_legacy(policy:SandboxPolicy) -> NetworkSandboxPolicy {
+    if policy.has_full_network_access() { .Enabled } else { .Restricted }
+}
+pub fn FileSystemSpecialPath.project_roots(move subpath:Option<str>) -> FileSystemSpecialPath {
+    .ProjectRoots { subpath:move subpath }
+}
+pub fn FileSystemSpecialPath.unknown(path:str, move subpath:Option<str>) -> FileSystemSpecialPath {
+    .Unknown { path:path.clone(), subpath:move subpath }
+}
+pub fn FileSystemSandboxPolicy.restricted(move entries:Vec<FileSystemSandboxEntry>) -> FileSystemSandboxPolicy {
+    FileSystemSandboxPolicy { kind:.Restricted, entries:move entries }
+}
+pub fn FileSystemSandboxPolicy.unrestricted() -> FileSystemSandboxPolicy {
+    FileSystemSandboxPolicy { kind:.Unrestricted, entries:[] }
+}
+pub fn FileSystemSandboxPolicy.external_sandbox() -> FileSystemSandboxPolicy {
+    FileSystemSandboxPolicy { kind:.ExternalSandbox, entries:[] }
+}
+pub fn FileSystemSandboxPolicy.read_only() -> FileSystemSandboxPolicy {
+    FileSystemSandboxPolicy.restricted([FileSystemSandboxEntry.new(.Special { value:.Root },.Read)])
+}
+pub fn FileSystemSandboxPolicy.workspace_write_template(roots:[@codex-utils-absolute-path@.AbsolutePathBuf], exclude_tmpdir_env_var:bool, exclude_slash_tmp:bool) -> FileSystemSandboxPolicy fails { std.json.Bad } {
+    let policy = FileSystemSandboxPolicy.read_only()
+    policy.entries.push(FileSystemSandboxEntry.new(.Special { value:.ProjectRoots { subpath:.None } },.Write))
+    if !exclude_slash_tmp { policy.entries.push(FileSystemSandboxEntry.new(.Special { value:.SlashTmp },.Write)) }
+    if !exclude_tmpdir_env_var { policy.entries.push(FileSystemSandboxEntry.new(.Special { value:.Tmpdir },.Write)) }
+    for root in roots { policy.entries.push(FileSystemSandboxEntry.new(.Path { path:absolute_uri(root)? },.Write)) }
+    for name in PROTECTED_METADATA_PATH_NAMES {
+        policy.entries.push(FileSystemSandboxEntry.skip_missing_path(.Special { value:.ProjectRoots { subpath:.Some(name.clone()) } },.Read))
+    }
+    move policy
+}
+pub fn FileSystemSandboxPolicy.legacy_template(policy:SandboxPolicy) -> FileSystemSandboxPolicy fails { std.json.Bad } {
+    match policy {
+        .DangerFullAccess => FileSystemSandboxPolicy.unrestricted(),
+        .ExternalSandbox { .. } => FileSystemSandboxPolicy.external_sandbox(),
+        .ReadOnly { .. } => FileSystemSandboxPolicy.read_only(),
+        .WorkspaceWrite { writable_roots, exclude_tmpdir_env_var, exclude_slash_tmp, .. } =>
+            FileSystemSandboxPolicy.workspace_write_template(writable_roots,exclude_tmpdir_env_var,exclude_slash_tmp)?,
+    }
+}
+
+impl std.Default for PermissionProfile {
+    fn default() -> Self { .Managed { file_system:.Restricted { entries:[], glob_scan_max_depth:.None }, network:.Restricted } }
+}
+pub fn PermissionProfile.read_only() -> PermissionProfile {
+    PermissionProfile.from_runtime_permissions(FileSystemSandboxPolicy.read_only(),.Restricted)
+}
+pub fn PermissionProfile.workspace_write() -> PermissionProfile fails { std.json.Bad } {
+    PermissionProfile.from_legacy_sandbox_policy_template(SandboxPolicy.new_workspace_write_policy())?
+}
+pub fn PermissionProfile.from_runtime_permissions(fs:FileSystemSandboxPolicy, network:NetworkSandboxPolicy) -> PermissionProfile {
+    PermissionProfile.from_runtime_permissions_with_enforcement(.Managed,fs,network)
+}
+pub fn PermissionProfile.from_runtime_permissions_with_enforcement(enforcement:SandboxEnforcement, fs:FileSystemSandboxPolicy, network:NetworkSandboxPolicy) -> PermissionProfile {
+    if fs.kind == .ExternalSandbox { return .External { network } }
+    if fs.kind == .Unrestricted && enforcement == .Disabled { return .Disabled }
+    let depth:Option<Nonzero> = match fs.glob_scan_max_depth { .Some(n) => Nonzero.new(n), .None => .None }
+    let file_system:ManagedFileSystemPermissions = if fs.kind == .Unrestricted { .Unrestricted }
+        else { .Restricted { entries:fs.entries.clone(), glob_scan_max_depth:depth } }
+    .Managed { file_system:move file_system, network }
+}
+pub fn PermissionProfile.from_legacy_sandbox_policy_template(policy:SandboxPolicy) -> PermissionProfile fails { std.json.Bad } {
+    PermissionProfile.from_runtime_permissions_with_enforcement(
+        SandboxEnforcement.from_legacy_sandbox_policy(policy),
+        FileSystemSandboxPolicy.legacy_template(policy)?,
+        NetworkSandboxPolicy.from_legacy(policy),
+    )
+}
+pub fn PermissionProfile.enforcement(profile:PermissionProfile) -> SandboxEnforcement {
+    match profile {
+        .Managed { .. } => .Managed,
+        .Disabled => .Disabled,
+        .External { .. } => .External,
+    }
+}
+pub fn PermissionProfile.file_system_sandbox_policy(profile:PermissionProfile) -> FileSystemSandboxPolicy {
+    match profile {
+        .Managed { file_system, .. } => file_system.to_sandbox_policy(),
+        .Disabled => FileSystemSandboxPolicy.unrestricted(),
+        .External { .. } => FileSystemSandboxPolicy.external_sandbox(),
+    }
+}
+pub fn PermissionProfile.network_sandbox_policy(profile:PermissionProfile) -> NetworkSandboxPolicy {
+    match profile {
+        .Managed { network, .. } => network,
+        .External { network } => network,
+        .Disabled => .Enabled,
+    }
+}
+pub fn PermissionProfile.to_runtime_permissions(profile:PermissionProfile) -> (FileSystemSandboxPolicy,NetworkSandboxPolicy) {
+    (profile.file_system_sandbox_policy(),profile.network_sandbox_policy())
+}
+pub fn PermissionProfile.has_inherited_metadata(profile:PermissionProfile) -> bool {
+    if profile is .Managed { file_system:.Restricted { entries, .. }, .. } {
+        for entry in entries {
+            if entry.path is .Special { value:.InheritedMetadata { .. } } { return true }
+        }
+    }
+    false
+}
+pub fn PermissionProfile.intersect_with_read_only(profile:PermissionProfile) -> Option<PermissionProfile> {
+    let fs = profile.file_system_sandbox_policy()
+    match fs.kind {
+        .ExternalSandbox => .None,
+        .Unrestricted => .Some(PermissionProfile.read_only()),
+        .Restricted => {
+            for i in 0..fs.entries.len() {
+                if fs.entries[i].access == .Write { fs.entries[i].access = .Read }
+            }
+            .Some(PermissionProfile.from_runtime_permissions(fs,.Restricted))
+        },
+    }
+}

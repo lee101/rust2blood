@@ -1,0 +1,160 @@
+
+priv fn same_json(a:std.json.Value, b:std.json.Value) -> bool {
+    if a == b { return true }
+    if a is .Object { keys, values } {
+        if !b.is_object() || a.len() != b.len() { return false }
+        let names = std.buf.view_of(keys)
+        let fields = std.buf.view_of(values)
+        for i in 0..names.len() {
+            let .Some(v) = b.get_view(names[i]) else { return false }
+            if !same_json(fields[i],v) { return false }
+        }
+        return true
+    }
+    if a is .List { items } && b is .List { items:other } {
+        let left = std.buf.view_of(items)
+        let right = std.buf.view_of(other)
+        if left.len() != right.len() { return false }
+        for i in 0..left.len() { if !same_json(left[i],right[i]) { return false } }
+        return true
+    }
+    if a.is_number() && b.is_number() && a.as_i64() is .None && b.as_i64() is .None &&
+        a.as_u64() is .None && b.as_u64() is .None {
+        return a.as_f64() is .Some(x) && b.as_f64() is .Some(y) && x == y
+    }
+    false
+}
+priv fn same_call(a:ExecutedToolCall, b:ExecutedToolCall) -> bool {
+    if a.name != b.name { return false }
+    if a.arguments is .Raw(x) && b.arguments is .Raw(y) { return same_json(x,y) }
+    a.arguments == b.arguments
+}
+pub fn InternalChatMessageMetadataPassthrough.has_same_tool_calls(meta:InternalChatMessageMetadataPassthrough, calls:[ExecutedToolCall]) -> bool {
+    let .Some(recorded) = meta.executed_tool_calls else { return false }
+    if recorded.len() != calls.len() { return false }
+    for i in 0..calls.len() { if !same_call(recorded[i],calls[i]) { return false } }
+    true
+}
+pub fn InternalChatMessageMetadataPassthrough.has_same_tool_call_inventory(meta:InternalChatMessageMetadataPassthrough, calls:[ExecutedToolCall]) -> bool {
+    let .Some(recorded) = meta.executed_tool_calls else { return false }
+    if recorded.len() != calls.len() { return false }
+    for i in 0..calls.len() {
+        if recorded[i].name != calls[i].name || !recorded[i].has_complete_inventory() || !calls[i].has_complete_inventory() {
+            return false
+        }
+    }
+    true
+}
+priv fn take_or_create_metadata(mut item:ResponseItem) -> InternalChatMessageMetadataPassthrough {
+    if move take_metadata(mut item) is .Some(value) { return move value }
+    InternalChatMessageMetadataPassthrough {}
+}
+pub fn ResponseItem.set_tool_call_cell_id(mut item:ResponseItem, cell_id:str) {
+    let meta = take_or_create_metadata(mut item)
+    meta.cell_id = .Some(cell_id.clone())
+    put_metadata(mut item,.Some(move meta))
+}
+pub fn ResponseItem.append_executed_tool_calls(mut item:ResponseItem, move calls:Vec<ExecutedToolCall>) {
+    if calls.is_empty() { return }
+    let meta = take_or_create_metadata(mut item)
+    let existing = std.mem.replace(mut meta.executed_tool_calls,.None)
+    if move existing is .Some(previous) {
+        for call in move calls { previous.push(move call) }
+        meta.executed_tool_calls = .Some(move previous)
+    } else {
+        meta.executed_tool_calls = .Some(move calls)
+    }
+    put_metadata(mut item,.Some(move meta))
+}
+pub fn ResponseItem.mark_tool_calls_complete(mut item:ResponseItem) {
+    let meta = take_or_create_metadata(mut item)
+    if meta.executed_tool_calls is .None { meta.executed_tool_calls = .Some([]) }
+    meta.tool_calls_complete = .Some(true)
+    put_metadata(mut item,.Some(move meta))
+}
+pub fn ResponseItem.clear_tool_calls_complete(mut item:ResponseItem) {
+    if move take_metadata(mut item) is .Some(meta) {
+        meta.tool_calls_complete = .None
+        put_metadata(mut item,.Some(move meta))
+    }
+}
+pub fn ResponseItem.executed_tool_call_metadata(item:ResponseItem) -> Option<view InternalChatMessageMetadataPassthrough> from { item } {
+    item.internal_chat_message_metadata_passthrough()
+}
+priv fn recorded_calls(item:ResponseItem) -> Option<[ExecutedToolCall]> from { item } {
+    if item.executed_tool_call_metadata() is .Some(meta) && meta.executed_tool_calls is .Some(calls) {
+        return .Some(calls.view_of())
+    }
+    .None
+}
+priv fn any_observation(item:ResponseItem) -> bool {
+    if recorded_calls(item) is .Some(calls) {
+        for call in calls { if call.has_tool_result_metadata() { return true } }
+    }
+    false
+}
+priv fn same_observation(a:ToolResultMetadata, b:ToolResultMetadata) -> bool {
+    if a.result_id() != b.result_id() { return false }
+    if metadata_value(a) is .Some(x) && metadata_value(b) is .Some(y) { return same_json(x,y) }
+    a.is_none() && b.is_none()
+}
+pub fn ResponseItem.has_same_tool_result_metadata(item:ResponseItem, other:ResponseItem) -> bool {
+    let .Some(a) = recorded_calls(item) else { return !any_observation(other) }
+    let .Some(b) = recorded_calls(other) else { return !any_observation(item) }
+    for i in 0..std.num.max(a.len(),b.len()) {
+        let left = i < a.len() && a[i].has_tool_result_metadata()
+        let right = i < b.len() && b[i].has_tool_result_metadata()
+        if left != right { return false }
+        if left && (!same_call(a[i],b[i]) || !same_observation(a[i].tool_result_metadata,b[i].tool_result_metadata)) {
+            return false
+        }
+    }
+    true
+}
+pub fn ResponseItem.has_tool_result_metadata(item:ResponseItem) -> bool {
+    let .Some(calls) = recorded_calls(item) else { return false }
+    for call in calls { if call.tool_result_metadata.is_some() { return true } }
+    false
+}
+
+priv enum ObservationEdit { ClearIds, ClearValues, Omit(u64), KeepOrOmit(u64), Keep }
+priv fn edit_observations(mut item:ResponseItem, action:ObservationEdit) {
+    let .Some(meta) = move take_metadata(mut item) else { return }
+    if move std.mem.replace(mut meta.executed_tool_calls,.None) is .Some(calls) {
+        for call in mut calls {
+            match action {
+                .ClearIds => call.clear_tool_result_id(),
+                .ClearValues => clear_observation(mut call.tool_result_metadata),
+                .Omit(overage) | .KeepOrOmit(overage) => {
+                    if action is .KeepOrOmit(_) && keep_resource_access(mut call.tool_result_metadata) { continue }
+                    let size = json_bytes(call.tool_result_metadata)
+                    let _ = omit_if_smaller(mut call.tool_result_metadata,size,overage)
+                },
+                .Keep => {
+                    if !keep_resource_access(mut call.tool_result_metadata) { clear_observation(mut call.tool_result_metadata) }
+                },
+            }
+        }
+        meta.executed_tool_calls = .Some(move calls)
+    }
+    put_metadata(mut item,.Some(move meta))
+}
+pub fn ResponseItem.clear_tool_result_ids(mut item:ResponseItem) { edit_observations(mut item,.ClearIds) }
+pub fn ResponseItem.clear_tool_result_metadata(mut item:ResponseItem) { edit_observations(mut item,.ClearValues) }
+pub fn ResponseItem.omit_tool_result_metadata(mut item:ResponseItem, overage_bytes:u64) {
+    edit_observations(mut item,.Omit(overage_bytes))
+}
+pub fn ResponseItem.retain_tool_resource_access_or_omit_metadata(mut item:ResponseItem, overage_bytes:u64) {
+    edit_observations(mut item,.KeepOrOmit(overage_bytes))
+}
+pub fn ResponseItem.retain_tool_resource_access(mut item:ResponseItem) { edit_observations(mut item,.Keep) }
+priv fn clear_calls(mut meta:InternalChatMessageMetadataPassthrough) {
+    meta.cell_id = .None
+    meta.executed_tool_calls = .None
+    meta.tool_calls_complete = .None
+}
+pub fn ResponseItem.clear_executed_tool_calls(mut item:ResponseItem) {
+    let .Some(meta) = move take_metadata(mut item) else { return }
+    clear_calls(mut meta)
+    if meta != (InternalChatMessageMetadataPassthrough {}) { put_metadata(mut item,.Some(move meta)) }
+}

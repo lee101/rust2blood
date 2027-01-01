@@ -1,0 +1,80 @@
+
+priv fn metadata_gitdir(file:@codex-utils-absolute-path@.AbsolutePathBuf) -> Option<@codex-utils-absolute-path@.AbsolutePathBuf> needs { std.sys.Fs } {
+    let pointer = git_pointer_target(file) catch { _ => { return .None } }
+    let .Some(target) = pointer else { return .None }
+    let .Some(gitdir) = @codex-utils-absolute-path@.AbsolutePathBuf.from_wire_path(target) else { return .None }
+    if !target_exists(gitdir) { return .None }
+    .Some(gitdir.clone())
+}
+priv fn protected_subpaths(root:@codex-utils-absolute-path@.AbsolutePathBuf, protect_missing_codex:bool) -> Vec<@codex-utils-absolute-path@.AbsolutePathBuf> needs { std.sys.Fs } {
+    let paths:Vec<@codex-utils-absolute-path@.AbsolutePathBuf> = []
+    for name in PROTECTED_METADATA_PATH_NAMES {
+        let path = root.join_literal(name)
+        let protect = name == ".codex" && protect_missing_codex
+        if (try std.sys.Fs.stat_follow_os(std.path.OsPath.from_str(path.as_path()))) is .Ok(info) {
+            if info.kind is .Dir { protect = true }
+            if name == ".git" && info.kind is .File {
+                if metadata_gitdir(path) is .Some(target) { paths.push(target.clone()) }
+                protect = true
+            }
+        }
+        if protect && !paths.contains(path) { paths.push(move path) }
+    }
+    move paths
+}
+priv fn add_read_only_paths(mut fs:FileSystemSandboxPolicy, paths:[@codex-utils-absolute-path@.AbsolutePathBuf]) fails { std.json.Bad } {
+    for path in paths {
+        let uri = absolute_uri(path)?
+        let existing = false
+        for entry in fs.entries {
+            if entry.path is .Path { path:current } && current == uri { existing = true; break }
+        }
+        if !existing { fs.entries.push(FileSystemSandboxEntry.skip_missing_path(.Path { path:move uri },.Read)) }
+    }
+}
+pub fn FileSystemSandboxPolicy.with_workspace_write_cwd(move fs:FileSystemSandboxPolicy, cwd:@codex-utils-absolute-path@.AbsolutePathBuf) -> FileSystemSandboxPolicy needs { std.sys.Fs } fails { std.json.Bad } {
+    add_read_only_paths(mut fs,protected_subpaths(cwd,true))?
+    move fs
+}
+pub fn FileSystemSandboxPolicy.workspace_write(writable_roots:[@codex-utils-absolute-path@.AbsolutePathBuf], exclude_tmpdir_env_var:bool, exclude_slash_tmp:bool) -> FileSystemSandboxPolicy needs { std.sys.Fs } fails { std.json.Bad } {
+    let policy = FileSystemSandboxPolicy.workspace_write_template(writable_roots,exclude_tmpdir_env_var,exclude_slash_tmp)?
+    for root in writable_roots { add_read_only_paths(mut policy,protected_subpaths(root,false))? }
+    move policy
+}
+pub fn FileSystemSandboxPolicy.from_legacy_sandbox_policy_for_cwd(policy:SandboxPolicy, cwd:@codex-utils-absolute-path@.AbsolutePathBuf) -> FileSystemSandboxPolicy needs { std.sys.Fs } fails { std.json.Bad } {
+    if policy is .WorkspaceWrite { writable_roots, exclude_tmpdir_env_var, exclude_slash_tmp, .. } {
+        let fs = FileSystemSandboxPolicy.workspace_write(writable_roots,exclude_tmpdir_env_var,exclude_slash_tmp)?
+        return FileSystemSandboxPolicy.with_workspace_write_cwd(move fs,cwd)?
+    }
+    FileSystemSandboxPolicy.legacy_template(policy)?
+}
+pub fn PermissionProfile.from_legacy_sandbox_policy_for_cwd(policy:SandboxPolicy, cwd:@codex-utils-absolute-path@.AbsolutePathBuf) -> PermissionProfile needs { std.sys.Fs } fails { std.json.Bad } {
+    PermissionProfile.from_runtime_permissions_with_enforcement(
+        SandboxEnforcement.from_legacy_sandbox_policy(policy),
+        FileSystemSandboxPolicy.from_legacy_sandbox_policy_for_cwd(policy,cwd)?,
+        NetworkSandboxPolicy.from_legacy(policy),
+    )
+}
+pub fn PermissionProfile.workspace_write_with(roots:[@codex-utils-absolute-path@.AbsolutePathBuf], network:NetworkSandboxPolicy, exclude_tmpdir_env_var:bool, exclude_slash_tmp:bool) -> PermissionProfile needs { std.sys.Fs } fails { std.json.Bad } {
+    PermissionProfile.from_runtime_permissions(
+        FileSystemSandboxPolicy.workspace_write(roots,exclude_tmpdir_env_var,exclude_slash_tmp)?,network)
+}
+priv fn legacy_wire_policy(current:Option<PermissionProfile>, old:Option<SandboxPolicy>, raw:Option<RawFileSystemSandboxPolicy>) -> PermissionProfile fails { std.json.Bad } {
+    if current is .Some(profile) { return profile.clone() }
+    let .Some(sandbox) = old else { fail wire_error(0,"permission_profile") }
+    if raw is .Some(stored) {
+        let policy = stored.resolve() catch { _ => { FileSystemSandboxPolicy.restricted([]) } }
+        return PermissionProfile.from_runtime_permissions_with_enforcement(
+            SandboxEnforcement.from_legacy_sandbox_policy(sandbox),policy,NetworkSandboxPolicy.from_legacy(sandbox))
+    }
+    // Legacy writable roots can contain a gitdir pointer. They must be
+    // resolved by the Fs-aware decoder, never guessed by a pure codec.
+    if sandbox is .WorkspaceWrite { .. } { fail wire_error(0,"legacy workspace requires filesystem-aware decode") }
+    PermissionProfile.from_legacy_sandbox_policy_template(sandbox)?
+}
+priv fn resolved_wire_policy(current:Option<PermissionProfile>, old:Option<SandboxPolicy>, raw:Option<RawFileSystemSandboxPolicy>, cwd:@codex-utils-absolute-path@.AbsolutePathBuf) -> PermissionProfile needs { std.sys.Fs } fails { std.json.Bad } {
+    if current is .None && raw is .None && old is .Some(policy) {
+        return PermissionProfile.from_legacy_sandbox_policy_for_cwd(policy,cwd)?
+    }
+    legacy_wire_policy(current,old,raw)?
+}

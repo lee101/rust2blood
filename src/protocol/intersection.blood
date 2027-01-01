@@ -1,0 +1,188 @@
+
+priv struct IntersectionRules {
+    paths:Vec<@codex-utils-absolute-path@.AbsolutePathBuf>,
+    metadata:Vec<@codex-utils-absolute-path@.AbsolutePathBuf>,
+    required:Vec<@codex-utils-absolute-path@.AbsolutePathBuf>,
+    optional:Vec<@codex-utils-absolute-path@.AbsolutePathBuf>,
+    denials:Vec<FileSystemSandboxEntry>,
+    depth:Option<u64> = .None,
+    has_glob:bool = false,
+    explicit_tmp:bool = false,
+}
+priv fn optional_allowed(path:@codex-utils-absolute-path@.AbsolutePathBuf, grants:[WritableRoot]) -> bool needs { std.sys.Fs } {
+    for grant in grants {
+        if grant.read_only_subpaths.contains(path) || protected_subpaths(grant.root,false).contains(path) { return true }
+        if path.parent() is .Some(parent) && parent == grant.root && metadata_name(path) { return true }
+    }
+    false
+}
+priv fn track_glob(mut rules:IntersectionRules, depth:Option<u64>) {
+    if !rules.has_glob { rules.depth = depth }
+    else if depth is .None { rules.depth = .None }
+    else if rules.depth is .Some(previous) && (depth ?? 0) > previous { rules.depth = depth }
+    rules.has_glob = true
+}
+
+priv fn collect_intersection(
+    mut fs:FileSystemSandboxPolicy, cwd:str, unrestricted_reads:bool, literal_tmp:Option<FileSystemSandboxEntry>, mut rules:IntersectionRules
+) needs { std.sys.Fs, std.sys.Env } fails { PermissionIntersectionError } {
+    let roots = Vec.new<WritableRoot>()
+    for entry in fs.entries {
+        if !entry.skips_missing_path() { continue }
+        let plan = fs.resolve_for_enforcement(cwd,.Native) catch { err => fail unsupported_path(err.path) }
+        roots = move plan.writable_roots
+        break
+    }
+    let full_read = fs.has_full_disk_read_access()
+    if literal_tmp is .Some(tmp) {
+        if fs.entries.contains(tmp) { rules.explicit_tmp = true }
+        for i in 0..fs.entries.len() {
+            if fs.entries[i].path is .Special { value:.SlashTmp } { fs.entries[i].path = tmp.path.clone() }
+        }
+    }
+    for entry in fs.entries {
+        if entry.access == .Deny && !rules.denials.contains(entry) { rules.denials.push(entry.clone()) }
+        if entry.path is .GlobPattern { .. } { track_glob(mut rules,fs.glob_scan_max_depth) }
+        let .Some(path) = intersection_root(entry) else { continue }
+        if entry.access.can_write() && path.as_path() != "/" {
+            for name in PROTECTED_METADATA_PATH_NAMES {
+                let source = path.join_literal(name)
+                if !fs.can_write_local_path_with_cwd(source.as_path(),cwd) {
+                    append_unique_absolute(mut rules.metadata,source)
+                    append_unique_absolute(mut rules.paths,source)
+                }
+            }
+        }
+        let read = entry.access == .Read
+        let metadata = read && metadata_name(path)
+        let optional = entry.skips_missing_path()
+        if optional { append_unique_absolute(mut rules.optional,path) }
+        else if !entry.access.can_write() { append_unique_absolute(mut rules.required,path) }
+        let source = metadata && is_link(path)
+        if metadata && optional && path.parent() is .Some(parent) && fs.can_read_local_path_with_cwd(parent.as_path(),cwd) {
+            source = true
+        }
+        if source { append_unique_absolute(mut rules.metadata,path) }
+        let inherited = source || (metadata && full_read) || (read && unrestricted_reads)
+        let existing = std.os.target() is .Linux && read && target_exists(path) && entry.path is .Path { .. }
+        if optional && !inherited && !existing && (!read || !optional_allowed(path,roots)) {
+            fail unsupported_path("non-metadata optional permissions")
+        }
+        append_unique_absolute(mut rules.paths,path)
+    }
+}
+priv fn denial_key(entry:FileSystemSandboxEntry) -> str {
+    match entry.path {
+        .GlobPattern { pattern } => "0${std.json.encode(pattern)}",
+        .Path { path } => "1${std.json.encode(path)}",
+        .Special { value } => "2${std.json.encode(value)}",
+    }
+}
+priv fn intersection_depth(path:@codex-utils-absolute-path@.AbsolutePathBuf) -> u64 {
+    let name = path.as_path()
+    let depth = 1u64
+    if name != "/" {
+        for i in 0..name.len() { if name.byte(i) == 47 { depth += 1 } }
+    }
+    depth
+}
+priv fn intersection_path_order(a:@codex-utils-absolute-path@.AbsolutePathBuf,b:@codex-utils-absolute-path@.AbsolutePathBuf) -> std.Ordering {
+    let x = intersection_depth(a)
+    let y = intersection_depth(b)
+    if x == y { return a.cmp(b) }
+    x.cmp(y)
+}
+priv fn has_symbolic_root(policy:FileSystemSandboxPolicy) -> bool {
+    for entry in policy.entries { if entry.path is .Special { value:.Root } { return true } }
+    false
+}
+
+pub fn intersect_effective_permission_profiles(authority:PermissionProfile, requested:PermissionProfile, cwd:str) -> PermissionProfile
+        needs { std.sys.Fs, std.sys.Env } fails { PermissionIntersectionError } {
+    if authority is .External { .. } || requested is .External { .. } { fail PermissionIntersectionError.ExternalSandbox }
+    let _ = @codex-utils-absolute-path@.AbsolutePathBuf.from_absolute_path_checked(cwd) catch { _ => fail unsupported_path(cwd) }
+    let left = authority.file_system_sandbox_policy()
+    let right = requested.file_system_sandbox_policy()
+    check_effective(left)?
+    check_effective(right)?
+    let network = if authority.network_sandbox_policy().is_enabled() && requested.network_sandbox_policy().is_enabled() {
+        NetworkSandboxPolicy.Enabled
+    } else { NetworkSandboxPolicy.Restricted }
+    if authority is .Disabled && requested is .Disabled { return .Disabled }
+    if left == right || right.kind == .Unrestricted { return PermissionProfile.from_runtime_permissions(left,network) }
+    if left.kind == .Unrestricted { return PermissionProfile.from_runtime_permissions(right,network) }
+
+    let minimal = FileSystemSandboxEntry.new(.Special { value:.Minimal },.Read)
+    let defaults = left.entries.contains(minimal) && right.entries.contains(minimal)
+    let boundaries = Vec.new<@codex-utils-absolute-path@.AbsolutePathBuf>()
+    normalize_intersection(mut left,defaults,minimal,mut boundaries)?
+    normalize_intersection(mut right,defaults,minimal,mut boundaries)?
+    let temp_left = extract_temp(mut left)?
+    let temp_right = extract_temp(mut right)?
+    let common_temp = temp_left && temp_right
+    let left_denies = intersection_denials(left,cwd)?
+    let right_denies = intersection_denials(right,cwd)?
+    let slash = FileSystemSandboxEntry.new(.Special { value:.SlashTmp },.Write)
+    let tmp_left = left.entries.contains(slash)
+    let tmp_right = right.entries.contains(slash)
+    let common_slash = tmp_left && tmp_right
+    let literal:Option<FileSystemSandboxEntry> = if tmp_left || tmp_right {
+        .Some(FileSystemSandboxEntry.new(intersection_uri(tmp_physical()?)?,.Write))
+    } else { .None }
+
+    let full = left.has_full_disk_read_access() && right.has_full_disk_read_access()
+    let rules = IntersectionRules { paths:[], metadata:[], optional:[], required:[], denials:[] }
+    collect_intersection(mut left,cwd,full,literal,mut rules)?
+    collect_intersection(mut right,cwd,full,literal,mut rules)?
+    rules.paths.sort_by(intersection_path_order)
+    rules.denials.sort_by_key(denial_key)
+    let result = FileSystemSandboxPolicy.restricted(move rules.denials)
+    result.glob_scan_max_depth = rules.depth
+    let deny = intersection_denials(result,cwd)?
+    let retained = Vec.new<@codex-utils-absolute-path@.AbsolutePathBuf>()
+    let symbolic = has_symbolic_root(left) && has_symbolic_root(right)
+    for path in rules.paths {
+        let mode = intersect_mode(effective_mode(left,left_denies,path,cwd),effective_mode(right,right_denies,path,cwd))
+        let current = effective_mode(result,deny,path,cwd)
+        let optional = rules.optional.contains(path)
+        let required = rules.required.contains(path)
+        if rules.metadata.contains(path) {
+            if !(path.parent() is .Some(parent) && retained.contains(parent)) {
+                append_unique_absolute(mut boundaries,path)
+            }
+            if !required && current.can_read() && mode == .Read { continue }
+            if std.os.target() is .Linux && mode == .Read && !full && is_link(path) {
+                let target = strict_existing(path)?
+                if !effective_mode(left,left_denies,target,cwd).can_read() ||
+                    !effective_mode(right,right_denies,target,cwd).can_read() {
+                    fail unsupported_path("metadata link escapes readable roots: ${path}")
+                }
+            }
+        }
+        let keep_tmp = common_slash && mode.can_write() && literal is .Some(tmp) &&
+            intersection_root(tmp) is .Some(root) && root == path
+        if mode == current && !keep_tmp && !required && (!optional || mode == .Deny || !common_temp) { continue }
+        if mode.can_write() && mode != current { retained.push(path.clone()) }
+        let name:FileSystemPath = if symbolic && path.as_path() == "/" { .Special { value:.Root } }
+            else { intersection_uri(path)? }
+        let entry = if optional && !required && mode == .Read { FileSystemSandboxEntry.skip_missing_path(move name,mode) }
+            else { FileSystemSandboxEntry.new(move name,mode) }
+        if !result.entries.contains(entry) { result.entries.push(move entry) }
+    }
+    if common_slash && literal is .Some(tmp) && intersection_root(tmp) is .Some(path) &&
+        (path.as_path() == "/tmp" || (std.os.target() is .MacOs && path.as_path() == "/private/tmp")) {
+        for i in 0..result.entries.len() {
+            if result.entries[i] != tmp { continue }
+            if rules.explicit_tmp { result.entries.push(slash.clone()) }
+            else { result.entries[i] = slash.clone() }
+            break
+        }
+    }
+    if defaults { result.entries.push(move minimal) }
+    if common_temp { result.entries.push(FileSystemSandboxEntry.new(.Special { value:.Tmpdir },.Write)) }
+    boundaries.sort()
+    for source in move boundaries {
+        result.entries.push(FileSystemSandboxEntry.new(.Special { value:.InheritedMetadata { source:move source } },.Deny))
+    }
+    PermissionProfile.from_runtime_permissions(result,network)
+}

@@ -1,0 +1,58 @@
+
+priv struct SeatbeltDenial { named:@codex-utils-absolute-path@.AbsolutePathBuf, target:Option<@codex-utils-absolute-path@.AbsolutePathBuf>, spellings:Vec<@codex-utils-absolute-path@.AbsolutePathBuf> }
+pub struct SeatbeltEntries {
+    pub protected:Vec<@codex-utils-absolute-path@.AbsolutePathBuf>,
+    denials:Vec<SeatbeltDenial>,
+}
+
+pub fn SeatbeltEntries.allows_grant(entries:SeatbeltEntries, name:@codex-utils-absolute-path@.AbsolutePathBuf, target:@codex-utils-absolute-path@.AbsolutePathBuf) -> bool {
+    for deny in entries.denials {
+        if path_under(name,deny.named) {
+            let .Some(parent) = deny.target else { return false }
+            if name == deny.named || target == parent || !path_under(target,parent) { return false }
+        } else if inside_any(name,deny.spellings) || inside_any(target,deny.spellings) { return false }
+    }
+    true
+}
+
+pub fn FileSystemSandboxPolicy.resolve_for_seatbelt(fs:FileSystemSandboxPolicy, cwd:str, scratch:[@codex-utils-absolute-path@.AbsolutePathBuf]) -> (ResolvedFileSystemPermissions,SeatbeltEntries)
+        needs { std.sys.Env, std.sys.Fs } fails { std.sys.IoError } {
+    let plan = ProjectionPlan { projection:.PreserveMutableRoots, scratch:scratch.to_vec() }
+    let (permissions,_) = resolve_roots(fs,cwd,plan)?
+    let entries = SeatbeltEntries { protected:[], denials:[] }
+    let denials = Vec.new<@codex-utils-absolute-path@.AbsolutePathBuf>()
+    for path in permissions.unreadable_roots {
+        let logical = path.normalize_system_aliases()?
+        let spellings:Vec<@codex-utils-absolute-path@.AbsolutePathBuf> = [logical.clone()]
+        let target:Option<@codex-utils-absolute-path@.AbsolutePathBuf> = .None
+        for entry in protected_link_paths(path.to_path_buf(),.None)? {
+            if entry.entry_only { append_unique_absolute(mut entries.protected,entry.path) }
+            else {
+                target = .Some(entry.path.clone())
+                append_unique_absolute(mut spellings,entry.path)
+            }
+        }
+        for prefix in logical.ancestors() {
+            match try prefix.canonicalize() {
+                .Ok(real) => {
+                    if real == prefix { break }
+                    append_unique_absolute(mut spellings,rebase_under(logical,prefix,real))
+                },
+                .Err(err) => { if !missing_target(err) { fail err.clone() } },
+            }
+        }
+        for alias in spellings { append_unique_absolute(mut denials,alias) }
+        entries.denials.push(SeatbeltDenial { named:move logical, target:move target, spellings:move spellings })
+    }
+    let reads = Vec.new<@codex-utils-absolute-path@.AbsolutePathBuf>()
+    for path in permissions.readable_roots {
+        let name = path.normalize_system_aliases()?
+        let target = physical_or_logical(name)
+        if entries.allows_grant(name,target) { reads.push(move target) }
+    }
+    denials.sort()
+    entries.protected.sort()
+    permissions.readable_roots = move reads
+    permissions.unreadable_roots = move denials
+    (move permissions,move entries)
+}

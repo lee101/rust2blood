@@ -1,0 +1,129 @@
+
+@derive(std.Json)
+pub struct UnexpectedResponseError {
+    pub status:u16
+    pub body:str
+    pub user_message:Option<str> = .None
+    pub url:Option<str> = .None
+    pub cf_ray:Option<str> = .None
+    pub request_id:Option<str> = .None
+    pub identity_authorization_error:Option<str> = .None
+    pub identity_error_code:Option<str> = .None
+}
+
+// http 1.4 StatusCode::Display, including its noncanonical fallback.
+priv fn reason(status:u16) -> str {
+    match status {
+        100 => "Continue",
+        101 => "Switching Protocols",
+        102 => "Processing",
+        103 => "Early Hints",
+        200 => "OK",
+        201 => "Created",
+        202 => "Accepted",
+        203 => "Non Authoritative Information",
+        204 => "No Content",
+        205 => "Reset Content",
+        206 => "Partial Content",
+        207 => "Multi-Status",
+        208 => "Already Reported",
+        226 => "IM Used",
+        300 => "Multiple Choices",
+        301 => "Moved Permanently",
+        302 => "Found",
+        303 => "See Other",
+        304 => "Not Modified",
+        305 => "Use Proxy",
+        307 => "Temporary Redirect",
+        308 => "Permanent Redirect",
+        400 => "Bad Request",
+        401 => "Unauthorized",
+        402 => "Payment Required",
+        403 => "Forbidden",
+        404 => "Not Found",
+        405 => "Method Not Allowed",
+        406 => "Not Acceptable",
+        407 => "Proxy Authentication Required",
+        408 => "Request Timeout",
+        409 => "Conflict",
+        410 => "Gone",
+        411 => "Length Required",
+        412 => "Precondition Failed",
+        413 => "Payload Too Large",
+        414 => "URI Too Long",
+        415 => "Unsupported Media Type",
+        416 => "Range Not Satisfiable",
+        417 => "Expectation Failed",
+        418 => "I'm a teapot",
+        421 => "Misdirected Request",
+        422 => "Unprocessable Entity",
+        423 => "Locked",
+        424 => "Failed Dependency",
+        425 => "Too Early",
+        426 => "Upgrade Required",
+        428 => "Precondition Required",
+        429 => "Too Many Requests",
+        431 => "Request Header Fields Too Large",
+        451 => "Unavailable For Legal Reasons",
+        500 => "Internal Server Error",
+        501 => "Not Implemented",
+        502 => "Bad Gateway",
+        503 => "Service Unavailable",
+        504 => "Gateway Timeout",
+        505 => "HTTP Version Not Supported",
+        506 => "Variant Also Negotiates",
+        507 => "Insufficient Storage",
+        508 => "Loop Detected",
+        510 => "Not Extended",
+        511 => "Network Authentication Required",
+        _ => "<unknown status code>"
+    }
+}
+
+priv fn trim_message(raw:str) -> view str {
+    let start:u64 = 0
+    let end = raw.len()
+    while start < end {
+        let ch = std.text.decode_char(raw,start)
+        if !std.text.is_whitespace(ch.c) { break }
+        start += ch.len
+    }
+    while end > start {
+        let at = raw.floor_char_boundary(end-1)
+        if !std.text.is_whitespace(std.text.decode_char(raw,at).c) { break }
+        end = at
+    }
+    raw[start..end]
+}
+
+pub fn UnexpectedResponseError.extract_error_message(e:UnexpectedResponseError) -> Option<str> {
+    let doc = parse_retry_body(e.body)
+    let error = doc.get("error") catch { _ => { return .None } }
+    let field = error.get("message") catch { _ => { return .None } }
+    let .Some(message) = field.as_str() else { return .None }
+    let text = trim_message(message)
+    if text.is_empty() { return .None }
+    .Some(text.to_owned())
+}
+
+priv fn display_body(e:UnexpectedResponseError) -> str {
+    if e.extract_error_message() is .Some(message) { return message.clone() }
+    let raw = trim_message(e.body)
+    if raw.is_empty() { return "Unknown error" }
+    if raw.len() <= 1000 { return raw.to_owned() }
+    // Only unstructured fallback text is truncated. The limit counts bytes.
+    let prefix = raw[0..raw.floor_char_boundary(1000)]
+    "$prefix..."
+}
+
+impl std.Show for UnexpectedResponseError {
+    fn show(e:Self,mut out:str) {
+        if e.user_message is .Some(text) { out.push(text) }
+        else { out.push("unexpected status ${e.status} ${reason(e.status)}: ${display_body(e)}") }
+        if e.url is .Some(url) { out.push(", url: $url") }
+        if e.cf_ray is .Some(ray) { out.push(", cf-ray: $ray") }
+        if e.request_id is .Some(id) { out.push(", request id: $id") }
+        if e.identity_authorization_error is .Some(auth) { out.push(", auth error: $auth") }
+        if e.identity_error_code is .Some(code) { out.push(", auth error code: $code") }
+    }
+}

@@ -1,0 +1,126 @@
+
+priv const UNIX_CORE_ENV_VARS:[str;11] = [
+    "PATH","SHELL","TMPDIR","TEMP","TMP","HOME","LANG","LC_ALL","LC_CTYPE","LOGNAME","USER",
+]
+
+pub fn EnvironmentVariablePattern.new(pattern:str) -> EnvironmentVariablePattern {
+    EnvironmentVariablePattern { pattern:pattern.clone() }
+}
+pub fn EnvironmentVariablePattern.new_case_insensitive(pattern:str) -> EnvironmentVariablePattern {
+    EnvironmentVariablePattern { pattern:pattern.clone(), case_insensitive:true }
+}
+
+priv fn equal_case_scalar(pattern:str, p:u64, name:str, n:u64) -> bool {
+    let left = std.text.decode_char(pattern,p)
+    let right = std.text.decode_char(name,n)
+    if left.len == 1 && right.len == 1 {
+        return std.text.eq_ignore_ascii_case(pattern[p..p+1],name[n..n+1])
+    }
+    std.text.lower(pattern[p..p+left.len]) == std.text.lower(name[n..n+right.len])
+}
+
+// Only the most recent '*' needs to be retried. '?' and retries advance
+// one Unicode scalar, never a partial UTF-8 character.
+pub fn EnvironmentVariablePattern.matches(spec:EnvironmentVariablePattern, name:str) -> bool {
+    let pattern = spec.pattern
+    let p = 0u64
+    let i = 0u64
+    let after_star:Option<u64> = .None
+    let retry = 0u64
+    while i < name.len() {
+        if p < pattern.len() {
+            let token = std.text.decode_char(pattern,p)
+            if pattern.byte(p) == 42 {
+                p += 1
+                if p == pattern.len() { return true }
+                after_star = .Some(p)
+                retry = i
+                continue
+            }
+            let input = std.text.decode_char(name,i)
+            if pattern.byte(p) == 63 || token.c == input.c ||
+                (spec.case_insensitive && equal_case_scalar(pattern,p,name,i)) {
+                p += token.len
+                i += input.len
+                continue
+            }
+        }
+        let .Some(back) = after_star else { return false }
+        if retry == name.len() { return false }
+        retry += std.text.decode_char(name,retry).len
+        i = retry
+        p = back
+    }
+    while p < pattern.len() && pattern.byte(p) == 42 { p += 1 }
+    p == pattern.len()
+}
+pub fn is_non_inheritable_env_var(name:str) -> bool {
+    for reserved in NON_INHERITABLE_ENV_VARS {
+        if std.text.eq_ignore_ascii_case(name,reserved) { return true }
+    }
+    false
+}
+pub fn set_tool_call_id_env_var(mut env:Map<str,str>, tool_call_id:Option<str>) {
+    let _ = env.remove(CODEX_TOOL_CALL_ID_ENV_VAR)
+    if tool_call_id is .Some(id) && !id.contains("\u{0}") {
+        env.insert(CODEX_TOOL_CALL_ID_ENV_VAR.clone(),id.clone())
+    }
+}
+pub fn scrub_non_inheritable_env_vars(move env:std.sys.EnvMap) -> std.sys.EnvMap {
+    let entries = env.entries_bytes()
+    for pair in entries {
+        let name = pair.key.to_str() catch { _ => { continue } }
+        if is_non_inheritable_env_var(name) { env = std.sys.EnvMap.unset(move env,name) }
+    }
+    move env
+}
+impl std.Default for ShellEnvironmentPolicy {
+    fn default() -> Self {
+        ShellEnvironmentPolicy {
+            inherit:.All, ignore_default_excludes:true, exclude:[],
+            set_vars:Map.new(), include_only:[], use_profile:false,
+        }
+    }
+}
+priv fn core_env_var(name:str) -> bool {
+    for label in UNIX_CORE_ENV_VARS {
+        if std.text.eq_ignore_ascii_case(label,name) { return true }
+    }
+    false
+}
+priv fn env_matches_any(name:str, patterns:[EnvironmentVariablePattern]) -> bool {
+    for pattern in patterns { if pattern.matches(name) { return true } }
+    false
+}
+priv fn excluded_by_default(name:str) -> bool {
+    let label = std.text.upper(name)
+    label.contains("KEY") || label.contains("SECRET") || label.contains("TOKEN")
+}
+priv fn can_forward(name:str, policy:ShellEnvironmentPolicy) -> bool {
+    !is_non_inheritable_env_var(name) &&
+        (policy.include_only.is_empty() || env_matches_any(name,policy.include_only))
+}
+pub fn populate_env(vars:[(str,str)], policy:ShellEnvironmentPolicy, thread_id:Option<str>) -> Map<str,str> {
+    let result:Map<str,str> = Map.new()
+    if policy.inherit != .None {
+        for (key,value) in vars {
+            if policy.inherit == .Core && !core_env_var(key) { continue }
+            if !policy.ignore_default_excludes && excluded_by_default(key) { continue }
+            if env_matches_any(key,policy.exclude) || !can_forward(key,policy) { continue }
+            result.insert(key.clone(),value.clone())
+        }
+    }
+    let keys = policy.set_vars.keys_view()
+    let values = policy.set_vars.values_view()
+    for i in 0..keys.len() {
+        if can_forward(keys[i],policy) { result.insert(keys[i].clone(),values[i].clone()) }
+    }
+    if thread_id is .Some(id) { result.insert(CODEX_THREAD_ID_ENV_VAR.clone(),id.clone()) }
+    move result
+}
+pub fn create_env_from_vars(vars:[(str,str)], policy:ShellEnvironmentPolicy, thread_id:Option<str>) -> Map<str,str> {
+    populate_env(vars,policy,thread_id)
+}
+pub fn create_env(policy:ShellEnvironmentPolicy, thread_id:Option<str>) -> Map<str,str> needs { std.sys.Env } {
+    populate_env(std.sys.Env.vars(),policy,thread_id)
+}
