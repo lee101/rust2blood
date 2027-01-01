@@ -1,0 +1,136 @@
+namespace @HTTP@
+
+pub fn validate_endpoint_url(value: str, field: str) -> Result<std.url.Url,str> {
+    @HTTP@.hosts.validate_endpoint_url(value,field)
+}
+pub fn validate_https_endpoint_url(value: str, field: str) -> Result<std.url.Url,str> {
+    @HTTP@.hosts.validate_https_endpoint_url(value,field)
+}
+pub fn is_allowed_chatgpt_host(host: str) -> bool { @HTTP@.hosts.is_allowed_chatgpt_host(host) }
+pub fn is_openai_api_url(url: str) -> bool { @HTTP@.hosts.is_openai_api_url(url) }
+pub fn classify_openai_api_url(url: str) -> @HTTP@.hosts.OpenAiDestination {
+    @HTTP@.hosts.classify_openai_api_url(url)
+}
+pub fn with_chatgpt_cloudflare_cookie_store(move builder: @HTTP@.client_builder.HttpClientBuilder) -> @HTTP@.client_builder.HttpClientBuilder {
+    @HTTP@.client_builder.HttpClientBuilder.with_chatgpt_cloudflare_cookie_store(move builder)
+}
+
+pub fn bounded_response_bytes<S: ?Discard + std.Storable + @HTTP@.response.FrameSource>(
+    move r: @HTTP@.response.HttpResponse<S>, maximum: u64
+) -> std.bytes.Bytes needs { std.tasks.Tasks } fails { @HTTP@.http_errors.TransportError } {
+    let s = @HTTP@.response.HttpResponse.bounded_stream(move r,maximum) catch { e => { fail @HTTP@.transport.map_read(move e) } }
+    @HTTP@.response.ByteStream.collect(move s) catch { e => { fail @HTTP@.transport.map_read(move e) } }
+}
+
+@derive(Copy,std.Eq)
+pub enum RouteFailureClass {
+    ProxyResolutionUnavailable, ConnectTimeout, ProxyAuthenticationRequired, TlsError,
+    InvalidProxyConfig, UnsupportedProxyScheme, ResolverError,
+}
+pub fn RouteFailureClass.label(c: RouteFailureClass) -> str {
+    match c {
+        .ProxyResolutionUnavailable => "proxy_resolution_unavailable", .ConnectTimeout => "connect_timeout",
+        .ProxyAuthenticationRequired => "proxy_407", .TlsError => "tls_error",
+        .InvalidProxyConfig => "invalid_proxy_config", .UnsupportedProxyScheme => "unsupported_proxy_scheme",
+        .ResolverError => "resolver_error",
+    }
+}
+
+pub enum BuildCustomCaTransportError {
+    ReadCaFile { bundle: @HTTP@.custom_ca.ConfiguredCaBundle, source: std.sys.IoError }
+    InvalidCaFile { bundle: @HTTP@.custom_ca.ConfiguredCaBundle, detail: str }
+    RegisterCertificate { bundle: @HTTP@.custom_ca.ConfiguredCaBundle, index: u64 }
+    RegisterRustlsCertificate { bundle: @HTTP@.custom_ca.ConfiguredCaBundle, index: u64 }
+    BuildClientWithCustomCa { bundle: @HTTP@.custom_ca.ConfiguredCaBundle, reason: str }
+    BuildClientWithSystemRoots(str)
+}
+pub enum BuildRouteAwareHttpClientError {
+    CustomCa(BuildCustomCaTransportError)
+    ExplicitTls(@HTTP@.client_tls.MaterialError)
+    InvalidProxyConfig { route_class: @HTTP@.client_tls.ClientRouteClass }
+}
+pub enum RouteAwareClientPoolError {
+    Resolve(std.sys.IoError)
+    Build(BuildRouteAwareHttpClientError)
+    BuildTask(str)
+}
+
+pub fn BuildCustomCaTransportError.message(e: BuildCustomCaTransportError) -> str {
+    let hint = "If you set CODEX_CA_CERTIFICATE or SSL_CERT_FILE, ensure it points to a PEM file containing one or more CERTIFICATE blocks, or unset it to use system roots."
+    match e {
+        .ReadCaFile { bundle, source } => "Failed to read CA certificate file ${bundle.path} selected by ${bundle.source_env}: ${std.text.show(source)}. ${hint}",
+        .InvalidCaFile { bundle, detail } => "Failed to load CA certificates from ${bundle.path} selected by ${bundle.source_env}: ${detail}. ${hint}",
+        .RegisterCertificate { bundle, index } => "Failed to parse certificate #${index} from ${bundle.path} selected by ${bundle.source_env}. ${hint}",
+        .RegisterRustlsCertificate { bundle, index } => "Failed to register certificate #${index} from ${bundle.path} selected by ${bundle.source_env} in TLS root store. ${hint}",
+        .BuildClientWithCustomCa { bundle, reason } => "Failed to build HTTP client using ${bundle.path} selected by ${bundle.source_env}: ${reason}",
+        .BuildClientWithSystemRoots(reason) => "Failed to build HTTP client while using system root certificates: ${reason}",
+    }
+}
+
+// Install before constructing the HTTP client, so the connection pool
+// cannot reuse a socket authenticated under different roots.
+pub struct ClientTrust {
+    priv source: std.sys.RootSource
+    pub no_proxy: bool
+}
+pub layer Trust(config: ClientTrust): std.sys.TlsRoots {
+    fn system_roots() -> std.sys.RootSource fails { std.sys.IoError } {
+        match config.source {
+            .Pem { bytes } => .Pem { bytes:bytes.clone() },
+            .Der { certs, ca_only, denied } => .Der { certs:certs.clone(), ca_only, denied:denied.clone() },
+        }
+    }
+}
+
+priv fn register(move bundle: @HTTP@.custom_ca.ConfiguredCaBundle, move source: std.sys.RootSource,
+    rustls: bool) -> std.sys.RootSource needs { std.sys.Fs } fails { BuildCustomCaTransportError } {
+    let raw = std.sys.Fs.read_regular_bounded(bundle.path,16777216) catch { err => { fail .ReadCaFile { bundle:move bundle, source:move err } } }
+    let .Some(custom) = @HTTP@.custom_ca.certificates(raw) else {
+        fail .InvalidCaFile { bundle:move bundle, detail:"failed to parse PEM file" }
+    }
+    if custom.is_empty() { fail .InvalidCaFile { bundle:move bundle, detail:"no certificates found in PEM file" } }
+    // The platform loader tolerates broken system entries. An explicitly
+    // configured bundle instead fails on the very first invalid certificate.
+    let check = tls.TrustStore.new()
+    for i in 0..custom.len() {
+        check.insert_der(custom[i]) catch { _ => {
+            if rustls { fail .RegisterRustlsCertificate { bundle:move bundle, index:i+1 } }
+            fail .RegisterCertificate { bundle:move bundle, index:i+1 }
+        } }
+    }
+    match move source {
+        .Pem { bytes } => {
+            bytes.push_str("\n")
+            bytes.push_str(@HTTP@.custom_ca.normalized_pem(custom))
+            .Pem { bytes:move bytes }
+        },
+        .Der { certs, ca_only, denied } => {
+            for der in move custom { certs.push(move der) }
+            .Der { certs:move certs, ca_only, denied:move denied }
+        },
+    }
+}
+priv fn client_trust(move bundle: Option<@HTTP@.custom_ca.ConfiguredCaBundle>, rustls: bool, no_proxy: bool)
+    -> ClientTrust needs { std.sys.Env, std.sys.Fs, std.sys.TlsRoots } fails { BuildCustomCaTransportError } {
+    let source = @HTTP@.native_roots.source() catch { err => {
+        if move bundle is .Some(b) { fail .BuildClientWithCustomCa { bundle:move b, reason:std.text.show(err) } }
+        fail .BuildClientWithSystemRoots(std.text.show(err))
+    } }
+    if move bundle is .Some(b) { return ClientTrust { source:register(move b,move source,rustls)?, no_proxy } }
+    ClientTrust { source:move source, no_proxy }
+}
+
+pub fn build_reqwest_client_with_custom_ca() -> ClientTrust needs { std.sys.Env, std.sys.Fs, std.sys.TlsRoots } fails { BuildCustomCaTransportError } {
+    client_trust(@HTTP@.custom_ca.configured_ca_bundle(),false,false)?
+}
+pub fn build_reqwest_client_for_subprocess_tests() -> ClientTrust needs { std.sys.Env, std.sys.Fs, std.sys.TlsRoots } fails { BuildCustomCaTransportError } {
+    client_trust(@HTTP@.custom_ca.configured_ca_bundle(),false,true)?
+}
+pub fn build_rustls_client_config_with_custom_ca() -> ClientTrust needs { std.sys.Env, std.sys.Fs, std.sys.TlsRoots } fails { BuildCustomCaTransportError } {
+    client_trust(@HTTP@.custom_ca.configured_ca_bundle(),true,false)?
+}
+pub fn maybe_build_rustls_client_config_with_custom_ca() -> Option<ClientTrust> needs { std.sys.Env, std.sys.Fs, std.sys.TlsRoots } fails { BuildCustomCaTransportError } {
+    let bundle = @HTTP@.custom_ca.configured_ca_bundle()
+    if bundle is .None { return .None }
+    .Some(client_trust(move bundle,true,false)?)
+}

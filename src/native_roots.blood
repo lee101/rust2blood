@@ -54,7 +54,7 @@ priv fn pem_file(mut inputs: Inputs, path: str) needs { std.sys.Fs } {
     if active { inputs.errors += 1 }
 }
 
-priv fn read_overrides() -> RootStore needs { std.sys.Env, std.sys.Fs } {
+priv fn read_inputs() -> Inputs needs { std.sys.Env, std.sys.Fs } {
     let inputs = Inputs { certs: [], errors: 0 }
     if std.sys.Env.var("SSL_CERT_FILE") is .Some(path) { pem_file(mut inputs,path) }
     if std.sys.Env.var("SSL_CERT_DIR") is .Some(paths) {
@@ -70,6 +70,19 @@ priv fn read_overrides() -> RootStore needs { std.sys.Env, std.sys.Fs } {
     std.Vec.sort_by<Vec<u8>>(mut inputs.certs, |a: Vec<u8>, b: Vec<u8>| -> std.Ordering {
         std.bytes.cmp(a.view_of(),b.view_of())
     })
+    move inputs
+}
+
+pub fn source() -> std.sys.RootSource needs { std.sys.Env, std.sys.Fs, std.sys.TlsRoots } fails { std.sys.IoError } {
+    if @OVERRIDES@ {
+        let inputs = read_inputs()
+        return .Der { certs:move inputs.certs, ca_only:false, denied:[] }
+    }
+    std.sys.TlsRoots.system_roots()?
+}
+
+priv fn read_overrides() -> RootStore needs { std.sys.Env, std.sys.Fs } {
+    let inputs = read_inputs()
     let anchors = tls.TrustStore.new()
     let errors = inputs.errors
     for i in 0..inputs.certs.len() {

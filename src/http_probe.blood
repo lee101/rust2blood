@@ -1,0 +1,83 @@
+namespace @PROBE@
+
+priv fn payload() -> str { "grant_type=authorization_code&code=test" }
+priv fn content_type() -> str { "application/x-www-form-urlencoded" }
+
+priv fn post_direct(url: str) -> Option<str>
+    needs { @HTTP@.transport.Driver, std.tasks.Tasks, std.sys.Clock } {
+    let t = @HTTP@.transport.ReqwestTransport.new()
+    defer @HTTP@.transport.ReqwestTransport.close(move t)
+    let r = @HTTP@.transport.Request.new("POST",url)
+    r.headers.push(@HTTP@.request_body.Header { name:"Content-Type", value:std.bytes.of_str(content_type()) })
+    r.body = @HTTP@.request_body.raw(std.bytes.of_str(payload()))
+    r.timeout_ns = .Some(5000000000)
+    r.response_body_limit_bytes = .Some(65536)
+    let reply = t.execute(move r) catch { e => {
+        if e is .Http { status, .. } { return .Some("probe request returned ${status}") }
+        return .Some("probe request failed")
+    } }
+    if !std.bytes.eq(reply.body.view_of(),b"ok") { return .Some("probe response body mismatch") }
+    .None
+}
+
+priv fn post_tunneled(proxy: str, url: str, endpoint: http.Url) -> Option<str>
+    needs { http.HostLookup, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots } {
+    let deadline = std.sys.Clock.now()+5000000000
+    let request = http.request_text_tls(.Post,endpoint,"Content-Type: ${content_type()}\r\n",payload()) catch { _ => { return .Some("invalid probe request") } }
+    let socket = @HTTP@.tunnel.open(proxy,url,deadline) catch { e => {
+        if e is .Rejected(code) { return .Some("proxy returned ${code}") }
+        return .Some("probe tunnel failed")
+    } }
+    defer http.Socket.close_before(move socket,deadline)
+    socket.write_all(request,deadline) catch { _ => { return .Some("probe request failed") } }
+    let raw = std.bytes.Bytes.new()
+    while raw.len() < 131072 {
+        let n = socket.read(mut raw,8192,deadline) catch { _ => { return .Some("failed to read probe response body") } }
+        let head = http.parse_reply_head_span(raw,false) catch { _ => {
+            if n == 0 { break }
+            continue
+        } }
+        if head.framing is .UntilClose && n != 0 { continue }
+        let reply = http.parse_reply_bounded(raw,false,65536) catch { _ => {
+            if n == 0 { break }
+            continue
+        } }
+        if reply.status < 200 || reply.status >= 300 { return .Some("probe request returned ${reply.status}") }
+        if !std.bytes.eq(reply.body,b"ok") { return .Some("probe response body mismatch") }
+        return .None
+    }
+    .Some("invalid or oversized probe response")
+}
+
+// This test executable posts a fixed, non-secret fixture. The pinned Blood
+// TLS stack already requires TLS 1.3, including when PROBE_TLS13 is unset.
+priv fn run() -> Option<str>
+    needs { std.tasks.Tasks, std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Random, std.sys.TlsRoots, std.sys.Dns } {
+    let proxy = std.sys.Env.var("CODEX_CUSTOM_CA_PROBE_PROXY")
+    if proxy is .Some(p) {
+        let parsed = http.parse_url(p) catch { _ => { return .Some("failed to configure probe proxy") } }
+        if parsed.scheme != .Http || parsed.target != "/" { return .Some("unsupported probe proxy") }
+    }
+    let config: @HTTP@.ClientTrust = if proxy is .None {
+        @HTTP@.build_reqwest_client_for_subprocess_tests() catch { err => { return .Some(err.message()) } }
+    } else {
+        @HTTP@.build_reqwest_client_with_custom_ca() catch { err => { return .Some(err.message()) } }
+    }
+    let .Some(url) = std.sys.Env.var("CODEX_CUSTOM_CA_PROBE_URL") else { return .None }
+    let endpoint = http.parse_url(url) catch { _ => { return .Some("invalid probe URL") } }
+    provide { http.DnsLookup, @HTTP@.Trust(config) } {
+        if proxy is .Some(p) && endpoint.scheme == .Https { return post_tunneled(p,url,endpoint) }
+        provide { http.Client.Reactor(http.ClientReactorConfig { allow_http:true, allow_private_ips:true }), @HTTP@.transport.SingleHop } {
+            post_direct(url)
+        }
+    }
+}
+
+pub fn probe_main() -> u8 needs { std.tasks.Tasks, std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Random, std.sys.TlsRoots, std.sys.Dns, std.sys.Stdio } fails { std.sys.IoError } {
+    if run() is .Some(err) {
+        std.sys.Stdio.write_err_bytes("${err}\n")?
+        return 1
+    }
+    std.sys.Stdio.write_out("ok\n")?
+    0
+}

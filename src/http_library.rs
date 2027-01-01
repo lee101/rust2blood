@@ -20,6 +20,26 @@ fn parse(path: &Path) -> Result<syn::File, String> {
     syn::parse_file(&read(path)?).map_err(|e| format!("{}: {e}", path.display()))
 }
 
+pub const PROBE: &str = "bin_custom_ca_probe";
+
+pub fn probe(root: &Path, package: &str, ns: &str) -> Result<String, String> {
+    use quote::ToTokens;
+    let path = root.join("http-client/src/bin/custom_ca_probe.rs");
+    let root = root.canonicalize().map_err(|e| e.to_string())?;
+    let src = crate::cargo::inside(&root, path.to_str().ok_or("invalid probe path")?)?;
+    let tokens = |source: &str| -> Result<String, String> {
+        let mut f = syn::parse_file(source).map_err(|e| e.to_string())?;
+        f.attrs.retain(|a| !a.path().is_ident("doc"));
+        Ok(f.into_token_stream().to_string())
+    };
+    if tokens(&read(&src)?)? != tokens(include_str!("http_probe.rs.in"))? {
+        return Err("unsupported custom CA probe".into());
+    }
+    Ok(include_str!("http_probe.blood")
+        .replace("@HTTP@", package)
+        .replace("@PROBE@", ns))
+}
+
 pub fn translate(root: &Path, package: &str) -> Result<BTreeMap<&'static str, String>, String> {
     let dir = root.join("http-client/src");
     let ns = |name: &str| format!("{package}.{name}");
@@ -127,5 +147,10 @@ pub fn translate(root: &Path, package: &str) -> Result<BTreeMap<&'static str, St
         "native_roots",
         crate::native_roots::translate(&read(&dir.join("native_roots.rs"))?, &ns("native_roots"))?,
     );
+    units.insert(
+        "tunnel",
+        include_str!("http_tunnel.blood").replace("@HTTP@", package),
+    );
+    units.insert(PROBE, probe(root, package, &ns(PROBE))?);
     Ok(units)
 }

@@ -12,6 +12,7 @@ use syn::{Item, UseTree, Visibility};
 pub enum Backend {
     #[default]
     Generic,
+    Http,
     Cache,
     AbsolutePaths,
     PathUtils,
@@ -78,6 +79,7 @@ pub fn order<'a>(
                 || super::plugin::bound(p, d)
                 || super::user_input::bound(p, d)
                 || super::provider_services::bound(p, d)
+                || super::http_package::bound(p, d)
                 || super::headers_helper::group_dep(p, d)
             {
                 continue;

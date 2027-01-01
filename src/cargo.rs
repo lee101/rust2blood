@@ -19,6 +19,10 @@ mod instructions;
 mod context_ids;
 #[path = "provider_services.rs"]
 mod provider_services;
+#[path = "package_contract.rs"]
+mod package_contract;
+#[path = "http_package.rs"]
+mod http_package;
 #[path = "websocket_auth.rs"]
 mod websocket_auth;
 #[path = "execpolicy/mod.rs"]
@@ -241,6 +245,16 @@ fn translate(
         None
     };
     let entries = array(pkg, "dependencies")?;
+    if pkg["name"] == http_package::PACKAGE {
+        if program {
+            return http_package::binary(root, lib, own, namespace);
+        }
+        let source = inside(dir, string(lib, "src_path")?)?;
+        let code = http_package::translate(root, target, pkg, &source, namespace)?;
+        *backend = links::Backend::Http;
+        http_package::symbols(namespace, types, items, exports);
+        return Ok(code);
+    }
     if !program && pkg["name"] == trace_bridge::PACKAGE {
         let code = trace_bridge::translate(dir, pkg, namespace, target, entries)?;
         types.insert("TraceWebSocket".into(), format!("{namespace}.TraceWebSocket"));
@@ -1311,6 +1325,7 @@ pub fn libraries(root: &Path, names: &[String]) -> Result<String, String> {
 
 pub struct Output {
     pub uses_provider: bool,
+    pub uses_http: bool,
     pub source: String,
     pub link: Link,
 }
@@ -1455,6 +1470,7 @@ fn run_inner(
     let uses_provider = ordered
         .iter()
         .any(|p| p["name"] == crate::provider::PACKAGE);
+    let uses_http = ordered.iter().any(|p| p["name"] == http_package::PACKAGE);
     let provider = match provider {
         Some(crate::provider::Backend::Standalone) if !uses_provider => None,
         Some(_) if !uses_provider => {
@@ -1590,6 +1606,7 @@ fn run_inner(
                             || plugin::bound(pkg, dep)
                             || user_input::bound(pkg, dep)
                             || provider_services::bound(pkg, dep)
+                            || http_package::bound(pkg, dep)
                             || context_ids::inline_protocol(pkg, dep)
                             || headers_helper::group_dep(pkg, dep)
                         {
@@ -1634,6 +1651,7 @@ fn run_inner(
     }
     Ok(Output {
         uses_provider,
+        uses_http,
         source: output,
         link,
     })

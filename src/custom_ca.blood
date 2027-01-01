@@ -72,13 +72,13 @@ priv fn append_certificate(mut out: str, der: [u8]) {
 
 // Preserve rustls-pki-types section recognition, including bare CR line endings.
 // Only certificate sections are emitted into the transport's private bundle.
-pub fn normalize(raw: [u8]) -> Option<str> {
+pub fn certificates(raw: [u8]) -> Option<Vec<Vec<u8>>> {
     let text = std.text.from_utf8_lossy(raw)
     let trusted = text.contains("TRUSTED CERTIFICATE")
     if trusted {
         text = text.replace("BEGIN TRUSTED CERTIFICATE", "BEGIN CERTIFICATE").replace("END TRUSTED CERTIFICATE", "END CERTIFICATE")
     }
-    let output = ""
+    let output = Vec.new<Vec<u8>>()
     let label = ""
     let marker = ""
     let body = std.bytes.Bytes.new()
@@ -111,13 +111,26 @@ pub fn normalize(raw: [u8]) -> Option<str> {
             if label == "CERTIFICATE" {
                 if trusted {
                     let .Some(end) = der_item_length(bytes) else { return .None }
-                    append_certificate(mut output, bytes[0..end])
-                } else { append_certificate(mut output, bytes) }
+                    bytes.truncate(end)
+                }
+                output.push(move bytes)
             }
         }
         marker = ""
         body.clear()
     }
-    if !marker.is_empty() || output.is_empty() { return .None }
+    if !marker.is_empty() { return .None }
     .Some(move output)
+}
+
+pub fn normalized_pem(certs: Vec<Vec<u8>>) -> str {
+    let output = ""
+    for der in certs { append_certificate(mut output,der) }
+    move output
+}
+
+pub fn normalize(raw: [u8]) -> Option<str> {
+    let .Some(certs) = certificates(raw) else { return .None }
+    if certs.is_empty() { return .None }
+    .Some(normalized_pem(certs))
 }

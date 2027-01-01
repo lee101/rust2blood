@@ -64,6 +64,25 @@ fn compile(
     } else {
         "Package { name: \"program\", version: \"0.1.0\", entry: \"program.main\" }\n".to_owned()
     };
+    let manifest = if program.uses_http {
+        fs::write(
+            stage.0.join("package.lock"),
+            include_str!("../runtime/http/package.lock"),
+        )?;
+        fs::write(
+            stage.0.join("workspace.blood"),
+            include_str!("../runtime/http/workspace.blood"),
+        )?;
+        manifest.replacen("Package {", r#"Package {
+    deps: [
+        Dep { name: "http", source: .Blood, caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }
+        Dep { name: "tls", source: .Blood, caps: [.Fs] }
+        Dep { name: "tls.io", source: .Blood, caps: [.Fs, .Net] }
+    ]
+"#, 1)
+    } else {
+        manifest
+    };
     fs::write(stage.0.join("package.blood"), manifest)?;
     fs::write(stage.0.join("main.blood"), &program.source)?;
     let mut command = Command::new("blood");

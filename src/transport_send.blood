@@ -50,14 +50,13 @@ priv fn route_error(move e: @HTTP@.route_pool.SendError<@HTTP@.http_errors.Route
     }
 }
 
-// A driver owns socket I/O and must honor the absolute opening deadline and
-// Built.prevent_body_redirects(). Routed sends retain the pool's final permit.
-pub fn send<S: std.Storable + @HTTP@.response.FrameSource>(
-    client: @HTTP@.request_draft.HttpClient, move req: Request, deadline: Option<u64>,
-    direct: |move @HTTP@.request_draft.Built,bool,Option<u64>| -> Result<@HTTP@.route_pool.Reply<@HTTP@.response.Payload<S>>,@HTTP@.http_errors.RequestFailure> from {},
-    routed: |move @HTTP@.request_draft.Built,move Vec<@HTTP@.redirect.Header>,bool,Option<u64>| ->
-        Result<@HTTP@.route_pool.Authorized<@HTTP@.response.Payload<S>>,@HTTP@.route_pool.SendError<@HTTP@.http_errors.RouteAwareRequestError>> from {}
-) -> Received<S> fails { @HTTP@.http_errors.TransportError } {
+priv struct PreparedRequest {
+    builder: @HTTP@.request_draft.RequestBuilder
+    url: str
+    limit: Option<u64>
+}
+
+priv fn prepare(client: @HTTP@.request_draft.HttpClient, move req: Request) -> PreparedRequest fails { @HTTP@.http_errors.TransportError } {
     let req = match move Request.into_prepared(move req) {
         .Ok(value) => move value,
         .Err(message) => { fail .Build(move message) },
@@ -74,6 +73,18 @@ pub fn send<S: std.Storable + @HTTP@.response.FrameSource>(
     if req.timeout_ns is .Some(ns) { builder.draft.timeout(ns) }
     if req.body.has_private_body() { builder.draft.mark_private() }
     if req.body.present() { builder.draft.body(@HTTP@.request_body.Body.into_bytes(move req.body)) }
+    PreparedRequest { builder:move builder, url:move req.url, limit:req.response_body_limit_bytes }
+}
+
+// A driver owns socket I/O and must honor the absolute opening deadline and
+// Built.prevent_body_redirects(). Routed sends retain the pool's final permit.
+pub fn send<S: std.Storable + @HTTP@.response.FrameSource>(
+    client: @HTTP@.request_draft.HttpClient, move req: Request, deadline: Option<u64>,
+    direct: |move @HTTP@.request_draft.Built,bool,Option<u64>| -> Result<@HTTP@.route_pool.Reply<@HTTP@.response.Payload<S>>,@HTTP@.http_errors.RequestFailure> from {},
+    routed: |move @HTTP@.request_draft.Built,move Vec<@HTTP@.redirect.Header>,bool,Option<u64>| ->
+        Result<@HTTP@.route_pool.Authorized<@HTTP@.response.Payload<S>>,@HTTP@.route_pool.SendError<@HTTP@.http_errors.RouteAwareRequestError>> from {}
+) -> Received<S> fails { @HTTP@.http_errors.TransportError } {
+    let PreparedRequest { builder, url, limit } = prepare(client,move req)?
     let sent = @HTTP@.request_draft.RequestBuilder.send<Result<@HTTP@.route_pool.Authorized<@HTTP@.response.Payload<S>>,@HTTP@.http_errors.TransportError>>(
         move builder,
         { move built, logging =>
@@ -99,7 +110,7 @@ pub fn send<S: std.Storable + @HTTP@.response.FrameSource>(
     match move result {
         .Err(e) => { fail e },
         .Ok(authorized) => Received { response: @HTTP@.response.from_authorized(move authorized),
-            url: move req.url, limit: req.response_body_limit_bytes, deadline },
+            url: move url, limit, deadline },
     }
 }
 pub fn Received.execute<S: std.Storable + @HTTP@.response.FrameSource>(

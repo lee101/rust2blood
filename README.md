@@ -2,6 +2,37 @@
 
 A small Rust-to-[Blood](https://github.com/anomalyco/blood) source compiler for incremental ports. It parses files with `syn`, selects top-level functions, inlines supported constants, and emits Blood source. The Blood compiler checks ownership and types and produces the native binary.
 
+## Codex HTTP client on Linux
+
+```sh
+rust2blood libraries "$CODEX_RS" codex-http-client >libraries.json
+rust2blood http-library "$CODEX_RS" codex_http_client >modules.json
+rust2blood build "$CODEX_RS" codex-http-client ./ca-check --bin custom_ca_probe
+./ca-check
+```
+
+`libraries` returns the root API and its component namespaces in dependency
+graph format. `http-library` returns the separate units, including the probe.
+The full workspace command also verifies the Cargo binary target. These
+commands check the Linux library exports, dependency features, CA builders,
+probe and transport contracts in addition to the per-module checks. Other
+targets are not certified. This is a source-specific translation, not general
+support for arbitrary reqwest clients.
+
+Blood's `http.Client` and `tls` replace the process-global Rust runtime.
+The probe build uses the Blood 0.0.24 lockfile and grants in
+[`runtime/http`](runtime/http/). `transport.ReqwestTransport` is a Blood
+type, not an FFI handle. Provide `transport.SingleHop` over an unwrapped
+`http.Client` for direct requests or implement `transport.Driver` to bind
+platform routing. The latter must issue exactly one hop, with no hidden
+redirects or retries. Close streams even after an early return.
+
+The probe supports direct HTTP, TLS 1.3 and HTTPS via an explicit HTTP
+CONNECT proxy. Run `make http-probe-parity live_transport` in
+codex-infinity-blood to exercise hermetic certificates, revocation and
+loopback sockets. Blood's TLS implementation is pre-alpha and unaudited;
+keep the existing production transport for real credentials.
+
 ## Provider, connector and response libraries
 
 `rust2blood libraries ../codex-infinity/codex-rs codex-utils-oss codex-connectors-extension`

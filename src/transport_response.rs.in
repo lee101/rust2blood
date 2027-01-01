@@ -7,6 +7,35 @@ pub struct StreamResponse {
     pub bytes: ByteStream,
 }
 
+pub trait HttpTransport: Send + Sync {
+    /// Disable request and response diagnostics for this transport.
+    /// Transports that record HTTP traffic must override this method.
+    fn without_request_logging(self) -> Self
+    where
+        Self: Sized,
+    {
+        self
+    }
+
+    fn execute(
+        &self,
+        req: Request,
+    ) -> impl std::future::Future<Output = Result<Response, TransportError>> + Send;
+    fn stream(
+        &self,
+        req: Request,
+    ) -> impl std::future::Future<Output = Result<StreamResponse, TransportError>> + Send;
+
+    /// Bounds stream setup without limiting the lifetime of a successful response body.
+    fn stream_with_deadline(
+        &self,
+        req: Request,
+        deadline: Option<Instant>,
+    ) -> impl Future<Output = Result<StreamResponse, TransportError>> + Send {
+        before_deadline(deadline, self.stream(req))
+    }
+}
+
 async fn before_deadline<T>(
     deadline: Option<Instant>,
     operation: impl Future<Output = Result<T, TransportError>>,
@@ -17,6 +46,17 @@ async fn before_deadline<T>(
             .map_err(|_| TransportError::Timeout)?,
         None => operation.await,
     }
+}
+
+#[derive(Clone, Debug)]
+pub struct ReqwestTransport {
+    client: TransportClient,
+}
+
+#[derive(Clone, Debug)]
+enum TransportClient {
+    Fixed(HttpClient),
+    RouteAware(Box<RouteAwareClientPool>),
 }
 
 impl ReqwestTransport {
@@ -88,6 +128,20 @@ impl ReqwestTransport {
 }
 
 impl HttpTransport for ReqwestTransport {
+    fn without_request_logging(self) -> Self {
+        match self.client {
+            TransportClient::Fixed(client) => {
+                Self::from_http_client(client.without_request_logging())
+            }
+            TransportClient::RouteAware(mut pool) => {
+                pool.client_builder.request_logging = crate::client::RequestLogging::Disabled;
+                Self {
+                    client: TransportClient::RouteAware(pool),
+                }
+            }
+        }
+    }
+
     async fn execute(&self, req: Request) -> Result<Response, TransportError> {
         self.trace_request(&req);
 

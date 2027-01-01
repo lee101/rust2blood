@@ -1,0 +1,92 @@
+namespace @HTTP@.tunnel
+
+// The caller selects and authorizes both endpoints. Only perform CONNECT
+// against an explicit HTTP proxy. Never fall back to a direct connection.
+pub enum TunnelError { InvalidTarget, InvalidProxy, Resolve, Connect, Timeout, Rejected(u16), InvalidReply, Tls }
+
+priv fn connect(proxy: http.Url, deadline: u64) -> std.os.Fd
+    needs { http.HostLookup, std.sys.Net, std.sys.Clock } fails { TunnelError } {
+    let addresses = http.HostLookup.resolve(proxy.host) catch { _ => { fail .Resolve } }
+    for value in addresses {
+        let .Some(ip) = http.parse_ip(value) else { continue }
+        let address: std.sys.IpAddr = match ip {
+            .V4 { addr } => .V4(std.sys.Ipv4Addr.from_bits(addr)),
+            .V6 { hi, lo } => .V6(std.sys.Ipv6Addr { hi, lo }),
+        }
+        let now = std.sys.Clock.now()
+        if now >= deadline || std.tasks.scope_cancelled() { fail .Timeout }
+        let remaining = deadline-now
+        let timeout = std.os.Timespec { sec:(remaining/1000000000).to_i64(), nsec:(remaining%1000000000).to_i64() }
+        let fd = std.sys.Net.connect(std.sys.SocketAddr.from_ip(address,proxy.port),.Some(timeout)) catch { _ => { continue } }
+        return move fd
+    }
+    if std.sys.Clock.now() >= deadline { fail .Timeout }
+    fail .Connect
+}
+
+priv fn establish(fd: std.os.Fd, authority: str, deadline: u64)
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { TunnelError } {
+    std.sys.Net.set_nonblocking(fd,true) catch { _ => { fail .Connect } }
+    let poll = std.sys.Poll.open() catch { _ => { fail .Connect } }
+    defer { std.sys.Poll.close(mut poll) ?? () }
+    let events = Vec.new<std.sys.PollEvent>()
+    let token = std.sys.Token { raw:1 }
+    std.sys.Poll.register_fd(mut poll,fd.borrow(),token,std.sys.Interest.of(.Writable)) catch { _ => { fail .Connect } }
+    let request = std.bytes.Bytes.new()
+    request.push_str("CONNECT ${authority} HTTP/1.1\r\nHost: ${authority}\r\n\r\n")
+    let sent: u64 = 0
+    while sent < request.len() {
+        let ready = http.poll.wait_until(mut poll,mut events,.Some(deadline)) catch { _ => { fail .Connect } }
+        if !(ready is .Ready) { fail .Timeout }
+        let n = std.sys.Net.send_from(fd,request,sent) catch { e => {
+            if e.kind is .WouldBlock || e.is_interrupted() { continue }
+            fail .Connect
+        } }
+        if n == 0 { fail .Connect }
+        sent += n
+    }
+    std.sys.Poll.modify_fd(mut poll,fd.borrow(),token,std.sys.Interest.of(.Readable)) catch { _ => { fail .Connect } }
+    let reply = std.bytes.Bytes.new()
+    let cursor = 0u64
+    while reply.len() < 65536 {
+        let ready = http.poll.wait_until(mut poll,mut events,.Some(deadline)) catch { _ => { fail .Connect } }
+        if !(ready is .Ready) { fail .Timeout }
+        let n = std.sys.Net.recv_upto(fd,mut reply,65536-reply.len()) catch { e => {
+            if e.kind is .WouldBlock || e.is_interrupted() { continue }
+            fail .Connect
+        } }
+        if n == 0 { fail .InvalidReply }
+        let end = reply.len()
+        // The peer can send an error body in the same packet as its
+        // headers. Check the first terminator, including split reads.
+        while cursor+4 <= end && !std.bytes.eq(reply.view_of()[cursor..cursor+4],b"\r\n\r\n") {
+            cursor += 1
+        }
+        if cursor+4 > end { continue }
+        let head = http.parse_reply_head_span(reply,true) catch { _ => { fail .InvalidReply } }
+        if head.status < 200 || head.status >= 300 { fail .Rejected(head.status) }
+        if head.body_start != end { fail .InvalidReply }
+        return
+    }
+    fail .InvalidReply
+}
+
+pub fn open(proxy_url: str, target_url: str, deadline: u64) -> http.Socket
+    needs { http.HostLookup, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots } fails { TunnelError } {
+    let proxy = http.parse_url(proxy_url) catch { _ => { fail .InvalidProxy } }
+    if proxy.scheme != .Http || proxy.target != "/" { fail .InvalidProxy }
+    let target = http.parse_url(target_url) catch { _ => { fail .InvalidTarget } }
+    if target.scheme != .Https { fail .InvalidTarget }
+    let name = tls.ServerName.parse(target.host) catch { _ => { fail .InvalidTarget } }
+    let roots = tls.TrustStore.system() catch { _ => { fail .Tls } }
+    let fd = connect(proxy,deadline)?
+    establish(fd,"${target.host}:${target.port}",deadline) catch { e => { std.sys.Net.close_quiet(move fd); fail e } }
+    let entropy = std.sys.Random.bytes(32) catch { _ => { std.sys.Net.close_quiet(move fd); fail .Tls } }
+    if entropy.len() != 32 { std.sys.Net.close_quiet(move fd); fail .Tls }
+    let seed = tls.array32(entropy)
+    std.mem.volatile_zero(mut entropy)
+    let config = tls.ClientConfig { server_name:move name, roots:move roots, alpn:["http/1.1"] }
+    let handshake = tls.io.Handshake.client_manual(move config,move fd,seed,std.sys.Clock.wall())
+    std.mem.volatile_zero(mut seed)
+    http.Socket.handshake(move handshake,deadline) catch { _ => { fail .Tls } }
+}

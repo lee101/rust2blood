@@ -9,7 +9,9 @@ fn response_policy(src: &str) -> Result<String, String> {
     file.attrs.retain(|a| !a.path().is_ident("doc"));
     file.items.retain_mut(|item| match item {
         Item::Type(t) => t.ident == "ByteStream",
-        Item::Struct(s) => s.ident == "StreamResponse",
+        Item::Struct(s) => s.ident == "StreamResponse" || s.ident == "ReqwestTransport",
+        Item::Trait(t) => t.ident == "HttpTransport",
+        Item::Enum(e) => e.ident == "TransportClient",
         Item::Fn(f) => f.sig.ident == "before_deadline",
         Item::Impl(i) if i.trait_.is_none()
             && matches!(&*i.self_ty, syn::Type::Path(p) if p.path.is_ident("ReqwestTransport")) => {
@@ -19,8 +21,6 @@ fn response_policy(src: &str) -> Result<String, String> {
         }
         Item::Impl(i) if i.trait_.as_ref().is_some_and(|(_, path, _)| path.is_ident("HttpTransport"))
             && matches!(&*i.self_ty, syn::Type::Path(p) if p.path.is_ident("ReqwestTransport")) => {
-            i.items.retain(|m| matches!(m, ImplItem::Fn(f) if matches!(f.sig.ident.to_string().as_str(),
-                "execute" | "stream" | "stream_with_deadline")));
             true
         }
         _ => false,
@@ -54,7 +54,8 @@ pub(super) fn emit(src: &str, request: &str, package: &str) -> Result<String, St
     }
     Ok(concat!(
         include_str!("transport_response.blood"),
-        include_str!("transport_send.blood")
+        include_str!("transport_send.blood"),
+        include_str!("live_transport.blood")
     )
     .replace("@HTTP@", package))
 }
@@ -69,6 +70,9 @@ mod tests {
         assert!(emit(MODEL, &request.replace("Bytes", "String"), "probe").is_err());
         assert!(code.starts_with("namespace probe.transport"));
         for (old, new) in [
+            ("trait HttpTransport: Send + Sync", "trait HttpTransport: Send"),
+            ("RequestLogging::Disabled", "RequestLogging::Enabled"),
+            ("Fixed(HttpClient)", "Fixed(Option<HttpClient>)"),
             ("req.has_private_body()", "false"),
             ("prevent_body_redirects(&mut request);", ""),
             ("request.private_body = private;", ""),

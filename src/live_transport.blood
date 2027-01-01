@@ -1,0 +1,381 @@
+
+// The adapter owns routing and redirect decisions. Its driver performs exactly
+// one hop; it must not independently follow redirects or replay bodies.
+pub shareable service Driver {
+    fn resolve(url: std.url.Url) -> Result<@HTTP@.tls_fallback.Route,@HTTP@.http_errors.RouteAwareRequestError>
+    fn socket_identity() -> Option<@HTTP@.route_pool.SocketIdentity>
+    fn build(route: @HTTP@.tls_fallback.Route, mode: @HTTP@.route_pool.BuildMode, automatic: bool) -> Result<u64,@HTTP@.http_errors.RouteAwareRequestError>
+    fn open(selected: @HTTP@.route_pool.Selected<u64>, request: @HTTP@.request_draft.Built, logging: bool, deadline: Option<u64>) -> http.OpenedResponse fails { @HTTP@.http_errors.RouteAwareRequestError }
+    fn read(mut body: http.BodyHandle, maximum: u64) -> http.ClientBodyChunk fails { @HTTP@.http_errors.TransportError }
+    fn close(move body: http.BodyHandle)
+    fn classify(error: @HTTP@.http_errors.RouteAwareRequestError) -> Option<@HTTP@.tls_fallback.Failure>
+}
+
+priv fn wire_error(error: http.ClientError) -> @HTTP@.http_errors.RouteAwareRequestError {
+    let failure = @HTTP@.http_errors.RequestFailure { url:.None, reason:"request failed", connect:false, timeout:false }
+    if error is .Request { kind, .. } {
+        match kind {
+            .Timeout { .. } | .Cancelled => { return .Timeout },
+            .InvalidUrl { .. } | .InvalidHeader { .. } => { return .Build("invalid HTTP request") },
+            .PrivateAddress { .. } | .Insecure | .Downgrade { .. } => { return .Policy(.Destination) },
+            .Connect { .. } | .Dns { .. } | .Tls { .. } => { failure.connect = true },
+            _ => {},
+        }
+    }
+    .Request(move failure)
+}
+
+priv fn method(name: str) -> http.Method fails { @HTTP@.http_errors.RouteAwareRequestError } {
+    match name {
+        "GET" => .Get, "POST" => .Post, "PUT" => .Put, "DELETE" => .Delete,
+        "HEAD" => .Head, "OPTIONS" => .Options, "PATCH" => .Patch,
+        "TRACE" => .Trace, "QUERY" => .Query, "CONNECT" => .Connect,
+        _ => { fail .Build("unsupported HTTP method") },
+    }
+}
+
+priv fn millis(ns: u64) -> u64 {
+    if ns == 0 { return 1 }
+    1 + (ns-1)/1000000
+}
+
+priv fn wire_request(r: @HTTP@.redirect.Request, deadline: Option<u64>) -> http.ClientRequest needs { std.sys.Clock } fails { @HTTP@.http_errors.RouteAwareRequestError } {
+    if !r.url.userinfo.is_empty() { fail .Build("URL credentials are not supported") }
+    if r.version != "HTTP/1.1" { fail .Build("unsupported HTTP version") }
+    let wire = http.ClientRequest.new(method(r.method)?,r.url.text)
+    let setup: u64 = 0
+    if deadline is .Some(end) {
+        let now = std.sys.Clock.now()
+        if end <= now { fail .Timeout }
+        setup = millis(end-now)
+    }
+    let total = if r.timeout_ns is .Some(n) { millis(n) } else { 0u64 }
+    wire.timeout = http.ClientTimeout { connect_ms:setup, headers_ms:setup, total_ms:total, idle_ms:0 }
+    wire.max_response_bytes = std.u64.MAX
+    let has_length = false
+    for h in r.headers {
+        // Host and framing come from the URL and the actual bytes on the
+        // single direct connection. Never send proxy credentials to an origin.
+        if h.name == "host" || h.name == "transfer-encoding" || h.name == "proxy-authorization" {
+            fail .Build("unsupported direct HTTP header")
+        }
+        if h.name == "content-length" {
+            let expected = if r.body is .Some(bytes) { bytes.len() } else { 0u64 }
+            if has_length || h.value != std.bytes.of_str(std.text.show(expected)) { fail .Build("invalid HTTP content length") }
+            has_length = true
+            continue
+        }
+        wire.headers.append_bytes(h.name,h.value) catch { _ => { fail .Build("invalid HTTP header") } }
+    }
+    if r.body is .Some(bytes) { wire.body = .Bytes { data:bytes.clone() } }
+    move wire
+}
+
+// Use with an unwrapped, single-hop http.Client. Policy and redirects are
+// applied above this layer; unsupported route choices fail closed.
+pub layer SingleHop: Driver needs { http.Client, std.sys.Clock } {
+    fn resolve(url: std.url.Url) -> Result<@HTTP@.tls_fallback.Route,@HTTP@.http_errors.RouteAwareRequestError> { .Ok(.Direct) }
+    fn socket_identity() -> Option<@HTTP@.route_pool.SocketIdentity> { .None }
+    fn build(route: @HTTP@.tls_fallback.Route, mode: @HTTP@.route_pool.BuildMode, automatic: bool) -> Result<u64,@HTTP@.http_errors.RouteAwareRequestError> {
+        if route != .Direct || mode != .Resolved || automatic { return .Err(.Policy(.UnsupportedTransport)) }
+        .Ok(0)
+    }
+    fn open(selected: @HTTP@.route_pool.Selected<u64>, request: @HTTP@.request_draft.Built, logging: bool, deadline: Option<u64>) -> http.OpenedResponse fails { @HTTP@.http_errors.RouteAwareRequestError } {
+        if selected.route != .Direct || selected.backend != .TransportDefault || selected.client != 0 { fail .Policy(.UnsupportedTransport) }
+        let wire = wire_request(request.request,deadline)?
+        defer http.internal.zeroize_client_request(mut wire)
+        http.Client.open(wire) catch { e => { fail wire_error(e) } }
+    }
+    fn read(mut body: http.BodyHandle, maximum: u64) -> http.ClientBodyChunk fails { @HTTP@.http_errors.TransportError } {
+        http.Client.read_body(mut body,maximum) catch { e => {
+            if e is .Response { kind:.BodyTooLarge { max, .. }, .. } { fail .ResponseTooLarge { max_bytes:max } }
+            fail @HTTP@.http_errors.map_error(wire_error(e))
+        } }
+    }
+    fn close(move body: http.BodyHandle) { let _ = try http.Client.close_body(move body) }
+    fn classify(error: @HTTP@.http_errors.RouteAwareRequestError) -> Option<@HTTP@.tls_fallback.Failure> { .None }
+}
+
+// Name retained for consumers migrating from Rust. This is Blood code and
+// needs no Rust runtime. Use a separate pool for each transport driver.
+pub struct ReqwestTransport {
+    priv client: @HTTP@.request_draft.HttpClient
+    priv pool: @HTTP@.route_pool.Pool<u64>
+    priv network: @HTTP@.network_policy.NetworkPolicy
+}
+pub fn ReqwestTransport.from_route_aware_client_pool(move client: @HTTP@.request_draft.HttpClient,
+    move pool: @HTTP@.route_pool.Pool<u64>, network: @HTTP@.network_policy.NetworkPolicy) -> ReqwestTransport {
+    ReqwestTransport { client:move client, pool:move pool, network:network.share() }
+}
+
+priv fn fixed(move client: @HTTP@.request_draft.HttpClient, redirects: bool) -> ReqwestTransport {
+    // Always follow manually, even when the caller has no network restrictions.
+    let policy = @HTTP@.route_pool.Policy { direct:true, system_proxy:false, managed:true, protected:false,
+        redirects, fallback:false, unix_socket:false, ca:.Disabled }
+    ReqwestTransport { client:move client, pool:@HTTP@.route_pool.Pool.new<u64>(policy),
+        network:@HTTP@.network_policy.NetworkPolicy.unmanaged() }
+}
+pub fn ReqwestTransport.new() -> ReqwestTransport {
+    fixed(@HTTP@.request_draft.HttpClient.new(),true)
+}
+pub fn ReqwestTransport.from_http_client(move client: @HTTP@.request_draft.HttpClient, redirects: bool = true) -> ReqwestTransport fails { @HTTP@.http_errors.TransportError } {
+    if client.backend() != .Direct { fail .Policy(.UnsupportedTransport) }
+    fixed(move client,redirects)
+}
+pub fn ReqwestTransport.share(t: ReqwestTransport) -> ReqwestTransport {
+    ReqwestTransport.from_route_aware_client_pool(t.client.clone(),t.pool.share(),t.network)
+}
+pub fn ReqwestTransport.request(t: ReqwestTransport, method: str, move url: std.url.Url) -> @HTTP@.request_draft.RequestBuilder {
+    t.client.request(method,move url)
+}
+// The request-builder API returns every HTTP status. Unlike execute/stream,
+// it leaves classification and body decoding to the caller.
+pub fn ReqwestTransport.send(t: ReqwestTransport, move builder: @HTTP@.request_draft.RequestBuilder,
+    limit: Option<u64> = .None, deadline: Option<u64> = .None
+) -> LiveStream needs { Driver, std.tasks.Tasks, std.sys.Clock } fails { @HTTP@.http_errors.TransportError } {
+    if !builder.matches_client(t.client) { fail .Build("invalid or mismatched HTTP client configuration") }
+    open_before(t,move builder,deadline,limit)?
+}
+pub fn ReqwestTransport.without_request_logging(move t: ReqwestTransport) -> ReqwestTransport {
+    ReqwestTransport { client:@HTTP@.request_draft.HttpClient.without_request_logging(move t.client),
+        pool:move t.pool,network:move t.network }
+}
+pub fn ReqwestTransport.close(move t: ReqwestTransport) {
+    @HTTP@.route_pool.Pool.close(move t.pool)
+    @HTTP@.network_policy.NetworkPolicy.close(move t.network)
+}
+
+priv struct Head {
+    headers: @HTTP@.request_ids.CodexHeaderMap
+    length: Option<u64>
+}
+
+priv fn response_head(headers: http.ClientHeaders, status: u64, method: str) -> @HTTP@.route_pool.Reply<Head> {
+    let map = @HTTP@.request_ids.CodexHeaderMap.default()
+    for h in headers.entries() {
+        let name = std.text.ascii_lower_str(h.name)
+        let sensitive = name == "set-cookie" || name == "authorization" || name == "proxy-authorization"
+        map.append(@HTTP@.request_ids.Header { name:move name, bytes:h.value.clone(), sensitive })
+    }
+    let length: Option<u64> = .None
+    if method != "HEAD" && status != 204 && status != 304 && !headers.contains("transfer-encoding") {
+        if headers.get("content-length") is .Some(text) { length = try std.num.parse_u64(text.trim()) }
+    }
+    @HTTP@.route_pool.Reply { status, location:headers.get("location"), value:Head { headers:move map, length } }
+}
+
+// Hold the linear body separately: dispatch may discard a reply after a
+// redirect, timeout or revocation, but it must never leak its provider slot.
+priv fn drop_body(move body: Option<http.BodyHandle>) needs { Driver } {
+    if move body is .Some(handle) { Driver.close(move handle) }
+}
+priv fn hop(mut pending: Option<http.BodyHandle>, selected: @HTTP@.route_pool.Selected<u64>,
+    built: @HTTP@.request_draft.Built, logging: bool, deadline: Option<u64>
+) -> Result<@HTTP@.route_pool.Reply<Head>,@HTTP@.http_errors.RouteAwareRequestError> needs { Driver } {
+    drop_body(pending.take())
+    let opened = Driver.open(selected,built,logging,deadline) catch { e => { return .Err(move e) } }
+    let (status, headers, body) = http.OpenedResponse.into_parts(move opened)
+    drop_body(std.mem.replace(mut pending,.Some(move body)))
+    .Ok(response_head(headers,status.to_u64(),built.request.method))
+}
+
+pub struct LiveStream {
+    pub status: u64
+    pub headers: @HTTP@.request_ids.CodexHeaderMap
+    priv permit: @HTTP@.network_policy.NetworkPermit
+    priv body: http.BodyHandle
+    priv done: bool
+    priv remaining: u64
+    priv limit: Option<u64>
+}
+
+priv fn dispatch_live(t: ReqwestTransport, move builder: @HTTP@.request_draft.RequestBuilder,
+    deadline: Option<u64>, mut pending: Option<http.BodyHandle>
+) -> @HTTP@.route_pool.Authorized<Head> needs { Driver, std.tasks.Tasks, std.sys.Clock } fails { @HTTP@.http_errors.TransportError } {
+    let .Ok(built) = @HTTP@.request_draft.Draft.build(move builder.draft) else { fail .Build("invalid HTTP request") }
+    let start = std.sys.Clock.now()
+    let result = t.pool.send_with_fallback<u64,Head,@HTTP@.http_errors.RouteAwareRequestError>(
+        t.network,move built,t.client.default_headers(),
+        { url => Driver.resolve(url) }, { => Driver.socket_identity() },
+        { route, mode, automatic => Driver.build(route,mode,automatic) },
+        { => std.sys.Clock.now() - start },
+        { selected, request => hop(mut pending,selected,request,t.client.request_logging_enabled(),deadline) },
+        { err => Driver.classify(err) })
+    match move result {
+        .Ok(response) => move response,
+        .Err(e) => { fail route_error(move e) },
+    }
+}
+
+priv fn open_live(t: ReqwestTransport, move builder: @HTTP@.request_draft.RequestBuilder,
+    deadline: Option<u64>, limit: Option<u64>
+) -> LiveStream needs { Driver, std.tasks.Tasks, std.sys.Clock } fails { @HTTP@.http_errors.TransportError } {
+    let pending: Option<http.BodyHandle> = .None
+    let response = dispatch_live(t,move builder,deadline,mut pending) catch { e => {
+        drop_body(move pending)
+        fail move e
+    } }
+    let .Some(body) = move pending else {
+        @HTTP@.route_pool.Authorized.close(move response)
+        fail .Network("missing response body handle")
+    }
+    let reply = move response.reply
+    if limit is .Some(maximum) && reply.value.length is .Some(n) && n > maximum {
+        Driver.close(move body)
+        @HTTP@.network_policy.NetworkPermit.close(move response.permit)
+        fail .ResponseTooLarge { max_bytes:maximum }
+    }
+    LiveStream { status:reply.status, headers:move reply.value.headers, permit:move response.permit,
+        body:move body, done:false, remaining:limit ?? std.u64.MAX, limit }
+}
+
+pub fn LiveStream.close(move stream: LiveStream) needs { Driver } {
+    Driver.close(move stream.body)
+    @HTTP@.network_policy.NetworkPermit.close(move stream.permit)
+}
+priv fn read_chunk(permit: @HTTP@.network_policy.NetworkPermit, mut handle: http.BodyHandle, size: u64) -> http.ClientBodyChunk needs { Driver, std.tasks.Tasks } fails { @HTTP@.http_errors.TransportError } {
+    let result = permit.run() { => try Driver.read(mut handle,size) } catch { err => { fail .Policy(err) } }
+    (move result)?
+}
+pub fn LiveStream.next(mut stream: LiveStream) -> Option<std.bytes.Bytes> needs { Driver, std.tasks.Tasks } fails { @HTTP@.http_errors.TransportError } {
+    if stream.done { return .None }
+    stream.done = true
+    let size = if stream.remaining < 16384 { stream.remaining+1 } else { 16384u64 }
+    loop {
+        let chunk = read_chunk(stream.permit,mut stream.body,size)?
+        if chunk.data.len() > stream.remaining { fail .ResponseTooLarge { max_bytes:stream.limit ?? std.u64.MAX } }
+        if chunk.data.is_empty() {
+            if chunk.done { return .None }
+            if std.tasks.scope_cancelled() { fail .Timeout }
+            continue
+        }
+        stream.remaining -= chunk.data.len()
+        stream.done = chunk.done
+        return .Some(std.bytes.Bytes.from_vec(move chunk.data))
+    }
+}
+
+priv fn collect_live(mut stream: LiveStream) -> std.bytes.Bytes needs { Driver, std.tasks.Tasks } fails { @HTTP@.http_errors.TransportError } {
+    let .Some(body) = stream.next()? else { return std.bytes.Bytes.new() }
+    loop {
+        let .Some(part) = stream.next()? else { return move body }
+        body.push_bytes(part.view_of())
+    }
+}
+pub fn LiveStream.bytes(move stream: LiveStream) -> std.bytes.Bytes needs { Driver, std.tasks.Tasks } fails { @HTTP@.http_errors.TransportError } {
+    defer LiveStream.close(move stream)
+    collect_live(mut stream)?
+}
+pub fn LiveStream.text(move stream: LiveStream) -> str needs { Driver, std.tasks.Tasks } fails { @HTTP@.http_errors.TransportError } {
+    defer LiveStream.close(move stream)
+    let data = collect_live(mut stream)?
+    let text = @HTTP@.response.decode_text(move data,stream.headers.content_type()) catch { e => { fail map_read(move e) } }
+    stream.permit.check() catch { e => { fail .Policy(e) } }
+    move text
+}
+
+priv fn cancel_after(stop: std.tasks.CancelToken, ns: u64) needs { std.tasks.Tasks } {
+    let signal = std.sync.WaitFlag.new()
+    defer std.sync.WaitFlag.close(move signal)
+    let _ = signal.wait_cancel(.Some(ns))
+    if !std.tasks.scope_cancelled() { stop.cancel() }
+}
+
+priv fn error_body(mut stream: LiveStream, streaming: bool, deadline: Option<u64>) -> Option<str> needs { Driver, std.tasks.Tasks, std.sys.Clock } fails { @HTTP@.http_errors.TransportError } {
+    let received: Result<std.bytes.Bytes,@HTTP@.http_errors.TransportError> = .Err(.Timeout)
+    if deadline is .Some(end) {
+        let now = std.sys.Clock.now()
+        if now >= end { return .None }
+        scope {
+            let stop = std.tasks.scope_token()
+            scope {
+                let timer = fork { cancel_after(stop,end-now) }
+                defer std.tasks.Task.cancel(move timer)
+                received = try collect_live(mut stream)
+            }
+        }
+    } else {
+        received = try collect_live(mut stream)
+    }
+    match move received {
+        .Err(e) => {
+            if e is .ResponseTooLarge { .. } || e is .Policy(_) || (!streaming && stream.limit is .None) { fail move e }
+            .None
+        },
+        .Ok(bytes) => {
+            if !streaming { return try std.bytes.Bytes.into_str(move bytes) }
+            let text: Option<str> = try @HTTP@.response.decode_text(move bytes,stream.headers.content_type())
+            stream.permit.check() catch { reason => { fail .Policy(reason) } }
+            move text
+        },
+    }
+}
+
+// One deadline covers route selection, connection, every hop and the final
+// response headers. The timer must not outlive the opening operation.
+priv fn open_before(t: ReqwestTransport, move builder: @HTTP@.request_draft.RequestBuilder, deadline: Option<u64>, limit: Option<u64>) -> LiveStream needs { Driver, std.tasks.Tasks, std.sys.Clock } fails { @HTTP@.http_errors.TransportError } {
+    let .Some(end) = deadline else { return open_live(t,move builder,.None,limit)? }
+    let now = std.sys.Clock.now()
+    if now >= end { fail .Timeout }
+    scope {
+        let stop = std.tasks.scope_token()
+        scope {
+            let timer = fork { cancel_after(stop,end-now) }
+            defer std.tasks.Task.cancel(move timer)
+            let stream = open_live(t,move builder,deadline,limit)?
+            if std.sys.Clock.now() >= end {
+                LiveStream.close(move stream)
+                fail .Timeout
+            }
+            return move stream
+        }
+    }
+}
+
+priv fn start(t: ReqwestTransport, move req: Request, streaming: bool, deadline: Option<u64>) -> LiveStream needs { Driver, std.tasks.Tasks, std.sys.Clock } fails { @HTTP@.http_errors.TransportError } {
+    if deadline is .Some(end) && std.sys.Clock.now() >= end { fail .Timeout }
+    let PreparedRequest { builder, url, limit } = prepare(t.client,move req)?
+    let stream = t.send(move builder,limit,deadline)?
+    if stream.status >= 200 && stream.status < 300 { return move stream }
+    let status = stream.status
+    let retry_after = advice(stream.headers)
+    let body = error_body(mut stream,streaming,deadline) catch { e => {
+        LiveStream.close(move stream)
+        fail move e
+    } }
+    let headers = std.mem.replace(mut stream.headers,@HTTP@.request_ids.CodexHeaderMap.default())
+    LiveStream.close(move stream)
+    fail .Http { status, url:.Some(move url), headers:.Some(move headers), body:move body, retry_after:move retry_after }
+}
+
+pub fn ReqwestTransport.execute(t: ReqwestTransport, move req: Request) -> Response needs { Driver, std.tasks.Tasks, std.sys.Clock } fails { @HTTP@.http_errors.TransportError } {
+    let stream = start(t,move req,false,.None)?
+    defer LiveStream.close(move stream)
+    let body = collect_live(mut stream)?
+    let headers = std.mem.replace(mut stream.headers,@HTTP@.request_ids.CodexHeaderMap.default())
+    Response { status:stream.status, headers:move headers, body:move body }
+}
+pub fn ReqwestTransport.stream_with_deadline(t: ReqwestTransport, move req: Request, deadline: Option<u64>) -> LiveStream needs { Driver, std.tasks.Tasks, std.sys.Clock } fails { @HTTP@.http_errors.TransportError } {
+    start(t,move req,true,deadline)?
+}
+pub fn ReqwestTransport.stream(t: ReqwestTransport, move req: Request) -> LiveStream needs { Driver, std.tasks.Tasks, std.sys.Clock } fails { @HTTP@.http_errors.TransportError } {
+    start(t,move req,true,.None)?
+}
+
+pub service HttpTransport {
+    fn execute(move req: Request) -> Response fails { @HTTP@.http_errors.TransportError }
+    fn stream(move req: Request) -> LiveStream fails { @HTTP@.http_errors.TransportError }
+    fn stream_with_deadline(move req: Request, deadline: Option<u64>) -> LiveStream fails { @HTTP@.http_errors.TransportError }
+}
+
+pub layer Using(t: ReqwestTransport): HttpTransport needs { Driver, std.tasks.Tasks, std.sys.Clock } {
+    fn execute(move req: Request) -> Response fails { @HTTP@.http_errors.TransportError } {
+        t.execute(move req)?
+    }
+    fn stream(move req: Request) -> LiveStream fails { @HTTP@.http_errors.TransportError } {
+        t.stream(move req)?
+    }
+    fn stream_with_deadline(move req: Request, deadline: Option<u64>) -> LiveStream fails { @HTTP@.http_errors.TransportError } {
+        t.stream_with_deadline(move req,deadline)?
+    }
+}
