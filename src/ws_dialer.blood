@@ -1,0 +1,194 @@
+
+// Resolve once, filter *addresses* as well as the original hostname for
+// direct loopback calls, then race the two families on a single poller.
+priv fn bare_host(host: str) -> str {
+    if host.len() > 2 && host.starts_with("[") && host.ends_with("]") {
+        return host[1..host.len()-1].clone()
+    }
+    host.clone()
+}
+
+priv fn loopback_ip(ip: std.sys.IpAddr) -> bool {
+    match ip {
+        .V4(addr) => addr.octets()[0] == 127,
+        .V6(addr) => addr == std.sys.Ipv6Addr.LOCALHOST,
+    }
+}
+
+pub fn is_loopback_destination(uri: str) -> bool {
+    let endpoint = http.ws_parse_url(uri) catch { _ => { return false } }
+    if endpoint.host == "localhost" { return true }
+    let addr = std.sys.SocketAddr.parse_ip(bare_host(endpoint.host),endpoint.port) catch { _ => { return false } }
+    loopback_ip(addr.ip())
+}
+
+priv fn ordered_addresses(values: Vec<str>, port: u16, local: bool) -> Vec<std.sys.SocketAddr> fails { WebSocketError } {
+    let primary = Vec.new<std.sys.SocketAddr>()
+    let alternate = Vec.new<std.sys.SocketAddr>()
+    for raw in values {
+        let address = std.sys.SocketAddr.parse_ip(raw,port) catch { _ => { continue } }
+        if local && !loopback_ip(address.ip()) { continue }
+        if primary.is_empty() || primary[0].is_v4() == address.is_v4() { primary.push(address) }
+        else { alternate.push(address) }
+    }
+    if primary.is_empty() {
+        if local { fail .NonLoopback }
+        fail .Resolve
+    }
+    if alternate.is_empty() { return move primary }
+    let out = Vec.new<std.sys.SocketAddr>()
+    let i = 0u64
+    while i < primary.len() || i < alternate.len() {
+        if i < primary.len() { out.push(primary[i]) }
+        if i < alternate.len() { out.push(alternate[i]) }
+        i += 1
+    }
+    move out
+}
+
+priv fn drain_attempts(move fds: Vec<std.os.Fd>) needs { std.sys.Net } {
+    Vec.drain_with<std.os.Fd>(move fds, |move fd: std.os.Fd| { std.sys.Net.close_quiet(move fd) })
+}
+
+priv fn race(addresses: Vec<std.sys.SocketAddr>, until: u64) -> std.os.Fd
+    needs { std.sys.Clock, std.sys.Net, std.sys.Poll } fails { WebSocketError } {
+    let poll = std.sys.Poll.open() catch { _ => { fail .Io } }
+    defer { std.sys.Poll.close(mut poll) ?? () }
+    let fds = Vec.new_linear<std.os.Fd>()
+    defer drain_attempts(move fds)
+    let ids = Vec.new<u64>()
+    let ready = Vec.new<std.sys.PollEvent>()
+    let next = 0u64
+    let stagger = 0u64
+    loop {
+        guard_deadline(until)?
+        let now = std.sys.Clock.now()
+        if next < addresses.len() && (ids.is_empty() || now >= stagger) {
+            let id = next
+            next += 1
+            let result = std.sys.Net.connect_start(addresses[id]) catch { _ => { stagger = 0; continue } }
+            match move result {
+                .Connected { fd } => return move fd,
+                .InProgress { fd } => {
+                    let token = std.sys.Token { raw:id }
+                    std.sys.Poll.register_fd(mut poll,fd.borrow(),token,std.sys.Interest.of(.Writable)) catch { _ => {
+                        std.sys.Net.close_quiet(move fd)
+                        fail .Io
+                    } }
+                    fds.push_linear(move fd)
+                    ids.push(id)
+                    stagger = std.u64.saturating_add(now,250000000)
+                },
+            }
+        }
+        if ids.is_empty() { fail .Connect }
+        let wake = if next < addresses.len() && stagger < until { stagger } else { until }
+        let status = http.poll.wait_until(mut poll,mut ready,.Some(wake),.Some(10000000)) catch { _ => { fail .Io } }
+        if status is .Cancelled { fail .Cancelled }
+        if !(status is .Ready) { continue }
+        for event in ready {
+            for i in 0..ids.len() {
+                if ids[i] != event.token.raw { continue }
+                let _ = ids.swap_remove(i) catch { _ => { fail .Io } }
+                let fd = fds.swap_remove(i) catch { _ => { fail .Io } }
+                std.sys.Poll.deregister_fd(mut poll,fd.borrow()) ?? ()
+                std.sys.Net.connect_finish(fd) catch { _ => {
+                    std.sys.Net.close_quiet(move fd)
+                    stagger = 0
+                    break
+                } }
+                return move fd
+            }
+        }
+    }
+}
+
+priv fn tcp(host: str, port: u16, local: bool, nodelay: bool, until: u64) -> std.os.Fd
+    needs { std.os.Libc, http.HostLookup, std.sys.Net, std.sys.Poll, std.sys.Clock } fails { WebSocketError } {
+    guard_deadline(until)?
+    let answers = http.HostLookup.resolve(host) catch { _ => { fail .Resolve } }
+    let addresses = ordered_addresses(answers,port,local)?
+    let fd = race(addresses,until)?
+    if nodelay {
+        let _ = std.os.Libc.setsockopt(fd.borrow().raw_fd(),std.os.IPPROTO_TCP,std.os.TCP_NODELAY,
+            std.os.SockOpt { value:1 },4) catch { _ => { std.sys.Net.close_quiet(move fd); fail .Io } }
+    }
+    move fd
+}
+
+priv struct Credentials { user: str, password: str }
+priv struct ProxyEndpoint { host: str, port: u16, secure: bool, socks: bool, auth: Option<Credentials> }
+
+priv fn unescape(value: str) -> str fails { WebSocketError } {
+    let decoded = ""
+    std.url.decode_component(value,mut decoded) catch { _ => { fail .InvalidProxy } }
+    move decoded
+}
+
+priv fn parse_proxy(raw: str) -> ProxyEndpoint fails { WebSocketError } {
+    let url = std.url.parse(raw.trim()) catch { _ => { fail .InvalidProxy } }
+    let socks = url.scheme == "socks5" || url.scheme == "socks5h"
+    if !socks && url.scheme != "http" && url.scheme != "https" { fail .UnsupportedProxyScheme }
+    let secure = url.scheme == "https"
+    let port: u16 = match url.port { .Some(n) => n, .None => if secure { 443 } else if socks { 1080 } else { 80 } }
+    if port == 0 || url.host.is_empty() || url.host.contains("\\") { fail .InvalidProxy }
+    let auth: Option<Credentials> = .None
+    if !url.userinfo.is_empty() {
+        let parts = std.text.splitn(url.userinfo,":",2)
+        let user = unescape(parts[0])?
+        let password = if parts.len() == 2 { unescape(parts[1])? } else { "" }
+        auth = .Some(Credentials { user, password })
+    }
+    ProxyEndpoint { host:url.host.clone(), port, secure, socks, auth }
+}
+
+priv fn exclusion_host(token: str, port: u16) -> Option<str> {
+    if token.starts_with("[") {
+        let i = std.text.find(token,"]") catch { _ => { return .None } }
+        if i+1 == token.len() { return .Some(bare_host(token)) }
+        if token.byte(i+1) != 58 { return .None }
+        let n = std.text.parse_u64(token[i+2..token.len()]) catch { _ => { return .None } }
+        if n != port.to_u64() { return .None }
+        return .Some(token[1..i].clone())
+    }
+    if (try std.text.split_once(token,":")) is .Ok(pair) && !pair.after.contains(":") {
+        let n = std.text.parse_u64(pair.after) catch { _ => { return .None } }
+        if n != port.to_u64() { return .None }
+        return .Some(pair.before.clone())
+    }
+    .Some(token.clone())
+}
+
+priv fn excluded(host: str, port: u16, exclusions: str) -> bool {
+    let bare = bare_host(host)
+    if exclusions.trim() == "*" { return true }
+    for rule in std.text.split(exclusions,",") {
+        let .Some(value) = exclusion_host(std.text.ascii_lower_str(rule.trim()),port) else { continue }
+        let suffix = std.text.strip_prefix(value,".") ?? value.clone()
+        if suffix.is_empty() { continue }
+        if bare == suffix { return true }
+        if bare.ends_with(".${suffix}") && http.parse_ip(bare) is .None { return true }
+    }
+    false
+}
+
+priv fn select_proxy(endpoint: http.Url, route: @codex-http-client@.tls_fallback.Route) -> Option<ProxyEndpoint> fails { WebSocketError } {
+    if route is .Proxy { url, no_proxy } {
+        if no_proxy is .Some(rules) && excluded(endpoint.host,endpoint.port,rules) { return .None }
+        return .Some(parse_proxy(url)?)
+    }
+    if route is .TransportDefault { fail .InvalidProxy }
+    .None
+}
+
+priv fn tunneling(proxy: ProxyEndpoint, endpoint: http.Url) -> str {
+    let authority = "${endpoint.host}:${endpoint.port}"
+    let out = "CONNECT ${authority} HTTP/1.1\r\nHost: ${authority}\r\n"
+    out.push("Proxy-Connection: Keep-Alive\r\n")
+    if proxy.auth is .Some(auth) {
+        let basic = std.enc.base64_str("${auth.user}:${auth.password}",.Standard)
+        out.push("Proxy-Authorization: Basic ${basic}\r\n")
+    }
+    out.push("\r\n")
+    move out
+}

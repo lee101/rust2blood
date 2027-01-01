@@ -1,0 +1,379 @@
+namespace @SELF@
+
+pub struct Request {
+    pub uri: str
+    pub headers: Vec<(str,str)> = []
+    pub protocol: Option<str> = .None
+}
+
+pub struct WebSocketConfig {
+    pub client: http.WsClientConfig = http.WsClientConfig { max_frame_bytes:16777216, max_message_bytes:67108864, max_header_bytes:65536 }
+    pub connect_timeout_ns: u64 = 30000000000
+    pub io_timeout_ns: u64 = 300000000000
+}
+
+pub struct Response {
+    pub status: u16
+    pub headers: Vec<(str,str)>
+    pub body: Vec<u8>
+}
+
+pub fn Response.header(response: Response, name: str) -> Option<str> {
+    for pair in response.headers {
+        let (key,value) = pair
+        if std.text.eq_ignore_ascii_case(key,name) { return .Some(value.clone()) }
+    }
+    .None
+}
+
+// Do not derive Show for headers, request URLs, proxy credentials or HTTP
+// error bodies. Keep policy errors distinguishable from network failures.
+pub enum WebSocketError {
+    InvalidUrl, NonLoopback, InvalidProxy, UnsupportedProxyScheme, Resolve, Connect, Io,
+    Tls, CustomCa, Timeout, Cancelled, Entropy, HeaderTooLarge, InvalidReply,
+    Closed, AbnormalClose, ProxyRejected(u16), Http(Response), Protocol(http.WsError),
+    Policy(@codex-http-client@.network_policy.NetworkPolicyDenied),
+}
+
+pub fn network_policy_denial(error: WebSocketError) -> Option<@codex-http-client@.network_policy.NetworkPolicyDenied> {
+    if error is .Policy(reason) { return .Some(reason) }
+    .None
+}
+
+pub enum WebSocketTlsMode { ExplicitCodexTls, Rustls(tls.TrustStore), TungsteniteDefault }
+
+pub struct WebSocketConnector {
+    priv factory: @codex-http-client@.factory.HttpClientFactory
+    priv roots: Option<std.sync.Shared<tls.TrustStore>>
+    priv nodelay: bool
+}
+
+priv fn configured_roots() -> tls.TrustStore needs { std.sys.Env, std.sys.Fs, std.sys.TlsRoots } fails { WebSocketError } {
+    let config = @codex-http-client@.build_rustls_client_config_with_custom_ca() catch { _ => { fail .CustomCa } }
+    provide { @codex-http-client@.Trust(config) } {
+        tls.TrustStore.system() catch { _ => { fail .Tls } }
+    }
+}
+
+pub fn WebSocketConnector.new_with_tls_mode(factory: @codex-http-client@.factory.HttpClientFactory, move mode: WebSocketTlsMode) -> WebSocketConnector
+    needs { std.sys.Env, std.sys.Fs, std.sys.TlsRoots } fails { WebSocketError } {
+    let roots: Option<std.sync.Shared<tls.TrustStore>> = match move mode {
+        .ExplicitCodexTls => .Some(std.sync.Shared.new(configured_roots()?)),
+        .Rustls(store) => .Some(std.sync.Shared.new(move store)),
+        .TungsteniteDefault => .None,
+    }
+    WebSocketConnector { factory:factory.share(), roots, nodelay:false }
+}
+
+pub fn WebSocketConnector.new(factory: @codex-http-client@.factory.HttpClientFactory) -> WebSocketConnector
+    needs { std.sys.Env, std.sys.Fs, std.sys.TlsRoots } fails { WebSocketError } {
+    WebSocketConnector.new_with_tls_mode(factory,.ExplicitCodexTls)?
+}
+
+pub fn WebSocketConnector.close(move c: WebSocketConnector) {
+    @codex-http-client@.factory.HttpClientFactory.close(move c.factory)
+    if move c.roots is .Some(roots) { std.sync.Shared.release(move roots) }
+}
+
+pub fn WebSocketConnector.with_tcp_nodelay(move c: WebSocketConnector) -> WebSocketConnector {
+    c.nodelay = true
+    move c
+}
+
+pub fn WebSocketConnector.with_account_binding(c: WebSocketConnector, account: @codex-http-client@.network_policy.NetworkPolicy) -> Option<WebSocketConnector> {
+    let policy = c.factory.network_policy()
+    defer @codex-http-client@.network_policy.NetworkPolicy.close(move policy)
+    let .Some(bound) = move policy.with_account_binding(account) else { return .None }
+    defer @codex-http-client@.network_policy.NetworkPolicy.close(move bound)
+    let factory = @codex-http-client@.factory.HttpClientFactory.with_network_policy(c.factory.share(),bound)
+    let roots: Option<std.sync.Shared<tls.TrustStore>> = match c.roots {
+        .Some(r) => .Some(r.share()),
+        .None => .None,
+    }
+    .Some(WebSocketConnector { factory, roots, nodelay:c.nodelay })
+}
+
+pub layer EnvironmentProxy: @codex-http-client@.factory.Resolver {
+    fn blocking() -> bool { false }
+    fn cached(normalized: str) -> Option<@codex-http-client@.proxy.Decision> { .None }
+    fn resolve(normalized: str) -> Option<@codex-http-client@.proxy.Decision> { .Some(.Unavailable) }
+}
+
+priv fn environment() -> Map<str,str> needs { std.sys.Env } {
+    let env = Map.new<str,str>()
+    for key in @codex-http-client@.proxy.environment_names() {
+        if std.sys.Env.var_non_empty(key) is .Some(value) { env.insert(key.clone(),value.clone()) }
+    }
+    move env
+}
+
+priv fn route_for(c: WebSocketConnector, url: std.url.Url, endpoint: http.Url, local: bool, env: Map<str,str>) -> Option<ProxyEndpoint>
+    needs { @codex-http-client@.factory.Resolver, std.tasks.Tasks } fails { WebSocketError } {
+    if local { return .None }
+    let route = c.factory.resolve_proxy_route_async(url,env) catch { _ => { fail .Cancelled } }
+    if route is .TransportDefault { return select_proxy(endpoint,@codex-http-client@.proxy.route(env,url.scheme,.Unavailable))? }
+    select_proxy(endpoint,route)?
+}
+
+priv fn clock_seconds() -> i64 needs { std.sys.Clock } { std.sys.Clock.wall().ns/1000000000 }
+
+priv fn request_headers(factory: @codex-http-client@.factory.HttpClientFactory, request: Request) -> Vec<(str,str)> needs { std.sys.Clock } {
+    let headers = request.headers.clone()
+    for pair in headers {
+        let (key,value) = pair
+        if std.text.eq_ignore_ascii_case(key,"cookie") { return move headers }
+    }
+    if factory.cookie_header(request.uri,clock_seconds()) is .Some(cookie) {
+        headers.push(("Cookie",std.text.from_utf8_lossy(cookie.value)))
+    }
+    move headers
+}
+
+priv fn start_client(c: WebSocketConnector, request: Request, endpoint: http.Url, config: WebSocketConfig) -> http.WsClient
+    needs { std.sys.Random, std.sys.Clock } fails { WebSocketError } {
+    let host = if endpoint.port == http.default_port(endpoint.scheme) { endpoint.host.clone() }
+        else { "${endpoint.host}:${endpoint.port}" }
+    let bytes = std.sys.Random.bytes(16) catch { _ => { fail .Entropy } }
+    if bytes.len() != 16 { fail .Entropy }
+    let nonce = [0u8;16]
+    for i in 0u64..16u64 { nonce[i] = bytes[i] }
+    let headers = request_headers(c.factory,request)
+    http.WsClient.connect(host,endpoint.target,nonce,headers,request.protocol,config.client) catch { e => { fail .Protocol(move e) } }
+}
+
+priv fn mask() -> [u8;4] needs { std.sys.Random } fails { WebSocketError } {
+    let bytes = std.sys.Random.bytes(4) catch { _ => { fail .Entropy } }
+    if bytes.len() != 4 { fail .Entropy }
+    [bytes[0],bytes[1],bytes[2],bytes[3]]
+}
+
+priv fn flush(mut client: http.WsClient, mut wire: Wire, until: u64)
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random } fails { WebSocketError } {
+    loop {
+        if client.has_tx() {
+            let size = client.tx_view().len()
+            wire.write(client.tx_view(),until)?
+            client.consume_tx(size)
+        }
+        if !client.has_pending_reply() || !client.encode_next_reply(mask()?) { return }
+    }
+}
+
+priv struct Upgraded {
+    response: Response
+    affinity: Option<@codex-http-client@.cookies.RoutingPin>
+    client: http.WsClient
+    events: Vec<http.WsEvent>
+}
+
+priv fn upgrade(c: WebSocketConnector, uri: str, move client: http.WsClient, mut wire: Wire, cap: u64, until: u64) -> Upgraded
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random } fails { WebSocketError } {
+    flush(mut client,mut wire,until)?
+    let raw = std.bytes.Bytes.new()
+    let head = read_head(mut wire,mut raw,cap,until)?
+    let response = Response { status:head.status, headers:[], body:[] }
+    let cookies = Vec.new<str>()
+    for line in std.text.split(head.headers,"\r\n") {
+        let pair = std.text.split_once(line,":") catch { _ => { continue } }
+        let name = std.text.ascii_lower_str(pair.before)
+        let value = pair.after.trim().clone()
+        if name == "set-cookie" { cookies.push(value.clone()) }
+        response.headers.push((move name,move value))
+    }
+    let now = clock_seconds()
+    if head.status != 101 {
+        c.factory.store_cookies(uri,cookies,now)
+        response.body.push_bytes(raw.view_of()[head.body_start..raw.len()])
+        fail .Http(move response)
+    }
+    // Keep any frames that arrived with the upgrade. The protocol engine
+    // validates the accept key and subprotocol before we persist cookies.
+    let events = Vec.new<http.WsEvent>()
+    client.receive(raw,mut events) catch { e => { fail .Protocol(move e) } }
+    if events.is_empty() || !(events[0] is .Opened { .. }) { fail .InvalidReply }
+    c.factory.store_cookies(uri,cookies,now)
+    let affinity = @codex-http-client@.cookies.RoutingPin.capture(uri,cookies,now) catch { _ => { fail .Entropy } }
+    flush(mut client,mut wire,until)?
+    Upgraded { response, affinity, client, events }
+}
+
+priv fn dial(c: WebSocketConnector, request: Request, endpoint: http.Url, config: WebSocketConfig, local: bool,
+    proxy: Option<ProxyEndpoint>, proxy_tls: Option<tls.Client>, until: u64, mut pending: Option<Wire>) -> Upgraded
+    needs { std.os.Libc, http.HostLookup, std.sys.Net, std.sys.Poll, std.sys.Clock,
+        std.sys.TlsRoots, std.sys.Random } fails { WebSocketError } {
+    guard_deadline(until)?
+    let client = start_client(c,request,endpoint,config)?
+    let transport = open_socket(c,endpoint,proxy,proxy_tls,local,until)?
+    let wire = Wire { transport, origin:.None, rx:std.bytes.Bytes.new(), tx:std.bytes.Bytes.new() }
+    negotiate(c,endpoint,proxy,mut wire,until) catch { e => { drop_wire(.Some(move wire)); fail move e } }
+    let opened = upgrade(c,request.uri,move client,mut wire,config.client.max_header_bytes,until) catch { e => {
+        drop_wire(.Some(move wire))
+        fail move e
+    } }
+    drop_wire(std.mem.replace(mut pending,.Some(move wire)))
+    move opened
+}
+
+pub struct WebSocketConnection {
+    priv permit: @codex-http-client@.network_policy.NetworkPermit
+    priv wire: Option<Wire>
+    priv client: http.WsClient
+    priv events: Vec<http.WsEvent>
+    priv at: u64
+    priv affinity: Option<@codex-http-client@.cookies.RoutingPin>
+    priv timeout_ns: u64
+    priv terminated: bool
+}
+
+pub fn WebSocketConnection.routing_affinity(c: WebSocketConnection) -> view Option<@codex-http-client@.cookies.RoutingPin> { c.affinity }
+
+priv fn connect_with_route(c: WebSocketConnector, request: Request, config: WebSocketConfig, local: bool) -> (WebSocketConnection,Response)
+    needs { std.os.Libc, http.HostLookup, @codex-http-client@.factory.Resolver, std.tasks.Tasks, std.sys.Net, std.sys.Poll, std.sys.Clock,
+        std.sys.TlsRoots, std.sys.Random, std.sys.Env, std.sys.Fs } fails { WebSocketError } {
+    let endpoint = http.ws_parse_url(request.uri) catch { _ => { fail .InvalidUrl } }
+    if local && !is_loopback_destination(request.uri) { fail .NonLoopback }
+    let url = std.url.parse(request.uri) catch { _ => { fail .InvalidUrl } }
+    let policy = c.factory.network_policy()
+    defer @codex-http-client@.network_policy.NetworkPolicy.close(move policy)
+    let permit = policy.acquire(url) catch { denied => { fail .Policy(denied) } }
+    let until = std.u64.saturating_add(std.sys.Clock.now(),config.connect_timeout_ns)
+    let env = if local { Map.new<str,str>() } else { environment() }
+    let routed = permit.run() { => try route_for(c,url,endpoint,local,env) } catch { denied => {
+        @codex-http-client@.network_policy.NetworkPermit.close(move permit)
+        fail .Policy(denied)
+    } }
+    let proxy = match move routed {
+        .Ok(v) => move v,
+        .Err(e) => { @codex-http-client@.network_policy.NetworkPermit.close(move permit); fail move e },
+    }
+    let proxy_tls = proxy_client(c,proxy) catch { e => {
+        @codex-http-client@.network_policy.NetworkPermit.close(move permit)
+        fail move e
+    } }
+    defer close_client(move proxy_tls)
+    let pending: Option<Wire> = .None
+    let result = permit.run() { => try dial(c,request,endpoint,config,local,proxy,proxy_tls,until,mut pending) } catch { denied => {
+        drop_wire(move pending)
+        @codex-http-client@.network_policy.NetworkPermit.close(move permit)
+        fail .Policy(denied)
+    } }
+    let opened = match move result {
+        .Ok(v) => move v,
+        .Err(e) => {
+            drop_wire(move pending)
+            @codex-http-client@.network_policy.NetworkPermit.close(move permit)
+            fail move e
+        },
+    }
+    let connection = WebSocketConnection { permit, wire:move pending, client:move opened.client, events:move opened.events,
+        at:1, affinity:move opened.affinity, timeout_ns:config.io_timeout_ns, terminated:false }
+    (move connection,move opened.response)
+}
+
+pub fn WebSocketConnector.connect(c: WebSocketConnector, request: Request, config: WebSocketConfig) -> (WebSocketConnection,Response)
+    needs { std.os.Libc, http.HostLookup, @codex-http-client@.factory.Resolver, std.tasks.Tasks, std.sys.Net, std.sys.Poll, std.sys.Clock,
+        std.sys.TlsRoots, std.sys.Random, std.sys.Env, std.sys.Fs } fails { WebSocketError } {
+    connect_with_route(c,request,config,false)?
+}
+
+pub fn WebSocketConnector.connect_loopback_direct(c: WebSocketConnector, request: Request, config: WebSocketConfig) -> (WebSocketConnection,Response)
+    needs { std.os.Libc, http.HostLookup, std.tasks.Tasks, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.TlsRoots,
+        std.sys.Random, std.sys.Env, std.sys.Fs } fails { WebSocketError } {
+    provide { EnvironmentProxy } { connect_with_route(c,request,config,true)? }
+}
+
+pub enum Message { Text(str), Binary(Vec<u8>), Ping(Vec<u8>), Pong(Vec<u8>), Close(http.WsClose) }
+
+priv fn encode(mut client: http.WsClient, message: Message, key: [u8;4]) fails { http.WsError } {
+    match message {
+        .Text(value) => client.send_text(value,key)?,
+        .Binary(value) => client.send_binary(value,key)?,
+        .Ping(value) => client.send_ping(value,key)?,
+        .Pong(value) => client.send_pong(value,key)?,
+        .Close(reason) => client.close(reason,key)?,
+    }
+}
+
+priv fn send_one(mut client: http.WsClient, mut wire: Wire, message: Message, until: u64)
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random } fails { WebSocketError } {
+    let key = mask()?
+    encode(mut client,message,key) catch { e => { fail .Protocol(move e) } }
+    flush(mut client,mut wire,until)?
+}
+
+pub fn WebSocketConnection.send(mut c: WebSocketConnection, message: Message)
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.tasks.Tasks } fails { WebSocketError } {
+    c.permit.check() catch { denied => { drop_wire(c.wire.take()); fail .Policy(denied) } }
+    let .Some(wire) = move c.wire.take() else { fail .Closed }
+    let until = std.u64.saturating_add(std.sys.Clock.now(),c.timeout_ns)
+    let permit = c.permit.share()
+    defer @codex-http-client@.network_policy.NetworkPermit.close(move permit)
+    let result = permit.run() { => try send_one(mut c.client,mut wire,message,until) } catch { denied => {
+        drop_wire(.Some(move wire))
+        fail .Policy(denied)
+    } }
+    if move result is .Err(e) { drop_wire(.Some(move wire)); fail move e }
+    drop_wire(std.mem.replace(mut c.wire,.Some(move wire)))
+}
+
+priv fn read_one(mut client: http.WsClient, mut wire: Wire, mut events: Vec<http.WsEvent>, mut at: u64, until: u64) -> Message
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random } fails { WebSocketError } {
+    let raw = std.bytes.Bytes.new()
+    loop {
+        while at < events.len() {
+            let event = std.mem.replace(mut events[at],http.WsEvent.Pong([]))
+            at += 1
+            match move event {
+                .Opened { .. } => continue,
+                .Message(.Text(value)) => return .Text(move value),
+                .Message(.Binary(value)) => return .Binary(move value),
+                .Ping(value) => return .Ping(move value),
+                .Pong(value) => return .Pong(move value),
+                .Closed(.Clean(reason)) => return .Close(move reason),
+                .Closed(.Abnormal) => fail .AbnormalClose,
+            }
+        }
+        events.clear()
+        at = 0
+        raw.clear()
+        if wire.read(mut raw,until)? == 0 { fail .AbnormalClose }
+        client.receive(raw,mut events) catch { e => { fail .Protocol(move e) } }
+        flush(mut client,mut wire,until)?
+    }
+}
+
+pub fn WebSocketConnection.next(mut c: WebSocketConnection) -> Option<Message>
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.tasks.Tasks } fails { WebSocketError } {
+    if c.terminated { return .None }
+    c.terminated = true
+    c.permit.check() catch { denied => { drop_wire(c.wire.take()); fail .Policy(denied) } }
+    let .Some(wire) = move c.wire.take() else { return .None }
+    let until = std.u64.saturating_add(std.sys.Clock.now(),c.timeout_ns)
+    let permit = c.permit.share()
+    defer @codex-http-client@.network_policy.NetworkPermit.close(move permit)
+    let result = permit.run() { => try read_one(mut c.client,mut wire,mut c.events,mut c.at,until) } catch { denied => {
+        drop_wire(.Some(move wire))
+        fail .Policy(denied)
+    } }
+    let message = match move result {
+        .Ok(v) => move v,
+        .Err(e) => { drop_wire(.Some(move wire)); fail move e },
+    }
+    if message is .Close(_) { drop_wire(.Some(move wire)) }
+    else {
+        c.terminated = false
+        drop_wire(std.mem.replace(mut c.wire,.Some(move wire)))
+    }
+    .Some(move message)
+}
+
+pub fn WebSocketConnection.abort(move c: WebSocketConnection) needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
+    drop_wire(move c.wire)
+    @codex-http-client@.network_policy.NetworkPermit.close(move c.permit)
+}
+
+pub fn WebSocketConnection.close(move c: WebSocketConnection)
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.tasks.Tasks } fails { WebSocketError } {
+    defer WebSocketConnection.abort(move c)
+    if c.client.phase() is .Open { c.send(.Close(http.WsClose.normal()))? }
+}

@@ -48,6 +48,25 @@ enforces an idle timeout per **complete event**, and propagates revocation.
 `make client-parity client_consumer` in codex-infinity-blood compares Rust
 decisions and exercises both transport callbacks and a real loopback server.
 
+## WebSocket client on Linux
+
+`rust2blood libraries "$CODEX_RS" codex-websocket-client` links the same
+HTTP factory, policy leases and cookie store into a native Blood WebSocket
+client. It checks the active Rust modules and Cargo features, not just the
+public signatures. The generated library uses the locked Blood HTTP
+framing engine, poller and TLS 1.3 sessions. It does not link Tungstenite
+or Tokio. The TLS caveat above also applies to this client.
+
+Use `WebSocketConnector.connect` with an explicit host lookup and proxy
+resolver. `connect_loopback_direct` filters the DNS answers before dialing.
+Each call to `send` or `next` is guarded by the acquired permit, including
+while blocked. The caller owns one connection rather than a pair of Rust
+split futures. Call `close` to send a normal close, or `abort` to release
+the socket and permit without further writes.
+
+Run `make websocket-parity` in codex-infinity-blood to exercise the Rust and
+Blood clients against the same local frame, TLS, proxy and revocation peers.
+
 ## Provider, connector and response libraries
 
 `rust2blood libraries ../codex-infinity/codex-rs codex-utils-oss codex-connectors-extension`

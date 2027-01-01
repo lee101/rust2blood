@@ -25,6 +25,8 @@ mod package_contract;
 mod http_package;
 #[path = "client_package.rs"]
 mod client_package;
+#[path = "native_ports.rs"]
+mod native_ports;
 #[path = "websocket_auth.rs"]
 mod websocket_auth;
 #[path = "execpolicy/mod.rs"]
@@ -268,6 +270,17 @@ fn translate(
         let code = client_package::translate(&source, target, namespace, http, types, items)?;
         *backend = links::Backend::Client;
         exports.insert("is_azure_provider_name".into(), 1);
+        return Ok(code);
+    }
+    if !program && let Some(port) = native_ports::find(string(pkg, "name")?) {
+        let source = inside(dir, string(lib, "src_path")?)?;
+        let code = port.translate(&source, target, namespace, entries, libs)?;
+        for &name in port.types {
+            types.insert(name.into(), format!("{namespace}.{name}"));
+        }
+        for &(name, arity) in port.functions {
+            exports.insert(name.into(), arity);
+        }
         return Ok(code);
     }
     if !program && pkg["name"] == message_history::PACKAGE {
