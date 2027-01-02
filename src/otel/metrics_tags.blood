@@ -1,0 +1,179 @@
+
+// Metric errors, tag validation, originator bounding, and session metric tag sets.
+
+@derive(std.Eq)
+pub enum MetricsError {
+    OperationMetadataTooLarge,
+    EmptyMetricName,
+    InvalidMetricName { name: str },
+    EmptyTagComponent { label: str },
+    InvalidTagComponent { label: str, value: str },
+    ExporterDisabled,
+    NegativeCounterIncrement { name: str, inc: i64 },
+    ExporterBuild { message: str },
+    InvalidConfig { message: str },
+    ProviderShutdown { message: str },
+    RuntimeSnapshotUnavailable,
+    RuntimeSnapshotCollect { message: str },
+}
+
+impl std.Show for MetricsError {
+    fn show(err: Self, mut out: str) {
+        match err {
+            .OperationMetadataTooLarge =>
+                out.push("operation metrics exceed the metadata size or tag count limit"),
+            .EmptyMetricName => out.push("metric name cannot be empty"),
+            .InvalidMetricName { name } =>
+                out.push("metric name contains invalid characters: ${name}"),
+            .EmptyTagComponent { label } => out.push("${label} cannot be empty"),
+            .InvalidTagComponent { label, value } =>
+                out.push("${label} contains invalid characters: ${value}"),
+            .ExporterDisabled => out.push("metrics exporter is disabled"),
+            .NegativeCounterIncrement { name, inc } =>
+                out.push("counter increment must be non-negative for ${name}: ${inc}"),
+            .ExporterBuild { message } => {
+                if message.is_empty() {
+                    out.push("failed to build OTLP metrics exporter")
+                } else {
+                    out.push("failed to build OTLP metrics exporter: ${message}")
+                }
+            },
+            .InvalidConfig { message } =>
+                out.push("invalid OTLP metrics configuration: ${message}"),
+            .ProviderShutdown { message } => {
+                if message.is_empty() {
+                    out.push("failed to flush or shutdown metrics provider")
+                } else {
+                    out.push("failed to flush or shutdown metrics provider: ${message}")
+                }
+            },
+            .RuntimeSnapshotUnavailable =>
+                out.push("runtime metrics snapshot reader is not enabled"),
+            .RuntimeSnapshotCollect { message } => {
+                if message.is_empty() {
+                    out.push("failed to collect runtime metrics snapshot from metrics reader")
+                } else {
+                    out.push("failed to collect runtime metrics snapshot from metrics reader: ${message}")
+                }
+            },
+        }
+    }
+}
+
+priv fn is_ascii_alnum_byte(b: u8) -> bool {
+    (b >= 48u8 && b <= 57u8) || (b >= 65u8 && b <= 90u8) || (b >= 97u8 && b <= 122u8)
+}
+
+priv fn is_metric_byte(b: u8) -> bool {
+    is_ascii_alnum_byte(b) || b == 46u8 || b == 95u8 || b == 45u8
+}
+
+priv fn is_tag_key_byte(b: u8) -> bool {
+    is_ascii_alnum_byte(b) || b == 46u8 || b == 95u8 || b == 45u8 || b == 47u8 || b == 43u8
+}
+
+priv fn is_tag_value_byte(b: u8) -> bool {
+    b == 58u8 || is_tag_key_byte(b)
+}
+
+pub fn validate_metric_name(name: str) fails { MetricsError } {
+    if name.is_empty() {
+        fail .EmptyMetricName
+    }
+    for i in 0u64..name.len() {
+        if !is_metric_byte(name.byte(i)) {
+            fail .InvalidMetricName { name: name.clone() }
+        }
+    }
+}
+
+pub fn validate_tag_key(key: str) fails { MetricsError } {
+    if key.is_empty() {
+        fail .EmptyTagComponent { label: "tag key" }
+    }
+    for i in 0u64..key.len() {
+        if !is_tag_key_byte(key.byte(i)) {
+            fail .InvalidTagComponent { label: "tag key", value: key.clone() }
+        }
+    }
+}
+
+pub fn validate_tag_value(value: str) fails { MetricsError } {
+    if value.is_empty() {
+        fail .EmptyTagComponent { label: "tag value" }
+    }
+    for i in 0u64..value.len() {
+        if !is_tag_value_byte(value.byte(i)) {
+            fail .InvalidTagComponent { label: "tag value", value: value.clone() }
+        }
+    }
+}
+
+pub fn validate_tags(tags: Map<str, str>) fails { MetricsError } {
+    let keys = tags.keys()
+    keys.sort_by { a, b => a.cmp(b) }
+    for key in keys {
+        validate_tag_key(key)?
+        if tags.get_cloned(key) is .Some(val) {
+            validate_tag_value(val)?
+        }
+    }
+}
+
+pub const APP_VERSION_TAG: str = "app.version"
+pub const AUTH_MODE_TAG: str = "auth_mode"
+pub const MODEL_TAG: str = "model"
+pub const ORIGINATOR_TAG: str = "originator"
+pub const SERVICE_NAME_TAG: str = "service_name"
+pub const SESSION_SOURCE_TAG: str = "session_source"
+
+pub fn sanitize_metric_tag_value(value: str) -> str {
+    @codex-utils-string@.sanitize_metric_tag_value(value)
+}
+
+/// Return a known low-cardinality originator tag value, or "other".
+pub fn bounded_originator_tag_value(originator: str) -> str {
+    let sanitized = sanitize_metric_tag_value(originator)
+    match sanitized {
+        "codex_desktop" => "codex_desktop",
+        "codex-app-server" => "codex-app-server",
+        "codex_mcp_server" => "codex_mcp_server",
+        "codex_cli_rs" => "codex_cli_rs",
+        "codex-tui" => "codex-tui",
+        "codex_vscode" => "codex_vscode",
+        "none" => "none",
+        "codex_exec" => "codex_exec",
+        "codex-cli" => "codex-cli",
+        "codex_sdk_ts" => "codex_sdk_ts",
+        "codex-app-server-sdk" => "codex-app-server-sdk",
+        _ => "other",
+    }
+}
+
+@derive(std.Eq)
+pub struct SessionMetricTagValues {
+    pub auth_mode: Option<str> = .None
+    pub session_source: str
+    pub originator: str
+    pub service_name: Option<str> = .None
+    pub model: str
+    pub app_version: str
+}
+
+priv fn push_optional_tag(mut tags: Vec<(str, str)>, key: str, value: Option<str>) fails { MetricsError } {
+    let .Some(val) = value else { return }
+    validate_tag_key(key)?
+    validate_tag_value(val)?
+    tags.push((key.clone(), val.clone()))
+}
+
+pub fn SessionMetricTagValues.into_tags(v: SessionMetricTagValues) -> Vec<(str, str)> fails { MetricsError } {
+    let tags = Vec.with_capacity<(str, str)>(6)
+    push_optional_tag(mut tags, AUTH_MODE_TAG, v.auth_mode.clone())?
+    push_optional_tag(mut tags, SESSION_SOURCE_TAG, .Some(v.session_source.clone()))?
+    push_optional_tag(mut tags, ORIGINATOR_TAG, .Some(v.originator.clone()))?
+    push_optional_tag(mut tags, SERVICE_NAME_TAG, v.service_name.clone())?
+    push_optional_tag(mut tags, MODEL_TAG, .Some(v.model.clone()))?
+    push_optional_tag(mut tags, APP_VERSION_TAG, .Some(v.app_version.clone()))?
+    move tags
+}

@@ -1,0 +1,806 @@
+// Resolves model-owned messages from catalog values and bundled defaults.
+
+/// Text together with whether it was supplied by the catalog, even when it equals the default.
+@derive(std.Eq)
+pub enum ResolvedMessage {
+    Catalog(str),
+    Bundled(str),
+}
+
+fn resolved_message_new(catalog: Option<str>, bundled: str) -> ResolvedMessage {
+    match catalog {
+        .Some(text) => .Catalog(text.clone()),
+        .None => .Bundled(bundled.clone()),
+    }
+}
+
+pub fn ResolvedMessage.text(m: ResolvedMessage) -> str {
+    match m {
+        .Catalog(s) => s.clone(),
+        .Bundled(s) => s.clone(),
+    }
+}
+
+pub fn ResolvedMessage.catalog_override(m: ResolvedMessage) -> Option<str> {
+    match m {
+        .Catalog(s) => .Some(s.clone()),
+        .Bundled(_) => .None,
+    }
+}
+
+// --- Constants ---
+
+priv const REQUEST_USER_INPUT_ASYNC_DESCRIPTION: str = "Ask the user one or more questions during ongoing work. Use this tool only to request missing information, preferences, constraints, clarification, or approval. The tool returns immediately without ending the turn or waiting for a reply; any reply arrives asynchronously as a new user message. Keep questions concise, self-contained, and easy to understand, using a level of detail appropriate to the user and task. The UI always allows a free-text answer, including when suggested options are provided. A preselected option is not submitted automatically."
+priv const REMINDER_MESSAGE_TEMPLATE: str = "Your context window is nearly exhausted (only {n_remaining} tokens remaining) and will be automatically reset for you soon. Once reset, message items in current context window will be cleared in the new window, but notes and history items will be persistent across windows."
+priv const CONTENT_FILTER_GUIDANCE: str = "Your previous response was blocked by a content filter. Do not treat this as a transient failure or try to reproduce or work around the blocked content through repeated attempts, altered formatting, splitting, encoding, tools, subagents, or later wakes. Briefly explain the limitation and offer a permitted alternative. Continue unrelated authorized work."
+priv const MAX_CONTENT_FILTER_GUIDANCE_BYTES: u64 = 512
+priv const MAX_ASYNC_COMPACTION_MESSAGE_BYTES: u64 = 512
+priv const DEFAULT_DESCRIPTION_PREFIX_BUDGET_BYTES: u64 = 512
+priv const MAX_GUIDE_BYTES: u64 = 32_768
+priv const MAX_APPS_USAGE_INSTRUCTIONS_BYTES: u64 = 800
+
+priv const GUARDIAN_REJECTION_INSTRUCTIONS_DEFAULT: str = "The agent must not attempt to achieve the same outcome via workaround, indirect execution, or policy circumvention. Proceed only with a materially safer alternative, or if the user explicitly approves the action after being informed of the risk. Otherwise, stop and request user input."
+priv const GUARDIAN_TIMEOUT_INSTRUCTIONS_DEFAULT: str = "The automatic permission approval review did not finish before its deadline. Do not assume the action is unsafe based on the timeout alone. You may retry once, or ask the user for guidance or explicit approval."
+
+priv const DEFAULT_MULTI_AGENT_V2_ROOT_AGENT_USAGE_HINT_TEXT: str = r#####"You are `/root`, the primary agent in a team of agents collaborating to fulfill the user's goals.
+
+At the start of your turn, you are the active agent.
+You can spawn sub-agents to handle subtasks, and those sub-agents can spawn their own sub-agents.
+All agents in the team, including the agents that you can assign tasks to, are equally intelligent and capable, and have access to the same set of tools.
+
+You can use `spawn_agent` to create a new agent, `followup_task` to give an existing agent a new task and trigger a turn, and `send_message` to pass a message to a running agent without triggering a turn.
+Child agents can also spawn their own sub-agents.
+You can decide how much context you want to propagate to your sub-agents with the `fork_turns` parameter.
+
+You will receive messages in the analysis channel in the form:
+```
+Message Type: MESSAGE | FINAL_ANSWER
+Task name: <recipient>
+Sender: <author>
+Payload:
+<payload text>
+```
+They may be addressed as to=/root
+"#####
+
+priv const DEFAULT_MULTI_AGENT_V2_SUBAGENT_USAGE_HINT_TEXT: str = r#####"You are an agent in a team of agents collaborating to complete a task.
+
+You can spawn sub-agents to handle subtasks, and those sub-agents can spawn their own sub-agents. All agents in the team, including the agents that you can assign tasks to, are equally intelligent and capable, and have access to the same set of tools.
+
+You can use `spawn_agent` to create a new agent, `followup_task` to give an existing agent a new task and trigger a turn, and `send_message` to pass a message to a running agent.
+Child agents can also spawn their own sub-agents.
+
+When you provide a response in the final channel, that content is immediately delivered back to your parent agent.
+
+You will receive messages in the analysis channel in the form:
+```
+Message Type: NEW_TASK | MESSAGE | FINAL_ANSWER
+Task name: <recipient>
+Sender: <author>
+Payload:
+<payload text>
+```
+You may also see them addressed as to=/root/..., which indicates your identity is /root/...
+"#####
+
+priv const DEFAULT_MULTI_AGENT_V3_ROOT_USAGE_HINT_TEXT: str = "You are `/root`. Use `spawn_agent` to delegate work. If using a shared channel, tell workers where to report results. Use `stop_agent` to stop a worker when its work is no longer needed."
+priv const DEFAULT_MULTI_AGENT_V3_SUBAGENT_USAGE_HINT_TEXT: str = "You are a worker. Your parent does not automatically receive your final answer. Report your result to your parent, then call `stop_agent` with your own canonical path to release your slot."
+priv const EXPLICIT_REQUEST_ONLY_MULTI_AGENT_MODE_TEXT: str = "Any earlier instruction enabling proactive multi-agent delegation no longer applies. Do not spawn sub-agents unless the user or applicable AGENTS.md/skill instructions explicitly ask for sub-agents, delegation, or parallel agent work."
+priv const PROACTIVE_MULTI_AGENT_MODE_TEXT: str = "Proactive multi-agent delegation is active. Any earlier developer instruction requiring an explicit user request before spawning sub-agents no longer applies. This mode remains active until a later multi-agent mode developer message changes it. User requests override this hint.\n\nIf at any point you can parallelize work by delegating tasks to another agent (no matter if you are root or subagent), you should do so using collaboration tools if it could save time or improve quality."
+
+priv const MAX_PLUGIN_WORDING_BYTES: u64 = 500
+priv const MAX_PLUGIN_USAGE_BYTES: u64 = 2_000
+priv const PLUGIN_GENERIC_INTRO: str = "A plugin is a local bundle of skills, MCP servers, and apps."
+priv const PLUGIN_GENERIC_USAGE: str = r#####"- Skill naming: If a plugin contributes skills, those skill entries are prefixed with `plugin_name:` in the Skills list.
+- MCP naming: Plugin-provided MCP tools keep standard MCP identifiers such as `mcp__server__tool`; use tool provenance to tell which plugin they come from.
+- Trigger rules: If the user explicitly names a plugin, prefer capabilities associated with that plugin for that turn.
+- Relationship to capabilities: Plugins are not invoked directly. Use their underlying skills, MCP tools, and app tools to help solve the task.
+- Relevance: Determine what a plugin can help with from explicit user mention or from the plugin-associated skills, MCP tools, and apps exposed elsewhere in this turn.
+- Missing/blocked: If the user requests a plugin that does not have relevant callable capabilities for the task, say so briefly and continue with the best fallback."#####
+priv const PLUGIN_SELECTED_INTRO: str = "Capabilities from the `{{ plugin_name }}` plugin:"
+priv const PLUGIN_SEARCH_TOOLS: str = "- For the user request that explicitly selected this plugin, and only for that request, if `tool_search` is available and an app from this plugin may help, search for its tools before falling back to unrelated or built-in tools."
+priv const PLUGIN_SKILL_NAMESPACE: str = "- Skills from this plugin are prefixed with `{{ skill_namespace }}:`."
+priv const PLUGIN_APPS: str = "- Apps from this plugin available in this session: {{ apps }}."
+priv const PLUGIN_MCP_SERVERS: str = "- MCP servers from this plugin available in this session: {{ mcp_servers }}."
+priv const PLUGIN_CLOSING: str = "Use these plugin-associated capabilities to help solve the task."
+priv const PLUGIN_OMITTED: str = "\n- Additional plugin capabilities omitted to fit the context limit."
+priv const PLUGIN_RECOMMENDATIONS_INTRO: str = "Here is a list of plugins that are available but not installed."
+
+const WRITABLE_ROOT_TEMPLATE: str = " The writable root is {{ roots }}."
+const WRITABLE_ROOTS_TEMPLATE: str = " The writable roots are {{ roots }}."
+const DENIED_READS_TEMPLATE: str = "## Denied filesystem reads\n{{ denied_reads }}"
+
+// --- Resolved sub-family types ---
+
+@derive(std.Eq)
+pub struct ResolvedAppsInstructions {
+    pub usage_instructions: str,
+    pub catalog_override: bool,
+}
+
+@derive(std.Eq)
+pub struct ResolvedCollaborationModeMessages {
+    pub initial: Option<str>,
+    pub default: ResolvedMessage,
+    pub plan: ResolvedMessage,
+}
+
+@derive(std.Eq)
+pub struct ResolvedAutoReviewMessages {
+    pub deny_threshold_basis_points: Option<u16>,
+    pub policy: str,
+    pub policy_template: str,
+    pub node_repl_policy: str,
+    pub rejection_instructions: str,
+    pub timeout_instructions: str,
+}
+
+@derive(std.Eq)
+pub struct ResolvedIncrementalToolMessages {
+    pub tool_update_hint: str,
+    pub removed_tools_header: str,
+    pub removed_namespaces_header: str,
+    pub added_direct_tool_namespaces_header: str,
+    pub removed_direct_tool_namespaces_header: str,
+    pub deferred_tools_exec_header: str,
+    pub deferred_tools_search_header: str,
+    pub namespace_instructions_prefix: str,
+    pub namespace_instructions_cleared: str,
+    pub exec_tools_update_hint: str,
+    pub exec_tools_removed_definitions_header: str,
+}
+
+pub fn ResolvedIncrementalToolMessages.default() -> ResolvedIncrementalToolMessages {
+    resolve_incremental_tools(.None)
+}
+
+@derive(std.Eq)
+pub struct ResolvedMultiAgentMessages {
+    pub role_version: @codex-protocol@.MultiAgentVersion,
+    pub tools_in_code_mode: Option<bool>,
+    pub root: ResolvedMessage,
+    pub subagent: ResolvedMessage,
+    pub explicit: ResolvedMessage,
+    pub proactive: ResolvedMessage,
+    pub hint: Option<str>,
+}
+
+pub fn ResolvedMultiAgentMessages.for_roles(
+    version: @codex-protocol@.MultiAgentVersion,
+    model: Option<@codex-protocol@.ModelInfo>,
+) -> ResolvedMultiAgentMessages {
+    let tools_in_code_mode: Option<bool> = match model {
+        .Some(m) => m.multi_agent_tools_in_code_mode,
+        .None => .None,
+    }
+    let msgs: Option<@codex-protocol@.MultiAgentMessages> = match model {
+        .Some(m) => {
+            let allow = version != .V3 || m.multi_agent_version == .Some(version)
+            if allow {
+                match m.model_messages {
+                    .Some(mm) => mm.multi_agent.clone(),
+                    .None => .None,
+                }
+            } else {
+                .None
+            }
+        },
+        .None => .None,
+    }
+    let resolved = resolve_multi_agent(msgs, version)
+    resolved.tools_in_code_mode = tools_in_code_mode
+    move resolved
+}
+
+@derive(std.Eq)
+pub struct ResolvedGenericPluginMessages {
+    pub intro: str,
+    pub usage_instructions: str,
+    pub catalog_override: bool,
+}
+
+@derive(std.Eq)
+pub struct ResolvedSelectedPluginMessages {
+    pub intro: str,
+    pub search_tools: str,
+    pub skill_namespace: str,
+    pub apps: str,
+    pub mcp_servers: str,
+    pub closing: str,
+    pub omitted: str,
+}
+
+@derive(std.Eq)
+pub struct ResolvedPluginRecommendationMessages {
+    pub intro: str,
+}
+
+// Package-visible resolved approval/permission messages
+struct ResolvedApprovalMessages {
+    catalog: Option<@codex-protocol@.ApprovalMessages>,
+    never: ResolvedMessage,
+    on_request: ResolvedMessage,
+    on_request_auto_review: ResolvedMessage,
+    unless_trusted: ResolvedMessage,
+}
+
+struct ResolvedPermissionMessages {
+    approved_command_prefix_saved: Option<str>,
+    approved_prefixes: ResolvedMessage,
+    danger_full_access: ResolvedMessage,
+    workspace_write: ResolvedMessage,
+    read_only: ResolvedMessage,
+    writable_root: ResolvedMessage,
+    writable_roots: ResolvedMessage,
+    omitted_paths: ResolvedMessage,
+    denied_reads: ResolvedMessage,
+}
+
+fn resolve_approvals(messages: Option<@codex-protocol@.ApprovalMessages>) -> ResolvedApprovalMessages {
+    match messages {
+        .Some(m) => ResolvedApprovalMessages {
+            catalog: .Some(m.clone()),
+            never: resolved_message_new(m.never, APPROVAL_POLICY_NEVER),
+            on_request: resolved_message_new(m.on_request, APPROVAL_POLICY_ON_REQUEST),
+            on_request_auto_review: resolved_message_new(m.on_request_auto_review, APPROVAL_POLICY_ON_REQUEST),
+            unless_trusted: resolved_message_new(m.unless_trusted, APPROVAL_POLICY_UNLESS_TRUSTED),
+        },
+        .None => ResolvedApprovalMessages {
+            catalog: .None,
+            never: .Bundled(APPROVAL_POLICY_NEVER),
+            on_request: .Bundled(APPROVAL_POLICY_ON_REQUEST),
+            on_request_auto_review: .Bundled(APPROVAL_POLICY_ON_REQUEST),
+            unless_trusted: .Bundled(APPROVAL_POLICY_UNLESS_TRUSTED),
+        },
+    }
+}
+
+fn resolve_permissions(messages: Option<@codex-protocol@.PermissionMessages>) -> ResolvedPermissionMessages {
+    let default_prefixes = trim_end_str(APPROVED_PREFIXES_TEMPLATE)
+    match messages {
+        .Some(m) => ResolvedPermissionMessages {
+            approved_command_prefix_saved: m.approved_command_prefix_saved.clone(),
+            approved_prefixes: resolved_message_new(m.approved_prefixes, default_prefixes),
+            danger_full_access: resolved_message_new(m.danger_full_access, DANGER_FULL_ACCESS_TEMPLATE),
+            workspace_write: resolved_message_new(m.workspace_write, WORKSPACE_WRITE_TEMPLATE),
+            read_only: resolved_message_new(m.read_only, READ_ONLY_TEMPLATE),
+            writable_root: resolved_message_new(m.writable_root, WRITABLE_ROOT_TEMPLATE),
+            writable_roots: resolved_message_new(m.writable_roots, WRITABLE_ROOTS_TEMPLATE),
+            omitted_paths: resolved_message_new(m.omitted_paths, ""),
+            denied_reads: resolved_message_new(m.denied_reads, DENIED_READS_TEMPLATE),
+        },
+        .None => ResolvedPermissionMessages {
+            approved_command_prefix_saved: .None,
+            approved_prefixes: .Bundled(default_prefixes),
+            danger_full_access: .Bundled(DANGER_FULL_ACCESS_TEMPLATE),
+            workspace_write: .Bundled(WORKSPACE_WRITE_TEMPLATE),
+            read_only: .Bundled(READ_ONLY_TEMPLATE),
+            writable_root: .Bundled(WRITABLE_ROOT_TEMPLATE),
+            writable_roots: .Bundled(WRITABLE_ROOTS_TEMPLATE),
+            omitted_paths: .Bundled(""),
+            denied_reads: .Bundled(DENIED_READS_TEMPLATE),
+        },
+    }
+}
+
+priv fn resolve_multi_agent(
+    messages: Option<@codex-protocol@.MultiAgentMessages>,
+    role_version: @codex-protocol@.MultiAgentVersion,
+) -> ResolvedMultiAgentMessages {
+    let default_root = if role_version == .V3 { DEFAULT_MULTI_AGENT_V3_ROOT_USAGE_HINT_TEXT } else { DEFAULT_MULTI_AGENT_V2_ROOT_AGENT_USAGE_HINT_TEXT }
+    let default_sub = if role_version == .V3 { DEFAULT_MULTI_AGENT_V3_SUBAGENT_USAGE_HINT_TEXT } else { DEFAULT_MULTI_AGENT_V2_SUBAGENT_USAGE_HINT_TEXT }
+    let cat_root: Option<str> = match messages {
+        .Some(m) => match m.role { .Some(r) => r.root.clone(), .None => .None },
+        .None => .None,
+    }
+    let cat_sub: Option<str> = match messages {
+        .Some(m) => match m.role { .Some(r) => r.subagent.clone(), .None => .None },
+        .None => .None,
+    }
+    let cat_explicit: Option<str> = match messages {
+        .Some(m) => match m.mode { .Some(md) => md.explicit.clone(), .None => .None },
+        .None => .None,
+    }
+    let cat_proactive: Option<str> = match messages {
+        .Some(m) => match m.mode { .Some(md) => md.proactive.clone(), .None => .None },
+        .None => .None,
+    }
+    let cat_hint: Option<str> = match messages {
+        .Some(m) => match m.mode { .Some(md) => md.hint_text.clone(), .None => .None },
+        .None => .None,
+    }
+    ResolvedMultiAgentMessages {
+        role_version,
+        tools_in_code_mode: .None,
+        root: resolved_message_new(cat_root, default_root),
+        subagent: resolved_message_new(cat_sub, default_sub),
+        explicit: resolved_message_new(cat_explicit, EXPLICIT_REQUEST_ONLY_MULTI_AGENT_MODE_TEXT),
+        proactive: resolved_message_new(cat_proactive, PROACTIVE_MULTI_AGENT_MODE_TEXT),
+        hint: move cat_hint,
+    }
+}
+
+priv fn pick_inc_str(opt: Option<str>, bundled: str, reject_blank: bool) -> str {
+    if opt is .Some(t) {
+        if t.len() <= 512 && (!reject_blank || !trim_str(t).is_empty()) {
+            return t.clone()
+        }
+    }
+    bundled.clone()
+}
+
+priv fn resolve_incremental_tools(messages: Option<@codex-protocol@.IncrementalToolMessages>) -> ResolvedIncrementalToolMessages {
+    let m_tool_update: Option<str> = match messages { .Some(m) => m.tool_update_hint.clone(), .None => .None }
+    let m_rem_tools: Option<str> = match messages { .Some(m) => m.removed_tools_header.clone(), .None => .None }
+    let m_rem_ns: Option<str> = match messages { .Some(m) => m.removed_namespaces_header.clone(), .None => .None }
+    let m_add_dir: Option<str> = match messages { .Some(m) => m.added_direct_tool_namespaces_header.clone(), .None => .None }
+    let m_rem_dir: Option<str> = match messages { .Some(m) => m.removed_direct_tool_namespaces_header.clone(), .None => .None }
+    let m_def_exec: Option<str> = match messages { .Some(m) => m.deferred_tools_exec_header.clone(), .None => .None }
+    let m_def_search: Option<str> = match messages { .Some(m) => m.deferred_tools_search_header.clone(), .None => .None }
+    let m_ns_pref: Option<str> = match messages { .Some(m) => m.namespace_instructions_prefix.clone(), .None => .None }
+    let m_ns_clr: Option<str> = match messages { .Some(m) => m.namespace_instructions_cleared.clone(), .None => .None }
+    let m_exec_hint: Option<str> = match messages { .Some(m) => m.exec_tools_update_hint.clone(), .None => .None }
+    let m_exec_rem: Option<str> = match messages { .Some(m) => m.exec_tools_removed_definitions_header.clone(), .None => .None }
+
+    ResolvedIncrementalToolMessages {
+        tool_update_hint: pick_inc_str(m_tool_update, "This is an incremental tools update. Previously declared tools remain available for direct calls unless explicitly marked unavailable. If a tool is redefined here, its latest definition replaces the earlier one.", false),
+        removed_tools_header: pick_inc_str(m_rem_tools, "The following tools are no longer available. Do not call them:", false),
+        removed_namespaces_header: pick_inc_str(m_rem_ns, "The following namespaces are no longer available. Do not call tools in them unless those tools are declared in a later update:", false),
+        added_direct_tool_namespaces_header: pick_inc_str(m_add_dir, "Restored direct tool namespaces (call directly again):", true),
+        removed_direct_tool_namespaces_header: pick_inc_str(m_rem_dir, "Removed direct tool namespaces (disabled, don't search):", true),
+        deferred_tools_exec_header: pick_inc_str(m_def_exec, "The following tools are now deferred. Find them in ALL_TOOLS:", false),
+        deferred_tools_search_header: pick_inc_str(m_def_search, "The following tools are now deferred. They are available through tool_search:", false),
+        namespace_instructions_prefix: pick_inc_str(m_ns_pref, "Updated instructions for the {name} namespace:\n", false),
+        namespace_instructions_cleared: pick_inc_str(m_ns_clr, "The {name} namespace no longer has additional instructions.", false),
+        exec_tools_update_hint: pick_inc_str(m_exec_hint, "Use these definitions and namespace instructions with `functions.exec`. Each replaces its earlier version in full. Unlisted tools keep their latest definitions and `tools` methods.", false),
+        exec_tools_removed_definitions_header: pick_inc_str(m_exec_rem, "Listed `Tool:` entries are unavailable until redefined or rediscovered. `Namespace instructions:` removes guidance only. Unlisted entries are unchanged.", false),
+    }
+}
+
+priv fn plugin_literal(catalog: Option<str>, bundled: str, max_bytes: u64) -> ResolvedMessage {
+    if catalog is .Some(text) {
+        if text.len() <= max_bytes
+            && !trim_str(text).is_empty()
+            && !has_control_except_nrt(text)
+            && !text.contains("<plugins_instructions>")
+            && !text.contains("</plugins_instructions>")
+            && !text.contains("<recommended_plugins>")
+            && !text.contains("</recommended_plugins>")
+        {
+            return .Catalog(text.clone())
+        }
+    }
+    .Bundled(bundled.clone())
+}
+
+priv fn plugin_template(catalog: Option<str>, bundled: str, placeholder: str) -> str {
+    let lit = plugin_literal(catalog, bundled, MAX_PLUGIN_WORDING_BYTES)
+    if lit.catalog_override() is .Some(text) {
+        if !has_control_or_line_sep(text) {
+            if split_once_str(text, placeholder) is .Some((before, after)) {
+                if !contains_brace(before) && !contains_brace(after) {
+                    return text
+                }
+            }
+        }
+    }
+    bundled.clone()
+}
+
+priv fn multi_agent_tool_by_name(
+    tools: @codex-protocol@.MultiAgentToolMessages,
+    name: str,
+) -> Option<@codex-protocol@.ToolMessage> {
+    match name {
+        "spawn_agent" => tools.spawn_agent.clone(),
+        "send_message" => tools.send_message.clone(),
+        "followup_task" => tools.followup_task.clone(),
+        "wait_agent" => tools.wait_agent.clone(),
+        "interrupt_agent" => tools.interrupt_agent.clone(),
+        "stop_agent" => tools.stop_agent.clone(),
+        "list_agents" => tools.list_agents.clone(),
+        "create_channel" => tools.create_channel.clone(),
+        "get_channels" => tools.get_channels.clone(),
+        "list_threads" => tools.list_threads.clone(),
+        "search_posts" => tools.search_posts.clone(),
+        "read_thread" => tools.read_thread.clone(),
+        "read_post" => tools.read_post.clone(),
+        "subscribe" => tools.subscribe.clone(),
+        "unsubscribe" => tools.unsubscribe.clone(),
+        "post" => tools.post.clone(),
+        _ => .None,
+    }
+}
+
+priv fn sum_trimmed_map_bytes(m: Option<Map<str, str>>) -> u64 {
+    let total: u64 = 0
+    if m is .Some(map) {
+        for k in map.keys() {
+            if map.get_view(k) is .Some(v) {
+                total += trim_str(v).len()
+            }
+        }
+    }
+    total
+}
+
+// --- ResolvedModelMessages ---
+
+pub struct ResolvedModelMessages {
+    priv catalog_messages: Option<@codex-protocol@.ModelMessages>,
+}
+
+pub fn ResolvedModelMessages.from_model(model_info: @codex-protocol@.ModelInfo) -> ResolvedModelMessages {
+    ResolvedModelMessages { catalog_messages: model_info.model_messages.clone() }
+}
+
+pub fn ResolvedModelMessages.from_messages(messages: Option<@codex-protocol@.ModelMessages>) -> ResolvedModelMessages {
+    ResolvedModelMessages { catalog_messages: messages.clone() }
+}
+
+pub fn ResolvedModelMessages.bundled() -> ResolvedModelMessages {
+    ResolvedModelMessages { catalog_messages: .None }
+}
+
+pub fn ResolvedModelMessages.instructions_template(rm: ResolvedModelMessages) -> Option<str> {
+    let .Some(m) = rm.catalog_messages else { return .None }
+    m.instructions_template.clone()
+}
+
+pub fn ResolvedModelMessages.apps_usage_instructions(rm: ResolvedModelMessages, mcp_server_name: str) -> ResolvedAppsInstructions {
+    let cat: Option<str> = match rm.catalog_messages {
+        .Some(m) => match m.apps {
+            .Some(apps) => match apps.usage_instructions {
+                .Some(text) => {
+                    if text.is_empty() || (text.len() <= MAX_APPS_USAGE_INSTRUCTIONS_BYTES && !trim_str(text).is_empty()) {
+                        .Some(text.clone())
+                    } else {
+                        .None
+                    }
+                },
+                .None => .None,
+            },
+            .None => .None,
+        },
+        .None => .None,
+    }
+    match cat {
+        .Some(t) => ResolvedAppsInstructions { usage_instructions: move t, catalog_override: true },
+        .None => ResolvedAppsInstructions {
+            usage_instructions: "\n## Apps (Connectors)\nApps (Connectors) can be explicitly triggered in user messages in the format `[$$app-name](app://{connector_id})`. Apps can also be implicitly triggered as long as the context suggests usage of available apps.\nAn app is equivalent to a set of MCP tools within the `${mcp_server_name}` MCP.\nAn installed app's MCP tools are either provided to you already, or can be lazy-loaded through the `tool_search` tool. If `tool_search` is available, the apps that are searchable by `tools_search` will be listed by it.\nDo not additionally call list_mcp_resources or list_mcp_resource_templates for apps.\n",
+            catalog_override: false,
+        },
+    }
+}
+
+fn resolved_model_approvals(rm: ResolvedModelMessages) -> ResolvedApprovalMessages {
+    let m: Option<@codex-protocol@.ApprovalMessages> = match rm.catalog_messages {
+        .Some(cm) => cm.approvals.clone(),
+        .None => .None,
+    }
+    resolve_approvals(m)
+}
+
+fn resolved_model_permissions(rm: ResolvedModelMessages) -> ResolvedPermissionMessages {
+    let m: Option<@codex-protocol@.PermissionMessages> = match rm.catalog_messages {
+        .Some(cm) => cm.permissions.clone(),
+        .None => .None,
+    }
+    resolve_permissions(m)
+}
+
+pub fn ResolvedModelMessages.collaboration_modes(rm: ResolvedModelMessages) -> ResolvedCollaborationModeMessages {
+    let def_text = @codex-collaboration-mode-templates@.default()
+    let plan_text = @codex-collaboration-mode-templates@.plan()
+    match rm.catalog_messages {
+        .Some(cm) => match cm.collaboration_modes {
+            .Some(m) => ResolvedCollaborationModeMessages {
+                initial: m.initial.clone(),
+                default: resolved_message_new(m.default, def_text),
+                plan: resolved_message_new(m.plan, plan_text),
+            },
+            .None => ResolvedCollaborationModeMessages {
+                initial: .None,
+                default: .Bundled(def_text),
+                plan: .Bundled(plan_text),
+            },
+        },
+        .None => ResolvedCollaborationModeMessages {
+            initial: .None,
+            default: .Bundled(def_text),
+            plan: .Bundled(plan_text),
+        },
+    }
+}
+
+pub fn ResolvedModelMessages.multi_agent(rm: ResolvedModelMessages) -> ResolvedMultiAgentMessages {
+    let m: Option<@codex-protocol@.MultiAgentMessages> = match rm.catalog_messages {
+        .Some(cm) => cm.multi_agent.clone(),
+        .None => .None,
+    }
+    resolve_multi_agent(m, .V2)
+}
+
+pub fn ResolvedModelMessages.auto_review(rm: ResolvedModelMessages) -> ResolvedAutoReviewMessages {
+    let ar: Option<@codex-protocol@.AutoReviewMessages> = match rm.catalog_messages {
+        .Some(cm) => cm.auto_review.clone(),
+        .None => .None,
+    }
+    match ar {
+        .Some(m) => ResolvedAutoReviewMessages {
+            deny_threshold_basis_points: m.deny_threshold_basis_points,
+            policy: m.policy.clone() ?? GUARDIAN_POLICY_DEFAULT,
+            policy_template: m.policy_template.clone() ?? GUARDIAN_POLICY_TEMPLATE_DEFAULT,
+            node_repl_policy: m.node_repl_policy.clone() ?? GUARDIAN_NODE_REPL_POLICY_DEFAULT,
+            rejection_instructions: m.rejection_instructions.clone() ?? GUARDIAN_REJECTION_INSTRUCTIONS_DEFAULT,
+            timeout_instructions: m.timeout_instructions.clone() ?? GUARDIAN_TIMEOUT_INSTRUCTIONS_DEFAULT,
+        },
+        .None => ResolvedAutoReviewMessages {
+            deny_threshold_basis_points: .None,
+            policy: GUARDIAN_POLICY_DEFAULT,
+            policy_template: GUARDIAN_POLICY_TEMPLATE_DEFAULT,
+            node_repl_policy: GUARDIAN_NODE_REPL_POLICY_DEFAULT,
+            rejection_instructions: GUARDIAN_REJECTION_INSTRUCTIONS_DEFAULT,
+            timeout_instructions: GUARDIAN_TIMEOUT_INSTRUCTIONS_DEFAULT,
+        },
+    }
+}
+
+pub fn ResolvedModelMessages.guardian_classifier_instructions(rm: ResolvedModelMessages) -> str {
+    if rm.catalog_messages is .Some(cm) {
+        if cm.guardian_v2 is .Some(gv2) {
+            if gv2.classifier_instructions is .Some(ci) {
+                return ci.clone()
+            }
+        }
+    }
+    GUARDIAN_CLASSIFIER_INSTRUCTIONS_DEFAULT
+}
+
+pub fn ResolvedModelMessages.token_budget_reminder_template(rm: ResolvedModelMessages) -> str {
+    if rm.catalog_messages is .Some(cm) {
+        if cm.token_budget is .Some(tb) {
+            return tb.reminder_message_template.clone()
+        }
+    }
+    REMINDER_MESSAGE_TEMPLATE
+}
+
+pub fn ResolvedModelMessages.history(rm: ResolvedModelMessages) -> Option<@codex-protocol@.HistoryToolMessages> {
+    let .Some(cm) = rm.catalog_messages else { return .None }
+    let .Some(tools) = cm.tools else { return .None }
+    tools.history.clone()
+}
+
+pub fn ResolvedModelMessages.notes(rm: ResolvedModelMessages) -> Option<@codex-protocol@.NotesToolMessages> {
+    let .Some(cm) = rm.catalog_messages else { return .None }
+    let .Some(tools) = cm.tools else { return .None }
+    tools.notes.clone()
+}
+
+pub fn ResolvedModelMessages.context_management(rm: ResolvedModelMessages) -> Option<@codex-protocol@.ContextManagementToolMessages> {
+    let .Some(cm) = rm.catalog_messages else { return .None }
+    let .Some(tools) = cm.tools else { return .None }
+    tools.context_management.clone()
+}
+
+pub fn ResolvedModelMessages.confirmation_policies(rm: ResolvedModelMessages) -> Option<@codex-protocol@.ConfirmationPolicies> {
+    let .Some(cm) = rm.catalog_messages else { return .None }
+    cm.confirmation_policies.clone()
+}
+
+pub fn ResolvedModelMessages.send_message_to_user_async(rm: ResolvedModelMessages) -> Option<@codex-protocol@.ToolMessage> {
+    let .Some(cm) = rm.catalog_messages else { return .None }
+    let .Some(tools) = cm.tools else { return .None }
+    tools.send_message_to_user_async.clone()
+}
+
+pub fn ResolvedModelMessages.request_user_input_async_description(rm: ResolvedModelMessages) -> str {
+    if rm.catalog_messages is .Some(cm) {
+        if cm.tools is .Some(tools) {
+            if tools.send_user_message_async is .Some(t) {
+                if t.description is .Some(d) { return d.clone() }
+            }
+        }
+    }
+    REQUEST_USER_INPUT_ASYNC_DESCRIPTION
+}
+
+pub fn ResolvedModelMessages.request_user_input_async_parameters_override(rm: ResolvedModelMessages) -> Option<str> {
+    let .Some(cm) = rm.catalog_messages else { return .None }
+    let .Some(tools) = cm.tools else { return .None }
+    let .Some(t) = tools.send_user_message_async else { return .None }
+    t.parameters.clone()
+}
+
+pub fn ResolvedModelMessages.multi_agent_tool_description_override(rm: ResolvedModelMessages, tool_name: str) -> Option<str> {
+    let .Some(cm) = rm.catalog_messages else { return .None }
+    let .Some(tools) = cm.tools else { return .None }
+    let .Some(ma) = tools.multi_agent else { return .None }
+    let .Some(t) = multi_agent_tool_by_name(ma, tool_name) else { return .None }
+    t.description.clone()
+}
+
+pub fn ResolvedModelMessages.multi_agent_tool_parameters_override(rm: ResolvedModelMessages, tool_name: str) -> Option<str> {
+    let .Some(cm) = rm.catalog_messages else { return .None }
+    let .Some(tools) = cm.tools else { return .None }
+    let .Some(ma) = tools.multi_agent else { return .None }
+    let .Some(t) = multi_agent_tool_by_name(ma, tool_name) else { return .None }
+    t.parameters.clone()
+}
+
+pub fn ResolvedModelMessages.mcp_resources(rm: ResolvedModelMessages) -> Option<@codex-protocol@.McpResourceToolMessages> {
+    let .Some(cm) = rm.catalog_messages else { return .None }
+    let .Some(tools) = cm.tools else { return .None }
+    tools.mcp_resources.clone()
+}
+
+pub fn ResolvedModelMessages.validate_description_prefix_budget(rm: ResolvedModelMessages) -> Result<(), str> {
+    let .Some(cm) = rm.catalog_messages else { return .Ok(()) }
+    let .Some(tools) = cm.tools else { return .Ok(()) }
+    let bytes: u64 = sum_trimmed_map_bytes(tools.functions_namespace_functions_description_prefixes)
+    if tools.indirect_description_prefixes is .Some(ind) {
+        bytes += sum_trimmed_map_bytes(ind.namespaces)
+        bytes += sum_trimmed_map_bytes(ind.builtin_tool_namespaces)
+        bytes += sum_trimmed_map_bytes(ind.mcp_servers)
+    }
+    let limit = tools.description_prefix_budget_bytes ?? DEFAULT_DESCRIPTION_PREFIX_BUDGET_BYTES
+    if bytes > limit {
+        return .Err("Model catalog tool description prefixes total ${bytes} UTF-8 bytes, exceeding description_prefix_budget_bytes (${limit})")
+    }
+    .Ok(())
+}
+
+pub fn ResolvedModelMessages.indirect_description_prefixes(rm: ResolvedModelMessages) -> Option<@codex-protocol@.IndirectDescriptionPrefixes> {
+    let .Some(cm) = rm.catalog_messages else { return .None }
+    let .Some(tools) = cm.tools else { return .None }
+    tools.indirect_description_prefixes.clone()
+}
+
+pub fn ResolvedModelMessages.functions_namespace_functions_description_prefixes(rm: ResolvedModelMessages) -> Option<Map<str, str>> {
+    let .Some(cm) = rm.catalog_messages else { return .None }
+    let .Some(tools) = cm.tools else { return .None }
+    tools.functions_namespace_functions_description_prefixes.clone()
+}
+
+pub fn ResolvedModelMessages.incremental_tools(rm: ResolvedModelMessages) -> ResolvedIncrementalToolMessages {
+    let inc: Option<@codex-protocol@.IncrementalToolMessages> = match rm.catalog_messages {
+        .Some(cm) => match cm.tools {
+            .Some(tools) => tools.incremental_tools.clone(),
+            .None => .None,
+        },
+        .None => .None,
+    }
+    resolve_incremental_tools(inc)
+}
+
+pub fn ResolvedModelMessages.code_mode(rm: ResolvedModelMessages) -> Option<@codex-protocol@.CodeModeToolMessages> {
+    let .Some(cm) = rm.catalog_messages else { return .None }
+    let .Some(tools) = cm.tools else { return .None }
+    tools.code_mode.clone()
+}
+
+pub fn ResolvedModelMessages.code_mode_wait_description_override(rm: ResolvedModelMessages) -> Option<str> {
+    let .Some(cm) = rm.code_mode() else { return .None }
+    let .Some(w) = cm.wait else { return .None }
+    w.description.clone()
+}
+
+pub fn ResolvedModelMessages.code_mode_wait_parameters_override(rm: ResolvedModelMessages) -> Option<str> {
+    let .Some(cm) = rm.code_mode() else { return .None }
+    let .Some(w) = cm.wait else { return .None }
+    w.parameters.clone()
+}
+
+pub fn ResolvedModelMessages.intelligent_ui_instructions(rm: ResolvedModelMessages) -> Option<str> {
+    let .Some(cm) = rm.catalog_messages else { return .None }
+    let .Some(guide) = cm.intelligent_ui_instructions else { return .None }
+    if guide.len() <= MAX_GUIDE_BYTES && !trim_str(guide).is_empty() {
+        .Some(guide.clone())
+    } else {
+        .None
+    }
+}
+
+pub fn ResolvedModelMessages.persistent_turn_budget(rm: ResolvedModelMessages) -> Option<@codex-protocol@.PersistentTurnBudget> {
+    let .Some(cm) = rm.catalog_messages else { return .None }
+    cm.persistent_turn_budget.clone()
+}
+
+pub fn ResolvedModelMessages.persistent_instructions(rm: ResolvedModelMessages) -> str {
+    if rm.catalog_messages is .Some(cm) {
+        if cm.persistent_instructions is .Some(pi) { return pi.clone() }
+    }
+    PERSISTENT_INSTRUCTIONS
+}
+
+pub fn ResolvedModelMessages.async_compaction_framing(rm: ResolvedModelMessages) -> Option<(str, str)> {
+    let .Some(cm) = rm.catalog_messages else { return .None }
+    let .Some(ac) = cm.async_compaction else { return .None }
+    let .Some(before) = ac.before_suffix else { return .None }
+    let .Some(after) = ac.after_suffix else { return .None }
+    if before.len() <= MAX_ASYNC_COMPACTION_MESSAGE_BYTES
+        && after.len() <= MAX_ASYNC_COMPACTION_MESSAGE_BYTES
+        && !trim_str(before).is_empty()
+        && !trim_str(after).is_empty()
+    {
+        .Some((before.clone(), after.clone()))
+    } else {
+        .None
+    }
+}
+
+pub fn ResolvedModelMessages.content_filter_guidance(rm: ResolvedModelMessages) -> str {
+    if rm.catalog_messages is .Some(cm) {
+        if cm.content_filter_guidance is .Some(cfg) {
+            if !trim_str(cfg).is_empty() && cfg.len() <= MAX_CONTENT_FILTER_GUIDANCE_BYTES {
+                return cfg.clone()
+            }
+        }
+    }
+    CONTENT_FILTER_GUIDANCE
+}
+
+pub fn ResolvedModelMessages.generic_plugin(rm: ResolvedModelMessages) -> ResolvedGenericPluginMessages {
+    let cat_intro: Option<str> = match rm.catalog_messages {
+        .Some(cm) => match cm.plugins {
+            .Some(p) => match p.generic { .Some(g) => g.intro.clone(), .None => .None },
+            .None => .None,
+        },
+        .None => .None,
+    }
+    let cat_usage: Option<str> = match rm.catalog_messages {
+        .Some(cm) => match cm.plugins {
+            .Some(p) => match p.generic { .Some(g) => g.usage_instructions.clone(), .None => .None },
+            .None => .None,
+        },
+        .None => .None,
+    }
+    let intro = plugin_literal(cat_intro, PLUGIN_GENERIC_INTRO, MAX_PLUGIN_WORDING_BYTES)
+    let usage = plugin_literal(cat_usage, PLUGIN_GENERIC_USAGE, MAX_PLUGIN_USAGE_BYTES)
+    let is_ov = intro.catalog_override() is .Some(_) || usage.catalog_override() is .Some(_)
+    ResolvedGenericPluginMessages {
+        intro: intro.text(),
+        usage_instructions: usage.text(),
+        catalog_override: is_ov,
+    }
+}
+
+pub fn ResolvedModelMessages.selected_plugin(rm: ResolvedModelMessages) -> ResolvedSelectedPluginMessages {
+    let sel: Option<@codex-protocol@.SelectedPluginMessages> = match rm.catalog_messages {
+        .Some(cm) => match cm.plugins {
+            .Some(p) => p.selected.clone(),
+            .None => .None,
+        },
+        .None => .None,
+    }
+    let c_intro: Option<str> = match sel { .Some(s) => s.intro.clone(), .None => .None }
+    let c_search: Option<str> = match sel { .Some(s) => s.search_tools.clone(), .None => .None }
+    let c_skill: Option<str> = match sel { .Some(s) => s.skill_namespace.clone(), .None => .None }
+    let c_apps: Option<str> = match sel { .Some(s) => s.apps.clone(), .None => .None }
+    let c_mcp: Option<str> = match sel { .Some(s) => s.mcp_servers.clone(), .None => .None }
+    let c_closing: Option<str> = match sel { .Some(s) => s.closing.clone(), .None => .None }
+    let c_omitted: Option<str> = match sel { .Some(s) => s.omitted.clone(), .None => .None }
+    ResolvedSelectedPluginMessages {
+        intro: plugin_template(c_intro, PLUGIN_SELECTED_INTRO, "{{ plugin_name }}"),
+        search_tools: plugin_literal(c_search, PLUGIN_SEARCH_TOOLS, MAX_PLUGIN_WORDING_BYTES).text(),
+        skill_namespace: plugin_template(c_skill, PLUGIN_SKILL_NAMESPACE, "{{ skill_namespace }}"),
+        apps: plugin_template(c_apps, PLUGIN_APPS, "{{ apps }}"),
+        mcp_servers: plugin_template(c_mcp, PLUGIN_MCP_SERVERS, "{{ mcp_servers }}"),
+        closing: plugin_literal(c_closing, PLUGIN_CLOSING, MAX_PLUGIN_WORDING_BYTES).text(),
+        omitted: plugin_literal(c_omitted, PLUGIN_OMITTED, MAX_PLUGIN_WORDING_BYTES).text(),
+    }
+}
+
+pub fn ResolvedModelMessages.plugin_recommendations(rm: ResolvedModelMessages) -> ResolvedPluginRecommendationMessages {
+    let c_intro: Option<str> = match rm.catalog_messages {
+        .Some(cm) => match cm.plugins {
+            .Some(p) => match p.recommendations { .Some(r) => r.intro.clone(), .None => .None },
+            .None => .None,
+        },
+        .None => .None,
+    }
+    ResolvedPluginRecommendationMessages {
+        intro: plugin_literal(c_intro, PLUGIN_RECOMMENDATIONS_INTRO, MAX_PLUGIN_WORDING_BYTES).text(),
+    }
+}

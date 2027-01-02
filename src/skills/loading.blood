@@ -1,0 +1,124 @@
+// Loading and snapshot caching types for skill roots.
+
+/// A skill document that could not be read, parsed, or validated.
+@derive(std.Eq)
+pub struct SkillError {
+    pub path: @codex-utils-absolute-path@.AbsolutePathBuf,
+    pub message: str,
+}
+
+/// Filesystem-independent metadata discovered beneath one canonical skill root.
+@derive(std.Eq)
+pub struct LoadedSkillRoot {
+    pub root: @codex-utils-absolute-path@.AbsolutePathBuf,
+    pub skills: Vec<SkillMetadata>,
+    pub skill_discovery_path_by_path: Map<@codex-utils-path-uri@.PathUri, @codex-utils-path-uri@.PathUri>,
+    pub errors: Vec<SkillError>,
+    pub is_agent_plugin: bool,
+}
+
+/// Skills and errors produced by loading an ordered set of roots.
+@derive(std.Eq)
+pub struct LoadedSkills {
+    pub skills: Vec<SkillMetadata>,
+    pub errors: Vec<SkillError>,
+}
+
+impl std.Default for LoadedSkills {
+    fn default() -> Self {
+        LoadedSkills {
+            skills: Vec.new<SkillMetadata>(),
+            errors: Vec.new<SkillError>(),
+        }
+    }
+}
+
+/// Caches parsed roots without assigning ownership of the cache to a loader.
+pub trait SkillRootSnapshotCache<Root> {
+    fn get(s: Self, root: Root) -> Option<LoadedSkillRoot>
+    fn insert(s: Self, move root: Root, move snapshot: LoadedSkillRoot)
+}
+
+/// Shared handle identity for one owner-managed collection of parsed skill roots.
+/// Equality and hashing use the handle's unique allocation identity.
+pub linear struct SkillRootSnapshots<Root> {
+    priv id: u64,
+    priv state: std.sync.Shared<std.sync.Mutex<Map<Root, LoadedSkillRoot>>>,
+}
+
+pub fn SkillRootSnapshots.new<Root: std.Eq + std.Hash>() -> SkillRootSnapshots<Root> {
+    SkillRootSnapshots {
+        id: std.sync.next_unique_id(),
+        state: std.sync.Shared.new_mutex(Map.new<Root, LoadedSkillRoot>()),
+    }
+}
+
+pub fn SkillRootSnapshots.share<Root>(s: SkillRootSnapshots<Root>) -> SkillRootSnapshots<Root> {
+    SkillRootSnapshots {
+        id: s.id,
+        state: s.state.share(),
+    }
+}
+
+pub fn SkillRootSnapshots.close<Root>(move s: SkillRootSnapshots<Root>) {
+    let SkillRootSnapshots { state, .. } = move s
+    std.sync.Shared.release_mutex(move state)
+}
+
+pub fn SkillRootSnapshots.identity_id<Root>(s: SkillRootSnapshots<Root>) -> u64 {
+    s.id
+}
+
+pub fn SkillRootSnapshots.same_cache<Root>(
+    a: SkillRootSnapshots<Root>,
+    b: SkillRootSnapshots<Root>,
+) -> bool {
+    a.id == b.id
+}
+
+pub fn SkillRootSnapshots.get<Root: std.Eq + std.Hash>(
+    s: SkillRootSnapshots<Root>,
+    root: Root,
+) -> Option<LoadedSkillRoot> {
+    s.state.with_mutex { mut m =>
+        m.get_cloned(root)
+    }
+}
+
+priv fn insert_snapshot<Root: std.Eq + std.Hash + std.Clone>(
+    mut m: Map<Root, LoadedSkillRoot>,
+    root: Root,
+    snapshot: LoadedSkillRoot,
+) {
+    m.insert(root.clone(), snapshot.clone())
+}
+
+pub fn SkillRootSnapshots.insert<Root: std.Eq + std.Hash + std.Clone>(
+    s: SkillRootSnapshots<Root>,
+    root: Root,
+    snapshot: LoadedSkillRoot,
+) {
+    s.state.with_mutex { mut m =>
+        insert_snapshot(mut m, root, snapshot)
+    }
+}
+
+/// Inputs for loading roots while optionally reusing snapshots owned by the caller.
+pub linear struct SkillRootLoadRequest<Root> {
+    pub roots: Vec<Root>,
+    pub restriction_product: Option<@codex-protocol@.Product>,
+    pub snapshots: Option<SkillRootSnapshots<Root>>,
+}
+
+pub fn SkillRootLoadRequest.close<Root>(move req: SkillRootLoadRequest<Root>) {
+    let SkillRootLoadRequest { snapshots, .. } = move req
+    match move snapshots {
+        .Some(s) => SkillRootSnapshots.close(move s),
+        .None => {},
+    }
+}
+
+/// Loads ordered skill roots without owning their source inventory or capability state.
+pub trait SkillRootLoader<Root> {
+    fn load_roots(s: Self, move request: SkillRootLoadRequest<Root>) -> LoadedSkills
+}

@@ -1,0 +1,611 @@
+
+// W3C Trace Context (traceparent / tracestate) parsing, validation, merging, and span propagation.
+
+pub const TRACEPARENT_ENV_VAR: str = "TRACEPARENT"
+pub const TRACESTATE_ENV_VAR: str = "TRACESTATE"
+pub const TRACE_FLAG_SAMPLED: u8 = 1u8
+
+priv fn is_lower_hex_byte(b: u8) -> bool {
+    (b >= 48u8 && b <= 57u8) || (b >= 97u8 && b <= 102u8)
+}
+
+priv fn is_hex_byte(b: u8) -> bool {
+    is_lower_hex_byte(b) || (b >= 65u8 && b <= 70u8)
+}
+
+priv fn hex_val(b: u8) -> u8 {
+    if b >= 48u8 && b <= 57u8 { return b - 48u8 }
+    if b >= 97u8 && b <= 102u8 { return b - 87u8 }
+    if b >= 65u8 && b <= 70u8 { return b - 55u8 }
+    0u8
+}
+
+priv fn is_all_zero_hex(s: str) -> bool {
+    for i in 0u64..s.len() {
+        if s.byte(i) != 48u8 { return false }
+    }
+    true
+}
+
+priv fn valid_tracestate_key_rest(b: u8) -> bool {
+    (b >= 97u8 && b <= 122u8)
+        || (b >= 48u8 && b <= 57u8)
+        || b == 95u8
+        || b == 45u8
+        || b == 42u8
+        || b == 47u8
+}
+
+pub fn is_valid_tracestate_key(key: str) -> bool {
+    if key.is_empty() || key.len() > 256u64 { return false }
+    let at_pos: Option<u64> = .None
+    for i in 0u64..key.len() {
+        if key.byte(i) == 64u8 {
+            if at_pos is .Some(_) { return false }
+            at_pos = .Some(i)
+        }
+    }
+    match at_pos {
+        .None => {
+            let first = key.byte(0)
+            if !(first >= 97u8 && first <= 122u8) { return false }
+            for i in 1u64..key.len() {
+                if !valid_tracestate_key_rest(key.byte(i)) { return false }
+            }
+            true
+        },
+        .Some(at) => {
+            let tenant = key[0..at]
+            let system = key[(at + 1u64)..key.len()]
+            if tenant.is_empty() || tenant.len() > 241u64 { return false }
+            if system.is_empty() || system.len() > 14u64 { return false }
+            let tf = tenant.byte(0)
+            if !((tf >= 97u8 && tf <= 122u8) || (tf >= 48u8 && tf <= 57u8)) { return false }
+            for i in 1u64..tenant.len() {
+                if !valid_tracestate_key_rest(tenant.byte(i)) { return false }
+            }
+            let sf = system.byte(0)
+            if !(sf >= 97u8 && sf <= 122u8) { return false }
+            for i in 1u64..system.len() {
+                if !valid_tracestate_key_rest(system.byte(i)) { return false }
+            }
+            true
+        },
+    }
+}
+
+priv fn is_tracestate_member_value_byte(b: u8) -> bool {
+    b >= 32u8 && b <= 126u8 && b != 44u8 && b != 61u8
+}
+
+pub fn is_valid_tracestate_value(value: str) -> bool {
+    if value.is_empty() { return true }
+    if value.len() > 256u64 { return false }
+    for i in 0u64..value.len() {
+        if !is_tracestate_member_value_byte(value.byte(i)) { return false }
+    }
+    value.byte(value.len() - 1u64) != 32u8
+}
+
+@derive(std.Eq)
+pub struct TraceState {
+    pub entries: Vec<(str, str)>
+}
+
+pub fn TraceState.default() -> TraceState {
+    TraceState { entries: [] }
+}
+
+pub fn TraceState.is_empty(ts: TraceState) -> bool {
+    ts.entries.is_empty()
+}
+
+pub fn TraceState.get(ts: TraceState, key: str) -> Option<str> {
+    for (k, v) in ts.entries {
+        if k == key { return .Some(v.clone()) }
+    }
+    .None
+}
+
+pub fn TraceState.insert(ts: TraceState, key: str, value: str) -> TraceState fails { OtelError } {
+    if !is_valid_tracestate_key(key) {
+        fail .InvalidInput("invalid tracestate key: ${key}")
+    }
+    if !is_valid_tracestate_value(value) {
+        fail .InvalidInput("invalid tracestate value for ${key}")
+    }
+    let next = Vec.with_capacity<(str, str)>(ts.entries.len() + 1u64)
+    next.push((key.clone(), value.clone()))
+    for (k, v) in ts.entries {
+        if k != key && next.len() < 32u64 {
+            next.push((k.clone(), v.clone()))
+        }
+    }
+    TraceState { entries: move next }
+}
+
+pub fn TraceState.from_key_value(pairs: [(str, str)]) -> TraceState fails { OtelError } {
+    let entries = Vec.with_capacity<(str, str)>(pairs.len())
+    let seen = Set.new<str>()
+    for (k, v) in pairs {
+        if !is_valid_tracestate_key(k) {
+            fail .InvalidInput("invalid configured tracestate: invalid key ${k}")
+        }
+        if !is_valid_tracestate_value(v) {
+            fail .InvalidInput("invalid configured tracestate: invalid value for ${k}")
+        }
+        if seen.contains(k) {
+            fail .InvalidInput("invalid configured tracestate: duplicate key ${k}")
+        }
+        if entries.len() >= 32u64 {
+            fail .InvalidInput("invalid configured tracestate: too many list members")
+        }
+        seen.insert(k.clone())
+        entries.push((k.clone(), v.clone()))
+    }
+    TraceState { entries: move entries }
+}
+
+pub fn TraceState.parse(header: str) -> TraceState fails { OtelError } {
+    let entries = Vec.new<(str, str)>()
+    let seen = Set.new<str>()
+    for raw_member in header.split(",") {
+        let member = std.text.trim_bytes(raw_member) { c => c == 32u8 || c == 9u8 }
+        if member.is_empty() { continue }
+        let pair = std.text.split_once(member, "=") catch {
+            _ => fail .InvalidInput("invalid tracestate member")
+        }
+        if !is_valid_tracestate_key(pair.before) {
+            fail .InvalidInput("invalid tracestate key: ${pair.before}")
+        }
+        if !is_valid_tracestate_value(pair.after) {
+            fail .InvalidInput("invalid tracestate value for ${pair.before}")
+        }
+        if seen.contains(pair.before) {
+            fail .InvalidInput("duplicate tracestate key: ${pair.before}")
+        }
+        if entries.len() >= 32u64 {
+            fail .InvalidInput("tracestate exceeds 32 members")
+        }
+        seen.insert(pair.before.clone())
+        entries.push((pair.before.clone(), pair.after.clone()))
+    }
+    TraceState { entries: move entries }
+}
+
+pub fn TraceState.header(ts: TraceState) -> str {
+    let out = ""
+    for i in 0u64..ts.entries.len() {
+        if i > 0u64 { out.push(",") }
+        let (k, v) = ts.entries[i]
+        out.push(k)
+        out.push("=")
+        out.push(v)
+    }
+    move out
+}
+
+priv fn is_configured_tracestate_field_key(field_key: str) -> bool {
+    if field_key.is_empty() { return false }
+    for i in 0u64..field_key.len() {
+        let b = field_key.byte(i)
+        if !(b >= 33u8 && b <= 126u8) { return false }
+        if b == 58u8 || b == 59u8 || b == 44u8 || b == 61u8 { return false }
+    }
+    true
+}
+
+priv fn is_configured_tracestate_field_value(value: str) -> bool {
+    for i in 0u64..value.len() {
+        let b = value.byte(i)
+        if !is_tracestate_member_value_byte(b) || b == 59u8 { return false }
+    }
+    true
+}
+
+priv fn is_header_safe_tracestate_member_value(value: str) -> bool {
+    if value.is_empty() { return true }
+    for i in 0u64..value.len() {
+        if !is_tracestate_member_value_byte(value.byte(i)) { return false }
+    }
+    value.byte(value.len() - 1u64) != 32u8
+}
+
+priv fn encode_tracestate_member_fields(
+    member_key: str,
+    fields: Map<str, str>,
+) -> (str, str) fails { OtelError } {
+    let keys = fields.keys()
+    keys.sort_by { a, b => a.cmp(b) }
+    let encoded = ""
+    for i in 0u64..keys.len() {
+        let fk = keys[i]
+        let fv = fields.get_cloned(fk) ?? ""
+        if !is_configured_tracestate_field_key(fk) {
+            fail .InvalidInput("invalid configured tracestate field key ${member_key}.${fk}")
+        }
+        if !is_configured_tracestate_field_value(fv) {
+            fail .InvalidInput("invalid configured tracestate value for ${member_key}.${fk}")
+        }
+        if i > 0u64 { encoded.push(";") }
+        encoded.push(fk)
+        encoded.push(":")
+        encoded.push(fv)
+    }
+    if !is_header_safe_tracestate_member_value(encoded) {
+        fail .InvalidInput("invalid configured tracestate value for ${member_key}")
+    }
+    (member_key.clone(), move encoded)
+}
+
+/// Validates configured tracestate members before they are propagated in W3C trace context.
+pub fn validate_tracestate_entries(entries: Map<str, Map<str, str>>) fails { OtelError } {
+    let keys = entries.keys()
+    keys.sort_by { a, b => a.cmp(b) }
+    let pairs = Vec.with_capacity<(str, str)>(keys.len())
+    for key in keys {
+        let .Some(fields) = entries.get_view(key) else { continue }
+        let pair = encode_tracestate_member_fields(key, fields)?
+        pairs.push(move pair)
+    }
+    let _ = TraceState.from_key_value(pairs.view_of())?
+}
+
+/// Validates one configured tracestate member and its encoded field value.
+pub fn validate_tracestate_member(member_key: str, fields: Map<str, str>) fails { OtelError } {
+    let pair = encode_tracestate_member_fields(member_key, fields)?
+    let pairs: Vec<(str, str)> = [move pair]
+    let _ = TraceState.from_key_value(pairs.view_of())?
+}
+
+pub fn merge_tracestate_member_fields(
+    existing: Option<str>,
+    configured_fields: Map<str, str>,
+) -> str {
+    let fields = Vec.new<str>()
+    let seen = Set.new<str>()
+    if existing is .Some(raw) {
+        for part in raw.split(";") {
+            if part.is_empty() { continue }
+            match try std.text.split_once(part, ":") {
+                .Ok(pair) => {
+                    if configured_fields.get_cloned(pair.before) is .Some(val) {
+                        if !seen.contains(pair.before) {
+                            seen.insert(pair.before.clone())
+                            fields.push("${pair.before}:${val}")
+                        }
+                        continue
+                    }
+                    seen.insert(pair.before.clone())
+                    fields.push(part.clone())
+                },
+                .Err(_) => {
+                    fields.push(part.clone())
+                },
+            }
+        }
+    }
+    let keys = configured_fields.keys()
+    keys.sort_by { a, b => a.cmp(b) }
+    for fk in keys {
+        if !seen.contains(fk) {
+            if configured_fields.get_cloned(fk) is .Some(val) {
+                fields.push("${fk}:${val}")
+            }
+        }
+    }
+    let out = ""
+    for i in 0u64..fields.len() {
+        if i > 0u64 { out.push(";") }
+        out.push(fields[i])
+    }
+    move out
+}
+
+pub fn merge_tracestate_entries(
+    tracestate: Option<str>,
+    configured_entries: Map<str, Map<str, str>>,
+) -> Option<str> {
+    let ts = match tracestate {
+        .Some(raw) => TraceState.parse(raw) catch { _ => TraceState.default() },
+        .None => TraceState.default(),
+    }
+    let keys = configured_entries.keys()
+    keys.sort_by { a, b => a.cmp(b) }
+    let idx = keys.len()
+    while idx > 0u64 {
+        idx -= 1u64
+        let key = keys[idx]
+        if configured_entries.get_view(key) is .Some(fields) {
+            let value = merge_tracestate_member_fields(ts.get(key), fields)
+            match try ts.insert(key, value) {
+                .Ok(next) => { ts = move next },
+                .Err(_) => { break },
+            }
+        }
+    }
+    let header = ts.header()
+    if header.is_empty() { .None } else { .Some(move header) }
+}
+
+@derive(std.Eq)
+pub struct SpanContext {
+    pub trace_id: str
+    pub span_id: str
+    pub trace_flags: u8 = 0u8
+    pub is_remote: bool = false
+    pub trace_state: TraceState
+}
+
+pub fn SpanContext.invalid() -> SpanContext {
+    SpanContext {
+        trace_id: "00000000000000000000000000000000",
+        span_id: "0000000000000000",
+        trace_flags: 0u8,
+        is_remote: false,
+        trace_state: TraceState.default(),
+    }
+}
+
+pub fn SpanContext.is_valid(sc: SpanContext) -> bool {
+    if sc.trace_id.len() != 32u64 || sc.span_id.len() != 16u64 { return false }
+    for i in 0u64..32u64 {
+        if !is_lower_hex_byte(sc.trace_id.byte(i)) { return false }
+    }
+    for i in 0u64..16u64 {
+        if !is_lower_hex_byte(sc.span_id.byte(i)) { return false }
+    }
+    !is_all_zero_hex(sc.trace_id) && !is_all_zero_hex(sc.span_id)
+}
+
+priv fn format_hex_byte(b: u8) -> str {
+    let digits = "0123456789abcdef"
+    let hi = (b / 16u8).to_u64()
+    let lo = (b % 16u8).to_u64()
+    let out = std.bytes.Bytes.with_capacity(2)
+    out.push_byte(digits.byte(hi))
+    out.push_byte(digits.byte(lo))
+    std.bytes.Bytes.into_str(move out) ?? "00"
+}
+
+pub fn SpanContext.traceparent(sc: SpanContext) -> str {
+    let flags = format_hex_byte(sc.trace_flags)
+    "00-${sc.trace_id}-${sc.span_id}-${flags}"
+}
+
+@derive(std.Eq)
+pub struct TraceContext {
+    pub span_context: SpanContext
+}
+
+pub fn TraceContext.empty() -> TraceContext {
+    TraceContext { span_context: SpanContext.invalid() }
+}
+
+pub fn TraceContext.with_remote_span_context(sc: SpanContext) -> TraceContext {
+    let remote = sc.clone()
+    remote.is_remote = true
+    TraceContext { span_context: move remote }
+}
+
+@derive(std.Eq)
+pub struct Span {
+    pub name: str
+    pub context: SpanContext
+    pub parent: Option<TraceContext> = .None
+    pub attributes: Map<str, str>
+    pub links: Vec<SpanContext>
+}
+
+pub fn Span.new(name: str, context: SpanContext) -> Span {
+    Span {
+        name: name.clone(),
+        context: context.clone(),
+        parent: .None,
+        attributes: Map.new<str, str>(),
+        links: [],
+    }
+}
+
+pub fn Span.record(mut s: Span, key: str, value: str) {
+    s.attributes.insert(key.clone(), value.clone())
+}
+
+pub fn Span.add_link(mut s: Span, target: SpanContext) {
+    s.links.push(target.clone())
+}
+
+/// A native OpenTelemetry link target that can outlive the source span.
+@derive(std.Eq)
+pub struct SpanLink {
+    pub span_context: SpanContext
+}
+
+pub fn SpanLink.from_span_context(sc: SpanContext) -> Option<SpanLink> {
+    if sc.is_valid() { .Some(SpanLink { span_context: sc.clone() }) } else { .None }
+}
+
+pub fn SpanLink.capture(span: Span) -> Option<SpanLink> {
+    SpanLink.from_span_context(span.context)
+}
+
+pub fn SpanLink.add_to(link: SpanLink, mut span: Span) {
+    span.add_link(link.span_context)
+}
+
+/// Trust only the callback's span ID, and only within the captured trace.
+pub fn SpanLink.verified_callback_parent(link: SpanLink, traceparent: str) -> Option<TraceContext> {
+    let parts = traceparent.split("-")
+    if parts.len() < 4u64 { return .None }
+    let widths: Vec<u64> = [2u64, 32u64, 16u64, 2u64]
+    for i in 0u64..4u64 {
+        let field = parts[i]
+        if field.len() != widths[i] { return .None }
+        for j in 0u64..field.len() {
+            if !is_lower_hex_byte(field.byte(j)) { return .None }
+        }
+    }
+    if traceparent.starts_with("00-") && parts.len() > 4u64 {
+        return .None
+    }
+    let callback = context_from_trace_headers(.Some(traceparent.clone()), .None)?
+    let parent = callback.span_context
+    if link.span_context.trace_id != parent.trace_id {
+        return .None
+    }
+    .Some(TraceContext.with_remote_span_context(SpanContext {
+        trace_id: link.span_context.trace_id.clone(),
+        span_id: parent.span_id.clone(),
+        trace_flags: link.span_context.trace_flags,
+        is_remote: true,
+        trace_state: link.span_context.trace_state.clone(),
+    }))
+}
+
+priv fn parse_traceparent_strict(raw: str) -> Option<SpanContext> {
+    let trimmed = std.text.trim_bytes(raw) { c => c == 32u8 || c == 9u8 }
+    let parts = trimmed.split("-")
+    if parts.len() < 4u64 { return .None }
+    let version = parts[0]
+    let trace_id = parts[1]
+    let span_id = parts[2]
+    let flags_str = parts[3]
+
+    if version.len() != 2u64 || !is_lower_hex_byte(version.byte(0)) || !is_lower_hex_byte(version.byte(1)) {
+        return .None
+    }
+    let ver_byte = (hex_val(version.byte(0)) << 4u8) | hex_val(version.byte(1))
+    if ver_byte == 255u8 { return .None }
+    if ver_byte == 0u8 {
+        if parts.len() > 5u64 || (parts.len() == 5u64 && !parts[4].is_empty()) {
+            return .None
+        }
+    }
+
+    if trace_id.len() != 32u64 || span_id.len() != 16u64 || flags_str.len() != 2u64 {
+        return .None
+    }
+    for i in 0u64..32u64 {
+        if !is_lower_hex_byte(trace_id.byte(i)) { return .None }
+    }
+    for i in 0u64..16u64 {
+        if !is_lower_hex_byte(span_id.byte(i)) { return .None }
+    }
+    if !is_lower_hex_byte(flags_str.byte(0)) || !is_lower_hex_byte(flags_str.byte(1)) {
+        return .None
+    }
+    if is_all_zero_hex(trace_id) || is_all_zero_hex(span_id) {
+        return .None
+    }
+    let flags = (hex_val(flags_str.byte(0)) << 4u8) | hex_val(flags_str.byte(1))
+    .Some(SpanContext {
+        trace_id: trace_id.clone(),
+        span_id: span_id.clone(),
+        trace_flags: flags & TRACE_FLAG_SAMPLED,
+        is_remote: true,
+        trace_state: TraceState.default(),
+    })
+}
+
+pub fn context_from_trace_headers(
+    traceparent: Option<str>,
+    tracestate: Option<str>,
+) -> Option<TraceContext> {
+    let raw_tp = traceparent?
+    let sc = parse_traceparent_strict(raw_tp)?
+    if tracestate is .Some(raw_ts) {
+        if (try TraceState.parse(raw_ts)) is .Ok(parsed) {
+            sc.trace_state = move parsed
+        }
+    }
+    if !sc.is_valid() { return .None }
+    .Some(TraceContext { span_context: move sc })
+}
+
+pub fn context_from_w3c_trace_context(
+    trace: @codex-protocol@.W3cTraceContext,
+) -> Option<TraceContext> {
+    context_from_trace_headers(trace.traceparent, trace.tracestate)
+}
+
+pub fn w3c_trace_context_from_context_with_entries(
+    context: TraceContext,
+    configured_entries: Map<str, Map<str, str>>,
+) -> Option<@codex-protocol@.W3cTraceContext> {
+    if !context.span_context.is_valid() {
+        return .None
+    }
+    let tp = context.span_context.traceparent()
+    let existing_ts = context.span_context.trace_state.header()
+    let existing_opt: Option<str> = if existing_ts.is_empty() { .None } else { .Some(move existing_ts) }
+    let merged_ts = merge_tracestate_entries(existing_opt, configured_entries)
+    .Some(@codex-protocol@.W3cTraceContext {
+        traceparent: .Some(move tp),
+        tracestate: move merged_ts,
+    })
+}
+
+pub fn w3c_trace_context_from_context(
+    context: TraceContext,
+) -> Option<@codex-protocol@.W3cTraceContext> {
+    w3c_trace_context_from_context_with_entries(context, Map.new<str, Map<str, str>>())
+}
+
+pub fn span_w3c_trace_context_with_entries(
+    span: Span,
+    configured_entries: Map<str, Map<str, str>>,
+) -> Option<@codex-protocol@.W3cTraceContext> {
+    w3c_trace_context_from_context_with_entries(
+        TraceContext { span_context: span.context.clone() },
+        configured_entries,
+    )
+}
+
+pub fn span_w3c_trace_context(span: Span) -> Option<@codex-protocol@.W3cTraceContext> {
+    span_w3c_trace_context_with_entries(span, Map.new<str, Map<str, str>>())
+}
+
+pub fn inject_span_w3c_trace_headers_with_entries(
+    span: Span,
+    mut headers: Map<str, str>,
+    configured_entries: Map<str, Map<str, str>>,
+) -> bool {
+    let .Some(trace) = span_w3c_trace_context_with_entries(span, configured_entries) else {
+        return false
+    }
+    match trace.traceparent {
+        .Some(tp) => { headers.insert("traceparent", move tp) },
+        .None => { let _ = headers.remove("traceparent") },
+    }
+    match trace.tracestate {
+        .Some(ts) => { headers.insert("tracestate", move ts) },
+        .None => { let _ = headers.remove("tracestate") },
+    }
+    true
+}
+
+pub fn inject_span_w3c_trace_headers(span: Span, mut headers: Map<str, str>) -> bool {
+    inject_span_w3c_trace_headers_with_entries(span, mut headers, Map.new<str, Map<str, str>>())
+}
+
+pub fn set_parent_from_context(mut span: Span, context: TraceContext) {
+    span.parent = .Some(context.clone())
+}
+
+pub fn set_parent_from_w3c_trace_context(
+    mut span: Span,
+    trace: @codex-protocol@.W3cTraceContext,
+) -> bool {
+    if context_from_w3c_trace_context(trace) is .Some(ctx) {
+        set_parent_from_context(mut span, ctx)
+        true
+    } else {
+        false
+    }
+}
+
+pub fn traceparent_context_from_env() -> Option<TraceContext> needs { std.sys.Env } {
+    let traceparent = std.sys.Env.var(TRACEPARENT_ENV_VAR)?
+    let tracestate = std.sys.Env.var(TRACESTATE_ENV_VAR)
+    context_from_trace_headers(.Some(traceparent), tracestate)
+}

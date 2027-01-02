@@ -1,0 +1,2001 @@
+
+// Native OpenTelemetry metrics client, in-memory exporter, runtime metrics summary,
+// startup operation buffer, catalog lookup counters, and OTLP JSON encoder.
+
+pub const METER_NAME: str = "codex"
+pub const ENV_ATTRIBUTE: str = "env"
+pub const MILLISECOND_DURATION_UNIT: str = "ms"
+pub const MILLISECOND_DURATION_DESCRIPTION: str = "Duration in milliseconds."
+pub const SECOND_DURATION_UNIT: str = "s"
+
+pub const MAX_PENDING_OPERATIONS: u64 = 256u64
+pub const MAX_METADATA_BYTES: u64 = 1024u64
+pub const MAX_TAGS: u64 = 16u64
+
+@derive(std.Eq, std.Json)
+pub struct SumDataPoint {
+    pub attributes: Vec<KeyValue>
+    pub value: u64
+}
+
+@derive(std.Eq, std.Json)
+pub struct GaugeDataPoint {
+    pub attributes: Vec<KeyValue>
+    pub value: i64
+}
+
+@derive(std.Eq, std.Json)
+pub struct HistogramDataPoint {
+    pub attributes: Vec<KeyValue>
+    pub count: u64
+    pub sum: f64
+    pub min: f64
+    pub max: f64
+    pub bounds: Vec<f64>
+    pub bucket_counts: Vec<u64>
+}
+
+@derive(std.Eq, std.Json)
+pub enum MetricData {
+    Sum(Vec<SumDataPoint>),
+    Gauge(Vec<GaugeDataPoint>),
+    Histogram(Vec<HistogramDataPoint>),
+}
+
+@derive(std.Eq, std.Json)
+pub struct Metric {
+    pub name: str
+    pub description: str
+    pub unit: str
+    pub data: MetricData
+}
+
+@derive(std.Eq, std.Json)
+pub struct ScopeMetrics {
+    pub scope_name: str
+    pub metrics: Vec<Metric>
+}
+
+@derive(std.Eq, std.Json)
+pub struct ResourceMetrics {
+    pub resource: Vec<KeyValue>
+    pub scope_metrics: Vec<ScopeMetrics>
+}
+
+pub fn ResourceMetrics.default() -> ResourceMetrics {
+    ResourceMetrics { resource: [], scope_metrics: [] }
+}
+
+pub fn ResourceMetrics.resource_get(rm: ResourceMetrics, key: str) -> Option<str> {
+    for kv in rm.resource {
+        if kv.key == key { return .Some(kv.value.clone()) }
+    }
+    .None
+}
+
+// --- InMemoryMetricExporter ---
+
+pub struct InMemoryMetricExporter {
+    priv batches: std.sync.Shared<std.sync.Mutex<Vec<ResourceMetrics>>>
+}
+
+pub fn InMemoryMetricExporter.default() -> InMemoryMetricExporter {
+    InMemoryMetricExporter {
+        batches: std.sync.Shared.new_mutex(Vec.new<ResourceMetrics>()),
+    }
+}
+
+pub fn InMemoryMetricExporter.share(e: InMemoryMetricExporter) -> InMemoryMetricExporter {
+    InMemoryMetricExporter { batches: e.batches.share() }
+}
+
+pub fn InMemoryMetricExporter.close(move e: InMemoryMetricExporter) {
+    std.sync.Shared.release_mutex(move e.batches)
+}
+
+pub fn InMemoryMetricExporter.push(e: InMemoryMetricExporter, move batch: ResourceMetrics) {
+    e.batches.with_mutex { mut list => list.push(move batch) }
+}
+
+pub fn InMemoryMetricExporter.get_finished_metrics(e: InMemoryMetricExporter) -> Vec<ResourceMetrics> {
+    e.batches.with_mutex { mut list => list.clone() }
+}
+
+pub fn InMemoryMetricExporter.reset(e: InMemoryMetricExporter) {
+    e.batches.with_mutex { mut list => list.clear() }
+}
+
+// --- Catalog lookup dimensions ---
+
+@derive(Copy, std.Eq)
+pub enum CatalogLookupPurpose {
+    Foreground,
+    ThreadStart,
+    ColdResume,
+    Warmup,
+    Maintenance,
+}
+
+pub fn CatalogLookupPurpose.default() -> CatalogLookupPurpose { .Foreground }
+
+pub fn CatalogLookupPurpose.as_str(p: CatalogLookupPurpose) -> str {
+    match p {
+        .Foreground => "foreground",
+        .ThreadStart => "thread_start",
+        .ColdResume => "cold_resume",
+        .Warmup => "warmup",
+        .Maintenance => "maintenance",
+    }
+}
+
+priv fn purpose_index(p: CatalogLookupPurpose) -> u64 {
+    match p {
+        .Foreground => 0u64,
+        .ThreadStart => 1u64,
+        .ColdResume => 2u64,
+        .Warmup => 3u64,
+        .Maintenance => 4u64,
+    }
+}
+
+priv fn purpose_label(idx: u64) -> str {
+    match idx {
+        0u64 => "foreground",
+        1u64 => "thread_start",
+        2u64 => "cold_resume",
+        3u64 => "warmup",
+        _ => "maintenance",
+    }
+}
+
+@derive(Copy, std.Eq)
+pub enum CatalogLookupResult {
+    Hit,
+    Miss,
+    Bypass,
+    Error,
+    Fallback,
+}
+
+pub fn CatalogLookupResult.as_str(r: CatalogLookupResult) -> str {
+    match r {
+        .Hit => "hit",
+        .Miss => "miss",
+        .Bypass => "bypass",
+        .Error => "error",
+        .Fallback => "fallback",
+    }
+}
+
+priv fn result_index(r: CatalogLookupResult) -> u64 {
+    match r {
+        .Hit => 0u64,
+        .Miss => 1u64,
+        .Bypass => 2u64,
+        .Error => 3u64,
+        .Fallback => 4u64,
+    }
+}
+
+priv fn result_label(idx: u64) -> str {
+    match idx {
+        0u64 => "hit",
+        1u64 => "miss",
+        2u64 => "bypass",
+        3u64 => "error",
+        _ => "fallback",
+    }
+}
+
+@derive(Copy, std.Eq)
+pub enum CatalogLookupSource {
+    CoreMemory,
+    StartupMemory,
+    SharedCache,
+    Disk,
+    OtherCache,
+    Endpoint,
+    Fallback,
+    None,
+}
+
+pub fn CatalogLookupSource.as_str(s: CatalogLookupSource) -> str {
+    match s {
+        .CoreMemory => "core_memory",
+        .StartupMemory => "startup_memory",
+        .SharedCache => "shared_cache",
+        .Disk => "disk",
+        .OtherCache => "other_cache",
+        .Endpoint => "endpoint",
+        .Fallback => "fallback",
+        .None => "none",
+    }
+}
+
+priv fn source_index(s: CatalogLookupSource) -> u64 {
+    match s {
+        .CoreMemory => 0u64,
+        .StartupMemory => 1u64,
+        .SharedCache => 2u64,
+        .Disk => 3u64,
+        .OtherCache => 4u64,
+        .Endpoint => 5u64,
+        .Fallback => 6u64,
+        .None => 7u64,
+    }
+}
+
+priv fn source_label(idx: u64) -> str {
+    match idx {
+        0u64 => "core_memory",
+        1u64 => "startup_memory",
+        2u64 => "shared_cache",
+        3u64 => "disk",
+        4u64 => "other_cache",
+        5u64 => "endpoint",
+        6u64 => "fallback",
+        _ => "none",
+    }
+}
+
+pub shareable service CatalogLookupScope {
+    fn purpose() -> CatalogLookupPurpose
+    fn expected_endpoint() -> Option<str>
+}
+
+pub layer CatalogLookupLayer(
+    purpose: CatalogLookupPurpose,
+    expected_endpoint: Option<str>,
+): CatalogLookupScope {
+    fn purpose() -> CatalogLookupPurpose { purpose }
+    fn expected_endpoint() -> Option<str> { expected_endpoint.clone() }
+}
+
+pub fn catalog_lookup_dispatch_target(
+    matches_endpoint: |str| -> bool from {},
+) -> str needs { CatalogLookupScope } {
+    match CatalogLookupScope.expected_endpoint() {
+        .Some(expected) => if matches_endpoint(expected) { "configured" } else { "other" },
+        .None => "unclassified",
+    }
+}
+
+// --- Runtime metrics summary ---
+
+@derive(Copy, std.Eq, std.Json)
+pub struct RuntimeMetricTotals {
+    pub count: u64 = 0u64
+    pub duration_ms: u64 = 0u64
+}
+
+pub fn RuntimeMetricTotals.default() -> RuntimeMetricTotals {
+    RuntimeMetricTotals { count: 0u64, duration_ms: 0u64 }
+}
+
+pub fn RuntimeMetricTotals.is_empty(t: RuntimeMetricTotals) -> bool {
+    t.count == 0u64 && t.duration_ms == 0u64
+}
+
+pub fn RuntimeMetricTotals.merge(mut t: RuntimeMetricTotals, other: RuntimeMetricTotals) {
+    t.count = std.u64.saturating_add(t.count, other.count)
+    t.duration_ms = std.u64.saturating_add(t.duration_ms, other.duration_ms)
+}
+
+@derive(Copy, std.Eq, std.Json)
+pub struct RuntimeMetricsSummary {
+    pub tool_calls: RuntimeMetricTotals
+    pub api_calls: RuntimeMetricTotals
+    pub streaming_events: RuntimeMetricTotals
+    pub websocket_calls: RuntimeMetricTotals
+    pub websocket_events: RuntimeMetricTotals
+    pub responses_api_overhead_ms: u64 = 0u64
+    pub responses_api_inference_time_ms: u64 = 0u64
+    pub responses_api_engine_iapi_ttft_ms: u64 = 0u64
+    pub responses_api_engine_service_ttft_ms: u64 = 0u64
+    pub responses_api_engine_iapi_tbt_ms: f64 = 0.0
+    pub responses_api_engine_service_tbt_ms: f64 = 0.0
+    pub turn_ttft_ms: u64 = 0u64
+    pub turn_ttfm_ms: u64 = 0u64
+}
+
+pub fn RuntimeMetricsSummary.default() -> RuntimeMetricsSummary {
+    RuntimeMetricsSummary {
+        tool_calls: RuntimeMetricTotals.default(),
+        api_calls: RuntimeMetricTotals.default(),
+        streaming_events: RuntimeMetricTotals.default(),
+        websocket_calls: RuntimeMetricTotals.default(),
+        websocket_events: RuntimeMetricTotals.default(),
+        responses_api_overhead_ms: 0u64,
+        responses_api_inference_time_ms: 0u64,
+        responses_api_engine_iapi_ttft_ms: 0u64,
+        responses_api_engine_service_ttft_ms: 0u64,
+        responses_api_engine_iapi_tbt_ms: 0.0,
+        responses_api_engine_service_tbt_ms: 0.0,
+        turn_ttft_ms: 0u64,
+        turn_ttfm_ms: 0u64,
+    }
+}
+
+pub fn RuntimeMetricsSummary.is_empty(s: RuntimeMetricsSummary) -> bool {
+    s.tool_calls.is_empty()
+        && s.api_calls.is_empty()
+        && s.streaming_events.is_empty()
+        && s.websocket_calls.is_empty()
+        && s.websocket_events.is_empty()
+        && s.responses_api_overhead_ms == 0u64
+        && s.responses_api_inference_time_ms == 0u64
+        && s.responses_api_engine_iapi_ttft_ms == 0u64
+        && s.responses_api_engine_service_ttft_ms == 0u64
+        && s.responses_api_engine_iapi_tbt_ms == 0.0
+        && s.responses_api_engine_service_tbt_ms == 0.0
+        && s.turn_ttft_ms == 0u64
+        && s.turn_ttfm_ms == 0u64
+}
+
+pub fn RuntimeMetricsSummary.merge(mut s: RuntimeMetricsSummary, other: RuntimeMetricsSummary) {
+    s.tool_calls.merge(other.tool_calls)
+    s.api_calls.merge(other.api_calls)
+    s.streaming_events.merge(other.streaming_events)
+    s.websocket_calls.merge(other.websocket_calls)
+    s.websocket_events.merge(other.websocket_events)
+    if other.responses_api_overhead_ms > 0u64 {
+        s.responses_api_overhead_ms = other.responses_api_overhead_ms
+    }
+    if other.responses_api_inference_time_ms > 0u64 {
+        s.responses_api_inference_time_ms = other.responses_api_inference_time_ms
+    }
+    if other.responses_api_engine_iapi_ttft_ms > 0u64 {
+        s.responses_api_engine_iapi_ttft_ms = other.responses_api_engine_iapi_ttft_ms
+    }
+    if other.responses_api_engine_service_ttft_ms > 0u64 {
+        s.responses_api_engine_service_ttft_ms = other.responses_api_engine_service_ttft_ms
+    }
+    if other.responses_api_engine_iapi_tbt_ms > 0.0 {
+        s.responses_api_engine_iapi_tbt_ms = other.responses_api_engine_iapi_tbt_ms
+    }
+    if other.responses_api_engine_service_tbt_ms > 0.0 {
+        s.responses_api_engine_service_tbt_ms = other.responses_api_engine_service_tbt_ms
+    }
+    if other.turn_ttft_ms > 0u64 {
+        s.turn_ttft_ms = other.turn_ttft_ms
+    }
+    if other.turn_ttfm_ms > 0u64 {
+        s.turn_ttfm_ms = other.turn_ttfm_ms
+    }
+}
+
+pub fn RuntimeMetricsSummary.responses_api_summary(s: RuntimeMetricsSummary) -> RuntimeMetricsSummary {
+    let out = RuntimeMetricsSummary.default()
+    out.responses_api_overhead_ms = s.responses_api_overhead_ms
+    out.responses_api_inference_time_ms = s.responses_api_inference_time_ms
+    out.responses_api_engine_iapi_ttft_ms = s.responses_api_engine_iapi_ttft_ms
+    out.responses_api_engine_service_ttft_ms = s.responses_api_engine_service_ttft_ms
+    out.responses_api_engine_iapi_tbt_ms = s.responses_api_engine_iapi_tbt_ms
+    out.responses_api_engine_service_tbt_ms = s.responses_api_engine_service_tbt_ms
+    move out
+}
+
+priv fn f64_to_u64_clamped(value: f64) -> u64 {
+    if !(value > 0.0) || value.is_nan() || value.is_infinite() {
+        return 0u64
+    }
+    let max_u64_f = std.u64.MAX.to_f64()
+    if value >= max_u64_f {
+        return std.u64.MAX
+    }
+    std.f64.round(value).to_u64()
+}
+
+priv fn sum_counter_in_snapshot(snapshot: ResourceMetrics, name: str) -> u64 {
+    let total: u64 = 0u64
+    for sm in snapshot.scope_metrics {
+        for m in sm.metrics {
+            if m.name == name {
+                if m.data is .Sum(points) {
+                    for pt in points {
+                        total = std.u64.saturating_add(total, pt.value)
+                    }
+                }
+            }
+        }
+    }
+    total
+}
+
+priv fn sum_histogram_f64_in_snapshot(snapshot: ResourceMetrics, name: str) -> f64 {
+    let total: f64 = 0.0
+    for sm in snapshot.scope_metrics {
+        for m in sm.metrics {
+            if m.name == name {
+                if m.data is .Histogram(points) {
+                    for pt in points {
+                        total += pt.sum
+                    }
+                }
+            }
+        }
+    }
+    total
+}
+
+pub fn RuntimeMetricsSummary.from_snapshot(snapshot: ResourceMetrics) -> RuntimeMetricsSummary {
+    RuntimeMetricsSummary {
+        tool_calls: RuntimeMetricTotals {
+            count: sum_counter_in_snapshot(snapshot, TOOL_CALL_COUNT_METRIC),
+            duration_ms: f64_to_u64_clamped(sum_histogram_f64_in_snapshot(snapshot, TOOL_CALL_DURATION_METRIC)),
+        },
+        api_calls: RuntimeMetricTotals {
+            count: sum_counter_in_snapshot(snapshot, API_CALL_COUNT_METRIC),
+            duration_ms: f64_to_u64_clamped(sum_histogram_f64_in_snapshot(snapshot, API_CALL_DURATION_METRIC)),
+        },
+        streaming_events: RuntimeMetricTotals {
+            count: sum_counter_in_snapshot(snapshot, SSE_EVENT_COUNT_METRIC),
+            duration_ms: f64_to_u64_clamped(sum_histogram_f64_in_snapshot(snapshot, SSE_EVENT_DURATION_METRIC)),
+        },
+        websocket_calls: RuntimeMetricTotals {
+            count: sum_counter_in_snapshot(snapshot, WEBSOCKET_REQUEST_COUNT_METRIC),
+            duration_ms: f64_to_u64_clamped(sum_histogram_f64_in_snapshot(snapshot, WEBSOCKET_REQUEST_DURATION_METRIC)),
+        },
+        websocket_events: RuntimeMetricTotals {
+            count: sum_counter_in_snapshot(snapshot, WEBSOCKET_EVENT_COUNT_METRIC),
+            duration_ms: f64_to_u64_clamped(sum_histogram_f64_in_snapshot(snapshot, WEBSOCKET_EVENT_DURATION_METRIC)),
+        },
+        responses_api_overhead_ms: f64_to_u64_clamped(sum_histogram_f64_in_snapshot(snapshot, RESPONSES_API_OVERHEAD_DURATION_METRIC)),
+        responses_api_inference_time_ms: f64_to_u64_clamped(sum_histogram_f64_in_snapshot(snapshot, RESPONSES_API_INFERENCE_TIME_DURATION_METRIC)),
+        responses_api_engine_iapi_ttft_ms: f64_to_u64_clamped(sum_histogram_f64_in_snapshot(snapshot, RESPONSES_API_ENGINE_IAPI_TTFT_DURATION_METRIC)),
+        responses_api_engine_service_ttft_ms: f64_to_u64_clamped(sum_histogram_f64_in_snapshot(snapshot, RESPONSES_API_ENGINE_SERVICE_TTFT_DURATION_METRIC)),
+        responses_api_engine_iapi_tbt_ms: sum_histogram_f64_in_snapshot(snapshot, RESPONSES_API_ENGINE_IAPI_TBT_DURATION_METRIC),
+        responses_api_engine_service_tbt_ms: sum_histogram_f64_in_snapshot(snapshot, RESPONSES_API_ENGINE_SERVICE_TBT_DURATION_METRIC),
+        turn_ttft_ms: f64_to_u64_clamped(sum_histogram_f64_in_snapshot(snapshot, TURN_TTFT_DURATION_METRIC)),
+        turn_ttfm_ms: f64_to_u64_clamped(sum_histogram_f64_in_snapshot(snapshot, TURN_TTFM_DURATION_METRIC)),
+    }
+}
+
+// --- MetricsExporter & MetricsConfig ---
+
+pub enum MetricsExporter {
+    Otlp(OtelExporter),
+    InMemory(InMemoryMetricExporter),
+}
+
+pub fn MetricsExporter.share(e: MetricsExporter) -> MetricsExporter {
+    match e {
+        .Otlp(exp) => .Otlp(exp.clone()),
+        .InMemory(mem) => .InMemory(mem.share()),
+    }
+}
+
+pub fn MetricsExporter.close(move e: MetricsExporter) {
+    if move e is .InMemory(mem) {
+        InMemoryMetricExporter.close(move mem)
+    }
+}
+
+pub struct MetricsConfig {
+    pub http_client_factory: @codex-http-client@.factory.HttpClientFactory
+    pub environment: str
+    pub service_name: str
+    pub service_version: str
+    pub exporter: MetricsExporter
+    pub export_interval: Option<std.time.Duration> = .None
+    pub runtime_reader: bool = false
+    pub statsig_settings: Option<StatsigMetricsSettings> = .None
+    pub default_tags: Map<str, str>
+    pub resource_attributes: Map<str, str>
+    pub debug_assertions: bool = false
+}
+
+pub fn MetricsConfig.otlp(
+    environment: str,
+    service_name: str,
+    service_version: str,
+    exporter: OtelExporter,
+) -> MetricsConfig {
+    let statsig_settings: Option<StatsigMetricsSettings> =
+        if exporter is .Statsig {
+            .Some(StatsigMetricsSettings { environment: environment.clone() })
+        } else {
+            .None
+        }
+    MetricsConfig {
+        http_client_factory: @codex-http-client@.factory.HttpClientFactory.new(.ReqwestDefault),
+        environment: environment.clone(),
+        service_name: service_name.clone(),
+        service_version: service_version.clone(),
+        exporter: .Otlp(exporter.clone()),
+        export_interval: .None,
+        runtime_reader: false,
+        statsig_settings: move statsig_settings,
+        default_tags: Map.new<str, str>(),
+        resource_attributes: Map.new<str, str>(),
+        debug_assertions: false,
+    }
+}
+
+pub fn MetricsConfig.in_memory(
+    environment: str,
+    service_name: str,
+    service_version: str,
+    move exporter: InMemoryMetricExporter,
+) -> MetricsConfig {
+    MetricsConfig {
+        http_client_factory: @codex-http-client@.factory.HttpClientFactory.new(.ReqwestDefault),
+        environment: environment.clone(),
+        service_name: service_name.clone(),
+        service_version: service_version.clone(),
+        exporter: .InMemory(move exporter),
+        export_interval: .None,
+        runtime_reader: false,
+        statsig_settings: .None,
+        default_tags: Map.new<str, str>(),
+        resource_attributes: Map.new<str, str>(),
+        debug_assertions: false,
+    }
+}
+
+pub fn MetricsConfig.with_http_client_factory(
+    move c: MetricsConfig,
+    move factory: @codex-http-client@.factory.HttpClientFactory,
+) -> MetricsConfig {
+    @codex-http-client@.factory.HttpClientFactory.close(move c.http_client_factory)
+    c.http_client_factory = move factory
+    move c
+}
+
+pub fn MetricsConfig.with_exporter(move c: MetricsConfig, move exporter: MetricsExporter) -> MetricsConfig {
+    MetricsExporter.close(move c.exporter)
+    c.exporter = move exporter
+    move c
+}
+
+pub fn MetricsConfig.with_resource_attributes(
+    move c: MetricsConfig,
+    attributes: Map<str, str>,
+) -> MetricsConfig {
+    let ignore = match c.exporter {
+        .Otlp(.Statsig) | .Otlp(.None) => true,
+        _ => false,
+    }
+    if !ignore {
+        c.resource_attributes = attributes.clone()
+    }
+    move c
+}
+
+pub fn MetricsConfig.with_export_interval(
+    move c: MetricsConfig,
+    interval: std.time.Duration,
+) -> MetricsConfig {
+    c.export_interval = .Some(interval)
+    move c
+}
+
+pub fn MetricsConfig.with_runtime_reader(move c: MetricsConfig) -> MetricsConfig {
+    c.runtime_reader = true
+    move c
+}
+
+pub fn MetricsConfig.with_tag(
+    move c: MetricsConfig,
+    key: str,
+    value: str,
+) -> MetricsConfig fails { MetricsError } {
+    validate_tag_key(key) catch { e => { MetricsConfig.close(move c); fail e } }
+    validate_tag_value(value) catch { e => { MetricsConfig.close(move c); fail e } }
+    c.default_tags.insert(key.clone(), value.clone())
+    move c
+}
+
+pub fn MetricsConfig.share(c: MetricsConfig) -> MetricsConfig {
+    MetricsConfig {
+        http_client_factory: c.http_client_factory.share(),
+        environment: c.environment.clone(),
+        service_name: c.service_name.clone(),
+        service_version: c.service_version.clone(),
+        exporter: c.exporter.share(),
+        export_interval: c.export_interval,
+        runtime_reader: c.runtime_reader,
+        statsig_settings: c.statsig_settings.clone(),
+        default_tags: c.default_tags.clone(),
+        resource_attributes: c.resource_attributes.clone(),
+        debug_assertions: c.debug_assertions,
+    }
+}
+
+pub fn MetricsConfig.close(move c: MetricsConfig) {
+    @codex-http-client@.factory.HttpClientFactory.close(move c.http_client_factory)
+    MetricsExporter.close(move c.exporter)
+}
+
+// --- Internal accumulation tables ---
+
+priv struct CounterSeries {
+    name: str
+    description: str
+    points: Map<str, SumDataPoint>
+}
+
+priv struct GaugeSeries {
+    name: str
+    description: str
+    points: Map<str, GaugeDataPoint>
+}
+
+priv struct HistogramSeries {
+    name: str
+    description: str
+    unit: str
+    bounds: Vec<f64>
+    points: Map<str, HistogramDataPoint>
+}
+
+priv struct MetricAccumulator {
+    counters: Map<str, CounterSeries>
+    gauges: Map<str, GaugeSeries>
+    histograms: Map<str, HistogramSeries>
+}
+
+priv fn new_accumulator() -> MetricAccumulator {
+    MetricAccumulator {
+        counters: Map.new<str, CounterSeries>(),
+        gauges: Map.new<str, GaugeSeries>(),
+        histograms: Map.new<str, HistogramSeries>(),
+    }
+}
+
+priv fn attrs_key(attrs: Vec<KeyValue>) -> str {
+    let out = ""
+    for kv in attrs {
+        out.push("${kv.key.len()}:${kv.key}=${kv.value.len()}:${kv.value};")
+    }
+    move out
+}
+
+priv fn find_bucket(bounds: Vec<f64>, value: f64) -> u64 {
+    let lo: u64 = 0u64
+    let hi: u64 = bounds.len()
+    while lo < hi {
+        let mid = lo + (hi - lo) / 2u64
+        if value <= bounds[mid] {
+            hi = mid
+        } else {
+            lo = mid + 1u64
+        }
+    }
+    lo
+}
+
+priv fn acc_counter(
+    mut acc: MetricAccumulator,
+    name: str,
+    description: str,
+    inc: u64,
+    attrs: Vec<KeyValue>,
+) {
+    let skey = "${name}\x00${description}"
+    let akey = attrs_key(attrs)
+    if acc.counters.get_cloned(skey) is .Some(series) {
+        if series.points.get_cloned(akey) is .Some(pt) {
+            pt.value = std.u64.saturating_add(pt.value, inc)
+            series.points.insert(move akey, move pt)
+        } else {
+            series.points.insert(move akey, SumDataPoint { attributes: attrs.clone(), value: inc })
+        }
+        acc.counters.insert(move skey, move series)
+    } else {
+        let pts = Map.new<str, SumDataPoint>()
+        pts.insert(move akey, SumDataPoint { attributes: attrs.clone(), value: inc })
+        acc.counters.insert(move skey, CounterSeries {
+            name: name.clone(),
+            description: description.clone(),
+            points: move pts,
+        })
+    }
+}
+
+priv fn acc_gauge(
+    mut acc: MetricAccumulator,
+    name: str,
+    description: str,
+    value: i64,
+    attrs: Vec<KeyValue>,
+) {
+    let skey = "${name}\x00${description}"
+    let akey = attrs_key(attrs)
+    if acc.gauges.get_cloned(skey) is .Some(series) {
+        series.points.insert(move akey, GaugeDataPoint { attributes: attrs.clone(), value })
+        acc.gauges.insert(move skey, move series)
+    } else {
+        let pts = Map.new<str, GaugeDataPoint>()
+        pts.insert(move akey, GaugeDataPoint { attributes: attrs.clone(), value })
+        acc.gauges.insert(move skey, GaugeSeries {
+            name: name.clone(),
+            description: description.clone(),
+            points: move pts,
+        })
+    }
+}
+
+priv fn acc_histogram(
+    mut acc: MetricAccumulator,
+    name: str,
+    description: str,
+    unit: str,
+    bounds: Vec<f64>,
+    value: f64,
+    attrs: Vec<KeyValue>,
+) {
+    let skey = "${name}\x00${unit}\x00${description}"
+    let akey = attrs_key(attrs)
+    if acc.histograms.get_cloned(skey) is .Some(series) {
+        let bucket = find_bucket(series.bounds, value)
+        if series.points.get_cloned(akey) is .Some(pt) {
+            pt.count += 1u64
+            pt.sum += value
+            if value < pt.min { pt.min = value }
+            if value > pt.max { pt.max = value }
+            if bucket < pt.bucket_counts.len() {
+                pt.bucket_counts[bucket] += 1u64
+            }
+            series.points.insert(move akey, move pt)
+        } else {
+            let counts = Vec.filled<u64>(series.bounds.len() + 1u64, 0u64)
+            if bucket < counts.len() { counts[bucket] = 1u64 }
+            series.points.insert(move akey, HistogramDataPoint {
+                attributes: attrs.clone(),
+                count: 1u64,
+                sum: value,
+                min: value,
+                max: value,
+                bounds: series.bounds.clone(),
+                bucket_counts: move counts,
+            })
+        }
+        acc.histograms.insert(move skey, move series)
+    } else {
+        let bucket = find_bucket(bounds, value)
+        let counts = Vec.filled<u64>(bounds.len() + 1u64, 0u64)
+        if bucket < counts.len() { counts[bucket] = 1u64 }
+        let pts = Map.new<str, HistogramDataPoint>()
+        pts.insert(move akey, HistogramDataPoint {
+            attributes: attrs.clone(),
+            count: 1u64,
+            sum: value,
+            min: value,
+            max: value,
+            bounds: bounds.clone(),
+            bucket_counts: move counts,
+        })
+        acc.histograms.insert(move skey, HistogramSeries {
+            name: name.clone(),
+            description: description.clone(),
+            unit: unit.clone(),
+            bounds: bounds.clone(),
+            points: move pts,
+        })
+    }
+}
+
+priv fn drain_accumulator(mut acc: MetricAccumulator, resource: Vec<KeyValue>) -> ResourceMetrics {
+    let metrics = Vec.new<Metric>()
+
+    let ckeys = acc.counters.keys()
+    ckeys.sort_by { a, b => a.cmp(b) }
+    for ck in ckeys {
+        if acc.counters.remove(ck) is .Some(series) {
+            let pkeys = series.points.keys()
+            pkeys.sort_by { a, b => a.cmp(b) }
+            let pts = Vec.with_capacity<SumDataPoint>(pkeys.len())
+            for pk in pkeys {
+                if series.points.get_cloned(pk) is .Some(pt) { pts.push(move pt) }
+            }
+            if !pts.is_empty() {
+                metrics.push(Metric {
+                    name: move series.name,
+                    description: move series.description,
+                    unit: "",
+                    data: .Sum(move pts),
+                })
+            }
+        }
+    }
+
+    let gkeys = acc.gauges.keys()
+    gkeys.sort_by { a, b => a.cmp(b) }
+    for gk in gkeys {
+        if acc.gauges.remove(gk) is .Some(series) {
+            let pkeys = series.points.keys()
+            pkeys.sort_by { a, b => a.cmp(b) }
+            let pts = Vec.with_capacity<GaugeDataPoint>(pkeys.len())
+            for pk in pkeys {
+                if series.points.get_cloned(pk) is .Some(pt) { pts.push(move pt) }
+            }
+            if !pts.is_empty() {
+                metrics.push(Metric {
+                    name: move series.name,
+                    description: move series.description,
+                    unit: "",
+                    data: .Gauge(move pts),
+                })
+            }
+        }
+    }
+
+    let hkeys = acc.histograms.keys()
+    hkeys.sort_by { a, b => a.cmp(b) }
+    for hk in hkeys {
+        if acc.histograms.remove(hk) is .Some(series) {
+            let pkeys = series.points.keys()
+            pkeys.sort_by { a, b => a.cmp(b) }
+            let pts = Vec.with_capacity<HistogramDataPoint>(pkeys.len())
+            for pk in pkeys {
+                if series.points.get_cloned(pk) is .Some(pt) { pts.push(move pt) }
+            }
+            if !pts.is_empty() {
+                metrics.push(Metric {
+                    name: move series.name,
+                    description: move series.description,
+                    unit: move series.unit,
+                    data: .Histogram(move pts),
+                })
+            }
+        }
+    }
+
+    let scope_metrics = Vec.new<ScopeMetrics>()
+    if !metrics.is_empty() {
+        scope_metrics.push(ScopeMetrics { scope_name: METER_NAME, metrics: move metrics })
+    }
+    ResourceMetrics { resource: resource.clone(), scope_metrics: move scope_metrics }
+}
+
+priv fn drain_catalog_lookups(
+    mut pending: Vec<u64>,
+    default_tags: Map<str, str>,
+    mut acc: MetricAccumulator,
+    mut runtime_acc: Option<MetricAccumulator>,
+) {
+    let base_keys = default_tags.keys()
+    base_keys.sort_by { a, b => a.cmp(b) }
+    for p in 0u64..5u64 {
+        for r in 0u64..5u64 {
+            for s in 0u64..8u64 {
+                let slot = (p * 5u64 + r) * 8u64 + s
+                let delta = pending[slot]
+                if delta > 0u64 {
+                    pending[slot] = 0u64
+                    let merged = Map.new<str, str>()
+                    for bk in base_keys {
+                        if bk != "purpose" && bk != "outcome" && bk != "source" {
+                            if default_tags.get_cloned(bk) is .Some(v) {
+                                merged.insert(bk.clone(), v.clone())
+                            }
+                        }
+                    }
+                    merged.insert("purpose", purpose_label(p))
+                    merged.insert("outcome", result_label(r))
+                    merged.insert("source", source_label(s))
+                    let mkeys = merged.keys()
+                    mkeys.sort_by { a, b => a.cmp(b) }
+                    let attrs = Vec.with_capacity<KeyValue>(mkeys.len())
+                    for mk in mkeys {
+                        if merged.get_cloned(mk) is .Some(v) {
+                            attrs.push(KeyValue { key: mk.clone(), value: v.clone() })
+                        }
+                    }
+                    acc_counter(mut acc, CATALOG_LOOKUP_METRIC, "", delta, attrs)
+                    let racc_opt = std.mem.replace(mut runtime_acc, .None)
+                    if move racc_opt is .Some(racc) {
+                        acc_counter(mut racc, CATALOG_LOOKUP_METRIC, "", delta, attrs)
+                        runtime_acc = .Some(move racc)
+                    }
+                }
+            }
+        }
+    }
+}
+
+// --- MetricsClient ---
+
+priv struct MetricsClientState {
+    id: u64
+    resource: Vec<KeyValue>
+    default_tags: Map<str, str>
+    statsig_settings: Option<StatsigMetricsSettings>
+    statsig_filter: bool
+    network_policy_managed: bool
+    emit_v2_histograms: bool
+    otlp_endpoint: Option<str>
+    otlp_headers: Map<str, str>
+    temporality: Temporality
+    in_memory: Option<InMemoryMetricExporter>
+    main_acc: MetricAccumulator
+    v2_acc: MetricAccumulator
+    runtime_acc: Option<MetricAccumulator>
+    catalog_pending: Vec<u64>
+    shutdown_done: bool
+}
+
+priv fn close_client_state(move s: MetricsClientState) {
+    if move s.in_memory is .Some(mem) {
+        InMemoryMetricExporter.close(move mem)
+    }
+}
+
+priv struct ActiveSlot {
+    current: Option<std.sync.Shared<std.sync.Mutex<MetricsClientState>>>
+}
+
+priv fn close_active_slot(move slot: ActiveSlot) {
+    if move slot.current is .Some(inner) {
+        std.sync.Shared.release_mutex_with(move inner) { move st => close_client_state(move st) }
+    }
+}
+
+pub struct MetricsClient {
+    priv inner: std.sync.Shared<std.sync.Mutex<MetricsClientState>>
+    priv active: Option<std.sync.Shared<std.sync.Mutex<ActiveSlot>>>
+}
+
+pub fn MetricsClient.share(c: MetricsClient) -> MetricsClient {
+    let active: Option<std.sync.Shared<std.sync.Mutex<ActiveSlot>>> =
+        if c.active is .Some(slot) { .Some(slot.share()) } else { .None }
+    MetricsClient { inner: c.inner.share(), active: move active }
+}
+
+pub fn MetricsClient.close(move c: MetricsClient) {
+    std.sync.Shared.release_mutex_with(move c.inner) { move st => close_client_state(move st) }
+    if move c.active is .Some(slot) {
+        std.sync.Shared.release_mutex_with(move slot) { move s => close_active_slot(move s) }
+    }
+}
+
+priv fn client_inner_id(c: MetricsClient) -> u64 {
+    c.inner.with_mutex { mut st => st.id }
+}
+
+priv fn active_client_inner(c: MetricsClient) -> Option<std.sync.Shared<std.sync.Mutex<MetricsClientState>>> {
+    match c.active {
+        .Some(slot) => slot.with_mutex { mut s =>
+            if s.current is .Some(cur) { .Some(cur.share()) } else { .None }
+        },
+        .None => .Some(c.inner.share()),
+    }
+}
+
+priv fn merge_attributes(
+    default_tags: Map<str, str>,
+    tags: [(str, str)],
+) -> Vec<KeyValue> fails { MetricsError } {
+    if tags.is_empty() {
+        let keys = default_tags.keys()
+        keys.sort_by { a, b => a.cmp(b) }
+        let out = Vec.with_capacity<KeyValue>(keys.len())
+        for k in keys {
+            if default_tags.get_cloned(k) is .Some(v) {
+                out.push(KeyValue { key: k.clone(), value: v.clone() })
+            }
+        }
+        return move out
+    }
+    let merged = default_tags.clone()
+    for (k, v) in tags {
+        validate_tag_key(k)?
+        validate_tag_value(v)?
+        merged.insert(k.clone(), v.clone())
+    }
+    let keys = merged.keys()
+    keys.sort_by { a, b => a.cmp(b) }
+    let out = Vec.with_capacity<KeyValue>(keys.len())
+    for k in keys {
+        if merged.get_cloned(k) is .Some(v) {
+            out.push(KeyValue { key: k.clone(), value: v.clone() })
+        }
+    }
+    move out
+}
+
+pub fn MetricsClient.new(move config: MetricsConfig) -> MetricsClient fails { MetricsError } {
+    let valid_tags = try validate_tags(config.default_tags)
+    if valid_tags is .Err(e) {
+        MetricsConfig.close(move config)
+        fail e
+    }
+    let valid_res = try validate_resource_attributes(config.resource_attributes)
+    if valid_res is .Err(e) {
+        MetricsConfig.close(move config)
+        fail .InvalidConfig { message: std.text.show(e) }
+    }
+
+    let statsig_filter = config.statsig_settings is .Some(_)
+    let network_policy = config.http_client_factory.network_policy()
+    let network_policy_managed = network_policy.is_managed()
+    @codex-http-client@.network_policy.NetworkPolicy.close(move network_policy)
+
+    let resource = Vec.with_capacity<KeyValue>(5)
+    resource.push(KeyValue { key: "service.name", value: config.service_name.clone() })
+    resource.push(KeyValue { key: "service.version", value: config.service_version.clone() })
+    resource.push(KeyValue { key: ENV_ATTRIBUTE, value: config.environment.clone() })
+    resource.push(KeyValue { key: "os", value: "Linux" })
+
+    let is_builtin_or_none = match config.exporter {
+        .Otlp(.Statsig) | .Otlp(.None) => true,
+        _ => false,
+    }
+    if !is_builtin_or_none {
+        resource = merge_resource_attributes(move resource, config.resource_attributes)
+    }
+
+    let emit_v2 = false
+    let otlp_endpoint: Option<str> = .None
+    let otlp_headers = Map.new<str, str>()
+    let temporality: Temporality = .Delta
+
+    let in_memory: Option<InMemoryMetricExporter> = match config.exporter {
+        .InMemory(mem) => .Some(mem.share()),
+        .Otlp(exp) => {
+            temporality = otlp_metrics_temporality(exp, .None)
+            let resolved = resolve_exporter_for_build(exp, config.debug_assertions)
+            match resolved {
+                .None => {
+                    MetricsConfig.close(move config)
+                    fail .ExporterDisabled
+                },
+                .Statsig => {
+                    MetricsConfig.close(move config)
+                    fail .ExporterDisabled
+                },
+                .OtlpGrpc { endpoint, headers, tls } => {
+                    if tls is .Some(t) {
+                        if (t.client_certificate is .Some(_)) != (t.client_private_key is .Some(_)) {
+                            MetricsConfig.close(move config)
+                            fail .InvalidConfig {
+                                message: "client_certificate and client_private_key must both be provided for mTLS",
+                            }
+                        }
+                    }
+                    otlp_endpoint = .Some(endpoint.clone())
+                    otlp_headers = headers.clone()
+                    emit_v2 = true
+                },
+                .OtlpHttp { endpoint, headers, tls, .. } => {
+                    if tls is .Some(t) {
+                        if (t.client_certificate is .Some(_)) != (t.client_private_key is .Some(_)) {
+                            MetricsConfig.close(move config)
+                            fail .InvalidConfig {
+                                message: "client_certificate and client_private_key must both be provided for mTLS",
+                            }
+                        }
+                    }
+                    otlp_endpoint = .Some(endpoint.clone())
+                    otlp_headers = headers.clone()
+                    emit_v2 = true
+                },
+            }
+            .None
+        },
+    }
+
+    let runtime_acc: Option<MetricAccumulator> =
+        if config.runtime_reader { .Some(new_accumulator()) } else { .None }
+
+    let state = MetricsClientState {
+        id: std.sync.next_unique_id(),
+        resource: move resource,
+        default_tags: config.default_tags.clone(),
+        statsig_settings: config.statsig_settings.clone(),
+        statsig_filter,
+        network_policy_managed,
+        emit_v2_histograms: emit_v2,
+        otlp_endpoint: move otlp_endpoint,
+        otlp_headers: move otlp_headers,
+        temporality,
+        in_memory: move in_memory,
+        main_acc: new_accumulator(),
+        v2_acc: new_accumulator(),
+        runtime_acc: move runtime_acc,
+        catalog_pending: Vec.filled<u64>(200u64, 0u64),
+        shutdown_done: false,
+    }
+    MetricsConfig.close(move config)
+    MetricsClient {
+        inner: std.sync.Shared.new_mutex(move state),
+        active: .None,
+    }
+}
+
+pub fn MetricsClient.is_active(c: MetricsClient) -> bool {
+    let inner = active_client_inner(c)
+    if move inner is .Some(shared) {
+        std.sync.Shared.release_mutex_with(move shared) { move st => close_client_state(move st) }
+        true
+    } else {
+        false
+    }
+}
+
+priv fn record_counter_state(
+    mut st: MetricsClientState,
+    name: str,
+    description: str,
+    inc: i64,
+    tags: [(str, str)],
+) fails { MetricsError } {
+    validate_metric_name(name)?
+    if inc < 0i64 {
+        fail .NegativeCounterIncrement { name: name.clone(), inc }
+    }
+    let attrs = merge_attributes(st.default_tags, tags)?
+    if st.statsig_filter && is_statsig_disabled_metric(name) {
+        return
+    }
+    let uinc = inc.cast_unsigned()
+    acc_counter(mut st.main_acc, name, description, uinc, attrs)
+    let racc_opt = std.mem.replace(mut st.runtime_acc, .None)
+    if move racc_opt is .Some(racc) {
+        acc_counter(mut racc, name, description, uinc, attrs)
+        st.runtime_acc = .Some(move racc)
+    }
+}
+
+pub fn MetricsClient.counter(
+    c: MetricsClient,
+    name: str,
+    inc: i64,
+    tags: [(str, str)],
+) fails { MetricsError } {
+    let .Some(inner) = active_client_inner(c) else { return }
+    defer std.sync.Shared.release_mutex_with(move inner) { move st => close_client_state(move st) }
+    inner.with_mutex { mut st => record_counter_state(mut st, name, "", inc, tags)? }
+}
+
+pub fn MetricsClient.counter_with_analytics_consent(
+    c: MetricsClient,
+    name: str,
+    inc: i64,
+    tags: [(str, str)],
+    analytics_enabled: bool,
+) fails { MetricsError } {
+    let .Some(inner) = active_client_inner(c) else { return }
+    defer std.sync.Shared.release_mutex_with(move inner) { move st => close_client_state(move st) }
+    inner.with_mutex { mut st =>
+        if st.statsig_settings is .Some(_) && !analytics_enabled {
+            return
+        }
+        record_counter_state(mut st, name, "", inc, tags)?
+    }
+}
+
+pub fn MetricsClient.counter_with_description(
+    c: MetricsClient,
+    name: str,
+    description: str,
+    inc: i64,
+    tags: [(str, str)],
+) fails { MetricsError } {
+    let .Some(inner) = active_client_inner(c) else { return }
+    defer std.sync.Shared.release_mutex_with(move inner) { move st => close_client_state(move st) }
+    inner.with_mutex { mut st => record_counter_state(mut st, name, description, inc, tags)? }
+}
+
+priv fn record_histogram_state(
+    mut st: MetricsClientState,
+    name: str,
+    description: str,
+    unit: str,
+    value: f64,
+    bounds: Vec<f64>,
+    tags: [(str, str)],
+) fails { MetricsError } {
+    validate_metric_name(name)?
+    let attrs = merge_attributes(st.default_tags, tags)?
+    if st.statsig_filter && is_statsig_disabled_metric(name) {
+        return
+    }
+    acc_histogram(mut st.main_acc, name, description, unit, bounds, value, attrs)
+    if st.emit_v2_histograms {
+        acc_histogram(mut st.v2_acc, v2_histogram_name(name), description, unit, bounds, value, attrs)
+    }
+    let racc_opt = std.mem.replace(mut st.runtime_acc, .None)
+    if move racc_opt is .Some(racc) {
+        acc_histogram(mut racc, name, description, unit, bounds, value, attrs)
+        st.runtime_acc = .Some(move racc)
+    }
+}
+
+pub fn MetricsClient.histogram(
+    c: MetricsClient,
+    name: str,
+    value: i64,
+    tags: [(str, str)],
+) fails { MetricsError } {
+    let .Some(inner) = active_client_inner(c) else { return }
+    defer std.sync.Shared.release_mutex_with(move inner) { move st => close_client_state(move st) }
+    let default_bounds: Vec<f64> = [
+        0.0, 5.0, 10.0, 25.0, 50.0, 75.0, 100.0, 250.0, 500.0, 750.0, 1000.0, 2500.0, 5000.0,
+        7500.0, 10000.0,
+    ]
+    inner.with_mutex { mut st =>
+        record_histogram_state(mut st, name, "", "", value.to_f64(), default_bounds, tags)?
+    }
+}
+
+pub fn MetricsClient.histogram_with_boundaries(
+    c: MetricsClient,
+    name: str,
+    value: i64,
+    boundaries: [f64],
+    tags: [(str, str)],
+) fails { MetricsError } {
+    let .Some(inner) = active_client_inner(c) else { return }
+    defer std.sync.Shared.release_mutex_with(move inner) { move st => close_client_state(move st) }
+    let bounds = Vec.with_capacity<f64>(boundaries.len())
+    for b in boundaries { bounds.push(b) }
+    inner.with_mutex { mut st =>
+        record_histogram_state(mut st, name, "", "", value.to_f64(), bounds, tags)?
+    }
+}
+
+priv fn record_gauge_state(
+    mut st: MetricsClientState,
+    name: str,
+    description: str,
+    value: i64,
+    tags: [(str, str)],
+) fails { MetricsError } {
+    validate_metric_name(name)?
+    let attrs = merge_attributes(st.default_tags, tags)?
+    if st.statsig_filter && is_statsig_disabled_metric(name) {
+        return
+    }
+    acc_gauge(mut st.main_acc, name, description, value, attrs)
+    let racc_opt = std.mem.replace(mut st.runtime_acc, .None)
+    if move racc_opt is .Some(racc) {
+        acc_gauge(mut racc, name, description, value, attrs)
+        st.runtime_acc = .Some(move racc)
+    }
+}
+
+pub fn MetricsClient.gauge(
+    c: MetricsClient,
+    name: str,
+    value: i64,
+    tags: [(str, str)],
+) fails { MetricsError } {
+    let .Some(inner) = active_client_inner(c) else { return }
+    defer std.sync.Shared.release_mutex_with(move inner) { move st => close_client_state(move st) }
+    inner.with_mutex { mut st => record_gauge_state(mut st, name, "", value, tags)? }
+}
+
+pub fn MetricsClient.gauge_with_description(
+    c: MetricsClient,
+    name: str,
+    description: str,
+    value: i64,
+    tags: [(str, str)],
+) fails { MetricsError } {
+    let .Some(inner) = active_client_inner(c) else { return }
+    defer std.sync.Shared.release_mutex_with(move inner) { move st => close_client_state(move st) }
+    inner.with_mutex { mut st => record_gauge_state(mut st, name, description, value, tags)? }
+}
+
+pub fn duration_to_ms_u64(d: std.time.Duration) -> u64 {
+    if d.ns <= 0i64 { return 0u64 }
+    (d.ns / 1000000i64).cast_unsigned()
+}
+
+pub fn duration_to_secs_f64(d: std.time.Duration) -> f64 {
+    if d.ns <= 0i64 { return 0.0 }
+    d.ns.to_f64() / 1000000000.0
+}
+
+pub fn MetricsClient.record_duration(
+    c: MetricsClient,
+    name: str,
+    duration: std.time.Duration,
+    tags: [(str, str)],
+) fails { MetricsError } {
+    let .Some(inner) = active_client_inner(c) else { return }
+    defer std.sync.Shared.release_mutex_with(move inner) { move st => close_client_state(move st) }
+    let ms = duration_to_ms_u64(duration).to_f64()
+    let bounds = if name == TURN_CRITICAL_PATH_DURATION_METRIC || name == TURN_CRITICAL_PATH_COMPONENT_METRIC {
+        turn_critical_path_duration_boundaries()
+    } else {
+        millisecond_duration_boundaries()
+    }
+    inner.with_mutex { mut st =>
+        record_histogram_state(
+            mut st,
+            name,
+            MILLISECOND_DURATION_DESCRIPTION,
+            MILLISECOND_DURATION_UNIT,
+            ms,
+            bounds,
+            tags,
+        )?
+    }
+}
+
+pub fn MetricsClient.record_duration_ms_f64(
+    c: MetricsClient,
+    name: str,
+    duration_ms: f64,
+    tags: [(str, str)],
+) fails { MetricsError } {
+    let .Some(inner) = active_client_inner(c) else { return }
+    defer std.sync.Shared.release_mutex_with(move inner) { move st => close_client_state(move st) }
+    let bounds = millisecond_duration_boundaries()
+    inner.with_mutex { mut st =>
+        record_histogram_state(
+            mut st,
+            name,
+            MILLISECOND_DURATION_DESCRIPTION,
+            MILLISECOND_DURATION_UNIT,
+            duration_ms,
+            bounds,
+            tags,
+        )?
+    }
+}
+
+pub fn MetricsClient.record_duration_seconds_with_description(
+    c: MetricsClient,
+    name: str,
+    description: str,
+    duration: std.time.Duration,
+    tags: [(str, str)],
+) fails { MetricsError } {
+    let .Some(inner) = active_client_inner(c) else { return }
+    defer std.sync.Shared.release_mutex_with(move inner) { move st => close_client_state(move st) }
+    let secs = duration_to_secs_f64(duration)
+    let bounds = second_duration_boundaries()
+    inner.with_mutex { mut st =>
+        record_histogram_state(
+            mut st,
+            name,
+            description,
+            SECOND_DURATION_UNIT,
+            secs,
+            bounds,
+            tags,
+        )?
+    }
+}
+
+pub fn MetricsClient.record_catalog_lookup(
+    c: MetricsClient,
+    purpose: CatalogLookupPurpose,
+    outcome: CatalogLookupResult,
+    source: CatalogLookupSource,
+) {
+    let .Some(inner) = active_client_inner(c) else { return }
+    defer std.sync.Shared.release_mutex_with(move inner) { move st => close_client_state(move st) }
+    let slot = (purpose_index(purpose) * 5u64 + result_index(outcome)) * 8u64 + source_index(source)
+    inner.with_mutex { mut st =>
+        if st.statsig_filter && is_statsig_disabled_metric(CATALOG_LOOKUP_METRIC) {
+            return
+        }
+        st.catalog_pending[slot] += 1u64
+    }
+}
+
+pub fn MetricsClient.start_timer(
+    c: MetricsClient,
+    name: str,
+    tags: [(str, str)],
+) -> Timer needs { std.sys.Clock } fails { MetricsError } {
+    let copied = Vec.with_capacity<(str, str)>(tags.len())
+    for (k, v) in tags { copied.push((k.clone(), v.clone())) }
+    Timer {
+        name: name.clone(),
+        tags: move copied,
+        client: c.share(),
+        start_ns: std.sys.Clock.now(),
+    }
+}
+
+pub fn MetricsClient.snapshot(c: MetricsClient) -> ResourceMetrics fails { MetricsError } {
+    let .Some(inner) = active_client_inner(c) else {
+        fail .RuntimeSnapshotUnavailable
+    }
+    defer std.sync.Shared.release_mutex_with(move inner) { move st => close_client_state(move st) }
+    inner.with_mutex { mut st =>
+        drain_catalog_lookups(mut st.catalog_pending, st.default_tags, mut st.main_acc, mut st.runtime_acc)
+        let racc_opt = std.mem.replace(mut st.runtime_acc, .None)
+        let .Some(racc) = move racc_opt else {
+            fail .RuntimeSnapshotUnavailable
+        }
+        let drained = drain_accumulator(mut racc, st.resource)
+        st.runtime_acc = .Some(move racc)
+        move drained
+    }
+}
+
+pub fn MetricsClient.flush_batches(c: MetricsClient) -> Vec<ResourceMetrics> {
+    c.inner.with_mutex { mut st =>
+        drain_catalog_lookups(mut st.catalog_pending, st.default_tags, mut st.main_acc, mut st.runtime_acc)
+        let out = Vec.new<ResourceMetrics>()
+        let main_rm = drain_accumulator(mut st.main_acc, st.resource)
+        if !main_rm.scope_metrics.is_empty() {
+            if st.in_memory is .Some(mem) {
+                mem.push(main_rm.clone())
+            }
+            out.push(move main_rm)
+        }
+        if st.emit_v2_histograms {
+            let v2_rm = drain_accumulator(mut st.v2_acc, st.resource)
+            if !v2_rm.scope_metrics.is_empty() {
+                if st.in_memory is .Some(mem) {
+                    mem.push(v2_rm.clone())
+                }
+                out.push(move v2_rm)
+            }
+        }
+        move out
+    }
+}
+
+pub fn MetricsClient.shutdown(c: MetricsClient) fails { MetricsError } {
+    let _ = c.flush_batches()
+    c.inner.with_mutex { mut st => st.shutdown_done = true }
+}
+
+@derive(std.Json)
+priv struct OtlpAnyValue {
+    @std.Json(rename: "stringValue") string_value: str
+}
+
+@derive(std.Json)
+priv struct OtlpAttr {
+    key: str
+    value: OtlpAnyValue
+}
+
+@derive(std.Json)
+priv struct OtlpResource {
+    attributes: Vec<OtlpAttr>
+}
+
+@derive(std.Json)
+priv struct OtlpScope {
+    name: str
+}
+
+@derive(std.Json)
+priv struct OtlpIntPoint {
+    @std.Json(rename: "asInt") as_int: str
+    attributes: Vec<OtlpAttr>
+}
+
+@derive(std.Json)
+priv struct OtlpSum {
+    @std.Json(rename: "dataPoints") data_points: Vec<OtlpIntPoint>
+    @std.Json(rename: "aggregationTemporality") aggregation_temporality: i64
+    @std.Json(rename: "isMonotonic") is_monotonic: bool
+}
+
+@derive(std.Json)
+priv struct OtlpGauge {
+    @std.Json(rename: "dataPoints") data_points: Vec<OtlpIntPoint>
+}
+
+@derive(std.Json)
+priv struct OtlpHistPoint {
+    count: str
+    sum: f64
+    min: f64
+    max: f64
+    @std.Json(rename: "explicitBounds") explicit_bounds: Vec<f64>
+    @std.Json(rename: "bucketCounts") bucket_counts: Vec<str>
+    attributes: Vec<OtlpAttr>
+}
+
+@derive(std.Json)
+priv struct OtlpHist {
+    @std.Json(rename: "dataPoints") data_points: Vec<OtlpHistPoint>
+    @std.Json(rename: "aggregationTemporality") aggregation_temporality: i64
+}
+
+@derive(std.Json)
+priv struct OtlpMetricEntry {
+    name: str
+    description: str
+    unit: str
+    sum: Option<OtlpSum> = .None
+    gauge: Option<OtlpGauge> = .None
+    histogram: Option<OtlpHist> = .None
+}
+
+@derive(std.Json)
+priv struct OtlpScopeMetricsEntry {
+    scope: OtlpScope
+    metrics: Vec<OtlpMetricEntry>
+}
+
+@derive(std.Json)
+priv struct OtlpResourceMetricsEntry {
+    resource: OtlpResource
+    @std.Json(rename: "scopeMetrics") scope_metrics: Vec<OtlpScopeMetricsEntry>
+}
+
+@derive(std.Json)
+priv struct OtlpMetricsRequest {
+    @std.Json(rename: "resourceMetrics") resource_metrics: Vec<OtlpResourceMetricsEntry>
+}
+
+priv fn to_otlp_attrs(kvs: Vec<KeyValue>) -> Vec<OtlpAttr> {
+    let out = Vec.with_capacity<OtlpAttr>(kvs.len())
+    for kv in kvs {
+        out.push(OtlpAttr { key: kv.key.clone(), value: OtlpAnyValue { string_value: kv.value.clone() } })
+    }
+    move out
+}
+
+/// Encode a ResourceMetrics batch into standard OTLP/HTTP JSON (`ExportMetricsServiceRequest`).
+pub fn encode_otlp_metrics_json(rm: ResourceMetrics) -> str {
+    let scopes = Vec.with_capacity<OtlpScopeMetricsEntry>(rm.scope_metrics.len())
+    for sm in rm.scope_metrics {
+        let mlist = Vec.with_capacity<OtlpMetricEntry>(sm.metrics.len())
+        for m in sm.metrics {
+            let sum_opt: Option<OtlpSum> = .None
+            let gauge_opt: Option<OtlpGauge> = .None
+            let hist_opt: Option<OtlpHist> = .None
+            match m.data {
+                .Sum(points) => {
+                    let dps = Vec.with_capacity<OtlpIntPoint>(points.len())
+                    for pt in points {
+                        dps.push(OtlpIntPoint { as_int: "${pt.value}", attributes: to_otlp_attrs(pt.attributes) })
+                    }
+                    sum_opt = .Some(OtlpSum { data_points: move dps, aggregation_temporality: 1i64, is_monotonic: true })
+                },
+                .Gauge(points) => {
+                    let dps = Vec.with_capacity<OtlpIntPoint>(points.len())
+                    for pt in points {
+                        dps.push(OtlpIntPoint { as_int: "${pt.value}", attributes: to_otlp_attrs(pt.attributes) })
+                    }
+                    gauge_opt = .Some(OtlpGauge { data_points: move dps })
+                },
+                .Histogram(points) => {
+                    let dps = Vec.with_capacity<OtlpHistPoint>(points.len())
+                    for pt in points {
+                        let bcs = Vec.with_capacity<str>(pt.bucket_counts.len())
+                        for bc in pt.bucket_counts { bcs.push("${bc}") }
+                        dps.push(OtlpHistPoint {
+                            count: "${pt.count}",
+                            sum: pt.sum,
+                            min: pt.min,
+                            max: pt.max,
+                            explicit_bounds: pt.bounds.clone(),
+                            bucket_counts: move bcs,
+                            attributes: to_otlp_attrs(pt.attributes),
+                        })
+                    }
+                    hist_opt = .Some(OtlpHist { data_points: move dps, aggregation_temporality: 1i64 })
+                },
+            }
+            mlist.push(OtlpMetricEntry {
+                name: m.name.clone(),
+                description: m.description.clone(),
+                unit: m.unit.clone(),
+                sum: move sum_opt,
+                gauge: move gauge_opt,
+                histogram: move hist_opt,
+            })
+        }
+        scopes.push(OtlpScopeMetricsEntry {
+            scope: OtlpScope { name: sm.scope_name.clone() },
+            metrics: move mlist,
+        })
+    }
+    let req = OtlpMetricsRequest {
+        resource_metrics: [OtlpResourceMetricsEntry {
+            resource: OtlpResource { attributes: to_otlp_attrs(rm.resource) },
+            scope_metrics: move scopes,
+        }],
+    }
+    std.json.encode<OtlpMetricsRequest>(req)
+}
+
+// --- Timer ---
+
+pub struct Timer {
+    priv name: str
+    priv tags: Vec<(str, str)>
+    priv client: MetricsClient
+    priv start_ns: u64
+}
+
+pub fn Timer.record(t: Timer, additional_tags: [(str, str)]) needs { std.sys.Clock } fails { MetricsError } {
+    let tags = Vec.with_capacity<(str, str)>(t.tags.len() + additional_tags.len())
+    for (k, v) in additional_tags { tags.push((k.clone(), v.clone())) }
+    for (k, v) in t.tags { tags.push((k.clone(), v.clone())) }
+    let now = std.sys.Clock.now()
+    let elapsed_ns = if now >= t.start_ns { now - t.start_ns } else { 0u64 }
+    t.client.record_duration(t.name, std.time.nanos(elapsed_ns), tags.view_of())?
+}
+
+pub fn Timer.finish(move t: Timer) needs { std.sys.Clock } fails { MetricsError } {
+    let res = try t.record([])
+    MetricsClient.close(move t.client)
+    if res is .Err(e) { fail e }
+}
+
+pub fn Timer.close(move t: Timer) {
+    MetricsClient.close(move t.client)
+}
+
+// --- BufferedMetrics ---
+
+priv struct PendingOperation {
+    count_name: Option<str>
+    duration_name: str
+    duration: std.time.Duration
+    tags: Vec<(str, str)>
+}
+
+priv enum BufferState {
+    Startup(Vec<PendingOperation>),
+    Ready {
+        destination: MetricsClient,
+        active: Option<std.sync.Shared<std.sync.Mutex<ActiveSlot>>>,
+    },
+    Disabled,
+}
+
+priv fn close_buffer_state(move st: BufferState) {
+    if move st is .Ready { destination, active } {
+        MetricsClient.close(move destination)
+        if move active is .Some(slot) {
+            std.sync.Shared.release_mutex_with(move slot) { move s => close_active_slot(move s) }
+        }
+    }
+}
+
+pub struct BufferedMetrics {
+    priv state: std.sync.Shared<std.sync.Mutex<BufferState>>
+}
+
+pub fn BufferedMetrics.new() -> BufferedMetrics {
+    BufferedMetrics {
+        state: std.sync.Shared.new_mutex(BufferState.Startup([])),
+    }
+}
+
+pub fn BufferedMetrics.share(b: BufferedMetrics) -> BufferedMetrics {
+    BufferedMetrics { state: b.state.share() }
+}
+
+pub fn BufferedMetrics.close(move b: BufferedMetrics) {
+    std.sync.Shared.release_mutex_with(move b.state) { move st => close_buffer_state(move st) }
+}
+
+priv fn validate_buffered_metric_name(name: str) fails { MetricsError } {
+    validate_metric_name(name)?
+    if name.len() > 255u64 {
+        fail .InvalidMetricName { name: name.clone() }
+    }
+    let first = name.byte(0)
+    if !((first >= 65u8 && first <= 90u8) || (first >= 97u8 && first <= 122u8)) {
+        fail .InvalidMetricName { name: name.clone() }
+    }
+}
+
+priv fn record_pair_to_client(
+    metrics: MetricsClient,
+    count_name: Option<str>,
+    duration_name: str,
+    duration: std.time.Duration,
+    tags: [(str, str)],
+) fails { MetricsError } {
+    if count_name is .Some(cname) {
+        metrics.counter(cname, 1i64, tags)?
+    }
+    metrics.record_duration(duration_name, duration, tags)?
+}
+
+priv fn record_buffered(
+    b: BufferedMetrics,
+    count_name: Option<str>,
+    duration_name: str,
+    duration: std.time.Duration,
+    tags: [(str, str)],
+) fails { MetricsError } {
+    if tags.len() > MAX_TAGS {
+        fail .OperationMetadataTooLarge
+    }
+    let total_bytes: u64 = match count_name {
+        .Some(c) => std.u64.saturating_add(c.len(), duration_name.len()),
+        .None => duration_name.len(),
+    }
+    for (k, v) in tags {
+        total_bytes = std.u64.saturating_add(total_bytes, k.len())
+        total_bytes = std.u64.saturating_add(total_bytes, v.len())
+    }
+    if total_bytes > MAX_METADATA_BYTES {
+        fail .OperationMetadataTooLarge
+    }
+    if count_name is .Some(c) {
+        validate_buffered_metric_name(c)?
+    }
+    validate_buffered_metric_name(duration_name)?
+    for (k, v) in tags {
+        validate_tag_key(k)?
+        validate_tag_value(v)?
+    }
+    b.state.with_mutex { mut st =>
+        let current = std.mem.replace(mut st, .Disabled)
+        match move current {
+            .Startup(pending) => {
+                if pending.len() < MAX_PENDING_OPERATIONS {
+                    let copied = Vec.with_capacity<(str, str)>(tags.len())
+                    for (k, v) in tags { copied.push((k.clone(), v.clone())) }
+                    pending.push(PendingOperation {
+                        count_name: count_name.clone(),
+                        duration_name: duration_name.clone(),
+                        duration,
+                        tags: move copied,
+                    })
+                }
+                close_buffer_state(std.mem.replace(mut st, .Startup(move pending)))
+            },
+            .Ready { destination, active } => {
+                let res = try record_pair_to_client(destination, count_name, duration_name, duration, tags)
+                close_buffer_state(std.mem.replace(mut st, .Ready { destination: move destination, active: move active }))
+                if res is .Err(e) { fail e }
+            },
+            .Disabled => {},
+        }
+    }
+}
+
+pub fn BufferedMetrics.record_operation(
+    b: BufferedMetrics,
+    count_name: str,
+    duration_name: str,
+    duration: std.time.Duration,
+    tags: [(str, str)],
+) fails { MetricsError } {
+    record_buffered(b, .Some(count_name.clone()), duration_name, duration, tags)?
+}
+
+pub fn BufferedMetrics.record_duration(
+    b: BufferedMetrics,
+    duration_name: str,
+    duration: std.time.Duration,
+    tags: [(str, str)],
+) fails { MetricsError } {
+    record_buffered(b, .None, duration_name, duration, tags)?
+}
+
+pub fn BufferedMetrics.enable(b: BufferedMetrics, metrics: MetricsClient) {
+    let active_slot: Option<std.sync.Shared<std.sync.Mutex<ActiveSlot>>> =
+        if metrics.active is .Some(slot) { .Some(slot.share()) } else { .None }
+    if active_slot is .Some(slot) {
+        let new_inner = metrics.inner.share()
+        slot.with_mutex { mut s =>
+            let prev = std.mem.replace(mut s.current, .Some(move new_inner))
+            if move prev is .Some(old) {
+                std.sync.Shared.release_mutex_with(move old) { move ost => close_client_state(move ost) }
+            }
+        }
+    }
+    let direct = MetricsClient { inner: metrics.inner.share(), active: .None }
+    b.state.with_mutex { mut st =>
+        let old = std.mem.replace(mut st, .Ready { destination: move direct, active: move active_slot })
+        match move old {
+            .Startup(pending) => {
+                if st is .Ready { destination, .. } {
+                    for op in pending {
+                        let _ = try record_pair_to_client(
+                            destination,
+                            op.count_name,
+                            op.duration_name,
+                            op.duration,
+                            op.tags.view_of(),
+                        )
+                    }
+                }
+            },
+            .Ready { destination, active } => {
+                MetricsClient.close(move destination)
+                if move active is .Some(slot) {
+                    std.sync.Shared.release_mutex_with(move slot) { move s => close_active_slot(move s) }
+                }
+            },
+            .Disabled => {},
+        }
+    }
+}
+
+pub fn BufferedMetrics.disable(b: BufferedMetrics, move owner: Option<MetricsClient>) {
+    let owner_id: Option<u64> = match move owner {
+        .Some(o) => {
+            let id = client_inner_id(o)
+            MetricsClient.close(move o)
+            .Some(id)
+        },
+        .None => .None,
+    }
+    b.state.with_mutex { mut st =>
+        let should_disable = match st {
+            .Startup(_) => owner_id is .None,
+            .Ready { destination, .. } => {
+                if owner_id is .Some(id) {
+                    id == client_inner_id(destination)
+                } else {
+                    false
+                }
+            },
+            .Disabled => false,
+        }
+        if should_disable {
+            let old = std.mem.replace(mut st, .Disabled)
+            match move old {
+                .Ready { destination, active } => {
+                    if active is .Some(slot) {
+                        slot.with_mutex { mut s =>
+                            let prev = std.mem.replace(mut s.current, .None)
+                            if move prev is .Some(old_inner) {
+                                std.sync.Shared.release_mutex_with(move old_inner) { move ost => close_client_state(move ost) }
+                            }
+                        }
+                    }
+                    MetricsClient.close(move destination)
+                    if move active is .Some(slot) {
+                        std.sync.Shared.release_mutex_with(move slot) { move s => close_active_slot(move s) }
+                    }
+                },
+                .Startup(_) | .Disabled => {},
+            }
+        }
+    }
+}
+
+pub fn BufferedMetrics.suspend(b: BufferedMetrics, metrics: MetricsClient) {
+    let target_id = client_inner_id(metrics)
+    b.state.with_mutex { mut st =>
+        let matches_owner = match st {
+            .Ready { destination, .. } => client_inner_id(destination) == target_id,
+            _ => false,
+        }
+        if matches_owner {
+            let old = std.mem.replace(mut st, .Startup([]))
+            match move old {
+                .Ready { destination, active } => {
+                    if active is .Some(slot) {
+                        slot.with_mutex { mut s =>
+                            let prev = std.mem.replace(mut s.current, .None)
+                            if move prev is .Some(old_inner) {
+                                std.sync.Shared.release_mutex_with(move old_inner) { move ost => close_client_state(move ost) }
+                            }
+                        }
+                    }
+                    MetricsClient.close(move destination)
+                    if move active is .Some(slot) {
+                        std.sync.Shared.release_mutex_with(move slot) { move s => close_active_slot(move s) }
+                    }
+                },
+                .Startup(_) | .Disabled => {},
+            }
+        }
+    }
+}
+
+pub fn BufferedMetrics.pending_len(b: BufferedMetrics) -> u64 {
+    b.state.with_mutex { mut st =>
+        match st {
+            .Startup(pending) => pending.len(),
+            _ => 0u64,
+        }
+    }
+}
+
+// --- Process-wide OtelGlobal registry ---
+
+pub struct OtelGlobal {
+    priv active: std.sync.Shared<std.sync.Mutex<ActiveSlot>>
+    pub buffered: BufferedMetrics
+    priv process_started: std.sync.Shared<std.sync.Atomic<bool>>
+    priv tracestate: std.sync.Shared<std.sync.Mutex<Map<str, Map<str, str>>>>
+}
+
+pub fn OtelGlobal.new() -> OtelGlobal {
+    OtelGlobal {
+        active: std.sync.Shared.new_mutex(ActiveSlot { current: .None }),
+        buffered: BufferedMetrics.new(),
+        process_started: std.sync.Shared.new_atomic(false),
+        tracestate: std.sync.Shared.new_mutex(Map.new<str, Map<str, str>>()),
+    }
+}
+
+pub fn OtelGlobal.share(g: OtelGlobal) -> OtelGlobal {
+    OtelGlobal {
+        active: g.active.share(),
+        buffered: g.buffered.share(),
+        process_started: g.process_started.share(),
+        tracestate: g.tracestate.share(),
+    }
+}
+
+pub fn OtelGlobal.close(move g: OtelGlobal) {
+    BufferedMetrics.close(move g.buffered)
+    std.sync.Shared.release_mutex_with(move g.active) { move s => close_active_slot(move s) }
+    std.sync.Shared.release_atomic(move g.process_started)
+    std.sync.Shared.release_mutex(move g.tracestate)
+}
+
+pub fn OtelGlobal.install_metrics(g: OtelGlobal, move metrics: MetricsClient) -> MetricsClient {
+    if move metrics.active is .Some(old) {
+        std.sync.Shared.release_mutex_with(move old) { move s => close_active_slot(move s) }
+    }
+    metrics.active = .Some(g.active.share())
+    g.buffered.enable(metrics)
+    move metrics
+}
+
+pub fn OtelGlobal.global_metrics(g: OtelGlobal) -> Option<MetricsClient> {
+    let inner: Option<std.sync.Shared<std.sync.Mutex<MetricsClientState>>> = g.active.with_mutex { mut s =>
+        if s.current is .Some(cur) { Option.Some(cur.share()) } else { Option.None }
+    }
+    match move inner {
+        .Some(shared) => .Some(MetricsClient { inner: move shared, active: .Some(g.active.share()) }),
+        .None => .None,
+    }
+}
+
+pub fn OtelGlobal.disable_global_recording(g: OtelGlobal, owner: MetricsClient) {
+    g.buffered.disable(.Some(owner.share()))
+}
+
+pub fn OtelGlobal.suspend_metrics(g: OtelGlobal, metrics: MetricsClient) {
+    g.buffered.suspend(metrics)
+}
+
+pub fn OtelGlobal.global_statsig_settings(g: OtelGlobal) -> Option<StatsigMetricsSettings> {
+    let inner: Option<std.sync.Shared<std.sync.Mutex<MetricsClientState>>> = g.active.with_mutex { mut s =>
+        if s.current is .Some(cur) { Option.Some(cur.share()) } else { Option.None }
+    }
+    let .Some(shared) = move inner else { return .None }
+    defer std.sync.Shared.release_mutex_with(move shared) { move st => close_client_state(move st) }
+    shared.with_mutex { mut st =>
+        if st.network_policy_managed { return .None }
+        st.statsig_settings.clone()
+    }
+}
+
+pub fn OtelGlobal.record_model_catalog_lookup(
+    g: OtelGlobal,
+    purpose: CatalogLookupPurpose,
+    outcome: CatalogLookupResult,
+    source: CatalogLookupSource,
+) {
+    if g.global_metrics() is .Some(m) {
+        m.record_catalog_lookup(purpose, outcome, source)
+        MetricsClient.close(move m)
+    }
+}
+
+pub fn OtelGlobal.record_process_start_once(
+    g: OtelGlobal,
+    metrics: MetricsClient,
+    originator: str,
+) -> bool fails { MetricsError } {
+    let (_, swapped) = g.process_started.with { flag =>
+        flag.compare_exchange(false, true, .Relaxed, .Relaxed)
+    }
+    if !swapped { return false }
+    metrics.counter(PROCESS_START_METRIC, 1i64, [(ORIGINATOR_TAG, bounded_originator_tag_value(originator))])?
+    true
+}
+
+pub fn OtelGlobal.set_tracestate_entries(
+    g: OtelGlobal,
+    entries: Map<str, Map<str, str>>,
+) fails { OtelError } {
+    validate_tracestate_entries(entries)?
+    g.tracestate.with_mutex { mut cur => cur = entries.clone() }
+}
+
+pub fn OtelGlobal.tracestate_entries(g: OtelGlobal) -> Map<str, Map<str, str>> {
+    g.tracestate.with_mutex { mut cur => cur.clone() }
+}

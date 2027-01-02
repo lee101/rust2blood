@@ -1,0 +1,127 @@
+// Reads and binds Desktop-compatible thread ownership for managed worktrees.
+// Stores a versioned `codex-thread.json` record in each worktree's Git metadata.
+
+priv const OWNER_FILENAME: str = "codex-thread.json"
+priv const OWNER_VERSION: u8 = 1
+
+@derive(std.Eq, std.Json)
+priv struct OwnerRecord {
+    version: u8,
+    @std.Json(rename: "ownerThreadId") owner_thread_id: str,
+}
+
+priv fn wt_encode_owner_record(record: OwnerRecord) -> str {
+    std.json.encode(record)
+}
+
+priv fn wt_decode_owner_record(bytes: [u8]) -> Option<OwnerRecord> {
+    let text = std.text.from_utf8_slice(bytes) catch { _ => { return .None } }
+    let val = std.json.Value.parse(text) catch { _ => { return .None } }
+    let .Object { keys, values } = val else { return .None }
+    let version: Option<u8> = .None
+    let owner_thread_id: Option<str> = .None
+    for i in 0..keys.len() {
+        let key = keys[i]
+        let value = values[i]
+        if key == "version" {
+            let .Some(v) = wt_json_exact_u64(value) else { return .None }
+            if v > 255 { return .None }
+            version = .Some(v.to_u8())
+        } else if key == "ownerThreadId" {
+            let .Some(s) = value.as_str() else { return .None }
+            owner_thread_id = .Some(s.clone())
+        } else {
+            // deny_unknown_fields
+            return .None
+        }
+    }
+    let .Some(ver) = version else { return .None }
+    let .Some(tid) = owner_thread_id else { return .None }
+    .Some(OwnerRecord { version: ver, owner_thread_id: move tid })
+}
+
+priv fn wt_metadata_path(
+    checkout: str,
+) -> str needs { std.sys.Env, std.sys.Process } fails { WorktreeError } {
+    let rel = wt_git_path(checkout, ["rev-parse", "--git-path", OWNER_FILENAME])?
+    wt_join_path(checkout, rel)
+}
+
+priv fn wt_metadata_owner(
+    checkout: str,
+) -> Option<str> needs { std.sys.Fs, std.sys.Env, std.sys.Process } fails { WorktreeError } {
+    let path = wt_metadata_path(checkout)?
+    let not_found = false
+    let contents = std.sys.Fs.read(path) catch {
+        err => {
+            if err.kind is .NotFound {
+                not_found = true
+                Vec.new<u8>()
+            } else {
+                fail wt_ctx("cannot read worktree owner at $path", std.text.show(err))
+            }
+        }
+    }
+    if not_found {
+        return .None
+    }
+    let .Some(record) = wt_decode_owner_record(contents) else {
+        fail wt_err("invalid worktree owner at $path")
+    }
+    if record.version != OWNER_VERSION || record.owner_thread_id.is_empty() {
+        fail wt_err("invalid worktree owner at $path")
+    }
+    .Some(move record.owner_thread_id)
+}
+
+priv fn wt_metadata_bind_thread(
+    checkout: str,
+    thread_id: str,
+) needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Random } fails { WorktreeError } {
+    if thread_id.is_empty() {
+        fail wt_err("worktree owner thread ID cannot be empty")
+    }
+    if wt_metadata_owner(checkout)? is .Some(existing) {
+        if existing == thread_id {
+            return
+        }
+        fail wt_err("worktree already belongs to thread $existing")
+    }
+
+    let path = wt_metadata_path(checkout)?
+    let .Some(_dir) = wt_parent_dir(path) else {
+        fail wt_err("worktree metadata has no parent")
+    }
+    let payload = wt_encode_owner_record(OwnerRecord {
+        version: OWNER_VERSION,
+        owner_thread_id: thread_id.clone(),
+    })
+
+    // Atomic create-new (O_CREAT | O_EXCL) publishes without clobbering any concurrent writer.
+    match try std.sys.Fs.open(path, .CreateNew) {
+        .Err(err) => {
+            if err.kind is .Exists {
+                if wt_metadata_owner(checkout)? == .Some(thread_id.clone()) {
+                    return
+                }
+                fail wt_err("worktree was concurrently assigned to another thread")
+            }
+            fail wt_ctx("cannot write worktree owner at $path", std.text.show(err))
+        },
+        .Ok(fd) => {
+            let write_ok = true
+            let write_err = ""
+            std.sys.Fs.write_all(fd, std.bytes.of_str(payload)) catch {
+                err => {
+                    write_ok = false
+                    write_err = std.text.show(err)
+                }
+            }
+            std.sys.Fs.close_quiet(move fd)
+            if !write_ok {
+                std.sys.Fs.remove(path) catch { _ => {} }
+                fail wt_ctx("cannot write worktree owner at $path", write_err)
+            }
+        },
+    }
+}

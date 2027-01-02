@@ -1,0 +1,497 @@
+// Support for `-c key=value` overrides, legacy key usage tracking, and conversation flags.
+
+/// CLI option that captures arbitrary configuration overrides specified as `-c key=value`.
+pub struct CliConfigOverrides {
+    pub raw_overrides: Vec<str>,
+}
+
+pub fn CliConfigOverrides.default() -> CliConfigOverrides {
+    CliConfigOverrides { raw_overrides: Vec.new<str>() }
+}
+
+pub fn CliConfigOverrides.duplicate(o: CliConfigOverrides) -> CliConfigOverrides {
+    let out = Vec.with_capacity<str>(o.raw_overrides.len())
+    for s in o.raw_overrides { out.push(s.clone()) }
+    CliConfigOverrides { raw_overrides: move out }
+}
+
+/// Prepend root-level config flags so they have lower precedence than
+/// command-specific flags parsed after a subcommand.
+pub fn CliConfigOverrides.prepend_root_overrides(mut overrides: CliConfigOverrides, root_overrides: CliConfigOverrides) {
+    let merged = Vec.with_capacity<str>(root_overrides.raw_overrides.len() + overrides.raw_overrides.len())
+    for s in root_overrides.raw_overrides { merged.push(s.clone()) }
+    for s in overrides.raw_overrides { merged.push(s.clone()) }
+    overrides.raw_overrides = move merged
+}
+
+priv fn split_ascii_ws(s: str) -> Vec<str> {
+    let out = Vec.new<str>()
+    let n = s.len()
+    let i: u64 = 0
+    while i < n {
+        while i < n {
+            let b = s.byte(i)
+            if b == 32 || b == 9 || b == 10 || b == 12 || b == 13 { i += 1 } else { break }
+        }
+        let start = i
+        while i < n {
+            let b = s.byte(i)
+            if b == 32 || b == 9 || b == 10 || b == 12 || b == 13 { break }
+            i += 1
+        }
+        if i > start { out.push(s[start..i].clone()) }
+    }
+    move out
+}
+
+priv fn trim_quotes(s: str) -> str {
+    let t = std.text.trim(s)
+    let start: u64 = 0
+    let end = t.len()
+    while start < end && (t.byte(start) == 34 || t.byte(start) == 39) { start += 1 }
+    while end > start && (t.byte(end - 1) == 34 || t.byte(end - 1) == 39) { end -= 1 }
+    t[start..end].clone()
+}
+
+priv fn split_once_char(s: str, ch: u8) -> Option<(str, str)> {
+    for i in 0..s.len() {
+        if s.byte(i) == ch {
+            return .Some((s[0..i].clone(), s[i + 1..s.len()].clone()))
+        }
+    }
+    .None
+}
+
+priv fn split_by_dot(s: str) -> Vec<str> {
+    let out = Vec.new<str>()
+    let start: u64 = 0
+    for i in 0..s.len() {
+        if s.byte(i) == 46 {
+            out.push(s[start..i].clone())
+            start = i + 1
+        }
+    }
+    out.push(s[start..s.len()].clone())
+    move out
+}
+
+priv fn legacy_field(parent: str, segment: str) -> Result<str, str> {
+    let fields = legacy_fields_for(parent)
+    if fields == "**" {
+        return .Ok(parent.clone())
+    }
+    let sep = if parent.is_empty() { "" } else { "." }
+    let tokens = split_ascii_ws(fields)
+    let has_star = false
+    for tok in tokens {
+        if tok == segment {
+            return .Ok("${parent}${sep}${tok}")
+        }
+        if tok == "*" { has_star = true }
+    }
+    if has_star {
+        return .Ok("${parent}${sep}*")
+    }
+    .Err("unknown configuration field `${parent}${sep}${segment}` for -c/--config. Use a dedicated flag or set the key in config.toml.")
+}
+
+priv fn name_guardian_positions(raw_path: str, mut value: TomlValue, validating: bool) -> Result<(), str> {
+    let path: str = if raw_path.starts_with("profiles.") {
+        let rest = raw_path[9..raw_path.len()].clone()
+        match split_once_char(rest, 46) {
+            .Some((_, key)) => key,
+            .None => "",
+        }
+    } else {
+        raw_path.clone()
+    }
+
+    if path == "features.guardianv3" || path == "features.guardianv3.housekeeper" || path == "features.guardianv3.reviewer" {
+        if value is .Array(items) {
+            let fields = split_ascii_ws(legacy_fields_for(path))
+            if !validating && path != "features.guardianv3.housekeeper" {
+                let updated = Vec.with_capacity<TomlValue>(items.len())
+                for i in 0..items.len() {
+                    let item = items[i].clone_val()
+                    if i < fields.len() {
+                        let r = name_guardian_positions("${path}.${fields[i]}", mut item, validating)
+                        if r is .Err(e) { return .Err(e) }
+                    }
+                    updated.push(move item)
+                }
+                value = .Array(move updated)
+                return .Ok(())
+            }
+            if items.len() > fields.len() {
+                return .Err("too many positional fields for `${path}` in -c/--config")
+            }
+            let tbl = Map.new<str, TomlValue>()
+            for i in 0..items.len() {
+                tbl.insert(fields[i].clone(), items[i].clone_val())
+            }
+            value = .Table(move tbl)
+        }
+    }
+
+    if value is .Table(tbl) {
+        let keys = tbl.keys()
+        keys.sort()
+        let updated = Map.new<str, TomlValue>()
+        for k in keys {
+            let .Some(child_ref) = tbl.get_view(k) else { continue }
+            let child = child_ref.clone_val()
+            let child_path: Option<str> = if path == "profiles" {
+                .Some("")
+            } else if path == "" && k == "features" {
+                .Some("features")
+            } else if path == "features" && k == "guardianv3" {
+                .Some("features.guardianv3")
+            } else if path == "features.guardianv3" && k == "housekeeper" {
+                .Some("features.guardianv3.housekeeper")
+            } else if path == "features.guardianv3" && k == "reviewer" {
+                .Some("features.guardianv3.reviewer")
+            } else {
+                .None
+            }
+            if child_path is .Some(cp) {
+                let r = name_guardian_positions(cp, mut child, validating)
+                if r is .Err(e) { return .Err(e) }
+            }
+            updated.insert(k.clone(), move child)
+        }
+        value = .Table(move updated)
+    }
+    .Ok(())
+}
+
+priv fn collect_legacy_keys(path: str, value: TomlValue, mut keys: Map<str, bool>) -> Result<(), str> {
+    match value {
+        .Table(tbl) => {
+            if !tbl.is_empty() && legacy_fields_for(path) != "**" {
+                let names = tbl.keys()
+                names.sort()
+                for name in names {
+                    let next_path_res = legacy_field(path, name)
+                    let .Ok(next_path) = next_path_res else {
+                        let .Err(e) = next_path_res else { return .Err("unknown field") }
+                        return .Err(e)
+                    }
+                    if tbl.get_view(name) is .Some(child) {
+                        let r = collect_legacy_keys(next_path, child.clone_val(), mut keys)
+                        if r is .Err(e) { return .Err(e) }
+                    }
+                }
+                return .Ok(())
+            }
+        },
+        .Array(items) => {
+            if !items.is_empty() {
+                for item in items {
+                    let r = collect_legacy_keys(path, item.clone_val(), mut keys)
+                    if r is .Err(e) { return .Err(e) }
+                }
+                return .Ok(())
+            }
+        },
+        _ => {},
+    }
+    let canonical = match path {
+        "agents.max_threads" => "agents.max_concurrent_threads_per_session",
+        "memories.no_memories_if_mcp_or_web_search" => "memories.disable_on_external_context",
+        "tui.whimsy" => "tui.effects.starfield",
+        "ghost_snapshot.ignore_untracked_files_over_bytes" => "ghost_snapshot.ignore_large_untracked_files",
+        "ghost_snapshot.large_untracked_dir_warning_threshold" => "ghost_snapshot.ignore_large_untracked_dirs",
+        _ => path.clone(),
+    }
+    keys.insert(canonical, true)
+    .Ok(())
+}
+
+priv fn canonicalize_override_key(key: str) -> str {
+    if key == "use_legacy_landlock" {
+        "features.use_legacy_landlock"
+    } else {
+        key.clone()
+    }
+}
+
+priv fn parse_entries(raw_overrides: [str], validating: bool) -> Result<Vec<(str, TomlValue)>, str> {
+    let out = Vec.new<(str, TomlValue)>()
+    for s in raw_overrides {
+        if validating {
+            match split_once_char(s, 61) {
+                .Some((k, _)) => {
+                    if std.text.trim(k).is_empty() { continue }
+                },
+                .None => { continue },
+            }
+        }
+        let .Some((raw_key, raw_val)) = split_once_char(s, 61) else {
+            return .Err("Invalid override (missing '='): ${s}")
+        }
+        let key = std.text.trim(raw_key).clone()
+        let value_str = std.text.trim(raw_val).clone()
+        if key.is_empty() {
+            return .Err("Empty key in override: ${s}")
+        }
+        let value: TomlValue = match parse_toml_value(value_str) {
+            .Ok(v) => move v,
+            .Err(_) => .String(trim_quotes(value_str)),
+        }
+        let pos_res = name_guardian_positions(key, mut value, validating)
+        if pos_res is .Err(e) { return .Err(e) }
+        out.push((canonicalize_override_key(key), move value))
+    }
+    .Ok(move out)
+}
+
+/// Parse CLI overrides into ordered paths and TOML values.
+pub fn CliConfigOverrides.parse_overrides(overrides: CliConfigOverrides) -> Result<Vec<(str, TomlValue)>, str> {
+    parse_entries(overrides.raw_overrides.view_of(), false)
+}
+
+/// Validate explicit `-c` arguments before dedicated flags are expanded.
+/// Returned names are sorted, deduplicated, and come from the frozen vocabulary.
+pub fn CliConfigOverrides.legacy_keys(overrides: CliConfigOverrides) -> Result<Vec<str>, str> {
+    let entries_res = parse_entries(overrides.raw_overrides.view_of(), true)
+    let .Ok(entries) = entries_res else {
+        let .Err(e) = entries_res else { return .Err("failed to parse overrides") }
+        return .Err(e)
+    }
+    let key_set = Map.new<str, bool>()
+    for (path, value) in entries {
+        let field = ""
+        let segments = split_by_dot(path)
+        for seg in segments {
+            match legacy_field(field, seg) {
+                .Ok(next_f) => { field = move next_f },
+                .Err(e) => return .Err(e),
+            }
+        }
+        let c_res = collect_legacy_keys(field, value.clone_val(), mut key_set)
+        if c_res is .Err(e) { return .Err(e) }
+    }
+    let sorted = key_set.keys()
+    sorted.sort()
+    .Ok(move sorted)
+}
+
+/// Collects `-c` / `--config` overrides across command boundaries in argument order.
+/// Expects argv starting at index 0 (program name) or flags directly; stops scanning at `--`.
+pub fn collect_config_overrides(args: [str]) -> Result<CliConfigOverrides, str> {
+    let out = Vec.new<str>()
+    let i: u64 = 0
+    while i < args.len {
+        let arg = args[i]
+        if arg == "--" { break }
+        if arg == "-c" || arg == "--config" {
+            if i + 1 >= args.len {
+                return .Err("a value is required for '${arg} <key=value>' but none was supplied")
+            }
+            out.push(args[i + 1].clone())
+            i += 2
+            continue
+        }
+        if arg.starts_with("--config=") {
+            out.push(arg[9..arg.len()].clone())
+            i += 1
+            continue
+        }
+        if arg.starts_with("-c=") {
+            out.push(arg[3..arg.len()].clone())
+            i += 1
+            continue
+        }
+        if arg.starts_with("-c") && arg.len() > 2 {
+            out.push(arg[2..arg.len()].clone())
+            i += 1
+            continue
+        }
+        i += 1
+    }
+    .Ok(CliConfigOverrides { raw_overrides: move out })
+}
+
+// --- OverrideUsage ---
+
+pub struct OverrideMetricEvent {
+    pub metric: str,
+    pub tags: Vec<(str, str)>,
+}
+
+/// Counts explicit legacy overrides once per launch, using only names from the frozen schema.
+pub struct OverrideUsage {
+    priv keys: Vec<str>,
+    priv explicit_entries: u64,
+}
+
+pub fn OverrideUsage.default() -> OverrideUsage {
+    OverrideUsage { keys: Vec.new<str>(), explicit_entries: 0 }
+}
+
+pub fn OverrideUsage.duplicate(u: OverrideUsage) -> OverrideUsage {
+    let ks = Vec.with_capacity<str>(u.keys.len())
+    for k in u.keys { ks.push(k.clone()) }
+    OverrideUsage { keys: move ks, explicit_entries: u.explicit_entries }
+}
+
+pub fn OverrideUsage.capture(overrides: CliConfigOverrides) -> Result<OverrideUsage, str> {
+    match overrides.legacy_keys() {
+        .Ok(keys) => .Ok(OverrideUsage { keys: move keys, explicit_entries: overrides.raw_overrides.len() }),
+        .Err(e) => .Err(e),
+    }
+}
+
+/// Whether an explicit override matched this key in the frozen schema.
+pub fn OverrideUsage.contains(usage: OverrideUsage, key: str) -> bool {
+    // keys is sorted; binary search is O(log n)
+    let lo: u64 = 0
+    let hi = usage.keys.len()
+    while lo < hi {
+        let mid = lo + (hi - lo) / 2
+        match usage.keys[mid].cmp(key) {
+            .Equal => return true,
+            .Less => lo = mid + 1,
+            .Greater => hi = mid,
+        }
+    }
+    false
+}
+
+/// Dispatch prepends explicit root entries before expanding dedicated flags.
+pub fn OverrideUsage.explicit_entries(usage: OverrideUsage) -> u64 {
+    usage.explicit_entries
+}
+
+pub fn OverrideUsage.keys(usage: OverrideUsage) -> Vec<str> {
+    let out = Vec.with_capacity<str>(usage.keys.len())
+    for k in usage.keys { out.push(k.clone()) }
+    move out
+}
+
+priv fn replace_star_with_underscore(s: str) -> str {
+    let out = ""
+    let start: u64 = 0
+    for i in 0..s.len() {
+        if s.byte(i) == 42 {
+            if i > start { out.push(s[start..i]) }
+            out.push("_")
+            start = i + 1
+        }
+    }
+    if start < s.len() { out.push(s[start..s.len()]) }
+    out
+}
+
+/// Pure metric event builder for `OverrideUsage.record`.
+pub fn OverrideUsage.record_events(
+    usage: OverrideUsage,
+    analytics_enabled: Option<bool>,
+    command: str,
+    sole_exclusion: str,
+) -> Vec<OverrideMetricEvent> {
+    let events = Vec.new<OverrideMetricEvent>()
+    if analytics_enabled is .Some(false) { return move events }
+    if usage.keys.is_empty() { return move events }
+    let keys_tag = if usage.keys.len() == 1 { "single" } else { "multiple" }
+    let base_tags = Vec.new<(str, str)>()
+    base_tags.push(("command", command.clone()))
+    base_tags.push(("sole_daemon_exclusion", sole_exclusion.clone()))
+    base_tags.push(("keys", keys_tag.clone()))
+    events.push(OverrideMetricEvent { metric: "codex.cli.config_override.launch", tags: move base_tags })
+    for k in usage.keys {
+        let key_tags = Vec.new<(str, str)>()
+        key_tags.push(("command", command.clone()))
+        key_tags.push(("sole_daemon_exclusion", sole_exclusion.clone()))
+        key_tags.push(("keys", keys_tag.clone()))
+        key_tags.push(("key", replace_star_with_underscore(k)))
+        events.push(OverrideMetricEvent { metric: "codex.cli.config_override.key", tags: move key_tags })
+    }
+    move events
+}
+
+// --- ConversationFlag ---
+
+@derive(std.Eq)
+pub struct ConversationFlag {
+    pub key: str,
+    pub usage: str,
+    pub advice: str,
+}
+
+pub const CONVERSATION_FLAG_SUBAGENTS: ConversationFlag = ConversationFlag {
+    key: "agents.enabled",
+    usage: "--subagents or --no-subagents",
+    advice: "",
+}
+pub const CONVERSATION_FLAG_APPROVALS_REVIEWER: ConversationFlag = ConversationFlag {
+    key: "approvals_reviewer",
+    usage: "--approvals-reviewer <VALUE>",
+    advice: "",
+}
+pub const CONVERSATION_FLAG_READ_MEMORIES: ConversationFlag = ConversationFlag {
+    key: "memories.use_memories",
+    usage: "--read-memories or --no-read-memories",
+    advice: "",
+}
+pub const CONVERSATION_FLAG_EFFORT: ConversationFlag = ConversationFlag {
+    key: "model_reasoning_effort",
+    usage: "--effort <LEVEL>",
+    advice: "",
+}
+pub const CONVERSATION_FLAG_REASONING_SUMMARY: ConversationFlag = ConversationFlag {
+    key: "model_reasoning_summary",
+    usage: "--reasoning-summary <VALUE>",
+    advice: "",
+}
+pub const CONVERSATION_FLAG_VERBOSITY: ConversationFlag = ConversationFlag {
+    key: "model_verbosity",
+    usage: "--verbosity <VALUE>",
+    advice: "",
+}
+pub const CONVERSATION_FLAG_SERVICE_TIER: ConversationFlag = ConversationFlag {
+    key: "service_tier",
+    usage: "--service-tier <TIER>",
+    advice: "",
+}
+pub const CONVERSATION_FLAG_WEB_SEARCH: ConversationFlag = ConversationFlag {
+    key: "web_search",
+    usage: "--web-search <MODE>",
+    advice: "",
+}
+
+fn conversation_flag_keys() -> Vec<str> {
+    let ks = Vec.new<str>()
+    ks.push("agents.enabled")
+    ks.push("approvals_reviewer")
+    ks.push("memories.use_memories")
+    ks.push("model")
+    ks.push("model_reasoning_effort")
+    ks.push("model_reasoning_summary")
+    ks.push("model_verbosity")
+    ks.push("service_tier")
+    ks.push("web_search")
+    move ks
+}
+
+pub fn ConversationFlag.deprecation_warning(flag: ConversationFlag, used: OverrideUsage) -> Option<str> {
+    if used.contains(flag.key) {
+        .Some("Warning: -c/--config for ${flag.key} is deprecated. Use ${flag.usage}${flag.advice}.")
+    } else {
+        .None
+    }
+}
+
+pub fn ConversationFlag.select<T>(flag: ConversationFlag, used: OverrideUsage, move selected: Option<T>) -> Option<T> needs { std.sys.Stdio } {
+    if flag.deprecation_warning(used) is .Some(msg) {
+        std.sys.Stdio.eprintln(msg)
+    }
+    move selected
+}
+
+pub fn ConversationFlag.apply(flag: ConversationFlag, used: OverrideUsage, mut cli: CliConfigOverrides, move value: Option<TomlValue>) needs { std.sys.Stdio } {
+    let val = flag.select<TomlValue>(used, move value)
+    if val is .Some(v) {
+        cli.raw_overrides.push("${flag.key}=${v.to_toml_string()}")
+    }
+}

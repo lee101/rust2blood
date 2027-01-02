@@ -1,0 +1,2145 @@
+
+// Session telemetry, structured log/trace event emission, tool result previews,
+// agent response deduplication, guardian assessments, skill invocations, subagent lifecycle,
+// and additional context / world state coverage.
+
+pub const TRUNCATION_NOTICE: str = "[... telemetry preview truncated ...]"
+pub const MAX_RESPONSE_BYTES: u64 = 65536u64
+pub const MAX_RATIONALE_BYTES: u64 = 65536u64
+
+priv const SSE_UNKNOWN_KIND: str = "unknown"
+priv const WEBSOCKET_UNKNOWN_KIND: str = "unknown"
+priv const RESPONSES_WEBSOCKET_TIMING_KIND: str = "responsesapi.websocket_timing"
+priv const RESPONSES_WEBSOCKET_TIMING_METRICS_FIELD: str = "timing_metrics"
+priv const RESPONSES_API_OVERHEAD_FIELD: str = "responses_duration_excl_engine_and_client_tool_time_ms"
+priv const RESPONSES_API_INFERENCE_FIELD: str = "engine_service_total_ms"
+priv const RESPONSES_API_ENGINE_IAPI_TTFT_FIELD: str = "engine_iapi_ttft_total_ms"
+priv const RESPONSES_API_ENGINE_SERVICE_TTFT_FIELD: str = "engine_service_ttft_total_ms"
+priv const RESPONSES_API_ENGINE_IAPI_TBT_FIELD: str = "engine_iapi_tbt_across_engine_calls_ms"
+priv const RESPONSES_API_ENGINE_SERVICE_TBT_FIELD: str = "engine_service_tbt_across_engine_calls_ms"
+
+@derive(Copy, std.Eq)
+pub enum ToolDecisionSource {
+    AutomatedReviewer,
+    Config,
+    User,
+}
+
+impl std.Show for ToolDecisionSource {
+    fn show(s: Self, mut out: str) {
+        match s {
+            .AutomatedReviewer => out.push("AutomatedReviewer"),
+            .Config => out.push("Config"),
+            .User => out.push("User"),
+        }
+    }
+}
+
+impl std.Json for ToolDecisionSource {
+    fn to_json(x: Self, mut out: [u8], mut at: u64) {
+        match x {
+            .AutomatedReviewer => std.json.put(mut out, mut at, "\"automated_reviewer\""),
+            .Config => std.json.put(mut out, mut at, "\"config\""),
+            .User => std.json.put(mut out, mut at, "\"user\""),
+        }
+    }
+    fn from_json(bytes: [u8], mut at: u64) -> Self fails { std.json.Bad } {
+        ToolDecisionSource.from_json_at(bytes, mut at, 0)?
+    }
+    fn from_json_at(bytes: [u8], mut at: u64, depth: u64) -> Self fails { std.json.Bad } {
+        let label = std.Json.from_json_at<str>(bytes, mut at, depth)?
+        match label {
+            "automated_reviewer" => .AutomatedReviewer,
+            "config" => .Config,
+            "user" => .User,
+            _ => fail std.json.Bad { at, expected: "ToolDecisionSource", found: .Str },
+        }
+    }
+    fn absent() -> Self fails { std.json.Bad } {
+        fail std.json.Bad { at: 0, expected: "ToolDecisionSource", found: .Missing }
+    }
+}
+
+/// Coarsens the authentication domain into the dimensions used by telemetry.
+@derive(Copy, std.Eq)
+pub enum TelemetryAuthMode {
+    ApiKey,
+    Chatgpt,
+}
+
+impl std.Show for TelemetryAuthMode {
+    fn show(m: Self, mut out: str) {
+        match m {
+            .ApiKey => out.push("ApiKey"),
+            .Chatgpt => out.push("Chatgpt"),
+        }
+    }
+}
+
+pub fn TelemetryAuthMode.from_auth_mode(mode: @codex-protocol@.AuthMode) -> TelemetryAuthMode {
+    match mode {
+        .ApiKey | .BedrockApiKey | .BedrockAccessKeys => .ApiKey,
+        .Chatgpt
+        | .ChatgptAuthTokens
+        | .Headers
+        | .AgentIdentity
+        | .PersonalAccessToken => .Chatgpt,
+    }
+}
+
+/// Bounds product SKU attribution before it is used in telemetry dimensions.
+pub fn bounded_product_sku(product_sku: Option<str>) -> Option<str> {
+    match product_sku {
+        .None => .None,
+        .Some("") => .None,
+        .Some("codex") => .Some("codex"),
+        .Some(_) => .Some("other"),
+    }
+}
+
+pub fn tool_namespace(tool_name: @codex-protocol@.ToolName) -> str {
+    match tool_name.ns {
+        .Some(ns) => if ns.is_empty() { @codex-protocol@.DEFAULT_FUNCTION_NAMESPACE } else { ns.clone() },
+        .None => @codex-protocol@.DEFAULT_FUNCTION_NAMESPACE,
+    }
+}
+
+/// Formats UTC wall clock timestamp in RFC 3339 millisecond precision (`YYYY-MM-DDTHH:MM:SS.mmmZ`).
+pub fn format_timestamp_millis(ts: std.time.Timestamp) -> str {
+    let dt = std.time.utc(ts)
+    let ms = dt.time.nano / 1000000u32
+    let out = ""
+    std.time.push_date(mut out, dt.date)
+    out.push("T")
+    push_two_digits(mut out, dt.time.hour.to_u64())
+    out.push(":")
+    push_two_digits(mut out, dt.time.minute.to_u64())
+    out.push(":")
+    push_two_digits(mut out, dt.time.second.to_u64())
+    out.push(".")
+    push_three_digits(mut out, ms.to_u64())
+    out.push("Z")
+    move out
+}
+
+priv fn push_two_digits(mut out: str, n: u64) {
+    if n < 10u64 { out.push("0") }
+    out.push("${n}")
+}
+
+priv fn push_three_digits(mut out: str, n: u64) {
+    if n < 10u64 {
+        out.push("00")
+    } else if n < 100u64 {
+        out.push("0")
+    }
+    out.push("${n}")
+}
+
+pub fn timestamp_now() -> str needs { std.sys.Clock } {
+    format_timestamp_millis(std.sys.Clock.wall())
+}
+
+// --- Structured Telemetry Events ---
+
+@derive(std.Eq, std.Json)
+pub struct TelemetryEvent {
+    pub target: str
+    pub event_name: str
+    pub fields: Map<str, str>
+}
+
+pub struct EventSink {
+    priv events: std.sync.Shared<std.sync.Mutex<Vec<TelemetryEvent>>>
+}
+
+pub fn EventSink.new() -> EventSink {
+    EventSink {
+        events: std.sync.Shared.new_mutex(Vec.new<TelemetryEvent>()),
+    }
+}
+
+pub fn EventSink.share(s: EventSink) -> EventSink {
+    EventSink { events: s.events.share() }
+}
+
+pub fn EventSink.close(move s: EventSink) {
+    std.sync.Shared.release_mutex(move s.events)
+}
+
+pub fn EventSink.push(s: EventSink, move ev: TelemetryEvent) {
+    s.events.with_mutex { mut list => list.push(move ev) }
+}
+
+pub fn EventSink.take_events(s: EventSink) -> Vec<TelemetryEvent> {
+    s.events.with_mutex { mut list => std.mem.replace(mut list, Vec.new<TelemetryEvent>()) }
+}
+
+pub fn EventSink.events(s: EventSink) -> Vec<TelemetryEvent> {
+    s.events.with_mutex { mut list => list.clone() }
+}
+
+// --- Tool result preview ---
+
+@derive(std.Eq)
+pub struct ToolResultPreview {
+    pub text: str
+    pub truncated: bool
+}
+
+pub fn telemetry_preview(
+    content: str,
+    limits: @codex-protocol@.ToolResultLogConfig,
+) -> ToolResultPreview {
+    let prefix = @codex-utils-string@.take_bytes_at_char_boundary(content, limits.max_bytes)
+    if prefix.len() == content.len() {
+        return ToolResultPreview { text: content.clone(), truncated: false }
+    }
+    let separator = if prefix.is_empty() || prefix.ends_with("\n") { "" } else { "\n" }
+    ToolResultPreview {
+        text: "${prefix}${separator}${TRUNCATION_NOTICE}",
+        truncated: true,
+    }
+}
+
+// --- Additional context & WorldState events ---
+
+pub struct WorldStateKeyEvent {
+    pub turn_id: str
+    pub key: str
+    pub slug: str
+    pub listed: Option<bool> = .None
+    pub getter_enabled: bool = false
+    pub can_defer: bool = false
+    pub byte_count: u64 = 0u64
+}
+
+pub struct AdditionalContextKeyEvent {
+    pub turn_id: str
+    pub slug: str
+    pub getter_enabled: bool = false
+    pub key: str
+    pub listed: Option<bool> = .None
+    pub can_defer: bool = false
+    pub submitted_value_bytes: Option<u64> = .None
+}
+
+pub fn catalog_membership(listed: Option<bool>) -> str {
+    match listed {
+        .Some(true) => "listed",
+        .Some(false) => "unlisted",
+        .None => "missing_list",
+    }
+}
+
+// --- Skill invocation ---
+
+@derive(Copy, std.Eq)
+pub enum SkillInvocationType {
+    Explicit,
+    Implicit,
+}
+
+pub fn SkillInvocationType.as_str(t: SkillInvocationType) -> str {
+    match t {
+        .Explicit => "explicit",
+        .Implicit => "implicit",
+    }
+}
+
+pub struct SkillInvocationEvent {
+    pub turn_id: str
+    pub skill_name: str
+    pub scope: Option<@codex-protocol@.SkillScope> = .None
+    pub plugin_id: Option<str> = .None
+    pub invocation_type: SkillInvocationType
+}
+
+// --- Subagent lifecycle ---
+
+pub enum SubagentTurnStatus {
+    Started,
+    Completed,
+    Failed(Option<@codex-protocol@.CodexErrorInfo>),
+    Interrupted {
+        reason: @codex-protocol@.TurnAbortReason,
+        error: Option<@codex-protocol@.CodexErrorInfo>,
+    },
+    Suspended,
+}
+
+pub fn SubagentTurnStatus.as_str(s: SubagentTurnStatus) -> str {
+    match s {
+        .Started => "started",
+        .Completed => "completed",
+        .Failed(_) => "failed",
+        .Interrupted { .. } => "interrupted",
+        .Suspended => "suspended",
+    }
+}
+
+@derive(Copy, std.Eq)
+pub enum SubagentStopAction {
+    Close,
+    Interrupt,
+    Stop,
+}
+
+pub fn SubagentStopAction.as_str(a: SubagentStopAction) -> str {
+    match a {
+        .Close => "close",
+        .Interrupt => "interrupt",
+        .Stop => "stop",
+    }
+}
+
+priv fn turn_abort_reason_str(r: @codex-protocol@.TurnAbortReason) -> str {
+    match r {
+        .Interrupted => "interrupted",
+        .Replaced => "replaced",
+        .ReviewEnded => "review_ended",
+        .BudgetLimited => "budget_limited",
+    }
+}
+
+priv fn agent_status_str(s: @codex-protocol@.AgentStatus) -> str {
+    match s {
+        .PendingInit => "pending_init",
+        .Running => "running",
+        .Interrupted => "interrupted",
+        .Completed(_) => "completed",
+        .Errored(_) => "errored",
+        .Shutdown => "shutdown",
+        .NotFound => "not_found",
+    }
+}
+
+priv fn codex_error_info_str(e: @codex-protocol@.CodexErrorInfo) -> str {
+    match e {
+        .ContextWindowExceeded => "context_window_exceeded",
+        .SessionBudgetExceeded => "session_budget_exceeded",
+        .UsageLimitExceeded => "usage_limit_exceeded",
+        .ApiKeySpendLimitExceeded => "api_key_spend_limit_exceeded",
+        .ProjectSpendLimitExceeded => "project_spend_limit_exceeded",
+        .OrganizationSpendLimitExceeded => "organization_spend_limit_exceeded",
+        .GatewaySpendLimitExceeded => "gateway_spend_limit_exceeded",
+        .RateLimitExceeded => "rate_limit_exceeded",
+        .FlexUnavailable => "flex_unavailable",
+        .ServerOverloaded => "server_overloaded",
+        .ModelNotFound => "model_not_found",
+        .PolicyCapacityUnavailable => "policy_capacity_unavailable",
+        .InferenceHookDenied => "inference_hook_denied",
+        .CyberPolicy => "cyber_policy",
+        .BioPolicy => "bio_policy",
+        .MisalignmentPolicyViolation => "misalignment_policy_violation",
+        .TooManyDenials => "too_many_denials",
+        .HttpConnectionFailed { .. } => "http_connection_failed",
+        .ResponseStreamConnectionFailed { .. } => "response_stream_connection_failed",
+        .InternalServerError => "internal_server_error",
+        .Unauthorized => "unauthorized",
+        .BadRequest => "bad_request",
+        .InvalidPrompt => "invalid_prompt",
+        .SandboxError => "sandbox_error",
+        .ResponseStreamDisconnected { .. } => "response_stream_disconnected",
+        .ResponseTooManyFailedAttempts { .. } => "response_too_many_failed_attempts",
+        .ActiveTurnNotSteerable { .. } => "active_turn_not_steerable",
+        .ThreadRollbackFailed => "thread_rollback_failed",
+        .Other => "other",
+    }
+}
+
+priv fn ask_for_approval_str(policy: @codex-protocol@.AskForApproval) -> str {
+    match policy {
+        .UnlessTrusted => "untrusted",
+        .OnRequest => "on-request",
+        .Granular(_) => "granular",
+        .Never => "never",
+    }
+}
+
+// --- SessionTelemetryMetadata & SessionTelemetry ---
+
+@derive(std.Eq)
+pub struct AuthEnvTelemetryMetadata {
+    pub openai_api_key_env_present: bool = false
+    pub codex_api_key_env_present: bool = false
+    pub codex_api_key_env_enabled: bool = false
+    pub provider_env_key_name: Option<str> = .None
+    pub provider_env_key_present: Option<bool> = .None
+    pub refresh_token_url_override_present: bool = false
+}
+
+pub fn AuthEnvTelemetryMetadata.default() -> AuthEnvTelemetryMetadata {
+    AuthEnvTelemetryMetadata {
+        openai_api_key_env_present: false,
+        codex_api_key_env_present: false,
+        codex_api_key_env_enabled: false,
+        provider_env_key_name: .None,
+        provider_env_key_present: .None,
+        refresh_token_url_override_present: false,
+    }
+}
+
+pub struct SessionTelemetryMetadata {
+    pub conversation_id: @codex-protocol@.ThreadId
+    pub agent_name: str
+    pub auth_mode: Option<str> = .None
+    pub auth_env: AuthEnvTelemetryMetadata
+    pub account_id: Option<str> = .None
+    pub user_id: Option<str> = .None
+    pub account_email: Option<str> = .None
+    pub originator: str
+    pub client_name: Option<str> = .None
+    pub client_version: Option<str> = .None
+    pub product_sku: Option<str> = .None
+    pub service_name: Option<str> = .None
+    pub session_source: str
+    pub model: str
+    pub slug: str
+    pub service_tier: Option<str> = .None
+    pub model_reasoning_effort: Option<str> = .None
+    pub log_user_prompts: bool = false
+    pub app_version: str
+    pub terminal_type: str
+}
+
+pub struct SessionTelemetry {
+    pub tool_result_log_config: @codex-protocol@.ToolResultLogConfig
+    pub log_sse_deltas: bool = true
+    pub metadata: SessionTelemetryMetadata
+    pub metrics: Option<MetricsClient> = .None
+    pub metrics_use_metadata_tags: bool = true
+    pub event_sink: Option<EventSink> = .None
+}
+
+pub fn SessionTelemetry.new(
+    conversation_id: @codex-protocol@.ThreadId,
+    model: str,
+    slug: str,
+    account_id: Option<str>,
+    account_email: Option<str>,
+    auth_mode: Option<TelemetryAuthMode>,
+    originator: str,
+    log_user_prompts: bool,
+    terminal_type: str,
+    session_source: @codex-protocol@.SessionSource,
+) -> SessionTelemetry {
+    let agent_name = match session_source.get_agent_path() {
+        .Some(path) => path.as_str().to_owned(),
+        .None => match session_source.get_nickname() {
+            .Some(nick) => move nick,
+            .None => if session_source.is_non_root_agent() {
+                std.text.show(conversation_id)
+            } else {
+                @codex-protocol@.AgentPath.root().as_str().to_owned()
+            },
+        },
+    }
+    let auth_mode_str: Option<str> = match auth_mode {
+        .Some(m) => .Some(std.text.show(m)),
+        .None => .None,
+    }
+    SessionTelemetry {
+        tool_result_log_config: @codex-protocol@.ToolResultLogConfig { max_bytes: 2048u64 },
+        log_sse_deltas: true,
+        metadata: SessionTelemetryMetadata {
+            conversation_id,
+            agent_name: move agent_name,
+            auth_mode: move auth_mode_str,
+            auth_env: AuthEnvTelemetryMetadata.default(),
+            account_id: account_id.clone(),
+            user_id: .None,
+            account_email: account_email.clone(),
+            originator: sanitize_metric_tag_value(originator),
+            client_name: .None,
+            client_version: .None,
+            product_sku: .None,
+            service_name: .None,
+            session_source: std.text.show(session_source),
+            model: model.clone(),
+            slug: slug.clone(),
+            service_tier: .None,
+            model_reasoning_effort: .None,
+            log_user_prompts,
+            app_version: OTEL_APP_VERSION,
+            terminal_type: terminal_type.clone(),
+        },
+        metrics: .None,
+        metrics_use_metadata_tags: true,
+        event_sink: .None,
+    }
+}
+
+pub fn SessionTelemetry.share(s: SessionTelemetry) -> SessionTelemetry {
+    let metrics: Option<MetricsClient> = if s.metrics is .Some(m) { .Some(m.share()) } else { .None }
+    let sink: Option<EventSink> = if s.event_sink is .Some(e) { .Some(e.share()) } else { .None }
+    SessionTelemetry {
+        tool_result_log_config: s.tool_result_log_config.clone(),
+        log_sse_deltas: s.log_sse_deltas,
+        metadata: s.metadata.clone(),
+        metrics: move metrics,
+        metrics_use_metadata_tags: s.metrics_use_metadata_tags,
+        event_sink: move sink,
+    }
+}
+
+pub fn SessionTelemetry.close(move s: SessionTelemetry) {
+    if move s.metrics is .Some(m) { MetricsClient.close(move m) }
+    if move s.event_sink is .Some(e) { EventSink.close(move e) }
+}
+
+pub fn SessionTelemetry.with_event_sink(move s: SessionTelemetry, move sink: EventSink) -> SessionTelemetry {
+    if move s.event_sink is .Some(old) { EventSink.close(move old) }
+    s.event_sink = .Some(move sink)
+    move s
+}
+
+pub fn SessionTelemetry.without_sse_delta_logs(move s: SessionTelemetry) -> SessionTelemetry {
+    s.log_sse_deltas = false
+    move s
+}
+
+pub fn SessionTelemetry.with_tool_result_log_config(
+    move s: SessionTelemetry,
+    config: @codex-protocol@.ToolResultLogConfig,
+) -> SessionTelemetry {
+    s.tool_result_log_config = config.clone()
+    move s
+}
+
+pub fn SessionTelemetry.with_auth_env(
+    move s: SessionTelemetry,
+    auth_env: AuthEnvTelemetryMetadata,
+) -> SessionTelemetry {
+    s.metadata.auth_env = auth_env.clone()
+    move s
+}
+
+pub fn SessionTelemetry.with_user_id(move s: SessionTelemetry, user_id: Option<str>) -> SessionTelemetry {
+    s.metadata.user_id = user_id.clone()
+    move s
+}
+
+pub fn SessionTelemetry.with_app_server_client(
+    move s: SessionTelemetry,
+    name: Option<str>,
+    version: Option<str>,
+) -> SessionTelemetry {
+    s.metadata.client_name = name.clone()
+    s.metadata.client_version = version.clone()
+    move s
+}
+
+pub fn SessionTelemetry.with_model(move s: SessionTelemetry, model: str, slug: str) -> SessionTelemetry {
+    s.metadata.model = model.clone()
+    s.metadata.slug = slug.clone()
+    move s
+}
+
+pub fn SessionTelemetry.with_inference_request(
+    move s: SessionTelemetry,
+    service_tier: Option<str>,
+    model_reasoning_effort: Option<@codex-protocol@.ReasoningEffort>,
+) -> SessionTelemetry {
+    s.metadata.service_tier = service_tier.clone()
+    s.metadata.model_reasoning_effort = match model_reasoning_effort {
+        .Some(e) => .Some(e.as_str()),
+        .None => .None,
+    }
+    move s
+}
+
+pub fn SessionTelemetry.with_metrics_service_name(
+    move s: SessionTelemetry,
+    service_name: str,
+) -> SessionTelemetry {
+    s.metadata.service_name = .Some(sanitize_metric_tag_value(service_name))
+    move s
+}
+
+pub fn SessionTelemetry.with_product_sku(
+    move s: SessionTelemetry,
+    product_sku: Option<str>,
+) -> SessionTelemetry {
+    s.metadata.product_sku = bounded_product_sku(product_sku)
+    move s
+}
+
+pub fn SessionTelemetry.with_metrics(move s: SessionTelemetry, move metrics: MetricsClient) -> SessionTelemetry {
+    if move s.metrics is .Some(old) { MetricsClient.close(move old) }
+    s.metrics = .Some(move metrics)
+    s.metrics_use_metadata_tags = true
+    move s
+}
+
+pub fn SessionTelemetry.with_metrics_without_metadata_tags(
+    move s: SessionTelemetry,
+    move metrics: MetricsClient,
+) -> SessionTelemetry {
+    if move s.metrics is .Some(old) { MetricsClient.close(move old) }
+    s.metrics = .Some(move metrics)
+    s.metrics_use_metadata_tags = false
+    move s
+}
+
+pub fn SessionTelemetry.with_metrics_config(
+    move s: SessionTelemetry,
+    move config: MetricsConfig,
+) -> SessionTelemetry fails { MetricsError } {
+    let metrics = MetricsClient.new(move config) catch {
+        e => { SessionTelemetry.close(move s); fail e }
+    }
+    s.with_metrics(move metrics)
+}
+
+pub fn SessionTelemetry.metrics_enabled(s: SessionTelemetry) -> bool {
+    match s.metrics {
+        .Some(m) => m.is_active(),
+        .None => false,
+    }
+}
+
+priv fn session_metadata_tags(s: SessionTelemetry) -> Vec<(str, str)> fails { MetricsError } {
+    if !s.metrics_use_metadata_tags {
+        return []
+    }
+    SessionMetricTagValues {
+        auth_mode: s.metadata.auth_mode.clone(),
+        session_source: s.metadata.session_source.clone(),
+        originator: s.metadata.originator.clone(),
+        service_name: s.metadata.service_name.clone(),
+        model: s.metadata.model.clone(),
+        app_version: s.metadata.app_version.clone(),
+    }.into_tags()?
+}
+
+priv fn session_tags_with_metadata(
+    s: SessionTelemetry,
+    tags: [(str, str)],
+) -> Vec<(str, str)> fails { MetricsError } {
+    let merged = Vec.with_capacity<(str, str)>(tags.len() + 6u64)
+    for (k, v) in tags { merged.push((k.clone(), v.clone())) }
+    let meta = session_metadata_tags(s)?
+    for (k, v) in move meta { merged.push((move k, move v)) }
+    move merged
+}
+
+pub fn SessionTelemetry.counter(s: SessionTelemetry, name: str, inc: i64, tags: [(str, str)]) {
+    let .Some(m) = s.metrics else { return }
+    if (try session_tags_with_metadata(s, tags)) is .Ok(merged) {
+        let _ = try m.counter(name, inc, merged.view_of())
+    }
+}
+
+pub fn SessionTelemetry.histogram(s: SessionTelemetry, name: str, value: i64, tags: [(str, str)]) {
+    let .Some(m) = s.metrics else { return }
+    if (try session_tags_with_metadata(s, tags)) is .Ok(merged) {
+        let _ = try m.histogram(name, value, merged.view_of())
+    }
+}
+
+pub fn SessionTelemetry.histogram_with_boundaries(
+    s: SessionTelemetry,
+    name: str,
+    value: i64,
+    boundaries: [f64],
+    tags: [(str, str)],
+) {
+    let .Some(m) = s.metrics else { return }
+    if (try session_tags_with_metadata(s, tags)) is .Ok(merged) {
+        let _ = try m.histogram_with_boundaries(name, value, boundaries, merged.view_of())
+    }
+}
+
+pub fn SessionTelemetry.record_duration(
+    s: SessionTelemetry,
+    name: str,
+    duration: std.time.Duration,
+    tags: [(str, str)],
+) {
+    let .Some(m) = s.metrics else { return }
+    if (try session_tags_with_metadata(s, tags)) is .Ok(merged) {
+        let _ = try m.record_duration(name, duration, merged.view_of())
+    }
+}
+
+pub fn SessionTelemetry.record_duration_ms_f64(
+    s: SessionTelemetry,
+    name: str,
+    duration_ms: f64,
+    tags: [(str, str)],
+) {
+    let .Some(m) = s.metrics else { return }
+    if (try session_tags_with_metadata(s, tags)) is .Ok(merged) {
+        let _ = try m.record_duration_ms_f64(name, duration_ms, merged.view_of())
+    }
+}
+
+pub fn SessionTelemetry.record_world_state_wait(
+    s: SessionTelemetry,
+    contributor: str,
+    duration: std.time.Duration,
+) {
+    let .Some(m) = s.metrics else { return }
+    let sku = match s.metadata.product_sku { .Some(v) => v.clone(), .None => "unknown" }
+    let ms = duration_to_secs_f64(duration) * 1000.0
+    let _ = try m.record_duration_ms_f64(
+        "codex.turn.first_sample.world_state_contributor_duration_ms",
+        ms,
+        [("contributor", contributor.clone()), ("product_sku", move sku)],
+    )
+}
+
+pub fn SessionTelemetry.start_timer(
+    s: SessionTelemetry,
+    name: str,
+    tags: [(str, str)],
+) -> Timer needs { std.sys.Clock } fails { MetricsError } {
+    let .Some(m) = s.metrics else { fail .ExporterDisabled }
+    let merged = session_tags_with_metadata(s, tags)?
+    m.start_timer(name, merged.view_of())?
+}
+
+pub fn SessionTelemetry.shutdown_metrics(s: SessionTelemetry) fails { MetricsError } {
+    let .Some(m) = s.metrics else { return }
+    m.shutdown()?
+}
+
+pub fn SessionTelemetry.snapshot_metrics(s: SessionTelemetry) -> ResourceMetrics fails { MetricsError } {
+    let .Some(m) = s.metrics else { fail .ExporterDisabled }
+    m.snapshot()?
+}
+
+pub fn SessionTelemetry.reset_runtime_metrics(s: SessionTelemetry) {
+    if s.metrics is .None { return }
+    let _ = try s.snapshot_metrics()
+}
+
+pub fn SessionTelemetry.runtime_metrics_summary(s: SessionTelemetry) -> Option<RuntimeMetricsSummary> {
+    let snapshot = s.snapshot_metrics() catch { _ => return .None }
+    let summary = RuntimeMetricsSummary.from_snapshot(snapshot)
+    if summary.is_empty() { .None } else { .Some(summary) }
+}
+
+// --- Event emission helpers ---
+
+priv fn base_log_fields(s: SessionTelemetry, event_name: str, ts: str) -> Map<str, str> {
+    let f = Map.new<str, str>()
+    f.insert("event.name", event_name.clone())
+    f.insert("event.timestamp", ts.clone())
+    f.insert("conversation.id", std.text.show(s.metadata.conversation_id))
+    f.insert("app.version", s.metadata.app_version.clone())
+    if s.metadata.auth_mode is .Some(am) { f.insert("auth_mode", am.clone()) }
+    f.insert("originator", s.metadata.originator.clone())
+    if s.metadata.account_id is .Some(aid) { f.insert("user.account_id", aid.clone()) }
+    if s.metadata.account_email is .Some(em) { f.insert("user.email", em.clone()) }
+    f.insert("terminal.type", s.metadata.terminal_type.clone())
+    f.insert("model", s.metadata.model.clone())
+    f.insert("slug", s.metadata.slug.clone())
+    move f
+}
+
+priv fn base_trace_fields(s: SessionTelemetry, event_name: str, ts: str) -> Map<str, str> {
+    let f = Map.new<str, str>()
+    f.insert("event.name", event_name.clone())
+    f.insert("event.timestamp", ts.clone())
+    f.insert("conversation.id", std.text.show(s.metadata.conversation_id))
+    f.insert("app.version", s.metadata.app_version.clone())
+    if s.metadata.auth_mode is .Some(am) { f.insert("auth_mode", am.clone()) }
+    f.insert("originator", s.metadata.originator.clone())
+    f.insert("terminal.type", s.metadata.terminal_type.clone())
+    f.insert("model", s.metadata.model.clone())
+    f.insert("slug", s.metadata.slug.clone())
+    move f
+}
+
+priv fn emit_event(s: SessionTelemetry, target: str, event_name: str, move fields: Map<str, str>) {
+    if s.event_sink is .Some(sink) {
+        sink.push(TelemetryEvent { target: target.clone(), event_name: event_name.clone(), fields: move fields })
+    }
+}
+
+priv fn insert_auth_env_fields(mut f: Map<str, str>, auth_env: AuthEnvTelemetryMetadata) {
+    f.insert("auth.env_openai_api_key_present", if auth_env.openai_api_key_env_present { "true" } else { "false" })
+    f.insert("auth.env_codex_api_key_present", if auth_env.codex_api_key_env_present { "true" } else { "false" })
+    f.insert("auth.env_codex_api_key_enabled", if auth_env.codex_api_key_env_enabled { "true" } else { "false" })
+    if auth_env.provider_env_key_name is .Some(name) {
+        f.insert("auth.env_provider_key_name", name.clone())
+    }
+    if auth_env.provider_env_key_present is .Some(p) {
+        f.insert("auth.env_provider_key_present", if p { "true" } else { "false" })
+    }
+    f.insert("auth.env_refresh_token_url_override_present", if auth_env.refresh_token_url_override_present { "true" } else { "false" })
+}
+
+// --- Exact fixed-point decimal USD -> microusd parser ---
+
+pub fn parse_estimated_usd_to_microusd(estimated_usd: str) -> Option<i64> {
+    let (dollars_str, frac_str) = match try std.text.split_once(estimated_usd, ".") {
+        .Ok(pair) => (pair.before, pair.after),
+        .Err(_) => (estimated_usd.clone(), ""),
+    }
+    let dollars = std.num.parse_u64(dollars_str) catch { _ => return .None }
+    for i in 0u64..frac_str.len() {
+        let b = frac_str.byte(i)
+        if b < 48u8 || b > 57u8 { return .None }
+    }
+    let take_len = if frac_str.len() < 6u64 { frac_str.len() } else { 6u64 }
+    let frac_val: u64 = 0u64
+    for i in 0u64..take_len {
+        frac_val = frac_val * 10u64 + (frac_str.byte(i) - 48u8).to_u64()
+    }
+    let scale = 6u64 - take_len
+    for _ in 0u64..scale {
+        frac_val *= 10u64
+    }
+    let round_up: u64 = if frac_str.len() > 6u64 && frac_str.byte(6u64) >= 53u8 { 1u64 } else { 0u64 }
+    if dollars > std.u64.MAX / 1000000u64 { return .None }
+    let base = dollars * 1000000u64
+    if std.u64.MAX - base < frac_val { return .None }
+    let sum1 = base + frac_val
+    if std.u64.MAX - sum1 < round_up { return .None }
+    let total = sum1 + round_up
+    if total > std.i64.MAX.cast_unsigned() { return .None }
+    .Some(total.cast_signed())
+}
+
+pub fn SessionTelemetry.record_turn_cost(
+    s: SessionTelemetry,
+    turn_id: str,
+    estimated_usd: str,
+    interrupted: bool,
+    speed: Option<str>,
+    reasoning_effort: Option<str>,
+) needs { std.sys.Clock } {
+    if parse_estimated_usd_to_microusd(estimated_usd) is .Some(microusd) {
+        let cid = std.text.show(s.metadata.conversation_id)
+        let tags = Vec.with_capacity<(str, str)>(5)
+        tags.push(("turn.id", turn_id.clone()))
+        tags.push(("conversation.id", move cid))
+        tags.push(("turn.interrupted", if interrupted { "true" } else { "false" }))
+        if speed is .Some(sp) { tags.push(("speed", sp.clone())) }
+        if reasoning_effort is .Some(re) { tags.push(("reasoning_effort", re.clone())) }
+        s.counter(TURN_COST_MICROUSD_METRIC, microusd, tags.view_of())
+    }
+    let ts = timestamp_now()
+    let lf = base_log_fields(s, "codex.turn_cost", ts)
+    lf.insert("turn.id", turn_id.clone())
+    lf.insert("usage.estimated_usd", estimated_usd.clone())
+    lf.insert("turn.interrupted", if interrupted { "true" } else { "false" })
+    if speed is .Some(sp) { lf.insert("speed", sp.clone()) }
+    if reasoning_effort is .Some(re) { lf.insert("reasoning_effort", re.clone()) }
+    emit_event(s, OTEL_LOG_ONLY_TARGET, "codex.turn_cost", move lf)
+}
+
+pub fn SessionTelemetry.record_startup_phase(
+    s: SessionTelemetry,
+    phase: str,
+    duration: std.time.Duration,
+    status: Option<str>,
+) needs { std.sys.Clock } {
+    let tags = Vec.with_capacity<(str, str)>(2)
+    tags.push(("phase", phase.clone()))
+    if status is .Some(st) { tags.push(("status", st.clone())) }
+    s.record_duration(STARTUP_PHASE_DURATION_METRIC, duration, tags.view_of())
+    let ts = timestamp_now()
+    let ms = "${duration_to_ms_u64(duration)}"
+    let lf = base_log_fields(s, "codex.startup_phase", ts)
+    lf.insert("startup.phase", phase.clone())
+    if status is .Some(st) { lf.insert("startup.status", st.clone()) }
+    lf.insert("duration_ms", ms.clone())
+    emit_event(s, OTEL_LOG_ONLY_TARGET, "codex.startup_phase", move lf)
+    let tf = base_trace_fields(s, "codex.startup_phase", ts)
+    tf.insert("startup.phase", phase.clone())
+    if status is .Some(st) { tf.insert("startup.status", st.clone()) }
+    tf.insert("duration_ms", move ms)
+    emit_event(s, OTEL_TRACE_SAFE_TARGET, "codex.startup_phase", move tf)
+}
+
+pub fn SessionTelemetry.record_turn_ttft(
+    s: SessionTelemetry,
+    duration: std.time.Duration,
+) needs { std.sys.Clock } {
+    s.record_duration(TURN_TTFT_DURATION_METRIC, duration, [])
+    let ts = timestamp_now()
+    let ms = "${duration_to_ms_u64(duration)}"
+    let lf = base_log_fields(s, "codex.turn_ttft", ts)
+    lf.insert("duration_ms", ms.clone())
+    emit_event(s, OTEL_LOG_ONLY_TARGET, "codex.turn_ttft", move lf)
+    let tf = base_trace_fields(s, "codex.turn_ttft", ts)
+    tf.insert("duration_ms", move ms)
+    emit_event(s, OTEL_TRACE_SAFE_TARGET, "codex.turn_ttft", move tf)
+}
+
+pub fn SessionTelemetry.record_plugin_install_elicitation_sent(
+    s: SessionTelemetry,
+    tool_type: str,
+    tool_id: str,
+    tool_name: str,
+) needs { std.sys.Clock } {
+    s.counter(PLUGIN_INSTALL_ELICITATION_SENT_METRIC, 1i64, [("tool_type", tool_type.clone())])
+    let ts = timestamp_now()
+    let lf = base_log_fields(s, "codex.plugin_install_elicitation_sent", ts)
+    lf.insert("plugin_install.tool_type", tool_type.clone())
+    lf.insert("plugin_install.tool_id", tool_id.clone())
+    lf.insert("plugin_install.tool_name", tool_name.clone())
+    emit_event(s, OTEL_LOG_ONLY_TARGET, "codex.plugin_install_elicitation_sent", move lf)
+    let tf = base_trace_fields(s, "codex.plugin_install_elicitation_sent", ts)
+    tf.insert("plugin_install.tool_type", tool_type.clone())
+    tf.insert("plugin_install.tool_id", tool_id.clone())
+    tf.insert("plugin_install.tool_name", tool_name.clone())
+    emit_event(s, OTEL_TRACE_SAFE_TARGET, "codex.plugin_install_elicitation_sent", move tf)
+}
+
+pub fn SessionTelemetry.record_plugin_install_suggestion(
+    s: SessionTelemetry,
+    tool_type: str,
+    tool_id: str,
+    tool_name: str,
+    response_action: str,
+    user_confirmed: bool,
+    completed: bool,
+) needs { std.sys.Clock } {
+    let completed_tag = if completed { "true" } else { "false" }
+    let confirmed_tag = if user_confirmed { "true" } else { "false" }
+    s.counter(
+        PLUGIN_INSTALL_SUGGESTION_METRIC,
+        1i64,
+        [("tool_type", tool_type.clone()), ("response_action", response_action.clone()), ("completed", completed_tag.clone())],
+    )
+    let ts = timestamp_now()
+    let lf = base_log_fields(s, "codex.plugin_install_suggestion", ts)
+    lf.insert("plugin_install.tool_type", tool_type.clone())
+    lf.insert("plugin_install.tool_id", tool_id.clone())
+    lf.insert("plugin_install.tool_name", tool_name.clone())
+    lf.insert("plugin_install.response_action", response_action.clone())
+    lf.insert("plugin_install.user_confirmed", confirmed_tag.clone())
+    lf.insert("plugin_install.completed", completed_tag.clone())
+    emit_event(s, OTEL_LOG_ONLY_TARGET, "codex.plugin_install_suggestion", move lf)
+    let tf = base_trace_fields(s, "codex.plugin_install_suggestion", ts)
+    tf.insert("plugin_install.tool_type", tool_type.clone())
+    tf.insert("plugin_install.tool_id", tool_id.clone())
+    tf.insert("plugin_install.tool_name", tool_name.clone())
+    tf.insert("plugin_install.response_action", response_action.clone())
+    tf.insert("plugin_install.user_confirmed", confirmed_tag)
+    tf.insert("plugin_install.completed", completed_tag)
+    emit_event(s, OTEL_TRACE_SAFE_TARGET, "codex.plugin_install_suggestion", move tf)
+}
+
+// --- Multi-agent spawn & lifecycle ---
+
+priv fn multi_agent_spawn_tags(
+    s: SessionTelemetry,
+    fork_mode: str,
+    multi_agent_version: str,
+) -> Vec<(str, str)> {
+    let tags = Vec.with_capacity<(str, str)>(5)
+    tags.push(("fork_mode", fork_mode.clone()))
+    tags.push(("multi_agent_version", multi_agent_version.clone()))
+    if s.metadata.product_sku is .Some(sku) {
+        tags.push(("product_sku", sku.clone()))
+    }
+    move tags
+}
+
+pub fn SessionTelemetry.record_multi_agent_spawn_phase(
+    s: SessionTelemetry,
+    phase: str,
+    duration: std.time.Duration,
+    fork_mode: str,
+    history_mode: str,
+    multi_agent_version: str,
+) {
+    let .Some(m) = s.metrics else { return }
+    let tags = multi_agent_spawn_tags(s, fork_mode, multi_agent_version)
+    tags.push(("history_mode", history_mode.clone()))
+    tags.push(("phase", phase.clone()))
+    let _ = try m.record_duration(MULTI_AGENT_SPAWN_PHASE_DURATION_METRIC, duration, tags.view_of())
+}
+
+pub fn SessionTelemetry.record_multi_agent_spawn_failure(
+    s: SessionTelemetry,
+    reason: str,
+    err: @codex-protocol@.CodexErr,
+    call_id: str,
+    turn_id: str,
+    fork_mode: str,
+    multi_agent_version: str,
+) needs { std.sys.Clock } {
+    let detail = match err.agent_context() {
+        .Some(ctx) => ctx.as_str(),
+        .None => "unknown",
+    }
+    let error_kind = err.kind().as_str()
+    let ts = timestamp_now()
+    let tf = base_trace_fields(s, MULTI_AGENT_SPAWN_FAILURE_METRIC, ts)
+    tf.insert("reason", reason.clone())
+    tf.insert("detail", detail.clone())
+    tf.insert("error_kind", error_kind.clone())
+    tf.insert("call_id", call_id.clone())
+    tf.insert("turn_id", turn_id.clone())
+    tf.insert("fork_mode", fork_mode.clone())
+    tf.insert("multi_agent_version", multi_agent_version.clone())
+    if s.metadata.product_sku is .Some(sku) { tf.insert("product_sku", sku.clone()) }
+    emit_event(s, OTEL_TRACE_SAFE_TARGET, MULTI_AGENT_SPAWN_FAILURE_METRIC, move tf)
+
+    let .Some(m) = s.metrics else { return }
+    let tags = multi_agent_spawn_tags(s, fork_mode, multi_agent_version)
+    tags.push(("reason", reason.clone()))
+    tags.push(("detail", detail.clone()))
+    tags.push(("error_kind", error_kind.clone()))
+    let _ = try m.counter(MULTI_AGENT_SPAWN_FAILURE_METRIC, 1i64, tags.view_of())
+}
+
+priv fn subagent_counter(s: SessionTelemetry, name: str, labels: [(str, Option<str>)]) {
+    let .Some(m) = s.metrics else { return }
+    let tags = Vec.with_capacity<(str, str)>(labels.len() + 2u64)
+    for (k, vopt) in labels {
+        if vopt is .Some(v) { tags.push((k.clone(), v.clone())) }
+    }
+    let sku = match s.metadata.product_sku { .Some(v) => v.clone(), .None => "unknown" }
+    tags.push(("product_sku", move sku))
+    tags.push(("originator", bounded_originator_tag_value(s.metadata.originator)))
+    let _ = try m.counter(name, 1i64, tags.view_of())
+}
+
+pub fn SessionTelemetry.record_multi_agent_spawned(
+    s: SessionTelemetry,
+    root_thread_id: @codex-protocol@.SessionId,
+    parent_turn_id: str,
+    child_thread_id: @codex-protocol@.ThreadId,
+) needs { std.sys.Clock } {
+    let ts = timestamp_now()
+    let tf = base_trace_fields(s, MULTI_AGENT_SPAWNED_METRIC, ts)
+    tf.insert("root_thread_id", std.text.show(root_thread_id))
+    tf.insert("child_thread_id", std.text.show(child_thread_id))
+    tf.insert("parent_turn_id", parent_turn_id.clone())
+    tf.insert("product_sku", match s.metadata.product_sku { .Some(v) => v.clone(), .None => "unknown" })
+    emit_event(s, OTEL_TRACE_SAFE_TARGET, MULTI_AGENT_SPAWNED_METRIC, move tf)
+    subagent_counter(s, MULTI_AGENT_SPAWNED_METRIC, [])
+}
+
+pub fn SessionTelemetry.record_multi_agent_turn_lifecycle(
+    s: SessionTelemetry,
+    turn_id: str,
+    turn_kind: str,
+    status: SubagentTurnStatus,
+) needs { std.sys.Clock } {
+    let (error_kind, abort_reason): (Option<str>, Option<str>) = match status {
+        .Failed(err) => (
+            match err { .Some(e) => .Some(codex_error_info_str(e)), .None => .None },
+            .None,
+        ),
+        .Interrupted { reason, error } => (
+            match error { .Some(e) => .Some(codex_error_info_str(e)), .None => .None },
+            .Some(turn_abort_reason_str(reason)),
+        ),
+        .Started | .Completed | .Suspended => (.None, .None),
+    }
+    let status_str = status.as_str()
+    let ts = timestamp_now()
+    let tf = base_trace_fields(s, MULTI_AGENT_TURN_LIFECYCLE_METRIC, ts)
+    tf.insert("child_thread_id", std.text.show(s.metadata.conversation_id))
+    tf.insert("turn_id", turn_id.clone())
+    tf.insert("turn_kind", turn_kind.clone())
+    tf.insert("status", status_str.clone())
+    if abort_reason is .Some(ar) { tf.insert("abort_reason", ar.clone()) }
+    if error_kind is .Some(ek) { tf.insert("error_kind", ek.clone()) }
+    tf.insert("product_sku", match s.metadata.product_sku { .Some(v) => v.clone(), .None => "unknown" })
+    emit_event(s, OTEL_TRACE_SAFE_TARGET, MULTI_AGENT_TURN_LIFECYCLE_METRIC, move tf)
+    subagent_counter(s, MULTI_AGENT_TURN_LIFECYCLE_METRIC, [
+        ("turn_kind", .Some(turn_kind.clone())),
+        ("status", .Some(move status_str)),
+        ("error_kind", move error_kind),
+        ("abort_reason", move abort_reason),
+    ])
+}
+
+pub fn SessionTelemetry.record_multi_agent_stop_accepted(
+    s: SessionTelemetry,
+    root_thread_id: @codex-protocol@.SessionId,
+    child_thread_id: @codex-protocol@.ThreadId,
+    call_id: str,
+    action: SubagentStopAction,
+    previous_status: Option<@codex-protocol@.AgentStatus>,
+) needs { std.sys.Clock } {
+    let caller_thread_id = s.metadata.conversation_id
+    let caller = if root_thread_id.to_thread() == caller_thread_id { "root" } else { "subagent" }
+    let action_str = action.as_str()
+    let prev_str = match previous_status {
+        .Some(ps) => agent_status_str(ps),
+        .None => "unknown",
+    }
+    let ts = timestamp_now()
+    let tf = base_trace_fields(s, MULTI_AGENT_STOP_ACCEPTED_METRIC, ts)
+    tf.insert("root_thread_id", std.text.show(root_thread_id))
+    tf.insert("child_thread_id", std.text.show(child_thread_id))
+    tf.insert("caller_thread_id", std.text.show(caller_thread_id))
+    tf.insert("call_id", call_id.clone())
+    tf.insert("caller", caller.clone())
+    tf.insert("action", action_str.clone())
+    tf.insert("previous_status", prev_str.clone())
+    tf.insert("product_sku", match s.metadata.product_sku { .Some(v) => v.clone(), .None => "unknown" })
+    emit_event(s, OTEL_TRACE_SAFE_TARGET, MULTI_AGENT_STOP_ACCEPTED_METRIC, move tf)
+    subagent_counter(s, MULTI_AGENT_STOP_ACCEPTED_METRIC, [
+        ("caller", .Some(caller)),
+        ("action", .Some(move action_str)),
+        ("previous_status", .Some(move prev_str)),
+    ])
+}
+
+// --- ResponseEvent recording ---
+
+pub fn responses_item_type(item: @codex-protocol@.ResponseItem) -> str {
+    match item {
+        .AdditionalTools { .. } => "additional_tools",
+        .Message { role, .. } => "message_from_${role}",
+        .AgentMessage { .. } => "agent_message",
+        .Reasoning { .. } => "reasoning",
+        .LocalShellCall { .. } => "local_shell_call",
+        .FunctionCall { .. } => "function_call",
+        .ToolSearchCall { .. } => "tool_search_call",
+        .FunctionCallOutput { .. } => "function_call_output",
+        .ToolSearchOutput { .. } => "tool_search_output",
+        .CustomToolCall { .. } => "custom_tool_call",
+        .CustomToolCallOutput { .. } => "custom_tool_call_output",
+        .WebSearchCall { .. } => "web_search_call",
+        .ImageGenerationCall { .. } => "image_generation_call",
+        .Compaction { .. } => "compaction",
+        .ConfigurationUpdate { .. } => "configuration_update",
+        .CompactionTrigger { .. } => "compaction_trigger",
+        .ContextCompaction { .. } => "context_compaction",
+        .Other => "other",
+    }
+}
+
+pub fn responses_type(event: @codex-api@.ResponseEvent) -> str {
+    match event {
+        .Created { .. } => "created",
+        .OutputItemDone(item) | .OutputItemAdded(item) => responses_item_type(item),
+        .Completed { .. } => "completed",
+        .OutputTextDelta(_) => "text_delta",
+        .ToolCallInputDelta { .. } => "tool_input_delta",
+        .ReasoningSummaryDelta { .. } => "reasoning_summary_delta",
+        .ReasoningSummaryDone { .. } => "reasoning_summary_done",
+        .ReasoningContentDelta { .. } => "reasoning_content_delta",
+        .ReasoningSummaryPartAdded { .. } => "reasoning_summary_part_added",
+        .ServerModel(_) => "server_model",
+        .ModelVerifications(_) => "model_verifications",
+        .TurnModerationMetadata(_) => "turn_moderation_metadata",
+        .GuardianAssessment(_) => "guardian_assessment",
+        .SafetyBuffering(_) => "safety_buffering",
+        .ServerReasoningIncluded(_) => "server_reasoning_included",
+        .RateLimits(_) => "rate_limits",
+        .ModelsEtag(_) => "models_etag",
+        .ModelEtag(_) => "model_etag",
+    }
+}
+
+pub fn SessionTelemetry.record_responses(
+    s: SessionTelemetry,
+    mut span: Span,
+    event: @codex-api@.ResponseEvent,
+) {
+    span.record("otel.name", responses_type(event))
+    if event is .Completed { reasoning_removals, .. } {
+        let report = match reasoning_removals {
+            .None => "unavailable",
+            .Some(counts) => {
+                if counts.is_empty() {
+                    "no_removals_reported"
+                } else {
+                    let has_prefix = false
+                    for (r, _) in counts {
+                        if r == .PrefixMismatch { has_prefix = true; break }
+                    }
+                    if has_prefix { "prefix_mismatch_reported" } else { "removals_reported" }
+                }
+            },
+        }
+        let tags = Vec.with_capacity<(str, str)>(2)
+        tags.push(("report", report))
+        if s.metadata.product_sku is .Some(sku) { tags.push(("product_sku", sku.clone())) }
+        s.counter(REASONING_REPLAY_COUNT_METRIC, 1i64, tags.view_of())
+        if reasoning_removals is .Some(counts) {
+            let bounds: Vec<f64> = [0.0, 1.0, 2.0, 4.0, 8.0, 16.0, 32.0, 64.0, 128.0, 256.0]
+            for reason in @codex-api@.ReasoningRemovalReason.all() {
+                let count: i64 = 0i64
+                for (r, c) in counts {
+                    if r == reason { count = c; break }
+                }
+                tags[0] = ("reason", reason.as_str())
+                s.histogram_with_boundaries(REASONING_ITEMS_REMOVED_METRIC, count, bounds.view_of(), tags.view_of())
+            }
+        }
+    }
+    match event {
+        .OutputItemDone(item) => {
+            span.record("from", "output_item_done")
+            if item is .FunctionCall { name, .. } { span.record("tool_name", name) }
+        },
+        .OutputItemAdded(item) => {
+            span.record("from", "output_item_added")
+            if item is .FunctionCall { name, .. } { span.record("tool_name", name) }
+        },
+        .Completed { token_usage: .Some(usage), .. } => {
+            span.record("gen_ai.usage.input_tokens", "${usage.input_tokens}")
+            span.record("gen_ai.usage.cache_read.input_tokens", "${usage.cached_input()}")
+            span.record("gen_ai.usage.cache_write.input_tokens", "${usage.cache_write_input_tokens}")
+            span.record("gen_ai.usage.output_tokens", "${usage.output_tokens}")
+            span.record("codex.usage.reasoning_output_tokens", "${usage.reasoning_output_tokens}")
+            span.record("codex.usage.total_tokens", "${usage.total_tokens}")
+        },
+        _ => {},
+    }
+}
+
+// --- Conversation starts, API, WebSocket, Auth recovery, SSE, User prompt, Tools ---
+
+pub fn SessionTelemetry.conversation_starts(
+    s: SessionTelemetry,
+    provider_name: str,
+    reasoning_effort: Option<@codex-protocol@.ReasoningEffort>,
+    reasoning_summary: @codex-protocol@.ReasoningSummary,
+    context_window: Option<i64>,
+    auto_compact_token_limit: Option<i64>,
+    approval_policy: @codex-protocol@.AskForApproval,
+    permission_profile: @codex-protocol@.PermissionProfile,
+    cwd: str,
+    mcp_servers: [str],
+    legacy_multi_agent_disabled_sources: [str],
+) needs { std.sys.Clock } {
+    let sandbox_policy = permission_profile.legacy_sandbox_policy_label(cwd)
+    let legacy_sources = if legacy_multi_agent_disabled_sources.is_empty() {
+        "none"
+    } else {
+        let joined = ""
+        for i in 0u64..legacy_multi_agent_disabled_sources.len() {
+            if i > 0u64 { joined.push(",") }
+            joined.push(legacy_multi_agent_disabled_sources[i])
+        }
+        move joined
+    }
+    let mcp_joined = ""
+    for i in 0u64..mcp_servers.len() {
+        if i > 0u64 { mcp_joined.push(", ") }
+        mcp_joined.push(mcp_servers[i])
+    }
+    let ts = timestamp_now()
+    let lf = base_log_fields(s, "codex.conversation_starts", ts)
+    lf.insert("config.legacy_multi_agent_disabled_sources", legacy_sources.clone())
+    lf.insert("provider_name", provider_name.clone())
+    insert_auth_env_fields(mut lf, s.metadata.auth_env)
+    if reasoning_effort is .Some(re) { lf.insert("reasoning_effort", re.as_str()) }
+    lf.insert("reasoning_summary", reasoning_summary.wire_name())
+    if context_window is .Some(cw) { lf.insert("context_window", "${cw}") }
+    if auto_compact_token_limit is .Some(lim) { lf.insert("auto_compact_token_limit", "${lim}") }
+    lf.insert("approval_policy", ask_for_approval_str(approval_policy))
+    lf.insert("sandbox_policy", sandbox_policy.clone())
+    lf.insert("mcp_servers", move mcp_joined)
+    emit_event(s, OTEL_LOG_ONLY_TARGET, "codex.conversation_starts", move lf)
+
+    let tf = base_trace_fields(s, "codex.conversation_starts", ts)
+    tf.insert("config.legacy_multi_agent_disabled_sources", move legacy_sources)
+    tf.insert("provider_name", provider_name.clone())
+    insert_auth_env_fields(mut tf, s.metadata.auth_env)
+    if reasoning_effort is .Some(re) { tf.insert("reasoning_effort", re.as_str()) }
+    tf.insert("reasoning_summary", reasoning_summary.wire_name())
+    if context_window is .Some(cw) { tf.insert("context_window", "${cw}") }
+    if auto_compact_token_limit is .Some(lim) { tf.insert("auto_compact_token_limit", "${lim}") }
+    tf.insert("approval_policy", ask_for_approval_str(approval_policy))
+    tf.insert("sandbox_policy", move sandbox_policy)
+    tf.insert("mcp_server_count", "${mcp_servers.len()}")
+    emit_event(s, OTEL_TRACE_SAFE_TARGET, "codex.conversation_starts", move tf)
+}
+
+pub fn SessionTelemetry.record_api_request(
+    s: SessionTelemetry,
+    attempt: u64,
+    status: Option<u16>,
+    error: Option<str>,
+    duration: std.time.Duration,
+    auth_header_attached: bool,
+    auth_header_name: Option<str>,
+    retry_after_unauthorized: bool,
+    recovery_mode: Option<str>,
+    recovery_phase: Option<str>,
+    endpoint: str,
+    request_id: Option<str>,
+    cf_ray: Option<str>,
+    auth_error: Option<str>,
+    auth_error_code: Option<str>,
+    agent_identity_telemetry: Option<@codex-api@.AgentIdentityTelemetry>,
+) needs { std.sys.Clock } {
+    let ok_status = match status {
+        .Some(code) => code >= 200u16 && code <= 299u16,
+        .None => false,
+    }
+    let success = ok_status && (error is .None)
+    let success_str = if success { "true" } else { "false" }
+    let status_str = match status {
+        .Some(code) => "${code}",
+        .None => "none",
+    }
+    s.counter(API_CALL_COUNT_METRIC, 1i64, [("status", status_str.clone()), ("success", success_str.clone())])
+    s.record_duration(API_CALL_DURATION_METRIC, duration, [("status", status_str), ("success", success_str)])
+
+    let ts = timestamp_now()
+    let ms = "${duration_to_ms_u64(duration)}"
+    let lf = base_log_fields(s, "codex.api_request", ts)
+    let tf = base_trace_fields(s, "codex.api_request", ts)
+    fill_api_request_fields(mut lf, s.metadata.auth_env, ms, status, error, attempt, auth_header_attached, auth_header_name, retry_after_unauthorized, recovery_mode, recovery_phase, endpoint, request_id, cf_ray, auth_error, auth_error_code, agent_identity_telemetry)
+    fill_api_request_fields(mut tf, s.metadata.auth_env, ms, status, error, attempt, auth_header_attached, auth_header_name, retry_after_unauthorized, recovery_mode, recovery_phase, endpoint, request_id, cf_ray, auth_error, auth_error_code, agent_identity_telemetry)
+    emit_event(s, OTEL_LOG_ONLY_TARGET, "codex.api_request", move lf)
+    emit_event(s, OTEL_TRACE_SAFE_TARGET, "codex.api_request", move tf)
+}
+
+priv fn fill_api_request_fields(
+    mut f: Map<str, str>,
+    auth_env: AuthEnvTelemetryMetadata,
+    ms: str,
+    status: Option<u16>,
+    error: Option<str>,
+    attempt: u64,
+    auth_header_attached: bool,
+    auth_header_name: Option<str>,
+    retry_after_unauthorized: bool,
+    recovery_mode: Option<str>,
+    recovery_phase: Option<str>,
+    endpoint: str,
+    request_id: Option<str>,
+    cf_ray: Option<str>,
+    auth_error: Option<str>,
+    auth_error_code: Option<str>,
+    agent_identity_telemetry: Option<@codex-api@.AgentIdentityTelemetry>,
+) {
+    f.insert("duration_ms", ms.clone())
+    if status is .Some(code) { f.insert("http.response.status_code", "${code}") }
+    if error is .Some(err) { f.insert("error.message", err.clone()) }
+    f.insert("attempt", "${attempt}")
+    f.insert("auth.header_attached", if auth_header_attached { "true" } else { "false" })
+    if auth_header_name is .Some(n) { f.insert("auth.header_name", n.clone()) }
+    f.insert("auth.retry_after_unauthorized", if retry_after_unauthorized { "true" } else { "false" })
+    if recovery_mode is .Some(m) { f.insert("auth.recovery_mode", m.clone()) }
+    if recovery_phase is .Some(p) { f.insert("auth.recovery_phase", p.clone()) }
+    f.insert("endpoint", endpoint.clone())
+    insert_auth_env_fields(mut f, auth_env)
+    if request_id is .Some(rid) { f.insert("auth.request_id", rid.clone()) }
+    if cf_ray is .Some(ray) { f.insert("auth.cf_ray", ray.clone()) }
+    if auth_error is .Some(ae) { f.insert("auth.error", ae.clone()) }
+    if auth_error_code is .Some(aec) { f.insert("auth.error_code", aec.clone()) }
+    if agent_identity_telemetry is .Some(ait) {
+        f.insert("auth.agent_id", ait.agent_id.clone())
+        f.insert("auth.task_id", ait.task_id.clone())
+    }
+}
+
+pub fn SessionTelemetry.record_websocket_connect(
+    s: SessionTelemetry,
+    duration: std.time.Duration,
+    status: Option<u16>,
+    error: Option<str>,
+    auth_header_attached: bool,
+    auth_header_name: Option<str>,
+    retry_after_unauthorized: bool,
+    recovery_mode: Option<str>,
+    recovery_phase: Option<str>,
+    endpoint: str,
+    reauth: bool,
+    request_id: Option<str>,
+    cf_ray: Option<str>,
+    auth_error: Option<str>,
+    auth_error_code: Option<str>,
+    agent_identity_telemetry: Option<@codex-api@.AgentIdentityTelemetry>,
+) needs { std.sys.Clock } {
+    let status_ok = match status {
+        .Some(code) => code >= 200u16 && code <= 299u16,
+        .None => true,
+    }
+    let success = (error is .None) && status_ok
+    let success_str = if success { "true" } else { "false" }
+    let reauth_str = if reauth { "true" } else { "false" }
+    let tags = Vec.with_capacity<(str, str)>(3)
+    tags.push(("success", success_str.clone()))
+    tags.push(("reauth", reauth_str.clone()))
+    if s.metadata.product_sku is .Some(sku) { tags.push(("product_sku", sku.clone())) }
+    s.counter(WEBSOCKET_CONNECT_COUNT_METRIC, 1i64, tags.view_of())
+    s.record_duration(WEBSOCKET_CONNECT_DURATION_METRIC, duration, tags.view_of())
+
+    let ts = timestamp_now()
+    let ms = "${duration_to_ms_u64(duration)}"
+    let lf = base_log_fields(s, "codex.websocket_connect", ts)
+    let tf = base_trace_fields(s, "codex.websocket_connect", ts)
+    fill_ws_connect_fields(mut lf, s.metadata.auth_env, ms, status, success_str, error, auth_header_attached, auth_header_name, retry_after_unauthorized, recovery_mode, recovery_phase, endpoint, reauth_str, request_id, cf_ray, auth_error, auth_error_code, agent_identity_telemetry)
+    fill_ws_connect_fields(mut tf, s.metadata.auth_env, ms, status, success_str, error, auth_header_attached, auth_header_name, retry_after_unauthorized, recovery_mode, recovery_phase, endpoint, reauth_str, request_id, cf_ray, auth_error, auth_error_code, agent_identity_telemetry)
+    emit_event(s, OTEL_LOG_ONLY_TARGET, "codex.websocket_connect", move lf)
+    emit_event(s, OTEL_TRACE_SAFE_TARGET, "codex.websocket_connect", move tf)
+}
+
+priv fn fill_ws_connect_fields(
+    mut f: Map<str, str>,
+    auth_env: AuthEnvTelemetryMetadata,
+    ms: str,
+    status: Option<u16>,
+    success_str: str,
+    error: Option<str>,
+    auth_header_attached: bool,
+    auth_header_name: Option<str>,
+    retry_after_unauthorized: bool,
+    recovery_mode: Option<str>,
+    recovery_phase: Option<str>,
+    endpoint: str,
+    reauth_str: str,
+    request_id: Option<str>,
+    cf_ray: Option<str>,
+    auth_error: Option<str>,
+    auth_error_code: Option<str>,
+    agent_identity_telemetry: Option<@codex-api@.AgentIdentityTelemetry>,
+) {
+    f.insert("duration_ms", ms.clone())
+    if status is .Some(code) { f.insert("http.response.status_code", "${code}") }
+    f.insert("success", success_str.clone())
+    if error is .Some(err) { f.insert("error.message", err.clone()) }
+    f.insert("auth.header_attached", if auth_header_attached { "true" } else { "false" })
+    if auth_header_name is .Some(n) { f.insert("auth.header_name", n.clone()) }
+    f.insert("auth.retry_after_unauthorized", if retry_after_unauthorized { "true" } else { "false" })
+    if recovery_mode is .Some(m) { f.insert("auth.recovery_mode", m.clone()) }
+    if recovery_phase is .Some(p) { f.insert("auth.recovery_phase", p.clone()) }
+    f.insert("endpoint", endpoint.clone())
+    insert_auth_env_fields(mut f, auth_env)
+    f.insert("auth.connection_reused", "false")
+    f.insert("auth.reauth", reauth_str.clone())
+    if request_id is .Some(rid) { f.insert("auth.request_id", rid.clone()) }
+    if cf_ray is .Some(ray) { f.insert("auth.cf_ray", ray.clone()) }
+    if auth_error is .Some(ae) { f.insert("auth.error", ae.clone()) }
+    if auth_error_code is .Some(aec) { f.insert("auth.error_code", aec.clone()) }
+    if agent_identity_telemetry is .Some(ait) {
+        f.insert("auth.agent_id", ait.agent_id.clone())
+        f.insert("auth.task_id", ait.task_id.clone())
+    }
+}
+
+pub fn SessionTelemetry.record_websocket_request(
+    s: SessionTelemetry,
+    duration: std.time.Duration,
+    error: Option<str>,
+    connection_reused: bool,
+    agent_identity_telemetry: Option<@codex-api@.AgentIdentityTelemetry>,
+) needs { std.sys.Clock } {
+    let success_str = if error is .None { "true" } else { "false" }
+    s.counter(WEBSOCKET_REQUEST_COUNT_METRIC, 1i64, [("success", success_str.clone())])
+    s.record_duration(WEBSOCKET_REQUEST_DURATION_METRIC, duration, [("success", success_str.clone())])
+
+    let ts = timestamp_now()
+    let ms = "${duration_to_ms_u64(duration)}"
+    let lf = base_log_fields(s, "codex.websocket_request", ts)
+    let tf = base_trace_fields(s, "codex.websocket_request", ts)
+    fill_ws_request_fields(mut lf, s.metadata.auth_env, ms, success_str, error, connection_reused, agent_identity_telemetry)
+    fill_ws_request_fields(mut tf, s.metadata.auth_env, ms, success_str, error, connection_reused, agent_identity_telemetry)
+    emit_event(s, OTEL_LOG_ONLY_TARGET, "codex.websocket_request", move lf)
+    emit_event(s, OTEL_TRACE_SAFE_TARGET, "codex.websocket_request", move tf)
+}
+
+priv fn fill_ws_request_fields(
+    mut f: Map<str, str>,
+    auth_env: AuthEnvTelemetryMetadata,
+    ms: str,
+    success_str: str,
+    error: Option<str>,
+    connection_reused: bool,
+    agent_identity_telemetry: Option<@codex-api@.AgentIdentityTelemetry>,
+) {
+    f.insert("duration_ms", ms.clone())
+    f.insert("success", success_str.clone())
+    if error is .Some(err) { f.insert("error.message", err.clone()) }
+    insert_auth_env_fields(mut f, auth_env)
+    f.insert("auth.connection_reused", if connection_reused { "true" } else { "false" })
+    if agent_identity_telemetry is .Some(ait) {
+        f.insert("auth.agent_id", ait.agent_id.clone())
+        f.insert("auth.task_id", ait.task_id.clone())
+    }
+}
+
+pub fn SessionTelemetry.record_auth_recovery(
+    s: SessionTelemetry,
+    mode: str,
+    step: str,
+    outcome: str,
+    request_id: Option<str>,
+    cf_ray: Option<str>,
+    auth_error: Option<str>,
+    auth_error_code: Option<str>,
+    recovery_reason: Option<str>,
+    auth_state_changed: Option<bool>,
+) needs { std.sys.Clock } {
+    let ts = timestamp_now()
+    let lf = base_log_fields(s, "codex.auth_recovery", ts)
+    let tf = base_trace_fields(s, "codex.auth_recovery", ts)
+    fill_auth_recovery_fields(mut lf, mode, step, outcome, request_id, cf_ray, auth_error, auth_error_code, recovery_reason, auth_state_changed)
+    fill_auth_recovery_fields(mut tf, mode, step, outcome, request_id, cf_ray, auth_error, auth_error_code, recovery_reason, auth_state_changed)
+    emit_event(s, OTEL_LOG_ONLY_TARGET, "codex.auth_recovery", move lf)
+    emit_event(s, OTEL_TRACE_SAFE_TARGET, "codex.auth_recovery", move tf)
+}
+
+priv fn fill_auth_recovery_fields(
+    mut f: Map<str, str>,
+    mode: str,
+    step: str,
+    outcome: str,
+    request_id: Option<str>,
+    cf_ray: Option<str>,
+    auth_error: Option<str>,
+    auth_error_code: Option<str>,
+    recovery_reason: Option<str>,
+    auth_state_changed: Option<bool>,
+) {
+    f.insert("auth.mode", mode.clone())
+    f.insert("auth.step", step.clone())
+    f.insert("auth.outcome", outcome.clone())
+    if request_id is .Some(rid) { f.insert("auth.request_id", rid.clone()) }
+    if cf_ray is .Some(ray) { f.insert("auth.cf_ray", ray.clone()) }
+    if auth_error is .Some(ae) { f.insert("auth.error", ae.clone()) }
+    if auth_error_code is .Some(aec) { f.insert("auth.error_code", aec.clone()) }
+    if recovery_reason is .Some(rr) { f.insert("auth.recovery_reason", rr.clone()) }
+    if auth_state_changed is .Some(sc) { f.insert("auth.state_changed", if sc { "true" } else { "false" }) }
+}
+
+priv fn record_websocket_event_metrics(
+    s: SessionTelemetry,
+    kind: str,
+    success: bool,
+    duration: std.time.Duration,
+) {
+    let success_str = if success { "true" } else { "false" }
+    s.counter(WEBSOCKET_EVENT_COUNT_METRIC, 1i64, [("kind", kind.clone()), ("success", success_str.clone())])
+    s.record_duration(WEBSOCKET_EVENT_DURATION_METRIC, duration, [("kind", kind.clone()), ("success", success_str)])
+}
+
+pub fn SessionTelemetry.record_websocket_receive_failure(
+    s: SessionTelemetry,
+    duration: std.time.Duration,
+) {
+    record_websocket_event_metrics(s, WEBSOCKET_UNKNOWN_KIND, false, duration)
+}
+
+priv fn json_f64_ms(val: Option<std.json.Value>) -> Option<f64> {
+    let v = val?
+    let ms: f64 = match v.as_f64() {
+        .Some(f) => f,
+        .None => match v.as_i64() {
+            .Some(n) => n.to_f64(),
+            .None => match v.as_u64() {
+                .Some(n) => n.to_f64(),
+                .None => return .None,
+            },
+        },
+    }
+    if ms.is_nan() || ms.is_infinite() || ms < 0.0 {
+        return .None
+    }
+    let max_u64 = std.u64.MAX.to_f64()
+    .Some(if ms > max_u64 { max_u64 } else { ms })
+}
+
+priv fn json_duration_from_ms(val: Option<std.json.Value>) -> Option<std.time.Duration> {
+    let ms = json_f64_ms(val)?
+    let rounded = std.f64.round(ms).to_u64()
+    let capped = if rounded > (std.i64.MAX / 1000000i64).cast_unsigned() {
+        std.i64.MAX / 1000000i64
+    } else {
+        rounded.cast_signed()
+    }
+    .Some(std.time.millis(capped))
+}
+
+priv fn json_get_field(val: std.json.Value, key: str) -> Option<std.json.Value> {
+    match try val.get(key) {
+        .Ok(v) => .Some(move v),
+        .Err(_) => .None,
+    }
+}
+
+priv fn record_responses_websocket_timing_metrics(s: SessionTelemetry, value: std.json.Value) {
+    let .Some(tm) = json_get_field(value, RESPONSES_WEBSOCKET_TIMING_METRICS_FIELD) else { return }
+    if json_duration_from_ms(json_get_field(tm, RESPONSES_API_OVERHEAD_FIELD)) is .Some(d) {
+        s.record_duration(RESPONSES_API_OVERHEAD_DURATION_METRIC, d, [])
+    }
+    if json_duration_from_ms(json_get_field(tm, RESPONSES_API_INFERENCE_FIELD)) is .Some(d) {
+        s.record_duration(RESPONSES_API_INFERENCE_TIME_DURATION_METRIC, d, [])
+    }
+    if json_duration_from_ms(json_get_field(tm, RESPONSES_API_ENGINE_IAPI_TTFT_FIELD)) is .Some(d) {
+        s.record_duration(RESPONSES_API_ENGINE_IAPI_TTFT_DURATION_METRIC, d, [])
+    }
+    if json_duration_from_ms(json_get_field(tm, RESPONSES_API_ENGINE_SERVICE_TTFT_FIELD)) is .Some(d) {
+        s.record_duration(RESPONSES_API_ENGINE_SERVICE_TTFT_DURATION_METRIC, d, [])
+    }
+    if json_f64_ms(json_get_field(tm, RESPONSES_API_ENGINE_IAPI_TBT_FIELD)) is .Some(ms) {
+        s.record_duration_ms_f64(RESPONSES_API_ENGINE_IAPI_TBT_DURATION_METRIC, ms, [])
+    }
+    if json_f64_ms(json_get_field(tm, RESPONSES_API_ENGINE_SERVICE_TBT_FIELD)) is .Some(ms) {
+        s.record_duration_ms_f64(RESPONSES_API_ENGINE_SERVICE_TBT_DURATION_METRIC, ms, [])
+    }
+}
+
+pub fn SessionTelemetry.record_websocket_text_event(
+    s: SessionTelemetry,
+    text: str,
+    parsed_kind: Option<str>,
+    duration: std.time.Duration,
+) {
+    let kind: str = match parsed_kind {
+        .Some(k) => {
+            if k != RESPONSES_WEBSOCKET_TIMING_KIND {
+                k.clone()
+            } else {
+                let parsed = std.json.decode<std.json.Value>(text) catch {
+                    _ => {
+                        record_websocket_event_metrics(s, "parse_error", false, duration)
+                        return
+                    }
+                }
+                let decoded_kind = match json_get_field(parsed, "type") {
+                    .Some(tv) => tv.as_str() ?? WEBSOCKET_UNKNOWN_KIND,
+                    .None => WEBSOCKET_UNKNOWN_KIND,
+                }
+                if decoded_kind == RESPONSES_WEBSOCKET_TIMING_KIND {
+                    record_responses_websocket_timing_metrics(s, parsed)
+                }
+                move decoded_kind
+            }
+        },
+        .None => {
+            let parsed = std.json.decode<std.json.Value>(text) catch {
+                _ => {
+                    record_websocket_event_metrics(s, "parse_error", false, duration)
+                    return
+                }
+            }
+            let decoded_kind = match json_get_field(parsed, "type") {
+                .Some(tv) => tv.as_str() ?? WEBSOCKET_UNKNOWN_KIND,
+                .None => WEBSOCKET_UNKNOWN_KIND,
+            }
+            if decoded_kind == RESPONSES_WEBSOCKET_TIMING_KIND {
+                record_responses_websocket_timing_metrics(s, parsed)
+            }
+            move decoded_kind
+        },
+    }
+    record_websocket_event_metrics(s, kind, kind != "response.failed", duration)
+}
+
+pub fn SessionTelemetry.record_sse_event_ok(
+    s: SessionTelemetry,
+    event_kind: str,
+    data: str,
+    duration: std.time.Duration,
+) needs { std.sys.Clock } {
+    if std.text.trim(data) == "[DONE]" {
+        emit_sse_ok(s, event_kind, duration)
+        return
+    }
+    let parsed = std.json.decode<std.json.Value>(data) catch {
+        err => {
+            s.sse_event_failed(.Some(event_kind.clone()), duration, std.text.show(err))
+            return
+        }
+    }
+    if event_kind == "response.failed" {
+        s.sse_event_failed(.Some(event_kind.clone()), duration, parsed.encode())
+        return
+    }
+    if event_kind == "response.output_item.done" {
+        let decoded = try std.json.decode<@codex-protocol@.ResponseItem>(data)
+        match decoded {
+            .Ok(_) => emit_sse_ok(s, event_kind, duration),
+            .Err(_) => s.sse_event_failed(.Some(event_kind.clone()), duration, "failed to parse response.output_item.done"),
+        }
+        return
+    }
+    emit_sse_ok(s, event_kind, duration)
+}
+
+priv fn emit_sse_ok(s: SessionTelemetry, kind: str, duration: std.time.Duration) needs { std.sys.Clock } {
+    s.counter(SSE_EVENT_COUNT_METRIC, 1i64, [("kind", kind.clone()), ("success", "true")])
+    s.record_duration(SSE_EVENT_DURATION_METRIC, duration, [("kind", kind.clone()), ("success", "true")])
+    if !s.log_sse_deltas && kind.ends_with(".delta") {
+        return
+    }
+    let ts = timestamp_now()
+    let lf = base_log_fields(s, "codex.sse_event", ts)
+    lf.insert("event.kind", kind.clone())
+    lf.insert("duration_ms", "${duration_to_ms_u64(duration)}")
+    emit_event(s, OTEL_LOG_ONLY_TARGET, "codex.sse_event", move lf)
+}
+
+pub fn SessionTelemetry.sse_event_failed(
+    s: SessionTelemetry,
+    kind: Option<str>,
+    duration: std.time.Duration,
+    error: str,
+) needs { std.sys.Clock } {
+    let kind_str = match kind { .Some(k) => k.clone(), .None => SSE_UNKNOWN_KIND }
+    s.counter(SSE_EVENT_COUNT_METRIC, 1i64, [("kind", kind_str.clone()), ("success", "false")])
+    s.record_duration(SSE_EVENT_DURATION_METRIC, duration, [("kind", kind_str.clone()), ("success", "false")])
+    let ts = timestamp_now()
+    let ms = "${duration_to_ms_u64(duration)}"
+    let lf = base_log_fields(s, "codex.sse_event", ts)
+    if kind is .Some(k) { lf.insert("event.kind", k.clone()) }
+    lf.insert("duration_ms", ms.clone())
+    lf.insert("error.message", error.clone())
+    emit_event(s, OTEL_LOG_ONLY_TARGET, "codex.sse_event", move lf)
+
+    let tf = base_trace_fields(s, "codex.sse_event", ts)
+    tf.insert("event.kind", move kind_str)
+    tf.insert("duration_ms", move ms)
+    tf.insert("error.message", error.clone())
+    emit_event(s, OTEL_TRACE_SAFE_TARGET, "codex.sse_event", move tf)
+}
+
+pub fn SessionTelemetry.see_event_completed_failed(
+    s: SessionTelemetry,
+    error: str,
+) needs { std.sys.Clock } {
+    let ts = timestamp_now()
+    let lf = base_log_fields(s, "codex.sse_event", ts)
+    lf.insert("event.kind", "response.completed")
+    lf.insert("error.message", error.clone())
+    emit_event(s, OTEL_LOG_ONLY_TARGET, "codex.sse_event", move lf)
+    let tf = base_trace_fields(s, "codex.sse_event", ts)
+    tf.insert("event.kind", "response.completed")
+    tf.insert("error.message", error.clone())
+    emit_event(s, OTEL_TRACE_SAFE_TARGET, "codex.sse_event", move tf)
+}
+
+pub fn SessionTelemetry.sse_event_completed(
+    s: SessionTelemetry,
+    usage: @codex-protocol@.TokenUsage,
+    ttft_ms: Option<i64>,
+) needs { std.sys.Clock } {
+    let ts = timestamp_now()
+    let lf = base_log_fields(s, "codex.sse_event", ts)
+    let tf = base_trace_fields(s, "codex.sse_event", ts)
+    fill_sse_completed_fields(mut lf, usage, ttft_ms, s.metadata.service_tier, s.metadata.model_reasoning_effort)
+    fill_sse_completed_fields(mut tf, usage, ttft_ms, s.metadata.service_tier, s.metadata.model_reasoning_effort)
+    emit_event(s, OTEL_LOG_ONLY_TARGET, "codex.sse_event", move lf)
+    emit_event(s, OTEL_TRACE_SAFE_TARGET, "codex.sse_event", move tf)
+}
+
+priv fn fill_sse_completed_fields(
+    mut f: Map<str, str>,
+    usage: @codex-protocol@.TokenUsage,
+    ttft_ms: Option<i64>,
+    service_tier: Option<str>,
+    model_reasoning_effort: Option<str>,
+) {
+    f.insert("event.kind", "response.completed")
+    f.insert("input_token_count", "${usage.input_tokens}")
+    f.insert("output_token_count", "${usage.output_tokens}")
+    f.insert("cached_token_count", "${usage.cached_input_tokens}")
+    f.insert("cache_write_token_count", "${usage.cache_write_input_tokens}")
+    f.insert("reasoning_token_count", "${usage.reasoning_output_tokens}")
+    f.insert("tool_token_count", "${usage.total_tokens}")
+    if ttft_ms is .Some(t) { f.insert("ttft_ms", "${t}") }
+    if service_tier is .Some(st) { f.insert("service_tier", st.clone()) }
+    if model_reasoning_effort is .Some(re) { f.insert("model_reasoning_effort", re.clone()) }
+}
+
+pub fn SessionTelemetry.user_prompt(
+    s: SessionTelemetry,
+    items: [@codex-protocol@.UserInput],
+) needs { std.sys.Clock } {
+    let prompt = ""
+    let text_count: u64 = 0u64
+    let image_count: u64 = 0u64
+    let local_image_count: u64 = 0u64
+    for item in items {
+        match item {
+            .Text { text, .. } => {
+                prompt.push(text)
+                text_count += 1u64
+            },
+            .Image { .. } => { image_count += 1u64 },
+            .LocalImage { .. } => { local_image_count += 1u64 },
+            _ => {},
+        }
+    }
+    let char_count: u64 = 0u64
+    for _ in prompt.chars() { char_count += 1u64 }
+    let prompt_to_log = if s.metadata.log_user_prompts { prompt.clone() } else { "[REDACTED]" }
+    let ts = timestamp_now()
+    let lf = base_log_fields(s, "codex.user_prompt", ts)
+    lf.insert("prompt_length", "${char_count}")
+    lf.insert("prompt", move prompt_to_log)
+    emit_event(s, OTEL_LOG_ONLY_TARGET, "codex.user_prompt", move lf)
+
+    let tf = base_trace_fields(s, "codex.user_prompt", ts)
+    tf.insert("prompt_length", "${char_count}")
+    tf.insert("text_input_count", "${text_count}")
+    tf.insert("image_input_count", "${image_count}")
+    tf.insert("local_image_input_count", "${local_image_count}")
+    emit_event(s, OTEL_TRACE_SAFE_TARGET, "codex.user_prompt", move tf)
+}
+
+pub fn SessionTelemetry.tool_decision(
+    s: SessionTelemetry,
+    tool_name: @codex-protocol@.ToolName,
+    call_id: str,
+    decision: @codex-protocol@.ReviewDecision,
+    source: Option<ToolDecisionSource>,
+) needs { std.sys.Clock } {
+    let ts = timestamp_now()
+    let lf = base_log_fields(s, "codex.tool_decision", ts)
+    lf.insert("tool_name", tool_name.name.clone())
+    lf.insert("tool_namespace", tool_namespace(tool_name))
+    lf.insert("call_id", call_id.clone())
+    lf.insert("decision", decision.to_opaque_string())
+    if source is .Some(src) {
+        lf.insert("source", std.text.show(src))
+    }
+    emit_event(s, OTEL_LOG_ONLY_TARGET, "codex.tool_decision", move lf)
+}
+
+pub fn SessionTelemetry.sandbox_outcome(
+    s: SessionTelemetry,
+    tool_name: str,
+    call_id: str,
+    outcome: str,
+    initial_duration: std.time.Duration,
+    escalated_duration: Option<std.time.Duration>,
+) needs { std.sys.Clock } {
+    let initial_ms = "${duration_to_ms_u64(initial_duration)}"
+    let escalated_ms: Option<str> = match escalated_duration {
+        .Some(d) => .Some("${duration_to_ms_u64(d)}"),
+        .None => .None,
+    }
+    let ts = timestamp_now()
+    let lf = base_log_fields(s, "codex.sandbox_outcome", ts)
+    lf.insert("tool_name", tool_name.clone())
+    lf.insert("call_id", call_id.clone())
+    lf.insert("outcome", outcome.clone())
+    lf.insert("initial_duration_ms", initial_ms.clone())
+    if escalated_ms is .Some(em) { lf.insert("escalated_duration_ms", em.clone()) }
+    emit_event(s, OTEL_LOG_ONLY_TARGET, "codex.sandbox_outcome", move lf)
+
+    let tf = base_trace_fields(s, "codex.sandbox_outcome", ts)
+    tf.insert("tool_name", tool_name.clone())
+    tf.insert("call_id", call_id.clone())
+    tf.insert("outcome", outcome.clone())
+    tf.insert("initial_duration_ms", move initial_ms)
+    if escalated_ms is .Some(em) { tf.insert("escalated_duration_ms", move em) }
+    emit_event(s, OTEL_TRACE_SAFE_TARGET, "codex.sandbox_outcome", move tf)
+}
+
+priv fn count_lines_rust(s: str) -> u64 {
+    if s.is_empty() { return 0u64 }
+    let count: u64 = 0u64
+    let i: u64 = 0u64
+    while i < s.len() {
+        count += 1u64
+        while i < s.len() && s.byte(i) != 10u8 { i += 1u64 }
+        if i < s.len() && s.byte(i) == 10u8 { i += 1u64 }
+    }
+    count
+}
+
+priv fn trace_field_value(fields: [(str, str)], key: str) -> Option<str> {
+    for (k, v) in fields {
+        if k == key { return .Some(v.clone()) }
+    }
+    .None
+}
+
+pub fn SessionTelemetry.tool_result_with_tags(
+    s: SessionTelemetry,
+    tool_name: @codex-protocol@.ToolName,
+    call_id: str,
+    arguments: str,
+    duration: std.time.Duration,
+    success: bool,
+    output: str,
+    extra_tags: [(str, str)],
+    extra_trace_fields: [(str, str)],
+) needs { std.sys.Clock } {
+    let flat_tool_name = std.text.show(tool_name)
+    let success_str = if success { "true" } else { "false" }
+    let tags = Vec.with_capacity<(str, str)>(3u64 + extra_tags.len())
+    tags.push(("tool", move flat_tool_name))
+    tags.push(("success", success_str.clone()))
+    for (k, v) in extra_tags { tags.push((k.clone(), v.clone())) }
+    if s.metadata.product_sku is .Some(sku) { tags.push(("product_sku", sku.clone())) }
+    s.counter(TOOL_CALL_COUNT_METRIC, 1i64, tags.view_of())
+    s.record_duration(TOOL_CALL_DURATION_METRIC, duration, tags.view_of())
+
+    let mcp_server = trace_field_value(extra_trace_fields, "mcp_server") ?? ""
+    let mcp_server_origin = trace_field_value(extra_trace_fields, "mcp_server_origin") ?? ""
+    let tns = tool_namespace(tool_name)
+    let preview = telemetry_preview(output, s.tool_result_log_config)
+    let seq = std.sync.next_unique_id()
+    let ts = timestamp_now()
+    let ms = "${duration_to_ms_u64(duration)}"
+    let trunc_str = if preview.truncated { "true" } else { "false" }
+
+    let lf = base_log_fields(s, "codex.tool_result", ts)
+    lf.insert("tool_result_seq", "${seq}")
+    lf.insert("tool_name", tool_name.name.clone())
+    lf.insert("tool_namespace", tns.clone())
+    lf.insert("call_id", call_id.clone())
+    if s.metadata.product_sku is .Some(sku) { lf.insert("product_sku", sku.clone()) }
+    lf.insert("duration_ms", ms.clone())
+    lf.insert("success", success_str.clone())
+    lf.insert("output_truncated", trunc_str.clone())
+    lf.insert("agent_name", s.metadata.agent_name.clone())
+    lf.insert("arguments", arguments.clone())
+    lf.insert("output", preview.text.clone())
+    lf.insert("mcp_server", mcp_server.clone())
+    lf.insert("mcp_server_origin", move mcp_server_origin)
+    emit_event(s, OTEL_LOG_ONLY_TARGET, "codex.tool_result", move lf)
+
+    let tf = base_trace_fields(s, "codex.tool_result", ts)
+    tf.insert("tool_result_seq", "${seq}")
+    tf.insert("tool_name", tool_name.name.clone())
+    tf.insert("tool_namespace", move tns)
+    tf.insert("call_id", call_id.clone())
+    if s.metadata.product_sku is .Some(sku) { tf.insert("product_sku", sku.clone()) }
+    tf.insert("duration_ms", move ms)
+    tf.insert("success", success_str)
+    tf.insert("output_truncated", trunc_str)
+    tf.insert("arguments_length", "${arguments.len()}")
+    tf.insert("output_length", "${output.len()}")
+    tf.insert("output_line_count", "${count_lines_rust(output)}")
+    tf.insert("tool_origin", if mcp_server.is_empty() { "builtin" } else { "mcp" })
+    tf.insert("mcp_tool", if mcp_server.is_empty() { "false" } else { "true" })
+    emit_event(s, OTEL_TRACE_SAFE_TARGET, "codex.tool_result", move tf)
+}
+
+// --- Additional context, WorldState, Skill invocation, Guardian assessment ---
+
+pub fn SessionTelemetry.world_state_telemetry_enabled(s: SessionTelemetry) -> bool {
+    (s.metrics is .Some(_)) || (s.event_sink is .Some(_))
+}
+
+pub fn SessionTelemetry.world_state_key(
+    s: SessionTelemetry,
+    event: WorldStateKeyEvent,
+) needs { std.sys.Clock } {
+    let delivery = if event.getter_enabled && event.can_defer && event.listed != .Some(true) {
+        "deferred"
+    } else {
+        "eager"
+    }
+    let ts = timestamp_now()
+    let tf = Map.new<str, str>()
+    tf.insert("event.name", "codex.additional_context_key")
+    tf.insert("event.timestamp", move ts)
+    tf.insert("thread_id", std.text.show(s.metadata.conversation_id))
+    tf.insert("turn_id", event.turn_id.clone())
+    if s.metadata.product_sku is .Some(sku) { tf.insert("product_sku", sku.clone()) }
+    tf.insert("originator", s.metadata.originator.clone())
+    tf.insert("slug", event.slug.clone())
+    tf.insert("key_source", "world_state")
+    tf.insert("key", event.key.clone())
+    tf.insert("catalog_membership", catalog_membership(event.listed))
+    tf.insert("getter_enabled", if event.getter_enabled { "true" } else { "false" })
+    tf.insert("can_defer", if event.can_defer { "true" } else { "false" })
+    tf.insert("delivery", delivery.clone())
+    tf.insert("byte_count", "${event.byte_count}")
+    emit_event(s, OTEL_TRACE_SAFE_TARGET, "codex.additional_context_key", move tf)
+
+    if event.byte_count > 0u64 {
+        let capped = if event.byte_count > std.i64.MAX.cast_unsigned() {
+            std.i64.MAX
+        } else {
+            event.byte_count.cast_signed()
+        }
+        let buckets = additional_context_value_bytes_buckets()
+        s.histogram_with_boundaries(
+            WORLD_STATE_BYTE_COUNT_METRIC,
+            capped,
+            buckets.view_of(),
+            [("key", event.key.clone()), ("delivery", delivery)],
+        )
+    }
+}
+
+pub fn SessionTelemetry.additional_context_key(
+    s: SessionTelemetry,
+    event: AdditionalContextKeyEvent,
+) needs { std.sys.Clock } {
+    let selection = catalog_membership(event.listed)
+    let key_source = if event.submitted_value_bytes is .Some(_) {
+        "additional_context"
+    } else {
+        "world_state"
+    }
+    let ts = timestamp_now()
+    let lf = Map.new<str, str>()
+    lf.insert("event.name", "codex.additional_context_key")
+    lf.insert("event.timestamp", move ts)
+    lf.insert("conversation.id", std.text.show(s.metadata.conversation_id))
+    lf.insert("turn.id", event.turn_id.clone())
+    if s.metadata.user_id is .Some(uid) { lf.insert("user.id", uid.clone()) }
+    if s.metadata.account_id is .Some(aid) { lf.insert("user.account_id", aid.clone()) }
+    if s.metadata.product_sku is .Some(sku) { lf.insert("product_sku", sku.clone()) }
+    if s.metadata.auth_mode is .Some(am) { lf.insert("auth_mode", am.clone()) }
+    lf.insert("session_source", s.metadata.session_source.clone())
+    lf.insert("originator", s.metadata.originator.clone())
+    lf.insert("app.version", s.metadata.app_version.clone())
+    if s.metadata.client_name is .Some(cn) { lf.insert("client_name", cn.clone()) }
+    if s.metadata.client_version is .Some(cv) { lf.insert("client_version", cv.clone()) }
+    lf.insert("slug", event.slug.clone())
+    lf.insert("getter_enabled", if event.getter_enabled { "true" } else { "false" })
+    lf.insert("key", event.key.clone())
+    lf.insert("selection", selection)
+    lf.insert("key_source", key_source)
+    lf.insert("can_defer", if event.can_defer { "true" } else { "false" })
+    if event.submitted_value_bytes is .Some(vb) { lf.insert("value_bytes", "${vb}") }
+    emit_event(s, OTEL_LOG_ONLY_TARGET, "codex.additional_context_key", move lf)
+}
+
+pub fn SessionTelemetry.skill_invocation(
+    s: SessionTelemetry,
+    event: SkillInvocationEvent,
+) needs { std.sys.Clock } {
+    let ts = timestamp_now()
+    let lf = Map.new<str, str>()
+    lf.insert("event.name", "codex.skill_invocation")
+    lf.insert("event.timestamp", move ts)
+    lf.insert("conversation.id", std.text.show(s.metadata.conversation_id))
+    lf.insert("turn.id", event.turn_id.clone())
+    if s.metadata.user_id is .Some(uid) { lf.insert("user.id", uid.clone()) }
+    if s.metadata.account_id is .Some(aid) { lf.insert("user.account_id", aid.clone()) }
+    lf.insert("skill.name", event.skill_name.clone())
+    if event.scope is .Some(sc) {
+        let sc_str = match sc {
+            .User => "user",
+            .Repo => "repo",
+            .System => "system",
+            .Admin => "admin",
+        }
+        lf.insert("skill.scope", sc_str)
+    }
+    if event.plugin_id is .Some(pid) { lf.insert("skill.plugin_id", pid.clone()) }
+    lf.insert("skill.invocation_type", event.invocation_type.as_str())
+    lf.insert("model", s.metadata.model.clone())
+    lf.insert("app.version", s.metadata.app_version.clone())
+    lf.insert("originator", s.metadata.originator.clone())
+    if s.metadata.auth_mode is .Some(am) { lf.insert("auth_mode", am.clone()) }
+    emit_event(s, OTEL_LOG_ONLY_TARGET, "codex.skill_invocation", move lf)
+}
+
+pub fn SessionTelemetry.guardian_assessment(
+    s: SessionTelemetry,
+    assessment: @codex-protocol@.GuardianAssessmentEvent,
+    outcome: Option<@codex-protocol@.GuardianAssessmentOutcome>,
+) needs { std.sys.Clock } {
+    let status = match assessment.status {
+        .InProgress => return,
+        .Approved => "approved",
+        .Denied => "denied",
+        .TimedOut => "timed_out",
+        .Aborted => "aborted",
+    }
+    let ts = timestamp_now()
+    let lf = base_log_fields(s, "codex.guardian_assessment", ts)
+    lf.insert("review.id", assessment.id.clone())
+    lf.insert("turn.id", assessment.turn_id.clone())
+    if assessment.target_item_id is .Some(tid) { lf.insert("item.id", tid.clone()) }
+    lf.insert("status", status)
+    if outcome is .Some(oc) {
+        lf.insert("outcome", match oc { .Allow => "allow", .Deny => "deny" })
+    }
+    if assessment.risk_level is .Some(rl) {
+        lf.insert("risk_level", rl.wire_name())
+    }
+    if assessment.user_authorization is .Some(ua) {
+        lf.insert("user_authorization", ua.wire_name())
+    }
+    lf.insert("started_at_ms", "${assessment.started_at_ms}")
+    if assessment.completed_at_ms is .Some(cm) { lf.insert("completed_at_ms", "${cm}") }
+    if assessment.rationale is .Some(text) {
+        let bounded = @codex-utils-string@.take_bytes_at_char_boundary(text, MAX_RATIONALE_BYTES)
+        lf.insert("rationale", bounded.to_owned())
+        lf.insert("rationale_length", "${text.len()}")
+        lf.insert("rationale_truncated", if text.len() > MAX_RATIONALE_BYTES { "true" } else { "false" })
+    }
+    emit_event(s, OTEL_LOG_ONLY_TARGET, "codex.guardian_assessment", move lf)
+}
+
+// --- AgentResponseLogger ---
+
+pub struct AgentResponseContext {
+    pub turn_id: str
+    pub session_source: @codex-protocol@.SessionSource
+    pub parent_turn_id: Option<str> = .None
+    pub root_turn_id: Option<str> = .None
+    pub initiating_agent_path: Option<@codex-protocol@.AgentPath> = .None
+}
+
+pub struct AgentResponseLogger {
+    priv logged: std.sync.Shared<std.sync.Mutex<Set<str>>>
+}
+
+pub fn AgentResponseLogger.default() -> AgentResponseLogger {
+    AgentResponseLogger {
+        logged: std.sync.Shared.new_mutex(Set.new<str>()),
+    }
+}
+
+pub fn AgentResponseLogger.share(l: AgentResponseLogger) -> AgentResponseLogger {
+    AgentResponseLogger { logged: l.logged.share() }
+}
+
+pub fn AgentResponseLogger.close(move l: AgentResponseLogger) {
+    std.sync.Shared.release_mutex(move l.logged)
+}
+
+pub fn AgentResponseLogger.record(
+    logger: AgentResponseLogger,
+    telemetry: SessionTelemetry,
+    item: @codex-protocol@.ResponseItem,
+    context: AgentResponseContext,
+) -> bool needs { std.sys.Clock } {
+    let .Message { id: .Some(item_id), role, phase: .Some(.FinalAnswer), content, .. } = item else {
+        return false
+    }
+    if role != "assistant" { return false }
+    let (agent_type, parent_conversation_id): (str, Option<str>) = match context.session_source {
+        .SubAgent(.ThreadSpawn { parent_thread_id, .. }) =>
+            ("subagent", .Some(std.text.show(parent_thread_id))),
+        .Cli | .VSCode | .Exec | .Mcp | .Custom(_) | .Unknown => ("main", .None),
+        .Internal(_) | .SubAgent(_) => return false,
+    }
+    let raw_text = ""
+    for c in content {
+        if c is .OutputText { text, .. } { raw_text.push(text) }
+    }
+    let (text, _) = @codex-utils-stream-parser@.strip_citations(raw_text)
+    if std.text.trim(text).is_empty() { return false }
+    let id_str = item_id.as_str().to_owned()
+    let inserted = logger.logged.with_mutex { mut seen =>
+        if seen.contains(id_str) {
+            false
+        } else {
+            seen.insert(id_str.clone())
+            true
+        }
+    }
+    if !inserted { return false }
+    let bounded = @codex-utils-string@.take_bytes_at_char_boundary(text, MAX_RESPONSE_BYTES)
+    let ts = timestamp_now()
+    let lf = base_log_fields(telemetry, "codex.agent_response", ts)
+    lf.insert("agent.type", agent_type)
+    lf.insert("turn.id", context.turn_id.clone())
+    lf.insert("item.id", move id_str)
+    if parent_conversation_id is .Some(pcid) { lf.insert("parent.conversation.id", move pcid) }
+    if context.parent_turn_id is .Some(ptid) { lf.insert("parent.turn.id", ptid.clone()) }
+    if context.root_turn_id is .Some(rtid) { lf.insert("root.turn.id", rtid.clone()) }
+    if context.initiating_agent_path is .Some(ap) {
+        lf.insert("initiating.agent.path", ap.as_str().to_owned())
+    }
+    lf.insert("response", bounded.to_owned())
+    lf.insert("response_length", "${text.len()}")
+    lf.insert("response_truncated", if bounded.len() < text.len() { "true" } else { "false" })
+    emit_event(telemetry, OTEL_LOG_ONLY_TARGET, "codex.agent_response", move lf)
+    true
+}

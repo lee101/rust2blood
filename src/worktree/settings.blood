@@ -1,0 +1,120 @@
+// Resolves managed-worktree settings shared with Desktop.
+// CLI allocation uses the same root without enabling automatic cleanup.
+
+priv const WORKTREE_ROOT_KEY: str = "git-worktree-root"
+priv const AUTO_CLEANUP_KEY: str = "worktree-auto-cleanup-enabled"
+priv const KEEP_COUNT_KEY: str = "worktree-keep-count"
+
+pub const DEFAULT_WORKTREE_KEEP_COUNT: u64 = 15
+
+/// Effective host-local settings for managed worktrees.
+@derive(std.Eq)
+pub struct WorktreeSettings {
+    pub root: str,
+    pub auto_cleanup_enabled: bool,
+    pub keep_count: u64,
+}
+
+/// Shares Desktop's allocation root while leaving CLI cleanup disabled.
+pub fn WorktreeSettings.for_cli(
+    codex_home: str,
+    desktop: Option<Map<str, std.json.Value>>,
+) -> WorktreeSettings fails { WorktreeError } {
+    let filtered: Option<Map<str, std.json.Value>> = match desktop {
+        .Some(settings) => {
+            if settings.get_cloned(WORKTREE_ROOT_KEY) is .Some(root_val) {
+                let m = Map.new<str, std.json.Value>()
+                m.insert(WORKTREE_ROOT_KEY.clone(), move root_val)
+                .Some(move m)
+            } else {
+                .None
+            }
+        },
+        .None => .None,
+    }
+    let resolved = WorktreeSettings.from_desktop_config(codex_home, filtered)?
+    WorktreeSettings {
+        root: move resolved.root,
+        auto_cleanup_enabled: false,
+        keep_count: resolved.keep_count,
+    }
+}
+
+/// Resolves existing `[desktop]` values without introducing another config format.
+pub fn WorktreeSettings.from_desktop_config(
+    codex_home: str,
+    desktop: Option<Map<str, std.json.Value>>,
+) -> WorktreeSettings fails { WorktreeError } {
+    let root_val: Option<std.json.Value> = match desktop {
+        .Some(settings) => settings.get_cloned(WORKTREE_ROOT_KEY),
+        .None => .None,
+    }
+    let root = match root_val {
+        .None => wt_join_path(codex_home, "worktrees"),
+        .Some(value) => {
+            if value is .Null {
+                wt_join_path(codex_home, "worktrees")
+            } else {
+                let .Some(s) = value.as_str() else {
+                    fail wt_err("desktop.git-worktree-root must be a string")
+                }
+                let configured = s.trim()
+                if configured.is_empty() {
+                    wt_join_path(codex_home, "worktrees")
+                } else {
+                    if !std.path.is_abs(configured) {
+                        fail wt_err("desktop.git-worktree-root must be an absolute path")
+                    }
+                    configured.clone()
+                }
+            }
+        },
+    }
+
+    let auto_val: Option<std.json.Value> = match desktop {
+        .Some(settings) => settings.get_cloned(AUTO_CLEANUP_KEY),
+        .None => .None,
+    }
+    let auto_cleanup_enabled = match auto_val {
+        .None => true,
+        .Some(value) => {
+            let .Some(b) = value.as_bool() else {
+                fail wt_err("desktop.worktree-auto-cleanup-enabled must be a boolean")
+            }
+            b
+        },
+    }
+
+    let keep_val: Option<std.json.Value> = match desktop {
+        .Some(settings) => settings.get_cloned(KEEP_COUNT_KEY),
+        .None => .None,
+    }
+    let keep_count = match keep_val {
+        .None => DEFAULT_WORKTREE_KEEP_COUNT,
+        .Some(value) => {
+            let .Some(count) = wt_json_exact_u64(value) else {
+                fail wt_err("desktop.worktree-keep-count must be a positive integer")
+            }
+            if count == 0 {
+                fail wt_err("desktop.worktree-keep-count must be a positive integer")
+            }
+            count
+        },
+    }
+
+    WorktreeSettings {
+        root: wt_simplify_path(root),
+        auto_cleanup_enabled: auto_cleanup_enabled,
+        keep_count: keep_count,
+    }
+}
+
+priv fn wt_json_exact_u64(value: std.json.Value) -> Option<u64> {
+    let encoded = value.encode()
+    if encoded.is_empty() { return .None }
+    for i in 0..encoded.len() {
+        let b = encoded.byte(i)
+        if b < 48 || b > 57 { return .None }
+    }
+    value.as_u64()
+}

@@ -1,0 +1,285 @@
+// Runs isolated Git commands and decodes native filesystem paths.
+
+priv const WT_GIT_OUTPUT_LIMIT: u64 = 67_108_864
+
+priv enum WtGitOperation {
+    Metadata,
+    WorkingTree,
+}
+
+priv fn wt_disabled_hooks_path() -> str {
+    if std.os.target() is .Windows { "NUL" } else { "/dev/null" }
+}
+
+priv fn wt_base_git_command(
+    cwd: str,
+    extra_env: [(str, str)],
+    args: [str],
+) -> std.sys.Command needs { std.sys.Env } {
+    let raw = @codex-utils-process@.background_command("git")
+    let prog = if !raw.argv.is_empty() {
+        raw.argv[0].to_str() catch { _ => "git" }
+    } else {
+        "git"
+    }
+
+    let snap = @codex-protocol@.scrub_non_inheritable_env_vars(std.sys.Env.snapshot())
+    let unset_vars: [str] = [
+        "GIT_ALTERNATE_OBJECT_DIRECTORIES",
+        "GIT_CEILING_DIRECTORIES",
+        "GIT_CONFIG",
+        "GIT_CONFIG_PARAMETERS",
+        "GIT_CONFIG_COUNT",
+        "GIT_OBJECT_DIRECTORY",
+        "GIT_DIR",
+        "GIT_WORK_TREE",
+        "GIT_IMPLICIT_WORK_TREE",
+        "GIT_GRAFT_FILE",
+        "GIT_INDEX_FILE",
+        "GIT_NO_REPLACE_OBJECTS",
+        "GIT_REPLACE_REF_BASE",
+        "GIT_PREFIX",
+        "GIT_SHALLOW_FILE",
+        "GIT_COMMON_DIR",
+    ]
+    for key in unset_vars {
+        snap = std.sys.EnvMap.unset(move snap, key)
+    }
+    let backup1 = snap.clone()
+    snap = std.sys.EnvMap.set(move snap, "GIT_LFS_SKIP_SMUDGE", "1") catch { _ => backup1 }
+    let backup2 = snap.clone()
+    snap = std.sys.EnvMap.set(move snap, "GIT_TERMINAL_PROMPT", "0") catch { _ => backup2 }
+    for pair in extra_env {
+        let backup = snap.clone()
+        snap = std.sys.EnvMap.set(move snap, pair.0, pair.1) catch { _ => backup }
+    }
+
+    let env_list = Vec.new<str>()
+    for entry in snap.entries_bytes() {
+        let k = entry.key.to_str() catch { _ => { continue } }
+        let v = entry.value.to_str() catch { _ => { continue } }
+        env_list.push("$k=$v")
+    }
+
+    let cmd = std.sys.command(prog)
+    std.sys.in_dir(mut cmd, cwd.clone())
+    let hooks_cfg = "core.hooksPath=${wt_disabled_hooks_path()}"
+    std.sys.arg(mut cmd, "-c")
+    std.sys.arg(mut cmd, @codex-git-utils@.SAFE_BARE_REPOSITORY_CONFIG.clone())
+    std.sys.arg(mut cmd, "-c")
+    std.sys.arg(mut cmd, hooks_cfg)
+    std.sys.arg(mut cmd, "-c")
+    std.sys.arg(mut cmd, "core.fsmonitor=")
+    std.sys.arg(mut cmd, "-c")
+    std.sys.arg(mut cmd, "attr.tree=")
+    std.sys.arg(mut cmd, "-c")
+    std.sys.arg(mut cmd, "core.attributesFile=")
+    for a in args {
+        std.sys.arg(mut cmd, a.clone())
+    }
+    cmd.env = .Some(move env_list)
+    cmd.stdout = .Capture
+    cmd.stderr = .Capture
+    move cmd
+}
+
+priv fn wt_run_git_raw(
+    cwd: str,
+    extra_env: [(str, str)],
+    args: [str],
+    start_err_ctx: str,
+) -> std.sys.BytesOutput needs { std.sys.Env, std.sys.Process } fails { WorktreeError } {
+    let cmd = wt_base_git_command(cwd, extra_env, args)
+    let output = std.sys.run_bytes(cmd, WT_GIT_OUTPUT_LIMIT) catch {
+        err => { fail wt_ctx(start_err_ctx, std.text.show(err)) }
+    }
+    if output.spawn is .Some(spawn_err) {
+        fail wt_ctx(start_err_ctx, std.text.show(spawn_err))
+    }
+    move output
+}
+
+priv fn wt_ensure_git_success(output: std.sys.BytesOutput) fails { WorktreeError } {
+    if output.status is .Code { code: 0 } {
+        return
+    }
+    let stderr = std.text.from_utf8_lossy(output.stderr)
+    fail wt_err("git command failed: ${stderr.trim()}")
+}
+
+priv fn wt_configured_filters(
+    cwd: str,
+) -> Vec<str> needs { std.sys.Env, std.sys.Process } fails { WorktreeError } {
+    let empty_env = Vec.new<(str, str)>()
+    let output = wt_run_git_raw(
+        cwd,
+        empty_env,
+        ["config", "--null", "--name-only", "--get-regexp", "^filter\\."],
+        "failed to inspect Git filter configuration",
+    )?
+    if !(output.status is .Code { code: 0 }) {
+        if output.status is .Code { code: 1 } {
+            return Vec.new<str>()
+        }
+        wt_ensure_git_success(output)?
+    }
+
+    let names = std.text.from_utf8_slice(output.stdout) catch {
+        _ => { fail wt_err("Git filter names are not valid UTF-8") }
+    }
+    let seen = Set.new<str>()
+    let filters = Vec.new<str>()
+    let parts = wt_split_bytes(output.stdout, 0)
+    for part in parts {
+        let name = std.text.from_utf8_slice(part) catch { _ => { continue } }
+        if !name.starts_with("filter.") { continue }
+        let rest = name[7..name.len()]
+        let pair = std.text.rsplit_once(rest, ".") catch { _ => { continue } }
+        let driver = pair.before
+        let attr = pair.after
+        if driver.is_empty() { continue }
+        if attr == "clean" || attr == "smudge" || attr == "process" || attr == "required" {
+            let drv = driver.clone()
+            if !seen.contains(drv) {
+                seen.insert(drv.clone())
+                filters.push(move drv)
+            }
+        }
+    }
+    let _ = names
+    filters.sort()
+    move filters
+}
+
+priv fn wt_git_output(
+    cwd: str,
+    operation: WtGitOperation,
+    args: [str],
+) -> std.sys.BytesOutput needs { std.sys.Env, std.sys.Process } fails { WorktreeError } {
+    let extra_env = Vec.new<(str, str)>()
+    if operation is .WorkingTree {
+        let filters = wt_configured_filters(cwd)?
+        let overrides = Vec.with_capacity<(str, str)>(filters.len() * 4)
+        for filter in filters {
+            overrides.push(("filter.$filter.process", ""))
+            overrides.push(("filter.$filter.clean", ""))
+            overrides.push(("filter.$filter.smudge", ""))
+            overrides.push(("filter.$filter.required", "false"))
+        }
+        extra_env = @codex-git-utils@.git_config_override_env(overrides)
+    }
+    let output = wt_run_git_raw(cwd, extra_env, args, "failed to start git")?
+    wt_ensure_git_success(output)?
+    move output
+}
+
+priv fn wt_git_stdout(
+    cwd: str,
+    args: [str],
+) -> str needs { std.sys.Env, std.sys.Process } fails { WorktreeError } {
+    let output = wt_git_output(cwd, .WorkingTree, args)?
+    let stdout = std.text.from_utf8_slice(output.stdout) catch {
+        _ => { fail wt_err("git output is not valid UTF-8") }
+    }
+    stdout.trim().clone()
+}
+
+priv fn wt_git_path(
+    cwd: str,
+    args: [str],
+) -> str needs { std.sys.Env, std.sys.Process } fails { WorktreeError } {
+    let output = wt_git_output(cwd, .Metadata, args)?
+    let trimmed = wt_strip_trailing_nl(output.stdout)
+    wt_git_path_from_bytes(trimmed)?
+}
+
+priv fn wt_git_path_from_bytes(bytes: [u8]) -> str fails { WorktreeError } {
+    if bytes.len == 0 {
+        fail wt_err("git returned an empty path")
+    }
+    let decoded = std.text.from_utf8_slice(bytes) catch {
+        _ => { fail wt_err("git path is not valid UTF-8") }
+    }
+    move decoded
+}
+
+/// Resolves the cached repository default without fetching or inheriting Git selectors.
+/// Prefer a remote HEAD (origin first), then conventional main/master refs.
+pub fn default_worktree_base(
+    cwd: str,
+) -> str needs { std.sys.Env, std.sys.Process } fails { WorktreeError } {
+    let output = wt_git_output(
+        cwd,
+        .Metadata,
+        ["for-each-ref", "--format=%(refname) %(symref)", "refs/remotes", "refs/heads"],
+    )?
+
+    let lines = wt_split_bytes(output.stdout, 10)
+    let names = Vec.new<Vec<u8>>()
+    let targets = Vec.new<Vec<u8>>()
+    for raw_line in lines {
+        let end = raw_line.len()
+        if end > 0 && raw_line[end - 1] == 13 { end -= 1 }
+        let sep: Option<u64> = .None
+        for i in 0..end {
+            if raw_line[i] == 32 {
+                sep = .Some(i)
+                break
+            }
+        }
+        let .Some(s) = sep else { continue }
+        let name = Vec.with_capacity<u8>(s)
+        for i in 0..s { name.push(raw_line[i]) }
+        let target = Vec.with_capacity<u8>(end - s - 1)
+        for i in (s + 1)..end { target.push(raw_line[i]) }
+        names.push(move name)
+        targets.push(move target)
+    }
+
+    // Prefer a remote HEAD symref, origin first, then lexicographically smallest refname.
+    let best_idx: Option<u64> = .None
+    let best_non_origin = true
+    for i in 0..names.len() {
+        if !wt_bytes_ends_with(names[i], "/HEAD") || targets[i].is_empty() {
+            continue
+        }
+        let non_origin = !wt_bytes_starts_with(names[i], "refs/remotes/origin/")
+        let take = match best_idx {
+            .None => true,
+            .Some(bi) => {
+                if non_origin != best_non_origin {
+                    !non_origin
+                } else {
+                    std.bytes.cmp(names[i], names[bi]) is .Less
+                }
+            },
+        }
+        if take {
+            best_idx = .Some(i)
+            best_non_origin = non_origin
+        }
+    }
+
+    if best_idx is .Some(bi) {
+        let decoded = std.text.from_utf8_slice(targets[bi]) catch {
+            _ => { fail wt_err("The project's default branch is not valid UTF-8.") }
+        }
+        return move decoded
+    }
+
+    let fallbacks: [str] = [
+        "refs/remotes/origin/main",
+        "refs/remotes/origin/master",
+        "refs/heads/main",
+        "refs/heads/master",
+    ]
+    for candidate in fallbacks {
+        for i in 0..names.len() {
+            if wt_bytes_eq_str(names[i], candidate) {
+                return candidate.clone()
+            }
+        }
+    }
+
+    fail wt_err("Could not determine the project's default branch.")
+}

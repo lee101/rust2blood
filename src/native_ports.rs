@@ -30,12 +30,20 @@ mod history;
 mod model_provider_info;
 #[path = "network_proxy/mod.rs"]
 pub(crate) mod network_proxy;
+#[path = "otel/mod.rs"]
+mod otel;
+#[path = "prompts/mod.rs"]
+mod prompts;
 #[path = "protocol/mod.rs"]
 mod protocol;
 #[path = "responses_api_proxy/mod.rs"]
 mod responses_api_proxy;
+#[path = "secrets/mod.rs"]
+mod secrets;
 #[path = "shell_command/mod.rs"]
 mod shell_command;
+#[path = "skills/mod.rs"]
+mod skills;
 #[path = "source_pin.rs"]
 mod source_pin;
 #[path = "state/mod.rs"]
@@ -44,10 +52,14 @@ mod state;
 mod tcp_tunnel;
 #[path = "utils_audio/mod.rs"]
 mod utils_audio;
+#[path = "utils_cli/mod.rs"]
+mod utils_cli;
 #[path = "v8_poc/mod.rs"]
 mod v8_poc;
 #[path = "workload_identity/mod.rs"]
 mod workload_identity;
+#[path = "worktree/mod.rs"]
+mod worktree;
 
 enum Source {
     Modules(&'static [(&'static str, &'static str)]),
@@ -100,14 +112,20 @@ const PORTS: &[Port] = &[
     guardian_context::PORT,
     history::PORT,
     responses_api_proxy::PORT,
+    secrets::PORT,
     shell_command::PORT,
+    skills::PORT,
     state::PORT,
     tcp_tunnel::PORT,
     utils_audio::PORT,
+    utils_cli::PORT,
     v8_poc::PORT,
     workload_identity::PORT,
+    worktree::PORT,
     model_provider_info::PORT,
     network_proxy::PORT,
+    otel::PORT,
+    prompts::PORT,
     protocol::PORT,
     Port {
         platform: Platform::Linux,
@@ -550,7 +568,11 @@ impl Port {
         } else {
             self.deps
         };
-        contract::dependencies(entries, deps)?;
+        if matches!(self.source, Source::Pinned(_, _)) {
+            contract::pinned_dependencies(entries, deps)?;
+        } else {
+            contract::dependencies(entries, deps)?;
+        }
         for dep in entries {
             if dep["name"] == "nucleo"
                 && dep["source"]

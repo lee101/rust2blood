@@ -1,0 +1,302 @@
+namespace codex_utils_cli
+
+test "test_approval_and_sandbox_cli_args" {
+    assert ApprovalModeCliArg.parse("on-request") == .Ok(.OnRequest)
+    assert ApprovalModeCliArg.parse("never") == .Ok(.Never)
+    assert ApprovalModeCliArg.parse("bad") is .Err(_)
+    assert ApprovalModeCliArg.OnRequest.to_ask_for_approval() == .OnRequest
+    assert ApprovalModeCliArg.Never.to_ask_for_approval() == .Never
+
+    assert SandboxModeCliArg.parse("read-only") == .Ok(.ReadOnly)
+    assert SandboxModeCliArg.parse("workspace-write") == .Ok(.WorkspaceWrite)
+    assert SandboxModeCliArg.parse("danger-full-access") == .Ok(.DangerFullAccess)
+    assert SandboxModeCliArg.parse("other") is .Err(_)
+    assert SandboxModeCliArg.ReadOnly.to_sandbox_mode() == .ReadOnly
+    assert SandboxModeCliArg.WorkspaceWrite.to_sandbox_mode() == .WorkspaceWrite
+    assert SandboxModeCliArg.DangerFullAccess.to_sandbox_mode() == .DangerFullAccess
+}
+
+test "test_format_env_display" {
+    let empty_vars = Vec.new<str>()
+    assert format_env_display(.None, empty_vars.view_of()) == "-"
+    let empty_map = Map.new<str, str>()
+    assert format_env_display(.Some(move empty_map), empty_vars.view_of()) == "-"
+
+    let env = Map.new<str, str>()
+    env.insert("B", "two")
+    env.insert("A", "one")
+    assert format_env_display(.Some(move env), empty_vars.view_of()) == "A=*****, B=*****"
+
+    let vars = Vec.new<str>()
+    vars.push("TOKEN")
+    vars.push("PATH")
+    assert format_env_display(.None, vars.view_of()) == "TOKEN=*****, PATH=*****"
+
+    let env2 = Map.new<str, str>()
+    env2.insert("HOME", "/tmp")
+    let vars2 = Vec.new<str>()
+    vars2.push("TOKEN")
+    assert format_env_display(.Some(move env2), vars2.view_of()) == "HOME=*****, TOKEN=*****"
+}
+
+test "test_resume_command_and_hint" {
+    let .Ok(tid) = codex_protocol.ThreadId.from_string("123e4567-e89b-12d3-a456-426614174000") else {
+        assert false
+        return
+    }
+    assert resume_command(.Some("my-thread"), .Some(tid)) == .Some("codex resume my-thread")
+    assert resume_command(.None, .Some(tid)) == .Some("codex resume 123e4567-e89b-12d3-a456-426614174000")
+    assert resume_command(.None, .None) == .None
+    assert resume_command(.Some("-starts-with-dash"), .None) == .Some("codex resume -- -starts-with-dash")
+    assert resume_command(.Some("two words"), .None) == .Some("codex resume 'two words'")
+    assert resume_command(.Some("quote'case"), .None) == .Some("codex resume \"quote'case\"")
+
+    assert resume_hint(.Some("my-thread"), .Some(tid)) == .Some("codex resume, then select my-thread (123e4567-e89b-12d3-a456-426614174000)")
+    assert resume_hint(.None, .Some(tid)) == .Some("codex resume 123e4567-e89b-12d3-a456-426614174000")
+    assert resume_hint(.Some("my-thread"), .None) == .None
+}
+
+test "test_sanitize_terminal_text" {
+    assert sanitize_terminal_text("plain\ttext\nline2") == "plain\ttext\nline2"
+    assert sanitize_terminal_text("\x1b[31mred\x1b[0m") == "red"
+    assert sanitize_terminal_text("\x1b]8;;https://example.com\x07click\x1b]8;;\x07") == "click"
+    assert sanitize_terminal_text("\x1b]8;id=1;https://example.com\x1b\\link\x1b]8;;\x1b\\") == "link"
+    assert sanitize_terminal_text("a\x00b\x07c\x7fd") == "abcd"
+    assert sanitize_terminal_text("before\u{9b}1;32mgreen\u{9b}0mafter") == "beforegreenafter"
+    assert sanitize_terminal_text("hi\u{9d}8;;https://a\u{9c}text\u{9d}8;;\u{9c}!") == "hitext!"
+}
+
+test "test_parse_toml_values" {
+    let .Ok(v_int) = parse_toml_value("42") else { assert false; return }
+    assert v_int.as_integer() == .Some(42)
+
+    let .Ok(v_true) = parse_toml_value("true") else { assert false; return }
+    assert v_true.as_bool() == .Some(true)
+
+    let .Ok(v_false) = parse_toml_value("false") else { assert false; return }
+    assert v_false.as_bool() == .Some(false)
+
+    assert parse_toml_value("hello") is .Err(_)
+
+    let .Ok(v_arr) = parse_toml_value("[1, 2, 3]") else { assert false; return }
+    assert v_arr.to_toml_string() == "[1, 2, 3]"
+
+    let .Ok(v_tbl) = parse_toml_value("{a = 1, b = 2}") else { assert false; return }
+    assert v_tbl.to_toml_string() == "{ a = 1, b = 2 }"
+}
+
+test "test_cli_config_overrides_canonicalize_and_prepend" {
+    let raw = Vec.new<str>()
+    raw.push("use_legacy_landlock=true")
+    let o = CliConfigOverrides { raw_overrides: move raw }
+    let .Ok(parsed) = o.parse_overrides() else { assert false; return }
+    assert parsed.len() == 1
+    assert parsed[0].0 == "features.use_legacy_landlock"
+    assert parsed[0].1.as_bool() == .Some(true)
+
+    let sub_raw = Vec.new<str>()
+    sub_raw.push("model=\"gpt-5.2\"")
+    let sub = CliConfigOverrides { raw_overrides: move sub_raw }
+    let root_raw = Vec.new<str>()
+    root_raw.push("model=\"gpt-5.1\"")
+    sub.prepend_root_overrides(CliConfigOverrides { raw_overrides: move root_raw })
+    assert sub.raw_overrides.len() == 2
+    assert sub.raw_overrides[0] == "model=\"gpt-5.1\""
+    assert sub.raw_overrides[1] == "model=\"gpt-5.2\""
+}
+
+test "test_legacy_keys_mask_and_deduplicate" {
+    let raw = Vec.new<str>()
+    raw.push("mcp_servers.dev.env.SECRET='example'")
+    raw.push("mcp_servers.dev.http_headers_helper_env_vars=[]")
+    raw.push("mcp_servers = { 'example.org' = { env = { OTHER = 'value' } } }")
+    raw.push("use_legacy_landlock=true")
+    raw.push("tui.whimsy=false")
+    raw.push("hooks.Stop=[{hooks=[{command_windows='example'}]}]")
+    raw.push("permissions.local.filesystem = { '/tmp/example' = 'read' }")
+    raw.push("skills.config = [{path='example', enabled=true}]")
+    raw.push("features = {'guardianv3.shadow_enabled'=true, 'guardianv2.thread_context'=false}")
+    raw.push("profiles.dev.features = {'guardianv3.shadow_enabled'=true}")
+    let o = CliConfigOverrides { raw_overrides: move raw }
+    let .Ok(keys) = o.legacy_keys() else { assert false; return }
+    assert keys.len() == 11
+    assert keys[0] == "features.guardianv2.thread_context"
+    assert keys[1] == "features.guardianv3.shadow_enabled"
+    assert keys[2] == "features.use_legacy_landlock"
+    assert keys[3] == "hooks.Stop.hooks.command_windows"
+    assert keys[4] == "mcp_servers.*.env.*"
+    assert keys[5] == "mcp_servers.*.http_headers_helper_env_vars"
+    assert keys[6] == "permissions.*.filesystem.*"
+    assert keys[7] == "profiles.*.features.guardianv3.shadow_enabled"
+    assert keys[8] == "skills.config.enabled"
+    assert keys[9] == "skills.config.path"
+    assert keys[10] == "tui.effects.starfield"
+}
+
+test "test_malformed_overrides_do_not_hide_unknown_fields" {
+    let raw = Vec.new<str>()
+    raw.push("missing-equals")
+    raw.push("future_setting=true")
+    let o = CliConfigOverrides { raw_overrides: move raw }
+    let .Err(err) = o.legacy_keys() else { assert false; return }
+    assert err.contains("unknown configuration field `future_setting`")
+}
+
+test "test_guardian_positions_follow_frozen_field_order" {
+    let raw = Vec.new<str>()
+    raw.push("features.guardianv3=[512,true,true,true,['route',100],{retrieval_instructions='read'},1]")
+    let o = CliConfigOverrides { raw_overrides: move raw }
+    let .Ok(parsed) = o.parse_overrides() else { assert false; return }
+    assert parsed.len() == 1
+    let .Array(items) = parsed[0].1 else { assert false; return }
+    let .Table(hk) = items[4] else { assert false; return }
+    let .Some(bt) = hk.get_view("batch_timeout_ms") else { assert false; return }
+    assert bt.as_integer() == .Some(100)
+
+    let .Ok(keys) = o.legacy_keys() else { assert false; return }
+    let found = false
+    for k in keys {
+        if k == "features.guardianv3.housekeeper.batch_timeout_ms" { found = true }
+    }
+    assert found
+
+    let extra_raw = Vec.new<str>()
+    extra_raw.push("profiles.dev.features.guardianv3.reviewer=['read',true]")
+    let extra = CliConfigOverrides { raw_overrides: move extra_raw }
+    assert extra.legacy_keys() is .Err(_)
+}
+
+test "test_override_usage_record_and_migration_hints" {
+    let raw = Vec.new<str>()
+    raw.push("model=private-model")
+    raw.push("model=another-model")
+    raw.push("mcp_servers.private-server.env.SECRET=private-value")
+    let .Ok(usage) = OverrideUsage.capture(CliConfigOverrides { raw_overrides: move raw }) else { assert false; return }
+    assert usage.explicit_entries() == 3
+    let events = usage.record_events(.None, "resume", "auto_start")
+    assert events.len() == 3
+    assert events[0].metric == "codex.cli.config_override.launch"
+    assert events[1].tags[3].1 == "mcp_servers._.env._"
+    assert events[2].tags[3].1 == "model"
+    assert usage.record_events(.Some(false), "resume", "auto_start").is_empty()
+
+    let model_only = Vec.new<str>()
+    model_only.push("model=a")
+    let .Ok(u_model) = OverrideUsage.capture(CliConfigOverrides { raw_overrides: move model_only }) else { assert false; return }
+    assert u_model.tui_migration_hint() == .Some("-c/--config is deprecated for model. Use --model <MODEL> for new conversations.")
+
+    let grouped = Vec.new<str>()
+    grouped.push("agents={enabled=true}")
+    grouped.push("log_dir=private-path")
+    grouped.push("memories={use_memories=true,generate_memories=false}")
+    let .Ok(u_grp) = OverrideUsage.capture(CliConfigOverrides { raw_overrides: move grouped }) else { assert false; return }
+    assert u_grp.tui_migration_hint() == .Some("-c/--config is deprecated for agents.enabled, memories.use_memories, log_dir. Save defaults in config.toml. Use an absolute path for log_dir. Relative paths start in the folder containing config.toml.")
+}
+
+test "test_yolo_modes_and_shared_options_inheritance" {
+    assert YoloMode.Yolo.bypasses_approvals_and_sandbox()
+    assert !YoloMode.Yolo.disables_command_timeouts()
+    assert YoloMode.Yolo2.disables_command_timeouts()
+    assert YoloMode.Yolo3.uses_full_host_environment()
+    assert YoloMode.Yolo4.streams_command_output_directly()
+    assert YoloMode.Yolo2.shell_environment_policy_override() is .None
+    assert YoloMode.Yolo3.shell_environment_policy_override() is .Some(_)
+
+    let args = Vec.new<str>()
+    args.push("--yolo")
+    args.push("--yolo3")
+    args.push("--yolo2")
+    let .Ok(parsed) = SharedCliOptions.parse_args(args.view_of()) else { assert false; return }
+    assert parsed.yolo_mode() == .Yolo3
+
+    let opts = SharedCliOptions.default()
+    let root = SharedCliOptions.default()
+    root.worktree = true
+    opts.inherit_exec_root_options(root)
+    assert opts.worktree
+    opts.inherit_exec_root_options(SharedCliOptions.default())
+    assert opts.worktree
+}
+
+test "test_cloud_options_validation" {
+    let cloud = CloudOptions.default()
+    cloud.environment = .Some("env-1")
+    assert cloud.validate(SharedCliOptions.default(), CliConfigOverrides.default(), false) == .Err("--env requires --cloud")
+
+    cloud.enabled = true
+    assert cloud.validate(SharedCliOptions.default(), CliConfigOverrides.default(), false) == .Ok(())
+    assert cloud.validate(SharedCliOptions.default(), CliConfigOverrides.default(), true) == .Err("Cloud manages the environment and model when you resume or fork")
+
+    let bad_opts = SharedCliOptions.default()
+    bad_opts.worktree = true
+    assert cloud.validate(bad_opts, CliConfigOverrides.default(), false) is .Err(_)
+
+    let ok_ov_raw = Vec.new<str>()
+    ok_ov_raw.push("model=o3")
+    ok_ov_raw.push("tui.theme=dark")
+    assert cloud.validate(SharedCliOptions.default(), CliConfigOverrides { raw_overrides: move ok_ov_raw }, false) == .Ok(())
+
+    let bad_ov_raw = Vec.new<str>()
+    bad_ov_raw.push("sandbox_mode=read-only")
+    assert cloud.validate(SharedCliOptions.default(), CliConfigOverrides { raw_overrides: move bad_ov_raw }, false) == .Err("--cloud cannot enforce the local config override sandbox_mode")
+}
+
+test "test_server_startup_options_apply" {
+    let opts = ServerStartupOptions.default()
+    opts.log_dir = .Some("/tmp/logs")
+    opts.model_provider = .Some("openai")
+    assert opts.log_dir_requested()
+
+    let raw = Vec.new<str>()
+    raw.push("log_dir=/old")
+    let overrides = CliConfigOverrides { raw_overrides: move raw }
+    let warnings = opts.apply(mut overrides)
+    assert warnings.len() == 1
+    assert warnings[0] == "-c/--config for log_dir is deprecated. Use --log-dir <DIR>."
+    assert overrides.raw_overrides.len() == 3
+    assert overrides.raw_overrides[1] == "log_dir=\"/tmp/logs\""
+    assert overrides.raw_overrides[2] == "model_provider=\"openai\""
+}
+
+test "test_collect_config_overrides_across_subcommands" {
+    let args = Vec.new<str>()
+    args.push("codex")
+    args.push("-c")
+    args.push("model=gpt-5")
+    args.push("exec")
+    args.push("--config=tui.theme=dark")
+    args.push("-cweb_search=live")
+    args.push("--")
+    args.push("-c")
+    args.push("ignored=true")
+    let .Ok(ov) = collect_config_overrides(args.view_of()) else { assert false; return }
+    assert ov.raw_overrides.len() == 3
+    assert ov.raw_overrides[0] == "model=gpt-5"
+    assert ov.raw_overrides[1] == "tui.theme=dark"
+    assert ov.raw_overrides[2] == "web_search=live"
+}
+
+test "test_server_startup_options_parse_args" {
+    provide { std.sys.Host } {
+        let args = Vec.new<str>()
+        args.push("--auth-credentials-store")
+        args.push("keyring")
+        args.push("--model-provider=openai")
+        args.push("--forced-login-method")
+        args.push("api")
+        args.push("--log-dir")
+        args.push("~/logs")
+        args.push("--model-catalog-file=/etc/codex/./models.json")
+        let .Ok(parsed) = ServerStartupOptions.parse_args(args.view_of()) else { assert false; return }
+        assert parsed.auth_credentials_store == .Some("keyring")
+        assert parsed.model_provider == .Some("openai")
+        assert parsed.forced_login_method == .Some("api")
+        assert parsed.log_dir == .Some("~/logs")
+        assert parsed.model_catalog_file == .Some("/etc/codex/models.json")
+        assert parsed.log_dir_requested()
+
+        let bad = Vec.new<str>()
+        bad.push("--forced-login-method=invalid")
+        assert ServerStartupOptions.parse_args(bad.view_of()) is .Err(_)
+    }
+}

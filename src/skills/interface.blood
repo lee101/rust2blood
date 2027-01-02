@@ -1,0 +1,216 @@
+// Skill interface validation and asset path resolution.
+
+priv const INTERFACE_MAX_NAME_LEN: u64 = 64u64
+priv const INTERFACE_MAX_DESCRIPTION_LEN: u64 = 1024u64
+
+/// Interface metadata deserialized from a skill's `agents/openai.yaml` file.
+@derive(std.Eq)
+pub struct SkillInterfaceFile {
+    pub display_name: Option<str>,
+    pub short_description: Option<str>,
+    pub icon_small: Option<str>,
+    pub icon_large: Option<str>,
+    pub brand_color: Option<str>,
+    pub default_prompt: Option<str>,
+}
+
+impl std.Default for SkillInterfaceFile {
+    fn default() -> Self {
+        SkillInterfaceFile {
+            display_name: .None,
+            short_description: .None,
+            icon_small: .None,
+            icon_large: .None,
+            brand_color: .None,
+            default_prompt: .None,
+        }
+    }
+}
+
+/// Controls whether interface icons may resolve through a plugin's shared assets directory.
+@derive(std.Eq)
+pub enum SkillInterfaceAssetPolicy {
+    LocalOnly,
+    PluginShared { plugin_root: @codex-utils-absolute-path@.AbsolutePathBuf },
+}
+
+/// Validates skill interface metadata and resolves its asset paths.
+pub fn resolve_skill_interface(
+    interface: Option<SkillInterfaceFile>,
+    skill_dir: @codex-utils-absolute-path@.AbsolutePathBuf,
+    asset_policy: SkillInterfaceAssetPolicy,
+) -> Option<SkillInterface> needs { std.sys.Env, std.sys.Fs } {
+    let .Some(iface) = interface else { return .None }
+    let resolved = SkillInterface {
+        display_name: iface_resolve_str(iface.display_name, INTERFACE_MAX_NAME_LEN),
+        short_description: iface_resolve_str(iface.short_description, INTERFACE_MAX_DESCRIPTION_LEN),
+        icon_small: iface_resolve_asset_path(skill_dir, asset_policy, iface.icon_small),
+        icon_large: iface_resolve_asset_path(skill_dir, asset_policy, iface.icon_large),
+        brand_color: iface_resolve_color_str(iface.brand_color),
+        default_prompt: iface_resolve_str(iface.default_prompt, INTERFACE_MAX_DESCRIPTION_LEN),
+    }
+    let has_fields = resolved.display_name is .Some(_)
+        || resolved.short_description is .Some(_)
+        || resolved.icon_small is .Some(_)
+        || resolved.icon_large is .Some(_)
+        || resolved.brand_color is .Some(_)
+        || resolved.default_prompt is .Some(_)
+    if has_fields { .Some(move resolved) } else { .None }
+}
+
+priv fn iface_resolve_asset_path(
+    skill_dir: @codex-utils-absolute-path@.AbsolutePathBuf,
+    asset_policy: SkillInterfaceAssetPolicy,
+    path_opt: Option<str>,
+) -> Option<@codex-utils-absolute-path@.AbsolutePathBuf> needs { std.sys.Env, std.sys.Fs } {
+    let .Some(path) = path_opt else { return .None }
+    if path.is_empty() { return .None }
+    if std.path.is_abs(path) { return .None }
+
+    let parts = Vec.new<str>()
+    for comp in path.split("/") {
+        if comp.is_empty() || comp == "." {
+            continue
+        }
+        if comp == ".." {
+            return iface_resolve_plugin_shared_asset_path(skill_dir, asset_policy, path)
+        }
+        parts.push(comp.clone())
+    }
+
+    if parts.is_empty() || parts[0] != "assets" {
+        return .None
+    }
+    let normalized = std.text.join(parts, "/")
+    .Some(skill_dir.join(normalized))
+}
+
+priv fn iface_resolve_plugin_shared_asset_path(
+    skill_dir: @codex-utils-absolute-path@.AbsolutePathBuf,
+    asset_policy: SkillInterfaceAssetPolicy,
+    path: str,
+) -> Option<@codex-utils-absolute-path@.AbsolutePathBuf> needs { std.sys.Env, std.sys.Fs } {
+    let .PluginShared { plugin_root } = asset_policy else { return .None }
+    let plugin_assets = plugin_root.join("assets")
+    let plugin_assets_dir = iface_lexically_normalize(plugin_assets.to_path_buf())
+    let joined = std.path.join(skill_dir.to_path_buf(), path)
+    let resolved = iface_lexically_normalize(joined)
+    if !iface_path_starts_with(resolved, plugin_assets_dir) {
+        return .None
+    }
+    let abs = @codex-utils-absolute-path@.AbsolutePathBuf.try_from(resolved) catch { _ => { return .None } }
+    .Some(move abs)
+}
+
+priv fn iface_lexically_normalize(path: str) -> str {
+    let is_abs = std.path.is_abs(path)
+    let stack = Vec.new<str>()
+    for comp in path.split("/") {
+        if comp.is_empty() || comp == "." {
+            continue
+        }
+        if comp == ".." {
+            if !stack.is_empty() {
+                let _ = stack.pop() catch { _ => "" }
+            }
+        } else {
+            stack.push(comp.clone())
+        }
+    }
+    let body = std.text.join(stack, "/")
+    if is_abs { "/$body" } else { move body }
+}
+
+priv fn iface_path_starts_with(path: str, prefix: str) -> bool {
+    let p = prefix.clone()
+    while p.len() > 1 && p.byte(p.len() - 1) == 47 {
+        p = p[0..p.len() - 1].clone()
+    }
+    if p == "/" { return path.starts_with("/") }
+    if path == p { return true }
+    path.starts_with(p) && path.len() > p.len() && path.byte(p.len()) == 47
+}
+
+priv fn iface_char_count(s: str) -> u64 {
+    let count: u64 = 0
+    let i: u64 = 0
+    let n = s.len()
+    while i < n {
+        if s.byte(i) < 128 {
+            i += 1
+        } else {
+            let dec = std.text.decode_char(s, i)
+            i += dec.len
+        }
+        count += 1
+    }
+    count
+}
+
+priv fn iface_sanitize_ws(raw: str) -> str {
+    let n = raw.len()
+    let out = ""
+    let i: u64 = 0
+    let first = true
+    while i < n {
+        // Skip Unicode whitespace
+        while i < n {
+            let b = raw.byte(i)
+            if b < 128 {
+                if b == 32 || b == 9 || b == 10 || b == 11 || b == 12 || b == 13 {
+                    i += 1
+                } else {
+                    break
+                }
+            } else {
+                let dec = std.text.decode_char(raw, i)
+                if std.text.is_whitespace(dec.c) {
+                    i += dec.len
+                } else {
+                    break
+                }
+            }
+        }
+        if i >= n { break }
+        let start = i
+        while i < n {
+            let b = raw.byte(i)
+            if b < 128 {
+                if b == 32 || b == 9 || b == 10 || b == 11 || b == 12 || b == 13 {
+                    break
+                }
+                i += 1
+            } else {
+                let dec = std.text.decode_char(raw, i)
+                if std.text.is_whitespace(dec.c) {
+                    break
+                }
+                i += dec.len
+            }
+        }
+        if !first { out.push(" ") }
+        first = false
+        out.push(raw[start..i])
+    }
+    move out
+}
+
+priv fn iface_resolve_str(value_opt: Option<str>, max_len: u64) -> Option<str> {
+    let .Some(raw) = value_opt else { return .None }
+    let value = iface_sanitize_ws(raw)
+    if value.is_empty() { return .None }
+    if iface_char_count(value) > max_len { return .None }
+    .Some(move value)
+}
+
+priv fn iface_resolve_color_str(value_opt: Option<str>) -> Option<str> {
+    let .Some(raw) = value_opt else { return .None }
+    let value = raw.trim()
+    if value.len() != 7 || value.byte(0) != 35u8 { return .None }
+    for i in 1..7u64 {
+        let b = value.byte(i)
+        let is_hex = (b >= 48 && b <= 57) || (b >= 65 && b <= 70) || (b >= 97 && b <= 102)
+        if !is_hex { return .None }
+    }
+    .Some(value.clone())
+}

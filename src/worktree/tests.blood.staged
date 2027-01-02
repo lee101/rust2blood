@@ -1,0 +1,310 @@
+namespace codex_worktree
+
+priv fn test_setup_git(cwd: str, args: [str]) needs { std.sys.Env, std.sys.Process } fails { WorktreeError } {
+    let cmd = std.sys.command("git")
+    std.sys.in_dir(mut cmd, cwd.clone())
+    std.sys.arg(mut cmd, "-c")
+    std.sys.arg(mut cmd, "user.name=Codex Test")
+    std.sys.arg(mut cmd, "-c")
+    std.sys.arg(mut cmd, "user.email=codex@example.invalid")
+    std.sys.arg(mut cmd, "-c")
+    std.sys.arg(mut cmd, "commit.gpgsign=false")
+    for a in args {
+        std.sys.arg(mut cmd, a.clone())
+    }
+    cmd.stdout = .Capture
+    cmd.stderr = .Capture
+    let out = std.sys.run_bytes(cmd, 1_048_576) catch {
+        err => { fail wt_err(std.text.show(err)) }
+    }
+    if !(out.status is .Code { code: 0 }) {
+        let stderr = std.text.from_utf8_lossy(out.stderr)
+        fail wt_err("git setup failed: ${stderr.trim()}")
+    }
+}
+
+priv fn test_make_repo(dir: str) -> str needs { std.sys.Fs, std.sys.Env, std.sys.Process } fails { WorktreeError } {
+    let root = std.path.join(dir, "repository")
+    std.sys.Fs.make_dir_all(root) catch { err => { fail wt_err(std.text.show(err)) } }
+    test_setup_git(root, ["init", "-b", "main"])?
+    std.sys.Fs.write(std.path.join(root, "tracked.txt"), std.bytes.of_str("tracked\n")) catch {
+        err => { fail wt_err(std.text.show(err)) }
+    }
+    std.sys.Fs.make_dir_all(std.path.join(root, "sub")) catch {
+        err => { fail wt_err(std.text.show(err)) }
+    }
+    std.sys.Fs.write(std.path.join(root, "sub/file.txt"), std.bytes.of_str("sub\n")) catch {
+        err => { fail wt_err(std.text.show(err)) }
+    }
+    test_setup_git(root, ["add", "."])?
+    test_setup_git(root, ["commit", "-m", "initial"])?
+    move root
+}
+
+test "settings defaults and desktop config resolution" {
+    let s1 = WorktreeSettings.from_desktop_config("/home/u/.codex", .None) catch {
+        _ => { assert false; return }
+    }
+    assert s1.root == "/home/u/.codex/worktrees"
+    assert s1.auto_cleanup_enabled == true
+    assert s1.keep_count == DEFAULT_WORKTREE_KEEP_COUNT
+
+    let m = Map.new<str, std.json.Value>()
+    m.insert("git-worktree-root", std.json.Value.parse("\"/srv/wt\"") catch { _ => .Null })
+    m.insert("worktree-auto-cleanup-enabled", std.json.Value.parse("false") catch { _ => .Null })
+    m.insert("worktree-keep-count", std.json.Value.parse("7") catch { _ => .Null })
+    let s2 = WorktreeSettings.from_desktop_config("/home/u/.codex", .Some(m.clone())) catch {
+        _ => { assert false; return }
+    }
+    assert s2.root == "/srv/wt"
+    assert s2.auto_cleanup_enabled == false
+    assert s2.keep_count == 7
+
+    let cli = WorktreeSettings.for_cli("/home/u/.codex", .Some(move m)) catch {
+        _ => { assert false; return }
+    }
+    assert cli.root == "/srv/wt"
+    assert cli.auto_cleanup_enabled == false
+    assert cli.keep_count == DEFAULT_WORKTREE_KEEP_COUNT
+}
+
+test "settings reject invalid desktop config values" {
+    let m1 = Map.new<str, std.json.Value>()
+    m1.insert("git-worktree-root", std.json.Value.parse("\"relative/path\"") catch { _ => .Null })
+    let r1 = try WorktreeSettings.from_desktop_config("/home/u/.codex", .Some(move m1))
+    assert r1 is .Err(_)
+
+    let m2 = Map.new<str, std.json.Value>()
+    m2.insert("worktree-keep-count", std.json.Value.parse("0") catch { _ => .Null })
+    let r2 = try WorktreeSettings.from_desktop_config("/home/u/.codex", .Some(move m2))
+    assert r2 is .Err(_)
+
+    let m3 = Map.new<str, std.json.Value>()
+    m3.insert("worktree-keep-count", std.json.Value.parse("2.5") catch { _ => .Null })
+    let r3 = try WorktreeSettings.from_desktop_config("/home/u/.codex", .Some(move m3))
+    assert r3 is .Err(_)
+
+    let m4 = Map.new<str, std.json.Value>()
+    m4.insert("worktree-auto-cleanup-enabled", std.json.Value.parse("\"yes\"") catch { _ => .Null })
+    let r4 = try WorktreeSettings.from_desktop_config("/home/u/.codex", .Some(move m4))
+    assert r4 is .Err(_)
+}
+
+test "has_managed_layout validates 4-hex bucket structure" {
+    assert wt_has_managed_layout("/wt", "/wt/a1b2/repo")
+    assert wt_has_managed_layout("/wt", "/wt/00FF/repo")
+    assert !wt_has_managed_layout("/wt", "/wt/a1b/repo")
+    assert !wt_has_managed_layout("/wt", "/wt/a1b2c/repo")
+    assert !wt_has_managed_layout("/wt", "/wt/zzzz/repo")
+    assert !wt_has_managed_layout("/wt", "/wt/a1b2")
+    assert !wt_has_managed_layout("/wt", "/wt/a1b2/repo/sub")
+    assert !wt_has_managed_layout("/other", "/wt/a1b2/repo")
+}
+
+test "create list bind_thread owner and remove full lifecycle" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("codex-wt-life-") catch { _ => { assert false; return } }
+        let repo = test_make_repo(tmp.path()) catch { _ => { assert false; return } }
+        let wt_root = std.path.join(tmp.path(), "managed-wt")
+        let mgr = WorktreeManager.new(WorktreeSettings {
+            root: wt_root.clone(),
+            auto_cleanup_enabled: false,
+            keep_count: 15,
+        })
+
+        let sub_cwd = std.path.join(repo, "sub")
+        let created = mgr.create(CreateWorktree {
+            source_cwd: sub_cwd.clone(),
+            base: .None,
+        }) catch {
+            err => {
+                std.sys.Stdio.eprintln("create failed: ${err.message}")
+                assert false
+                return
+            }
+        }
+        assert created.branch is .None
+        assert created.head_sha.len() == 40
+        assert created.cwd == std.path.join(created.root, "sub")
+        let tracked_exists = std.sys.Fs.exists(std.path.join(created.root, "tracked.txt")) catch { _ => false }
+        assert tracked_exists
+
+        let listed = mgr.list(sub_cwd) catch { _ => { assert false; return } }
+        assert listed.len() == 1
+        assert listed[0] == created
+
+        let owner0 = mgr.owner(created.root) catch { _ => { assert false; return } }
+        assert owner0 is .None
+
+        mgr.bind_thread(created.root, "thread-abc") catch { _ => { assert false; return } }
+        // Re-binding the same thread is idempotent.
+        mgr.bind_thread(created.root, "thread-abc") catch { _ => { assert false; return } }
+        let owner1 = mgr.owner(created.root) catch { _ => { assert false; return } }
+        assert owner1 == .Some("thread-abc")
+
+        // Binding a different thread must fail.
+        let conflict = try mgr.bind_thread(created.root, "thread-other")
+        assert conflict is .Err(_)
+
+        // Cannot remove while source_cwd is inside the worktree itself.
+        let self_rm = try mgr.remove(created.cwd, created.root)
+        assert self_rm is .Err(_)
+
+        mgr.remove(sub_cwd, created.root) catch { _ => { assert false; return } }
+        let listed2 = mgr.list(sub_cwd) catch { _ => { assert false; return } }
+        assert listed2.is_empty()
+
+        let _ = std.r#test.TempDir.close(move tmp) catch { _ => {} }
+    }
+}
+
+test "remove refuses ignored local files" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("codex-wt-ign-") catch { _ => { assert false; return } }
+        let repo = test_make_repo(tmp.path()) catch { _ => { assert false; return } }
+        std.sys.Fs.write(std.path.join(repo, ".gitignore"), std.bytes.of_str("*.local\n")) catch { _ => { assert false; return } }
+        test_setup_git(repo, ["add", ".gitignore"]) catch { _ => { assert false; return } }
+        test_setup_git(repo, ["commit", "-m", "gitignore"]) catch { _ => { assert false; return } }
+
+        let mgr = WorktreeManager.new(WorktreeSettings {
+            root: std.path.join(tmp.path(), "wt"),
+            auto_cleanup_enabled: false,
+            keep_count: 15,
+        })
+        let created = mgr.create(CreateWorktree { source_cwd: repo.clone(), base: .None }) catch { _ => { assert false; return } }
+        std.sys.Fs.write(std.path.join(created.root, "secret.local"), std.bytes.of_str("x\n")) catch { _ => { assert false; return } }
+
+        let refused = try mgr.remove(repo, created.root)
+        assert refused is .Err(_)
+
+        std.sys.Fs.remove(std.path.join(created.root, "secret.local")) catch { _ => { assert false; return } }
+        mgr.remove(repo, created.root) catch { _ => { assert false; return } }
+        let _ = std.r#test.TempDir.close(move tmp) catch { _ => {} }
+    }
+}
+
+test "default_worktree_base prefers origin HEAD then fallbacks and ignores non-utf8 refs" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("codex-wt-base-") catch { _ => { assert false; return } }
+        let repo = test_make_repo(tmp.path()) catch { _ => { assert false; return } }
+        let head = wt_git_stdout(repo, ["rev-parse", "HEAD"]) catch { _ => { assert false; return } }
+        let packed = Vec.new<u8>()
+        for i in 0..head.len() { packed.push(head.byte(i)) }
+        let suffix = " refs/heads/unrelated-"
+        for i in 0..suffix.len() { packed.push(suffix.byte(i)) }
+        packed.push(255u8)
+        packed.push(10u8)
+        std.sys.Fs.write(std.path.join(repo, ".git/packed-refs"), packed) catch { _ => { assert false; return } }
+
+        let b1 = default_worktree_base(repo) catch { _ => { assert false; return } }
+        assert b1 == "refs/heads/main"
+
+        test_setup_git(repo, ["update-ref", "refs/remotes/upstream/dev", "HEAD"]) catch { _ => { assert false; return } }
+        test_setup_git(repo, ["symbolic-ref", "refs/remotes/upstream/HEAD", "refs/remotes/upstream/dev"]) catch { _ => { assert false; return } }
+        let b2 = default_worktree_base(repo) catch { _ => { assert false; return } }
+        assert b2 == "refs/remotes/upstream/dev"
+
+        test_setup_git(repo, ["update-ref", "refs/remotes/origin/release/stable", "HEAD"]) catch { _ => { assert false; return } }
+        test_setup_git(repo, ["symbolic-ref", "refs/remotes/origin/HEAD", "refs/remotes/origin/release/stable"]) catch { _ => { assert false; return } }
+        let b3 = default_worktree_base(repo) catch { _ => { assert false; return } }
+        assert b3 == "refs/remotes/origin/release/stable"
+
+        let _ = std.r#test.TempDir.close(move tmp) catch { _ => {} }
+    }
+}
+
+test "configured_filters discovers dotted filter drivers" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("codex-wt-filt-") catch { _ => { assert false; return } }
+        let repo = test_make_repo(tmp.path()) catch { _ => { assert false; return } }
+        test_setup_git(repo, ["config", "filter.some.nested.driver.smudge", "cat"]) catch { _ => { assert false; return } }
+        test_setup_git(repo, ["config", "filter.simple.required", "true"]) catch { _ => { assert false; return } }
+        test_setup_git(repo, ["config", "filter.x=y.process", "cat"]) catch { _ => { assert false; return } }
+
+        let filters = wt_configured_filters(repo) catch { _ => { assert false; return } }
+        let has_simple = false
+        let has_nested = false
+        let has_eq = false
+        for f in filters {
+            if f == "simple" { has_simple = true }
+            if f == "some.nested.driver" { has_nested = true }
+            if f == "x=y" { has_eq = true }
+        }
+        assert has_simple
+        assert has_nested
+        assert has_eq
+        let _ = std.r#test.TempDir.close(move tmp) catch { _ => {} }
+    }
+}
+
+test "create rejects relative worktree root and missing base revision" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("codex-wt-err-") catch { _ => { assert false; return } }
+        let repo = test_make_repo(tmp.path()) catch { _ => { assert false; return } }
+
+        let bad_mgr = WorktreeManager.new(WorktreeSettings {
+            root: "relative/wt",
+            auto_cleanup_enabled: false,
+            keep_count: 15,
+        })
+        let r1 = try bad_mgr.create(CreateWorktree { source_cwd: repo.clone(), base: .None })
+        assert r1 is .Err(_)
+
+        let good_mgr = WorktreeManager.new(WorktreeSettings {
+            root: std.path.join(tmp.path(), "wt"),
+            auto_cleanup_enabled: false,
+            keep_count: 15,
+        })
+        let r2 = try good_mgr.create(CreateWorktree { source_cwd: repo.clone(), base: .Some("does-not-exist") })
+        assert r2 is .Err(_)
+
+        let _ = std.r#test.TempDir.close(move tmp) catch { _ => {} }
+    }
+}
+
+test "managed worktree json uses camelCase keys" {
+    let wt = ManagedWorktree {
+        root: "/wt/a1b2/repo",
+        cwd: "/wt/a1b2/repo/sub",
+        source_root: "/src/repo",
+        source_cwd: "/src/repo/sub",
+        head_sha: "0123456789abcdef0123456789abcdef01234567",
+        branch: .None,
+    }
+    let encoded = std.json.encode(wt)
+    assert encoded.contains("\"sourceRoot\":\"/src/repo\"")
+    assert encoded.contains("\"sourceCwd\":\"/src/repo/sub\"")
+    assert encoded.contains("\"headSha\":\"0123456789abcdef0123456789abcdef01234567\"")
+    assert encoded.contains("\"branch\":null")
+}
+
+test "owner rejects corrupt or unknown-field codex-thread.json" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("codex-wt-corrupt-") catch { _ => { assert false; return } }
+        let repo = test_make_repo(tmp.path()) catch { _ => { assert false; return } }
+        let mgr = WorktreeManager.new(WorktreeSettings {
+            root: std.path.join(tmp.path(), "wt"),
+            auto_cleanup_enabled: false,
+            keep_count: 15,
+        })
+        let created = mgr.create(CreateWorktree { source_cwd: repo.clone(), base: .None }) catch { _ => { assert false; return } }
+        let meta = wt_metadata_path(created.root) catch { _ => { assert false; return } }
+
+        // Unknown field must be rejected (deny_unknown_fields).
+        std.sys.Fs.write(meta, std.bytes.of_str("{\"version\":1,\"ownerThreadId\":\"t1\",\"extra\":true}")) catch { _ => { assert false; return } }
+        let r1 = try mgr.owner(created.root)
+        assert r1 is .Err(_)
+
+        // Wrong version must be rejected.
+        std.sys.Fs.write(meta, std.bytes.of_str("{\"version\":2,\"ownerThreadId\":\"t1\"}")) catch { _ => { assert false; return } }
+        let r2 = try mgr.owner(created.root)
+        assert r2 is .Err(_)
+
+        // Empty thread id must be rejected.
+        std.sys.Fs.write(meta, std.bytes.of_str("{\"version\":1,\"ownerThreadId\":\"\"}")) catch { _ => { assert false; return } }
+        let r3 = try mgr.owner(created.root)
+        assert r3 is .Err(_)
+
+        let _ = std.r#test.TempDir.close(move tmp) catch { _ => {} }
+    }
+}

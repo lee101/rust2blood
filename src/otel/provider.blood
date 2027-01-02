@@ -1,0 +1,827 @@
+
+// OtelProvider, HeadersHelper, GatewayAuth OTLP HTTP request enforcement, TLS validation,
+// BlockingHttpService, and OTLP/HTTP JSON export for logs, traces, and metrics.
+
+pub const HOST_NAME_ATTRIBUTE: str = "host.name"
+
+@derive(Copy, std.Eq)
+pub enum ResourceKind {
+    Logs,
+    Traces,
+}
+
+@derive(Copy, std.Eq)
+priv enum ExporterScopeKind {
+    All,
+    HttpTraces,
+    HttpMetrics,
+    SdkDefaultHttpTraces,
+    SdkDefaultHttpMetrics,
+}
+
+priv fn scope_allows_all(scope: ExporterScopeKind) -> bool { scope == .All }
+priv fn scope_allows_traces(scope: ExporterScopeKind) -> bool {
+    scope == .All || scope == .HttpTraces || scope == .SdkDefaultHttpTraces
+}
+priv fn scope_allows_metrics(scope: ExporterScopeKind) -> bool {
+    scope == .All || scope == .HttpMetrics || scope == .SdkDefaultHttpMetrics
+}
+priv fn scope_configures_http_client(scope: ExporterScopeKind) -> bool {
+    scope == .All || scope == .HttpTraces || scope == .HttpMetrics
+}
+
+// --- Header map & TLS validation ---
+
+pub fn build_header_map(headers: Map<str, str>) -> Map<str, str> {
+    let out = Map.new<str, str>()
+    let keys = headers.keys()
+    keys.sort_by { a, b => a.cmp(b) }
+    for key in keys {
+        if @codex-http-headers-helper@.canonical_name(key) is .Some(name) {
+            if headers.get_cloned(key) is .Some(val) {
+                if @codex-http-headers-helper@.valid_header_value(val) {
+                    out.insert(move name, val.clone())
+                }
+            }
+        }
+    }
+    move out
+}
+
+pub fn validate_tls_config(tls: OtelTlsConfig) needs { std.sys.Fs } fails { OtelError } {
+    if (tls.client_certificate is .Some(_)) != (tls.client_private_key is .Some(_)) {
+        fail .InvalidData("client_certificate and client_private_key must both be provided for mTLS")
+    }
+    if tls.ca_certificate is .Some(ca_path) {
+        let p = ca_path.to_path_buf()
+        let pem = std.sys.Fs.read(p) catch {
+            e => fail .Io("failed to read ${p}: ${e}")
+        }
+        let cfg = @codex-http-client@.client_tls.HttpClientTlsConfig.new()
+        let res = try cfg.with_root_certificate_pem(pem.view_of())
+        match move res {
+            .Ok(built) => @codex-http-client@.client_tls.HttpClientTlsConfig.close(move built),
+            .Err(_) => fail .InvalidData("failed to parse certificate ${p}"),
+        }
+    }
+    if tls.client_certificate is .Some(cert_path) && tls.client_private_key is .Some(key_path) {
+        let cp = cert_path.to_path_buf()
+        let kp = key_path.to_path_buf()
+        let cert_pem = std.sys.Fs.read(cp) catch {
+            e => fail .Io("failed to read ${cp}: ${e}")
+        }
+        let key_pem = std.sys.Fs.read(kp) catch {
+            e => fail .Io("failed to read ${kp}: ${e}")
+        }
+        let combined = Vec.with_capacity<u8>(cert_pem.len() + key_pem.len())
+        for b in cert_pem { combined.push(b) }
+        for b in key_pem { combined.push(b) }
+        let cfg = @codex-http-client@.client_tls.HttpClientTlsConfig.new()
+        let res = try cfg.with_client_identity_pem(combined.view_of())
+        match move res {
+            .Ok(built) => @codex-http-client@.client_tls.HttpClientTlsConfig.close(move built),
+            .Err(_) => fail .InvalidData("failed to parse client identity using ${cp} and ${kp}"),
+        }
+    }
+}
+
+pub fn validate_grpc_endpoint(endpoint: str) fails { OtelError } {
+    let parsed = std.url.parse(endpoint) catch {
+        _ => fail .InvalidData("OTLP gRPC endpoint ${endpoint} is not a valid URI")
+    }
+    if parsed.host.is_empty() {
+        fail .InvalidData("OTLP gRPC endpoint ${endpoint} does not include a host")
+    }
+}
+
+// --- HeadersHelper ---
+
+pub struct HeadersHelper {
+    pub config: OtelHeadersHelper
+    priv policy: @codex-http-client@.network_policy.NetworkPolicy
+    priv cached: std.sync.Shared<std.sync.Mutex<Option<Result<Map<str, str>, str>>>>
+    priv stopped: std.sync.Shared<std.sync.Atomic<bool>>
+}
+
+pub fn HeadersHelper.start(
+    config: OtelHeadersHelper,
+    policy: @codex-http-client@.network_policy.NetworkPolicy,
+) -> HeadersHelper fails { OtelError } {
+    if std.text.trim(config.command).is_empty() || config.refresh_interval.ns <= 0i64 {
+        fail .InvalidInput("OTel headers helper requires a command and a positive refresh interval")
+    }
+    HeadersHelper {
+        config: config.clone(),
+        policy: policy.share(),
+        cached: std.sync.Shared.new_mutex(.None),
+        stopped: std.sync.Shared.new_atomic(false),
+    }
+}
+
+pub fn HeadersHelper.share(h: HeadersHelper) -> HeadersHelper {
+    HeadersHelper {
+        config: h.config.clone(),
+        policy: h.policy.share(),
+        cached: h.cached.share(),
+        stopped: h.stopped.share(),
+    }
+}
+
+pub fn HeadersHelper.shutdown(h: HeadersHelper) {
+    h.stopped.with { flag => flag.store(true, .Release) }
+}
+
+pub fn HeadersHelper.close(move h: HeadersHelper) {
+    h.shutdown()
+    @codex-http-client@.network_policy.NetworkPolicy.close(move h.policy)
+    std.sync.Shared.release_mutex(move h.cached)
+    std.sync.Shared.release_atomic(move h.stopped)
+}
+
+priv fn parent_dir_of_absolute(path: str) -> Option<str> {
+    if !path.starts_with("/") { return .None }
+    let last_slash: Option<u64> = .None
+    for i in 0u64..path.len() {
+        if path.byte(i) == 47u8 { last_slash = .Some(i) }
+    }
+    let idx = last_slash?
+    if idx == 0u64 { .Some("/") } else { .Some(path[0..idx].clone()) }
+}
+
+priv fn run_configured_headers_helper(
+    config: OtelHeadersHelper,
+) -> Map<str, str> needs { std.sys.Fs, std.sys.Process, std.sys.Clock, std.tasks.Tasks } fails { OtelError } {
+    let raw = if config.managed {
+        let .Some(parent) = parent_dir_of_absolute(config.command) else {
+            fail .InvalidInput("managed OTel helper requires an absolute executable path")
+        }
+        let cmd = @codex-utils-process@.background_command(std.bytes.of_str(config.command))
+        cmd.cwd = parent.clone()
+        move cmd
+    } else {
+        let candidate = if config.codex_home.ends_with("/") {
+            "${config.codex_home}${config.command}"
+        } else {
+            "${config.codex_home}/${config.command}"
+        }
+        let is_file = match try std.sys.Fs.stat(candidate) {
+            .Ok(st) => st.kind is .File,
+            .Err(_) => false,
+        }
+        let cmd = if is_file {
+            @codex-utils-process@.background_command(std.bytes.of_str(candidate))
+        } else {
+            @codex-http-headers-helper@.shell_command(config.command)
+        }
+        cmd.cwd = config.codex_home.clone()
+        move cmd
+    }
+    let hmap = @codex-http-headers-helper@.run(raw) catch {
+        err => {
+            if config.managed {
+                fail .Io("managed OTel helper ${config.command}: ${err}")
+            }
+            fail .Io("${err}")
+        }
+    }
+    let out = Map.new<str, str>()
+    for name in hmap.names() {
+        if hmap.get(name) is .Some(val) {
+            out.insert(name.clone(), val.expose().to_owned())
+        }
+    }
+    move out
+}
+
+pub fn HeadersHelper.refresh(
+    h: HeadersHelper,
+) -> Result<Map<str, str>, str> needs { std.sys.Fs, std.sys.Process, std.sys.Clock, std.tasks.Tasks } {
+    if (h.stopped.with { flag => flag.load(.Acquire) }) {
+        return .Err("OTel headers helper stopped")
+    }
+    let permit = h.policy.acquire_for_unsupported_sdk() catch {
+        err => {
+            let msg = std.text.show(err)
+            h.cached.with_mutex { mut slot => slot = .Some(.Err(msg.clone())) }
+            return .Err(move msg)
+        }
+    }
+    defer @codex-http-client@.network_policy.NetworkPermit.close(move permit)
+    let result: Result<Map<str, str>, str> = match try run_configured_headers_helper(h.config) {
+        .Ok(map) => .Ok(move map),
+        .Err(err) => .Err(std.text.show(err)),
+    }
+    h.cached.with_mutex { mut slot => slot = .Some(result.clone()) }
+    move result
+}
+
+pub fn HeadersHelper.headers(
+    h: HeadersHelper,
+) -> Map<str, str> needs { std.sys.Fs, std.sys.Process, std.sys.Clock, std.tasks.Tasks } fails { OtelError } {
+    if (h.stopped.with { flag => flag.load(.Acquire) }) {
+        fail .Io("OTel headers helper stopped")
+    }
+    let existing = h.cached.with_mutex { mut slot => slot.clone() }
+    match existing {
+        .Some(.Ok(map)) => move map,
+        .Some(.Err(msg)) => fail .Io(move msg),
+        .None => match h.refresh() {
+            .Ok(map) => move map,
+            .Err(msg) => fail .Io(move msg),
+        },
+    }
+}
+
+// --- GatewayAuth request preparation & 401 refresh ---
+
+pub struct GatewayHttpRequest {
+    pub uri: str
+    pub headers: Map<str, str>
+    pub body: std.bytes.Bytes
+}
+
+pub fn GatewayAuth.prepare_headers(
+    auth: GatewayAuth,
+    uri: str,
+    incoming_headers: Map<str, str>,
+    token: str,
+) -> Map<str, str> fails { OtelError } {
+    let .Header { name: delivery_name, .. } = auth.delivery else {
+        fail .InvalidInput("OTLP gateway export requires OAuth header delivery")
+    }
+    if uri != auth.endpoint {
+        fail .InvalidInput("unexpected gateway OTLP destination or credentials")
+    }
+    for k in incoming_headers.keys() {
+        if std.text.eq_ignore_ascii_case(k, delivery_name)
+            || std.text.eq_ignore_ascii_case(k, "authorization")
+            || std.text.eq_ignore_ascii_case(k, "host")
+        {
+            fail .InvalidInput("unexpected gateway OTLP destination or credentials")
+        }
+    }
+    let out = Map.new<str, str>()
+    for k in incoming_headers.keys() {
+        if std.text.eq_ignore_ascii_case(k, "content-type")
+            || std.text.eq_ignore_ascii_case(k, "content-encoding")
+        {
+            if incoming_headers.get_cloned(k) is .Some(v) {
+                out.insert(std.text.ascii_lower_str(k), v.clone())
+            }
+        }
+    }
+    let hdr = auth.delivery.header(token) catch {
+        err => fail .InvalidInput(std.text.show(err))
+    }
+    let val_str = std.bytes.to_str(hdr.value.view_of()) catch {
+        _ => fail .InvalidInput("invalid gateway OAuth header encoding")
+    }
+    out.insert(hdr.name.clone(), move val_str)
+    move out
+}
+
+priv fn transport_error_message(err: @codex-http-client@.http_errors.TransportError) -> str {
+    match err {
+        .Policy(denied) => "network policy denied: ${denied}",
+        .Http { status, .. } => "HTTP status ${status}",
+        .RetryLimit => "retry limit exceeded",
+        .Timeout => "request timed out",
+        .Connection(_) => "connection error",
+        .Network(msg) => msg.clone(),
+        .Build(msg) => msg.clone(),
+        .ResponseTooLarge { max_bytes } => "response exceeded ${max_bytes} bytes",
+    }
+}
+
+pub fn GatewayAuth.send_post(
+    auth: GatewayAuth,
+    uri: str,
+    incoming_headers: Map<str, str>,
+    body: [u8],
+) -> @codex-http-client@.transport.Response
+    needs { GatewayTokenProvider, @codex-http-client@.transport.HttpTransport }
+    fails { OtelError }
+{
+    let token = GatewayTokenProvider.access_token(.None) catch {
+        _ => fail .Http("no usable gateway OAuth login for OTLP")
+    }
+    let headers1 = auth.prepare_headers(uri, incoming_headers, token)?
+    let req1 = build_otlp_post_request(uri, headers1, body)
+    @codex-http-client@.transport.HttpTransport.execute(move req1) catch {
+        @codex-http-client@.http_errors.TransportError.Http { status: 401u64, .. } => {
+            let fresh = GatewayTokenProvider.access_token(.Some(token)) catch {
+                _ => fail .Http("gateway OAuth refresh failed for OTLP")
+            }
+            let headers2 = auth.prepare_headers(uri, incoming_headers, fresh)?
+            let req2 = build_otlp_post_request(uri, headers2, body)
+            @codex-http-client@.transport.HttpTransport.execute(move req2) catch {
+                err => fail .Http(transport_error_message(err))
+            }
+        },
+        err => fail .Http(transport_error_message(err)),
+    }
+}
+
+priv fn build_otlp_post_request(
+    uri: str,
+    headers: Map<str, str>,
+    body: [u8],
+) -> @codex-http-client@.transport.Request {
+    let req = @codex-http-client@.transport.Request.new("POST", uri)
+    let keys = headers.keys()
+    keys.sort_by { a, b => a.cmp(b) }
+    for k in keys {
+        if headers.get_cloned(k) is .Some(v) {
+            req.headers.push(@codex-http-client@.request_body.Header {
+                name: k.clone(),
+                value: std.bytes.of_str(v),
+                sensitive: std.text.eq_ignore_ascii_case(k, "authorization")
+                    || std.text.eq_ignore_ascii_case(k, STATSIG_API_KEY_HEADER),
+            })
+        }
+    }
+    let payload = std.bytes.Bytes.with_capacity(body.len())
+    payload.push_bytes(body)
+    req.body = @codex-http-client@.request_body.encoded_json(move payload)
+    move req
+}
+
+// --- Resource attribute builder ---
+
+pub fn build_resource_attributes(
+    settings: OtelSettings,
+    host_name: Option<str>,
+    kind: ResourceKind,
+) -> Vec<KeyValue> {
+    let attrs = Vec.with_capacity<KeyValue>(4)
+    attrs.push(KeyValue { key: "service.version", value: settings.service_version.clone() })
+    attrs.push(KeyValue { key: ENV_ATTRIBUTE, value: settings.environment.clone() })
+    if kind == .Logs {
+        if host_name is .Some(raw) {
+            if normalize_host_name(raw) is .Some(norm) {
+                attrs.push(KeyValue { key: HOST_NAME_ATTRIBUTE, value: move norm })
+            }
+        }
+    }
+    let is_explicit_otlp = match kind {
+        .Logs => settings.exporter is .OtlpHttp { .. } || settings.exporter is .OtlpGrpc { .. },
+        .Traces => settings.trace_exporter is .OtlpHttp { .. } || settings.trace_exporter is .OtlpGrpc { .. },
+    }
+    if is_explicit_otlp {
+        return merge_resource_attributes(move attrs, settings.resource_attributes)
+    }
+    move attrs
+}
+
+// --- OtelProvider ---
+
+pub struct OtelProvider {
+    pub service_name: str
+    pub log_resource: Option<Vec<KeyValue>>
+    pub trace_resource: Option<Vec<KeyValue>>
+    pub log_exporter: Option<OtelExporter>
+    pub trace_exporter: Option<OtelExporter>
+    pub span_attributes: Map<str, str>
+    pub metrics: Option<MetricsClient>
+    pub headers_helper: Option<HeadersHelper>
+    priv shutdown_started: std.sync.Shared<std.sync.Atomic<bool>>
+}
+
+pub fn OtelProvider.share(p: OtelProvider) -> OtelProvider {
+    let metrics: Option<MetricsClient> = if p.metrics is .Some(m) { .Some(m.share()) } else { .None }
+    let helper: Option<HeadersHelper> = if p.headers_helper is .Some(h) { .Some(h.share()) } else { .None }
+    OtelProvider {
+        service_name: p.service_name.clone(),
+        log_resource: p.log_resource.clone(),
+        trace_resource: p.trace_resource.clone(),
+        log_exporter: p.log_exporter.clone(),
+        trace_exporter: p.trace_exporter.clone(),
+        span_attributes: p.span_attributes.clone(),
+        metrics: move metrics,
+        headers_helper: move helper,
+        shutdown_started: p.shutdown_started.share(),
+    }
+}
+
+pub fn OtelProvider.shutdown(p: OtelProvider) {
+    let already = p.shutdown_started.with { flag => flag.swap(true, .AcqRel) }
+    if already { return }
+    if p.metrics is .Some(m) {
+        let _ = try m.shutdown()
+    }
+    if p.headers_helper is .Some(h) {
+        h.shutdown()
+    }
+}
+
+pub fn OtelProvider.close(move p: OtelProvider) {
+    p.shutdown()
+    if move p.metrics is .Some(m) { MetricsClient.close(move m) }
+    if move p.headers_helper is .Some(h) { HeadersHelper.close(move h) }
+    std.sync.Shared.release_atomic(move p.shutdown_started)
+}
+
+pub fn OtelProvider.metrics(p: OtelProvider) -> Option<MetricsClient> {
+    if p.metrics is .Some(m) { .Some(m.share()) } else { .None }
+}
+
+pub fn OtelProvider.codex_export_filter(target: str) -> bool {
+    codex_export_filter_target(target)
+}
+
+pub fn OtelProvider.log_export_filter(target: str) -> bool {
+    log_export_filter_target(target)
+}
+
+pub fn OtelProvider.trace_export_filter(target: str, is_span: bool) -> bool {
+    trace_export_filter_target(target, is_span)
+}
+
+priv fn validate_exporter_for_scope(
+    exporter: OtelExporter,
+    scope: ExporterScopeKind,
+    signal: str,
+    has_headers_helper: bool,
+) fails { OtelError } {
+    match exporter {
+        .None => {},
+        .Statsig => {},
+        .OtlpGrpc { endpoint, tls, .. } => {
+            if !scope_allows_all(scope) {
+                fail .Unsupported("this provider requires OTLP/HTTP for ${signal}")
+            }
+            validate_grpc_endpoint(endpoint)?
+            if tls is .Some(t) {
+                if (t.client_certificate is .Some(_)) != (t.client_private_key is .Some(_)) {
+                    fail .InvalidData("client_certificate and client_private_key must both be provided for mTLS")
+                }
+            }
+        },
+        .OtlpHttp { auth, tls, .. } => {
+            if has_headers_helper && (auth is .Some(_)) {
+                fail .InvalidData("gateway OAuth cannot be combined with an OTLP headers helper")
+            }
+            if tls is .Some(t) {
+                if (t.client_certificate is .Some(_)) != (t.client_private_key is .Some(_)) {
+                    fail .InvalidData("client_certificate and client_private_key must both be provided for mTLS")
+                }
+            }
+        },
+    }
+}
+
+priv fn try_new_with_scope(
+    settings: OtelSettings,
+    scope: ExporterScopeKind,
+    move global_reg: Option<OtelGlobal>,
+    debug_assertions: bool,
+) -> Option<OtelProvider> needs { std.sys.Env } fails { OtelError } {
+    defer if move global_reg is .Some(reg) { OtelGlobal.close(move reg) }
+    let log_configured = !(settings.exporter is .None)
+    let trace_configured = !(settings.trace_exporter is .None)
+    let metrics_configured = !(settings.metrics_exporter is .None)
+
+    if (!scope_allows_all(scope) && log_configured)
+        || (!scope_allows_traces(scope) && trace_configured)
+        || (!scope_allows_metrics(scope) && metrics_configured)
+    {
+        fail .Unsupported("configured exporter is not supported by this provider")
+    }
+
+    let log_enabled = scope_allows_all(scope) && log_configured
+    let trace_enabled = scope_allows_traces(scope) && trace_configured
+    let resolved_metrics = resolve_exporter_for_build(settings.metrics_exporter, debug_assertions)
+    let metrics_enabled = scope_allows_metrics(scope) && !(resolved_metrics is .None)
+
+    if !log_enabled && !trace_enabled && !metrics_enabled {
+        if global_reg is .Some(reg) {
+            reg.set_tracestate_entries(Map.new<str, Map<str, str>>())?
+        }
+        return .None
+    }
+
+    if trace_enabled {
+        validate_span_attributes(settings.span_attributes)?
+    }
+    validate_tracestate_entries(settings.tracestate)?
+    validate_resource_attributes(settings.resource_attributes)?
+
+    let use_helper = scope_configures_http_client(scope)
+    let helper_for_logs = false
+    let helper_for_traces = false
+    let helper_for_metrics = false
+    if use_helper && settings.headers_helper is .Some(hc) {
+        helper_for_logs = hc.apply_to_logs && (settings.exporter is .OtlpHttp { .. })
+        helper_for_traces = hc.apply_to_traces && (settings.trace_exporter is .OtlpHttp { .. })
+        helper_for_metrics = hc.apply_to_metrics && (settings.metrics_exporter is .OtlpHttp { .. })
+    }
+
+    if log_enabled {
+        validate_exporter_for_scope(settings.exporter, scope, "logs", helper_for_logs)?
+    }
+    if trace_enabled {
+        validate_exporter_for_scope(settings.trace_exporter, scope, "traces", helper_for_traces)?
+    }
+    if metrics_enabled {
+        validate_exporter_for_scope(settings.metrics_exporter, scope, "metrics", helper_for_metrics)?
+    }
+
+    let headers_helper: Option<HeadersHelper> =
+        if use_helper && (helper_for_logs || helper_for_traces || helper_for_metrics) {
+            if settings.headers_helper is .Some(hc) {
+                let np = settings.http_client_factory.network_policy()
+                defer @codex-http-client@.network_policy.NetworkPolicy.close(move np)
+                .Some(HeadersHelper.start(hc, np)?)
+            } else {
+                .None
+            }
+        } else {
+            .None
+        }
+
+    let metrics: Option<MetricsClient> = if metrics_enabled {
+        let mc = MetricsConfig.otlp(
+            settings.environment,
+            settings.service_name,
+            settings.service_version,
+            settings.metrics_exporter,
+        ).with_http_client_factory(settings.http_client_factory.share())
+            .with_resource_attributes(settings.resource_attributes)
+        mc.debug_assertions = debug_assertions
+        if settings.runtime_metrics { mc = mc.with_runtime_reader() }
+        let built = MetricsClient.new(move mc) catch {
+            e => {
+                if move headers_helper is .Some(h) { HeadersHelper.close(move h) }
+                fail .Metrics(e)
+            }
+        }
+        if global_reg is .Some(reg) {
+            .Some(reg.install_metrics(move built))
+        } else {
+            .Some(move built)
+        }
+    } else {
+        .None
+    }
+
+    let host = detected_host_name()
+    let log_res: Option<Vec<KeyValue>> =
+        if log_enabled { .Some(build_resource_attributes(settings, host, .Logs)) } else { .None }
+    let trace_res: Option<Vec<KeyValue>> =
+        if trace_enabled { .Some(build_resource_attributes(settings, host, .Traces)) } else { .None }
+
+    if global_reg is .Some(reg) {
+        reg.set_tracestate_entries(settings.tracestate) catch {
+            e => {
+                if move metrics is .Some(m) { MetricsClient.close(move m) }
+                if move headers_helper is .Some(h) { HeadersHelper.close(move h) }
+                fail e
+            }
+        }
+    }
+
+    .Some(OtelProvider {
+        service_name: settings.service_name.clone(),
+        log_resource: move log_res,
+        trace_resource: move trace_res,
+        log_exporter: if log_enabled { .Some(settings.exporter.clone()) } else { .None },
+        trace_exporter: if trace_enabled { .Some(settings.trace_exporter.clone()) } else { .None },
+        span_attributes: settings.span_attributes.clone(),
+        metrics: move metrics,
+        headers_helper: move headers_helper,
+        shutdown_started: std.sync.Shared.new_atomic(false),
+    })
+}
+
+pub fn OtelProvider.try_new(
+    settings: OtelSettings,
+) -> Option<OtelProvider> needs { std.sys.Env } fails { OtelError } {
+    try_new_with_scope(settings, .All, Option.None, false)?
+}
+
+pub fn OtelProvider.try_new_with_global(
+    settings: OtelSettings,
+    global_reg: OtelGlobal,
+    debug_assertions: bool = false,
+) -> Option<OtelProvider> needs { std.sys.Env } fails { OtelError } {
+    try_new_with_scope(settings, .All, .Some(global_reg.share()), debug_assertions)?
+}
+
+pub fn OtelProvider.try_new_for_process(
+    settings: OtelSettings,
+    global_reg: OtelGlobal,
+    debug_assertions: bool = false,
+) -> Option<OtelProvider> needs { std.sys.Env } fails { OtelError } {
+    let provider = try_new_with_scope(settings, .All, .Some(global_reg.share()), debug_assertions)?
+    let has_metrics = if provider is .Some(p) { p.metrics is .Some(_) } else { false }
+    if !has_metrics {
+        global_reg.buffered.disable(.None)
+    }
+    move provider
+}
+
+pub fn OtelProvider.try_new_http_traces(
+    settings: OtelSettings,
+) -> Option<OtelProvider> needs { std.sys.Env } fails { OtelError } {
+    try_new_with_scope(settings, .HttpTraces, Option.None, false)?
+}
+
+pub fn OtelProvider.try_new_http_metrics(
+    settings: OtelSettings,
+) -> Option<OtelProvider> needs { std.sys.Env } fails { OtelError } {
+    try_new_with_scope(settings, .HttpMetrics, Option.None, false)?
+}
+
+/// Apply provider's configured per-span attributes onto a span.
+pub fn OtelProvider.apply_span_attributes(p: OtelProvider, mut span: Span) {
+    let keys = p.span_attributes.keys()
+    keys.sort_by { a, b => a.cmp(b) }
+    for k in keys {
+        if p.span_attributes.get_cloned(k) is .Some(v) {
+            span.record(k, v)
+        }
+    }
+}
+
+@derive(std.Json)
+priv struct OtlpTraceAnyValue {
+    @std.Json(rename: "stringValue") string_value: str
+}
+
+@derive(std.Json)
+priv struct OtlpTraceAttr {
+    key: str
+    value: OtlpTraceAnyValue
+}
+
+@derive(std.Json)
+priv struct OtlpTraceResource {
+    attributes: Vec<OtlpTraceAttr>
+}
+
+@derive(std.Json)
+priv struct OtlpTraceScope {
+    name: str
+}
+
+@derive(std.Json)
+priv struct OtlpSpanEntry {
+    @std.Json(rename: "traceId") trace_id: str
+    @std.Json(rename: "spanId") span_id: str
+    @std.Json(rename: "parentSpanId") parent_span_id: Option<str> = .None
+    name: str
+    attributes: Vec<OtlpTraceAttr>
+}
+
+@derive(std.Json)
+priv struct OtlpScopeSpansEntry {
+    scope: OtlpTraceScope
+    spans: Vec<OtlpSpanEntry>
+}
+
+@derive(std.Json)
+priv struct OtlpResourceSpansEntry {
+    resource: OtlpTraceResource
+    @std.Json(rename: "scopeSpans") scope_spans: Vec<OtlpScopeSpansEntry>
+}
+
+@derive(std.Json)
+priv struct OtlpTracesRequest {
+    @std.Json(rename: "resourceSpans") resource_spans: Vec<OtlpResourceSpansEntry>
+}
+
+/// Encode spans as standard OTLP/HTTP JSON (`ExportTraceServiceRequest`).
+pub fn encode_otlp_traces_json(
+    service_name: str,
+    resource: Vec<KeyValue>,
+    spans: [Span],
+) -> str {
+    let res_attrs = Vec.with_capacity<OtlpTraceAttr>(resource.len() + 1u64)
+    let has_service = false
+    for kv in resource {
+        if kv.key == "service.name" { has_service = true }
+        res_attrs.push(OtlpTraceAttr {
+            key: kv.key.clone(),
+            value: OtlpTraceAnyValue { string_value: kv.value.clone() },
+        })
+    }
+    if !has_service {
+        res_attrs.push(OtlpTraceAttr {
+            key: "service.name",
+            value: OtlpTraceAnyValue { string_value: service_name.clone() },
+        })
+    }
+
+    let span_vals = Vec.with_capacity<OtlpSpanEntry>(spans.len())
+    for sp in spans {
+        let parent_id: Option<str> = match sp.parent {
+            .Some(pctx) => if pctx.span_context.is_valid() { .Some(pctx.span_context.span_id.clone()) } else { .None },
+            .None => .None,
+        }
+        let akeys = sp.attributes.keys()
+        akeys.sort_by { a, b => a.cmp(b) }
+        let attrs = Vec.with_capacity<OtlpTraceAttr>(akeys.len())
+        for ak in akeys {
+            if sp.attributes.get_cloned(ak) is .Some(av) {
+                attrs.push(OtlpTraceAttr {
+                    key: ak.clone(),
+                    value: OtlpTraceAnyValue { string_value: move av },
+                })
+            }
+        }
+        span_vals.push(OtlpSpanEntry {
+            trace_id: sp.context.trace_id.clone(),
+            span_id: sp.context.span_id.clone(),
+            parent_span_id: move parent_id,
+            name: sp.name.clone(),
+            attributes: move attrs,
+        })
+    }
+    let req = OtlpTracesRequest {
+        resource_spans: [OtlpResourceSpansEntry {
+            resource: OtlpTraceResource { attributes: move res_attrs },
+            scope_spans: [OtlpScopeSpansEntry {
+                scope: OtlpTraceScope { name: service_name.clone() },
+                spans: move span_vals,
+            }],
+        }],
+    }
+    std.json.encode<OtlpTracesRequest>(req)
+}
+
+/// Export an OTLP/HTTP JSON payload to the configured HTTP endpoint over HttpTransport.
+pub fn export_otlp_http_json(
+    endpoint: str,
+    static_headers: Map<str, str>,
+    payload_json: str,
+) -> @codex-http-client@.transport.Response
+    needs { @codex-http-client@.transport.HttpTransport }
+    fails { OtelError }
+{
+    let headers = build_header_map(static_headers)
+    headers.insert("content-type", "application/json")
+    let req = build_otlp_post_request(endpoint, headers, std.bytes.of_str(payload_json))
+    @codex-http-client@.transport.HttpTransport.execute(move req) catch {
+        err => fail .Http(transport_error_message(err))
+    }
+}
+
+// --- BlockingHttpService ---
+
+pub struct BlockingHttpService {
+    pub environment: str
+    pub name: str
+    pub version: str
+}
+
+pub enum BlockingMetricsDestination {
+    Statsig,
+    OtlpJson(str),
+}
+
+priv fn blocking_json_exporter(endpoint: str) -> OtelExporter {
+    .OtlpHttp {
+        auth: .None,
+        endpoint: endpoint.clone(),
+        headers: Map.new<str, str>(),
+        protocol: .Json,
+        tls: .None,
+    }
+}
+
+priv fn blocking_base_settings(s: BlockingHttpService) -> OtelSettings {
+    OtelSettings.default_with_factory(
+        @codex-http-client@.factory.HttpClientFactory.new(.ReqwestDefault),
+        s.environment,
+        s.name,
+        s.version,
+    )
+}
+
+pub fn BlockingHttpService.traces(
+    s: BlockingHttpService,
+    endpoint: str,
+) -> OtelProvider needs { std.sys.Env } fails { OtelError } {
+    let settings = blocking_base_settings(s)
+    defer OtelSettings.close(move settings)
+    settings.trace_exporter = blocking_json_exporter(endpoint)
+    let opt = try_new_with_scope(settings, .SdkDefaultHttpTraces, Option.None, false)?
+    match move opt {
+        .Some(p) => move p,
+        .None => fail .InvalidData("OTLP/HTTP trace exporter was unexpectedly disabled"),
+    }
+}
+
+pub fn BlockingHttpService.metrics(
+    s: BlockingHttpService,
+    destination: BlockingMetricsDestination,
+    debug_assertions: bool = false,
+) -> Option<OtelProvider> needs { std.sys.Env } fails { OtelError } {
+    let settings = blocking_base_settings(s)
+    defer OtelSettings.close(move settings)
+    settings.metrics_exporter = match destination {
+        .Statsig => .Statsig,
+        .OtlpJson(endpoint) => blocking_json_exporter(endpoint),
+    }
+    try_new_with_scope(settings, .SdkDefaultHttpMetrics, Option.None, debug_assertions)?
+}

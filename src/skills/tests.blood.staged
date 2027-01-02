@@ -1,0 +1,291 @@
+namespace codex_skills
+
+priv fn make_test_skill(name: str, path: str) -> SkillMetadata
+    needs { std.sys.Fs, std.sys.Env }
+    fails { codex_utils_path_uri.PathUriParseError }
+{
+    let abs = codex_utils_absolute_path.AbsolutePathBuf.from_absolute_path(path) catch {
+        _ => codex_utils_absolute_path.AbsolutePathBuf.resolve_path_against_base(path, "/")
+    }
+    let uri = codex_utils_path_uri.PathUri.from_abs_path(abs)?
+    SkillMetadata {
+        name: name.clone(),
+        description: "$name skill",
+        short_description: .None,
+        interface: .None,
+        dependencies: .None,
+        policy: .None,
+        path_to_skills_md: move uri,
+        scope: codex_protocol.SkillScope.User,
+        plugin_id: .None,
+        remote_plugin_id: .None,
+    }
+}
+
+test "bundled assets include expected skill files and install_system_skills is idempotent" {
+    provide { std.sys.Host } {
+        let files = bundled_system_skill_files()
+        assert files.len() == 58
+        let has_creator = false
+        let has_init = false
+        let has_png = false
+        for f in files {
+            if f.0 == "skill-creator/SKILL.md" { has_creator = true }
+            if f.0 == "skill-creator/scripts/init_skill.py" { has_init = true }
+            if f.0 == "imagegen/assets/imagegen.png" {
+                has_png = f.1.len() > 8 && f.1[0] == 137u8 && f.1[1] == 80u8 && f.1[2] == 78u8 && f.1[3] == 71u8
+            }
+        }
+        assert has_creator
+        assert has_init
+        assert has_png
+
+        let tmp = std.r#test.TempDir.with_prefix("codex-skills-inst-") catch { _ => { assert false; return } }
+        let home = codex_utils_absolute_path.AbsolutePathBuf.from_absolute_path(tmp.path()) catch { _ => { assert false; return } }
+        install_system_skills(home) catch { _ => { assert false; return } }
+
+        let sys_dir = system_cache_root_dir(home)
+        let marker_exists = std.sys.Fs.exists(sys_dir.join(".codex-system-skills.marker").as_path()) catch { _ => false }
+        let creator_exists = std.sys.Fs.exists(sys_dir.join("skill-creator/SKILL.md").as_path()) catch { _ => false }
+        assert marker_exists
+        assert creator_exists
+
+        // Second call hits marker fast path without rewriting.
+        install_system_skills(home) catch { _ => { assert false; return } }
+        let _ = std.r#test.TempDir.close(move tmp) catch { _ => {} }
+    }
+}
+
+test "parse_skill_frontmatter_metadata parses repairs and sanitizes" {
+    let parsed = parse_skill_frontmatter_metadata(
+        "---\nname:  deploy  service\ndescription: Build for AWS: ECS\nmetadata:\n  short-description:  Deploy   safely\n---\n",
+        || "fallback",
+    ) catch { _ => { assert false; return } }
+    assert parsed.name == "deploy service"
+    assert parsed.description == "Build for AWS: ECS"
+    assert parsed.short_description == .Some("Deploy safely")
+
+    let parsed2 = parse_skill_frontmatter_metadata(
+        "---\nname: short\ndescription: Short skill\nmetadata:\n  short-description: What's included: builds and tests\n---\n",
+        || "fallback",
+    ) catch { _ => { assert false; return } }
+    assert parsed2.short_description == .Some("What's included: builds and tests")
+
+    let parsed3 = parse_skill_frontmatter_metadata(
+        "---\nname: unknown\ndescription: Unknown fields\nargument-hint: <duration: e.g. 7d, 2w>\ntags: [next,@supabase/ssr]\n---\n",
+        || "fallback",
+    ) catch { _ => { assert false; return } }
+    assert parsed3.name == "unknown"
+    assert parsed3.description == "Unknown fields"
+}
+
+test "parse_skill_frontmatter_metadata preserves block scalars defaults and enforces errors" {
+    let block = parse_skill_frontmatter_metadata(
+        "---\nname: block\ndescription: |-\n  Build for AWS: ECS\nargument-hint: <duration: e.g. 7d>\n---\n",
+        || "fallback",
+    ) catch { _ => { assert false; return } }
+    assert block.description == "Build for AWS: ECS"
+
+    let defaulted = parse_skill_frontmatter_metadata(
+        "---\ndescription: Demo skill\n---\n",
+        || "demo",
+    ) catch { _ => { assert false; return } }
+    assert defaulted.name == "demo"
+
+    let missing_desc = try parse_skill_frontmatter_metadata("---\nname: demo\n---\n", || "fallback")
+    assert missing_desc == .Err(.MissingField("description"))
+
+    let missing_fm = try parse_skill_frontmatter_metadata("no frontmatter here", || "fallback")
+    assert missing_fm == .Err(.MissingFrontmatter)
+}
+
+test "parse_skill_metadata parses bundled openai.yaml files and drops invalid tools" {
+    let sample = "interface:\n  display_name: \"  Demo   Skill  \"\n  short_description: \"A skill\"\n  icon_small: \"./assets/small.svg\"\n  brand_color: \"#123ABC\"\ndependencies:\n  tools:\n    - type: \"env_var\"\n      value: \"OPENAI_API_KEY\"\n      description: \"API key\"\n    - type: \"\"\n      value: \"BAD\"\n    - type: \"mcp\"\n      value: \"docs\"\n      transport: \"streamable_http\"\n      url: \"https://example.com/mcp\"\n      oauth:\n        callback_port: 8765\npolicy:\n  allow_implicit_invocation: false\n  products:\n    - codex\n    - chatgpt\n"
+    let parsed = parse_skill_metadata(sample) catch { _ => { assert false; return } }
+    let .Some(iface) = parsed.interface else { assert false; return }
+    assert iface.brand_color == .Some("#123ABC")
+    let .Some(deps) = parsed.dependencies else { assert false; return }
+    assert deps.tools.len() == 2
+    assert deps.tools[0].r#type == "env_var"
+    assert deps.tools[0].value == "OPENAI_API_KEY"
+    assert deps.tools[1].oauth_callback_port == .Some(8765u16)
+    let .Some(pol) = parsed.policy else { assert false; return }
+    assert pol.allow_implicit_invocation == .Some(false)
+    assert pol.products.len() == 2
+}
+
+test "resolve_skill_interface enforces local and plugin shared asset policies" {
+    provide { std.sys.Host } {
+        let plugin_root = codex_utils_absolute_path.AbsolutePathBuf.resolve_path_against_base("/tmp/plugin", "/")
+        let skill_dir = plugin_root.join("skills/demo")
+
+        let local_iface = SkillInterfaceFile {
+            display_name: .Some("  Demo   skill  "),
+            short_description: .Some("  Short  "),
+            icon_small: .Some("./assets/icon.svg"),
+            icon_large: .Some("../outside.svg"),
+            brand_color: .Some(" #123ABC "),
+            default_prompt: .Some("Run demo"),
+        }
+        let resolved = resolve_skill_interface(.Some(move local_iface), skill_dir, .LocalOnly)
+        let .Some(r) = resolved else { assert false; return }
+        assert r.display_name == .Some("Demo skill")
+        assert r.icon_small == .Some(skill_dir.join("assets/icon.svg"))
+        assert r.icon_large is .None
+        assert r.brand_color == .Some("#123ABC")
+
+        let shared_iface = SkillInterfaceFile {
+            display_name: .None,
+            short_description: .None,
+            icon_small: .Some("../../assets/icon.svg"),
+            icon_large: .Some("../../other/bad.svg"),
+            brand_color: .None,
+            default_prompt: .None,
+        }
+        let resolved2 = resolve_skill_interface(
+            .Some(move shared_iface),
+            skill_dir,
+            .PluginShared { plugin_root: plugin_root.clone() },
+        )
+        let .Some(r2) = resolved2 else { assert false; return }
+        assert r2.icon_small == .Some(plugin_root.join("assets/icon.svg"))
+        assert r2.icon_large is .None
+    }
+}
+
+test "extract_tool_mentions handles linked plain env vars and question quotes" {
+    let m1 = extract_tool_mentions("use $$alpha and [$$beta](/tmp/beta) and $$PATH")
+    assert m1.names.contains("alpha")
+    assert m1.names.contains("beta")
+    assert !m1.names.contains("PATH")
+    assert m1.plain_names.contains("alpha")
+    assert !m1.plain_names.contains("beta")
+    assert m1.paths.contains("/tmp/beta")
+
+    let quoted = "$$before\n\n> Re: Try $$tool or [@app](plugin://id)?\n>\n> Next $$hidden?\n\n[$$first]\n\n> Re: $$second?\n\n(app://not-a-link) $$after"
+    let m2 = extract_tool_mentions(quoted)
+    assert m2.names.contains("before")
+    assert m2.names.contains("first")
+    assert m2.names.contains("after")
+    assert !m2.names.contains("tool")
+    assert !m2.names.contains("hidden")
+    assert !m2.names.contains("second")
+    assert m2.paths.is_empty()
+    assert extract_tool_mentions_with_sigil(quoted, 64u8).is_empty()
+}
+
+test "tool path helpers classify kinds and strip prefixes and query params" {
+    assert tool_kind_for_path("app://slack") == .App
+    assert tool_kind_for_path("mcp://github") == .Mcp
+    assert tool_kind_for_path("plugin://foo@bar") == .Plugin
+    assert tool_kind_for_path("skill://demo") == .Skill
+    assert tool_kind_for_path("/tmp/demo/SKILL.md") == .Skill
+    assert tool_kind_for_path("/tmp/demo/readme.md") == .Other
+
+    assert app_id_from_path("app://slack") == .Some("slack")
+    assert app_id_from_path("app://") is .None
+    assert plugin_config_name_from_path("plugin://sample@test?app=com.example") == .Some("sample@test")
+    assert plugin_config_name_from_path("plugin://?app=com.example") is .None
+    assert normalize_skill_path("skill:///tmp/a") == "/tmp/a"
+}
+
+test "implicit_skill_accesses_for_command detects scripts and reads on posix and windows" {
+    let win_dir = codex_utils_path_uri.PathUri.parse("file:///C:/skills") catch { _ => { assert false; return } }
+    let win_doc = codex_utils_path_uri.PathUri.parse("file:///C:/skills/demo/SKILL.md") catch { _ => { assert false; return } }
+    let acc1 = implicit_skill_accesses_for_command("Get-Content -Raw C:\\skills\\demo\\SKILL.md", win_dir)
+    assert acc1.len() == 1
+    assert acc1[0] == .Document(win_doc)
+
+    let posix_dir = codex_utils_path_uri.PathUri.parse("file:///tmp/skill") catch { _ => { assert false; return } }
+    let posix_script = codex_utils_path_uri.PathUri.parse("file:///tmp/skill/scripts/run.py") catch { _ => { assert false; return } }
+    let acc2 = implicit_skill_accesses_for_command("python3 -u scripts/run.py", posix_dir)
+    assert acc2.len() == 1
+    assert acc2[0] == .Script(posix_script)
+}
+
+test "detect_implicit_skill_invocation_for_command resolves doc reads and script runs" {
+    provide { std.sys.Host } {
+        let doc_abs = codex_utils_absolute_path.AbsolutePathBuf.resolve_path_against_base("/tmp/skill-test/SKILL.md", "/")
+        let scripts_abs = codex_utils_absolute_path.AbsolutePathBuf.resolve_path_against_base("/tmp/skill-test/scripts", "/")
+        let workdir = codex_utils_absolute_path.AbsolutePathBuf.resolve_path_against_base("/tmp/skill-test", "/")
+        let skill = make_test_skill("test-skill", "/tmp/skill-test/SKILL.md")?
+
+        let by_scripts = Map.new<codex_utils_absolute_path.AbsolutePathBuf, SkillMetadata>()
+        by_scripts.insert(canonicalize_if_exists(scripts_abs), skill.clone())
+        let by_doc = Map.new<codex_utils_absolute_path.AbsolutePathBuf, SkillMetadata>()
+        by_doc.insert(canonicalize_if_exists(doc_abs), move skill)
+
+        provide { MapImplicitSkillLookup(by_scripts, by_doc) } {
+            let found_script = detect_implicit_skill_invocation_for_command("python3 scripts/fetch.py", workdir)
+            let .Some(s1) = found_script else { assert false; return }
+            assert s1.name == "test-skill"
+
+            let found_doc = detect_implicit_skill_invocation_for_command("cat /tmp/skill-test/SKILL.md", workdir)
+            let .Some(s2) = found_doc else { assert false; return }
+            assert s2.name == "test-skill"
+
+            let none_py_c = detect_implicit_skill_invocation_for_command("python3 -c 'print(1)'", workdir)
+            assert none_py_c is .None
+        }
+    }
+}
+
+test "collect_explicit_skill_mentions respects priority ordering ambiguity and connector collisions" {
+    provide { std.sys.Host } {
+        let alpha = make_test_skill("alpha-skill", "/tmp/alpha/SKILL.md")?
+        let beta = make_test_skill("beta-skill", "/tmp/beta/SKILL.md")?
+        let skills: Vec<SkillMetadata> = [beta.clone(), alpha.clone()]
+        let disabled = Set.new<codex_utils_path_uri.PathUri>()
+        let discovery = Map.new<codex_utils_path_uri.PathUri, codex_utils_path_uri.PathUri>()
+
+        provide { StaticExplicitSkillLookup(skills, disabled, discovery) } {
+            let inputs = [
+                codex_protocol.UserInput.Text {
+                    text: "first $$alpha-skill then $$beta-skill",
+                    text_elements: [],
+                },
+            ]
+            let empty_conn = Map.new<str, u64>()
+            let sel = collect_explicit_skill_mentions(inputs, empty_conn)
+            // Preserves skill load order (beta before alpha).
+            assert sel.len() == 2
+            assert sel[0].name == "beta-skill"
+            assert sel[1].name == "alpha-skill"
+
+            // Connector collision blocks plain name.
+            let conn = Map.new<str, u64>()
+            conn.insert("alpha-skill", 1u64)
+            let sel2 = collect_explicit_skill_mentions(inputs, conn)
+            assert sel2.len() == 1
+            assert sel2[0].name == "beta-skill"
+        }
+    }
+}
+
+test "skill_root_snapshots preserves allocation identity across shares" {
+    let s1 = SkillRootSnapshots.new<str>()
+    let s2 = s1.share()
+    let s3 = SkillRootSnapshots.new<str>()
+    assert SkillRootSnapshots.same_cache(s1, s2)
+    assert !SkillRootSnapshots.same_cache(s1, s3)
+    SkillRootSnapshots.close(move s2)
+    SkillRootSnapshots.close(move s1)
+    SkillRootSnapshots.close(move s3)
+}
+
+test "bundled sample SKILL.md and openai.yaml files all parse cleanly" {
+    for f in bundled_system_skill_files() {
+        let text = std.text.from_utf8_slice(f.1) catch { _ => { continue } }
+        if f.0.ends_with("/SKILL.md") {
+            let parsed = parse_skill_frontmatter_metadata(text, || "fallback") catch {
+                _ => { assert false; return }
+            }
+            assert !parsed.name.is_empty()
+            assert !parsed.description.is_empty()
+        } else if f.0.ends_with("/agents/openai.yaml") {
+            let _ = parse_skill_metadata(text) catch {
+                _ => { assert false; return }
+            }
+        }
+    }
+}

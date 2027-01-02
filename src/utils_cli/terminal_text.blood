@@ -1,0 +1,126 @@
+// Sanitize untrusted text before displaying it in a terminal.
+
+/// Strip CSI formatting, OSC 8 hyperlink markup, and controls except tabs and newlines.
+pub fn sanitize_terminal_text(text: str) -> str {
+    let n = text.len()
+    let i: u64 = 0
+    let first_ctrl: Option<u64> = .None
+    while i < n {
+        let b = text.byte(i)
+        if b < 0x20 && b != 9 && b != 10 {
+            first_ctrl = .Some(i)
+            break
+        }
+        if b == 0x7F {
+            first_ctrl = .Some(i)
+            break
+        }
+        if b == 0xC2 && i + 1 < n {
+            let b2 = text.byte(i + 1)
+            if b2 >= 0x80 && b2 <= 0x9F {
+                first_ctrl = .Some(i)
+                break
+            }
+        }
+        i += 1
+    }
+    let .Some(start_ctrl) = first_ctrl else {
+        return text.clone()
+    }
+
+    let out = ""
+    if start_ctrl > 0 {
+        out.push(text[0..start_ctrl])
+    }
+    let pos = start_ctrl
+    while pos < n {
+        let b = text.byte(pos)
+        // Check CSI: ESC '[' (0x1B 0x5B) or U+009B (0xC2 0x9B)
+        let csi_start: Option<u64> = if b == 0x1B && pos + 1 < n && text.byte(pos + 1) == 0x5B {
+            .Some(pos + 2)
+        } else if b == 0xC2 && pos + 1 < n && text.byte(pos + 1) == 0x9B {
+            .Some(pos + 2)
+        } else {
+            .None
+        }
+        if csi_start is .Some(scan_start) {
+            let j = scan_start
+            let found = false
+            while j < n {
+                let c = text.byte(j)
+                if c >= 0x40 && c <= 0x7E {
+                    pos = j + 1
+                    found = true
+                    break
+                }
+                j += 1
+            }
+            if !found {
+                break
+            }
+        } else {
+            // Check OSC 8: ESC "]8;" or U+009D "8;"
+            let osc_start: Option<u64> = if b == 0x1B && pos + 3 < n
+                && text.byte(pos + 1) == 0x5D
+                && text.byte(pos + 2) == 0x38
+                && text.byte(pos + 3) == 0x3B
+            {
+                .Some(pos + 4)
+            } else if b == 0xC2 && pos + 3 < n
+                && text.byte(pos + 1) == 0x9D
+                && text.byte(pos + 2) == 0x38
+                && text.byte(pos + 3) == 0x3B
+            {
+                .Some(pos + 4)
+            } else {
+                .None
+            }
+            if osc_start is .Some(scan_start) {
+                let j = scan_start
+                let found = false
+                while j < n {
+                    let c = text.byte(j)
+                    if c == 0x07 {
+                        pos = j + 1
+                        found = true
+                        break
+                    }
+                    if c == 0xC2 && j + 1 < n && text.byte(j + 1) == 0x9C {
+                        pos = j + 2
+                        found = true
+                        break
+                    }
+                    if c == 0x1B && j + 1 < n && text.byte(j + 1) == 0x5C {
+                        pos = j + 2
+                        found = true
+                        break
+                    }
+                    j += 1
+                }
+                if !found {
+                    break
+                }
+            } else if (b < 0x20 && b != 9 && b != 10) || b == 0x7F {
+                pos += 1
+            } else if b == 0xC2 && pos + 1 < n && text.byte(pos + 1) >= 0x80 && text.byte(pos + 1) <= 0x9F {
+                pos += 2
+            } else {
+                // Scan until next disallowed control character
+                let span_start = pos
+                pos += 1
+                while pos < n {
+                    let c = text.byte(pos)
+                    if (c < 0x20 && c != 9 && c != 10) || c == 0x7F {
+                        break
+                    }
+                    if c == 0xC2 && pos + 1 < n && text.byte(pos + 1) >= 0x80 && text.byte(pos + 1) <= 0x9F {
+                        break
+                    }
+                    pos += 1
+                }
+                out.push(text[span_start..pos])
+            }
+        }
+    }
+    out
+}

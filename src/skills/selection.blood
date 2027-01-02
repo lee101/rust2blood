@@ -1,0 +1,168 @@
+// Explicit skill mention collection from structured UserInput::Skill and text $skill mentions.
+
+/// Supplies ordered skills, disabled identities, and discovery paths for explicit selection.
+pub service ExplicitSkillLookup {
+    fn skills() -> Vec<SkillMetadata>
+    fn disabled_paths() -> Set<@codex-utils-path-uri@.PathUri>
+    fn skill_discovery_path_for_path(path: @codex-utils-path-uri@.PathUri) -> Option<@codex-utils-path-uri@.PathUri>
+}
+
+pub layer StaticExplicitSkillLookup(
+    all_skills: Vec<SkillMetadata>,
+    disabled: Set<@codex-utils-path-uri@.PathUri>,
+    discovery_paths: Map<@codex-utils-path-uri@.PathUri, @codex-utils-path-uri@.PathUri>,
+): ExplicitSkillLookup {
+    fn skills() -> Vec<SkillMetadata> {
+        all_skills.clone()
+    }
+    fn disabled_paths() -> Set<@codex-utils-path-uri@.PathUri> {
+        disabled.clone()
+    }
+    fn skill_discovery_path_for_path(path: @codex-utils-path-uri@.PathUri) -> Option<@codex-utils-path-uri@.PathUri> {
+        discovery_paths.get_cloned(path)
+    }
+}
+
+/// Collect explicitly mentioned skills from structured and text mentions.
+///
+/// Structured `UserInput::Skill` selections are resolved first by path against
+/// enabled skills. Text inputs are then scanned to extract `$skill-name` tokens, and we
+/// iterate loaded skills in their existing order to preserve prior ordering semantics.
+pub fn collect_explicit_skill_mentions(
+    inputs: [@codex-protocol@.UserInput],
+    connector_slug_counts: Map<str, u64>,
+) -> Vec<SkillMetadata> needs { ExplicitSkillLookup, std.sys.Fs, std.sys.Env } {
+    let loaded = ExplicitSkillLookup.skills()
+    let disabled = ExplicitSkillLookup.disabled_paths()
+    let (skill_name_counts, _) = build_skill_name_counts(loaded, disabled)
+
+    let selected = Vec.new<SkillMetadata>()
+    let seen_names = Set.new<str>()
+    let seen_paths = Set.new<@codex-utils-path-uri@.PathUri>()
+    let blocked_plain_names = Set.new<str>()
+
+    // Pass 1: structured UserInput::Skill inputs
+    for input in inputs {
+        if input is @codex-protocol@.UserInput.Skill { name, path } {
+            blocked_plain_names.insert(name.clone())
+            let abs = @codex-utils-absolute-path@.AbsolutePathBuf.relative_to_current_dir(path) catch {
+                _ => { continue }
+            }
+            let uri = @codex-utils-path-uri@.PathUri.from_abs_path(abs) catch {
+                _ => { continue }
+            }
+
+            let matched: Option<SkillMetadata> = .None
+            for skill in loaded {
+                let matches_canonical = skill.path_to_skills_md == uri
+                let matches_discovery = match ExplicitSkillLookup.skill_discovery_path_for_path(skill.path_to_skills_md) {
+                    .Some(dp) => dp == uri,
+                    .None => false,
+                }
+                if matches_canonical || matches_discovery {
+                    matched = .Some(skill.clone())
+                    break
+                }
+            }
+            let .Some(skill) = matched else { continue }
+            if disabled.contains(skill.path_to_skills_md) || seen_paths.contains(skill.path_to_skills_md) {
+                continue
+            }
+            seen_paths.insert(skill.path_to_skills_md.clone())
+            seen_names.insert(skill.name.clone())
+            selected.push(move skill)
+        }
+    }
+
+    // Pass 2: text inputs
+    for input in inputs {
+        if input is @codex-protocol@.UserInput.Text { text, .. } {
+            let mentions = extract_tool_mentions(text)
+            select_skills_from_mentions(
+                loaded,
+                disabled,
+                skill_name_counts,
+                connector_slug_counts,
+                blocked_plain_names,
+                mentions,
+                mut seen_names,
+                mut seen_paths,
+                mut selected,
+            )
+        }
+    }
+
+    move selected
+}
+
+priv fn select_skills_from_mentions(
+    loaded: [SkillMetadata],
+    disabled: Set<@codex-utils-path-uri@.PathUri>,
+    skill_name_counts: Map<str, u64>,
+    connector_slug_counts: Map<str, u64>,
+    blocked_plain_names: Set<str>,
+    mentions: ToolMentions,
+    mut seen_names: Set<str>,
+    mut seen_paths: Set<@codex-utils-path-uri@.PathUri>,
+    mut selected: Vec<SkillMetadata>,
+) needs { ExplicitSkillLookup, std.sys.Env } {
+    if mentions.is_empty() {
+        return
+    }
+
+    let mention_skill_paths = Set.new<@codex-utils-path-uri@.PathUri>()
+    for raw_path in mentions.paths() {
+        let kind = tool_kind_for_path(raw_path)
+        if kind is .App || kind is .Mcp || kind is .Plugin {
+            continue
+        }
+        let normalized = normalize_skill_path(raw_path)
+        let uri_opt: Option<@codex-utils-path-uri@.PathUri> = match try @codex-utils-path-uri@.PathUri.from_host_native_path(normalized) {
+            .Ok(u) => .Some(move u),
+            .Err(_) => @codex-utils-path-uri@.LegacyAppPathString.from_string(normalized).to_inferred_path_uri(),
+        }
+        if uri_opt is .Some(u) {
+            mention_skill_paths.insert(move u)
+        }
+    }
+
+    // Linked explicit paths first, in loaded skill order
+    for skill in loaded {
+        if disabled.contains(skill.path_to_skills_md) || seen_paths.contains(skill.path_to_skills_md) {
+            continue
+        }
+        let matches_discovery = match ExplicitSkillLookup.skill_discovery_path_for_path(skill.path_to_skills_md) {
+            .Some(dp) => mention_skill_paths.contains(dp),
+            .None => false,
+        }
+        if mention_skill_paths.contains(skill.path_to_skills_md) || matches_discovery {
+            seen_paths.insert(skill.path_to_skills_md.clone())
+            seen_names.insert(skill.name.clone())
+            selected.push(skill.clone())
+        }
+    }
+
+    // Plain names when unambiguous and not colliding with connectors or structured inputs
+    for skill in loaded {
+        if disabled.contains(skill.path_to_skills_md) || seen_paths.contains(skill.path_to_skills_md) {
+            continue
+        }
+        if blocked_plain_names.contains(skill.name) {
+            continue
+        }
+        if !mentions.contains_plain_name(skill.name) {
+            continue
+        }
+        let skill_count = skill_name_counts.get_cloned(skill.name) ?? 0u64
+        let lower = std.text.ascii_lower_str(skill.name)
+        let connector_count = connector_slug_counts.get_cloned(lower) ?? 0u64
+        if skill_count != 1 || connector_count != 0 {
+            continue
+        }
+        if !seen_names.contains(skill.name) {
+            seen_names.insert(skill.name.clone())
+            seen_paths.insert(skill.path_to_skills_md.clone())
+            selected.push(skill.clone())
+        }
+    }
+}

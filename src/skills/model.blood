@@ -1,0 +1,115 @@
+// Core data model for skill metadata, policies, interfaces, and tool dependencies.
+
+/// Metadata for one skill materialized on the host filesystem.
+@derive(std.Eq)
+pub struct SkillMetadata {
+    pub name: str,
+    pub description: str,
+    pub short_description: Option<str>,
+    pub interface: Option<SkillInterface>,
+    pub dependencies: Option<SkillDependencies>,
+    pub policy: Option<SkillPolicy>,
+    /// Path to the SKILL.md file that declares this skill.
+    pub path_to_skills_md: @codex-utils-path-uri@.PathUri,
+    pub scope: @codex-protocol@.SkillScope,
+    pub plugin_id: Option<str>,
+    pub remote_plugin_id: Option<str>,
+}
+
+pub fn SkillMetadata.allows_implicit_invocation(s: SkillMetadata) -> bool {
+    match s.policy {
+        .Some(p) => p.allow_implicit_invocation ?? true,
+        .None => true,
+    }
+}
+
+pub fn SkillMetadata.matches_product_restriction_for_product(
+    s: SkillMetadata,
+    restriction_product: Option<@codex-protocol@.Product>,
+) -> bool {
+    matches_product_restriction(s.policy, restriction_product)
+}
+
+/// URI-native metadata for one skill owned by an execution environment.
+@derive(std.Eq)
+pub struct EnvironmentSkillMetadata {
+    pub path_to_skills_md: @codex-utils-path-uri@.PathUri,
+    pub name: str,
+    pub description: str,
+    pub short_description: Option<str>,
+    pub dependencies: Option<SkillDependencies>,
+    pub policy: Option<SkillPolicy>,
+}
+
+pub fn EnvironmentSkillMetadata.allows_implicit_invocation(s: EnvironmentSkillMetadata) -> bool {
+    match s.policy {
+        .Some(p) => p.allow_implicit_invocation ?? true,
+        .None => true,
+    }
+}
+
+pub fn EnvironmentSkillMetadata.matches_product_restriction(
+    s: EnvironmentSkillMetadata,
+    restriction_product: Option<@codex-protocol@.Product>,
+) -> bool {
+    matches_product_restriction(s.policy, restriction_product)
+}
+
+@derive(std.Eq, std.Json)
+pub struct SkillPolicy {
+    @std.Json(rename: "allowImplicitInvocation") pub allow_implicit_invocation: Option<bool>,
+    pub products: Vec<@codex-protocol@.Product>,
+}
+
+impl std.Default for SkillPolicy {
+    fn default() -> Self {
+        SkillPolicy {
+            allow_implicit_invocation: .None,
+            products: Vec.new<@codex-protocol@.Product>(),
+        }
+    }
+}
+
+@derive(std.Eq)
+pub struct SkillInterface {
+    pub display_name: Option<str>,
+    pub short_description: Option<str>,
+    pub icon_small: Option<@codex-utils-absolute-path@.AbsolutePathBuf>,
+    pub icon_large: Option<@codex-utils-absolute-path@.AbsolutePathBuf>,
+    pub brand_color: Option<str>,
+    pub default_prompt: Option<str>,
+}
+
+@derive(std.Eq, std.Json)
+pub struct SkillDependencies {
+    pub tools: Vec<SkillToolDependency>,
+}
+
+@derive(std.Eq, std.Json)
+pub struct SkillToolDependency {
+    @std.Json(rename: "type") pub r#type: str,
+    pub value: str,
+    pub description: Option<str>,
+    pub transport: Option<str>,
+    pub command: Option<str>,
+    pub url: Option<str>,
+    @std.Json(rename: "oauthCallbackPort") pub oauth_callback_port: Option<u16>,
+}
+
+priv fn matches_product_restriction(
+    policy: Option<SkillPolicy>,
+    restriction_product: Option<@codex-protocol@.Product>,
+) -> bool {
+    match policy {
+        .Some(p) => {
+            if p.products.is_empty() {
+                return true
+            }
+            match restriction_product {
+                .Some(product) => product.matches_product_restriction(p.products),
+                .None => false,
+            }
+        },
+        .None => true,
+    }
+}

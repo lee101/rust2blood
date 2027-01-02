@@ -1,0 +1,294 @@
+
+// OpenTelemetry configuration, resource metadata merging, timeout resolution, and gateway auth.
+
+pub const STATSIG_OTLP_HTTP_ENDPOINT: str = "https://ab.chatgpt.com/otlp/v1/metrics"
+pub const STATSIG_API_KEY_HEADER: str = "statsig-api-key"
+pub const STATSIG_API_KEY: str = "client-MkRuleRQBd6qakfnDYqJVR9JuXcY57Ljly3vi5JVUIO"
+pub const OTEL_APP_VERSION: str = "0.180.0-infinity.1"
+pub const OTEL_EXPORTER_OTLP_TIMEOUT_ENV: str = "OTEL_EXPORTER_OTLP_TIMEOUT"
+pub const OTEL_EXPORTER_OTLP_LOGS_TIMEOUT_ENV: str = "OTEL_EXPORTER_OTLP_LOGS_TIMEOUT"
+pub const OTEL_EXPORTER_OTLP_TRACES_TIMEOUT_ENV: str = "OTEL_EXPORTER_OTLP_TRACES_TIMEOUT"
+pub const OTEL_EXPORTER_OTLP_METRICS_TIMEOUT_ENV: str = "OTEL_EXPORTER_OTLP_METRICS_TIMEOUT"
+pub const OTEL_EXPORTER_OTLP_TIMEOUT_DEFAULT_MS: i64 = 10000
+
+@derive(std.Eq)
+pub enum OtelError {
+    InvalidInput(str),
+    InvalidData(str),
+    Unsupported(str),
+    Io(str),
+    Metrics(MetricsError),
+    Http(str),
+    Timeout(str),
+}
+
+impl std.Show for OtelError {
+    fn show(err: Self, mut out: str) {
+        match err {
+            .InvalidInput(msg) => out.push(msg),
+            .InvalidData(msg) => out.push(msg),
+            .Unsupported(msg) => out.push(msg),
+            .Io(msg) => out.push(msg),
+            .Metrics(m) => out.push(std.text.show(m)),
+            .Http(msg) => out.push(msg),
+            .Timeout(msg) => out.push(msg),
+        }
+    }
+}
+
+@derive(std.Eq, std.Json)
+pub struct KeyValue {
+    pub key: str
+    pub value: str
+}
+
+pub fn KeyValue.new(key: str, value: str) -> KeyValue {
+    KeyValue { key: key.clone(), value: value.clone() }
+}
+
+@derive(Copy, std.Eq, std.Json)
+pub enum Temporality {
+    Delta,
+    Cumulative,
+    LowMemory,
+}
+
+impl std.Show for Temporality {
+    fn show(t: Self, mut out: str) {
+        match t {
+            .Delta => out.push("delta"),
+            .Cumulative => out.push("cumulative"),
+            .LowMemory => out.push("lowmemory"),
+        }
+    }
+}
+
+@derive(std.Eq, std.Json)
+pub struct StatsigMetricsSettings {
+    pub environment: str
+}
+
+@derive(Copy, std.Eq, std.Json)
+pub enum OtelHttpProtocol {
+    Binary,
+    Json,
+}
+
+@derive(std.Eq)
+pub struct OtelTlsConfig {
+    pub ca_certificate: Option<@codex-utils-absolute-path@.AbsolutePathBuf> = .None
+    pub client_certificate: Option<@codex-utils-absolute-path@.AbsolutePathBuf> = .None
+    pub client_private_key: Option<@codex-utils-absolute-path@.AbsolutePathBuf> = .None
+}
+
+pub fn OtelTlsConfig.default() -> OtelTlsConfig {
+    OtelTlsConfig { ca_certificate: .None, client_certificate: .None, client_private_key: .None }
+}
+
+@derive(std.Eq)
+pub struct OtelHeadersHelper {
+    pub command: str
+    pub codex_home: str
+    pub managed: bool = false
+    pub refresh_interval: std.time.Duration
+    pub apply_to_logs: bool = false
+    pub apply_to_traces: bool = false
+    pub apply_to_metrics: bool = false
+}
+
+impl std.Show for OtelHeadersHelper {
+    fn show(h: Self, mut out: str) {
+        out.push("OtelHeadersHelper { command: \"[REDACTED]\", refresh_interval_ns: ${h.refresh_interval.ns} }")
+    }
+}
+
+/// Resolve a saved login, or refresh the credential rejected by a 401.
+/// Implementations must never start an interactive login from a background export.
+pub shareable service GatewayTokenProvider {
+    fn access_token(rejected: Option<str>) -> str fails { OtelError }
+}
+
+/// Bind credentials to one complete, administrator-selected signal endpoint.
+@derive(std.Eq)
+pub struct GatewayAuth {
+    pub endpoint: str
+    pub delivery: @codex-model-provider-info@.GatewayOAuthDelivery
+}
+
+@derive(std.Eq)
+pub enum OtelExporter {
+    None,
+    Statsig,
+    OtlpGrpc {
+        endpoint: str,
+        headers: Map<str, str>,
+        tls: Option<OtelTlsConfig>,
+    },
+    OtlpHttp {
+        auth: Option<GatewayAuth>,
+        endpoint: str,
+        headers: Map<str, str>,
+        protocol: OtelHttpProtocol,
+        tls: Option<OtelTlsConfig>,
+    },
+}
+
+pub fn resolve_exporter_for_build(exporter: OtelExporter, debug_assertions: bool) -> OtelExporter {
+    match exporter {
+        .Statsig => {
+            if debug_assertions {
+                return .None
+            }
+            let headers = Map.new<str, str>()
+            headers.insert(STATSIG_API_KEY_HEADER.clone(), STATSIG_API_KEY.clone())
+            .OtlpHttp {
+                auth: .None,
+                endpoint: STATSIG_OTLP_HTTP_ENDPOINT,
+                headers: move headers,
+                protocol: .Json,
+                tls: .None,
+            }
+        },
+        _ => exporter.clone(),
+    }
+}
+
+pub fn resolve_exporter(exporter: OtelExporter) -> OtelExporter {
+    resolve_exporter_for_build(exporter, false)
+}
+
+/// Validates configured span attributes before they are attached to exported spans.
+pub fn validate_span_attributes(attributes: Map<str, str>) fails { OtelError } {
+    for key in attributes.keys() {
+        if key.is_empty() {
+            fail .InvalidInput("configured span attribute key must not be empty")
+        }
+    }
+}
+
+/// Validates resource metadata before provider setup can mutate process-global state.
+pub fn validate_resource_attributes(attributes: Map<str, str>) fails { OtelError } {
+    for key in attributes.keys() {
+        if key.is_empty() {
+            fail .InvalidInput("configured resource attribute key must not be empty")
+        }
+    }
+}
+
+pub fn merge_resource_attributes(
+    move builtins: Vec<KeyValue>,
+    configured: Map<str, str>,
+) -> Vec<KeyValue> {
+    let existing = Set.new<str>()
+    existing.insert("service.name")
+    existing.insert("service.version")
+    existing.insert("env")
+    existing.insert("host.name")
+    for attr in builtins {
+        existing.insert(attr.key.clone())
+    }
+    let keys = configured.keys()
+    keys.sort_by { a, b => a.cmp(b) }
+    for key in keys {
+        if !existing.contains(key) {
+            if configured.get_cloned(key) is .Some(val) {
+                builtins.push(KeyValue { key: key.clone(), value: val.clone() })
+            }
+        }
+    }
+    move builtins
+}
+
+pub fn normalize_host_name(host_name: str) -> Option<str> {
+    let trimmed = std.text.trim(host_name)
+    if trimmed.is_empty() { .None } else { .Some(trimmed.clone()) }
+}
+
+pub fn detected_host_name() -> Option<str> needs { std.sys.Env } {
+    let raw = std.sys.Env.hostname() catch { _ => return .None }
+    normalize_host_name(raw)
+}
+
+priv fn read_timeout_env(var: str) -> Option<std.time.Duration> needs { std.sys.Env } {
+    let .Some(val) = std.sys.Env.var(var) else { return .None }
+    let parsed = std.num.parse_i64(val) catch { _ => return .None }
+    if parsed < 0i64 { return .None }
+    .Some(std.time.millis(parsed))
+}
+
+pub fn resolve_otlp_timeout(signal_var: str) -> std.time.Duration needs { std.sys.Env } {
+    if read_timeout_env(signal_var) is .Some(t) { return t }
+    if read_timeout_env(OTEL_EXPORTER_OTLP_TIMEOUT_ENV) is .Some(t) { return t }
+    std.time.millis(OTEL_EXPORTER_OTLP_TIMEOUT_DEFAULT_MS)
+}
+
+pub fn otlp_metrics_temporality(exporter: OtelExporter, preference: Option<str>) -> Temporality {
+    match exporter {
+        .None | .Statsig => .Delta,
+        .OtlpGrpc { .. } | .OtlpHttp { .. } => {
+            if preference is .Some(val) {
+                if std.text.eq_ignore_ascii_case(val, "cumulative") { return .Cumulative }
+                if std.text.eq_ignore_ascii_case(val, "lowmemory") { return .LowMemory }
+            }
+            .Delta
+        },
+    }
+}
+
+pub struct OtelSettings {
+    pub headers_helper: Option<OtelHeadersHelper> = .None
+    pub http_client_factory: @codex-http-client@.factory.HttpClientFactory
+    pub environment: str
+    pub service_name: str
+    pub service_version: str
+    pub exporter: OtelExporter = .None
+    pub trace_exporter: OtelExporter = .None
+    pub metrics_exporter: OtelExporter = .None
+    pub runtime_metrics: bool = false
+    pub span_attributes: Map<str, str>
+    pub resource_attributes: Map<str, str>
+    pub tracestate: Map<str, Map<str, str>>
+}
+
+pub fn OtelSettings.default_with_factory(
+    move factory: @codex-http-client@.factory.HttpClientFactory,
+    environment: str,
+    service_name: str,
+    service_version: str,
+) -> OtelSettings {
+    OtelSettings {
+        headers_helper: .None,
+        http_client_factory: move factory,
+        environment: environment.clone(),
+        service_name: service_name.clone(),
+        service_version: service_version.clone(),
+        exporter: .None,
+        trace_exporter: .None,
+        metrics_exporter: .None,
+        runtime_metrics: false,
+        span_attributes: Map.new<str, str>(),
+        resource_attributes: Map.new<str, str>(),
+        tracestate: Map.new<str, Map<str, str>>(),
+    }
+}
+
+pub fn OtelSettings.share(s: OtelSettings) -> OtelSettings {
+    OtelSettings {
+        headers_helper: s.headers_helper.clone(),
+        http_client_factory: s.http_client_factory.share(),
+        environment: s.environment.clone(),
+        service_name: s.service_name.clone(),
+        service_version: s.service_version.clone(),
+        exporter: s.exporter.clone(),
+        trace_exporter: s.trace_exporter.clone(),
+        metrics_exporter: s.metrics_exporter.clone(),
+        runtime_metrics: s.runtime_metrics,
+        span_attributes: s.span_attributes.clone(),
+        resource_attributes: s.resource_attributes.clone(),
+        tracestate: s.tracestate.clone(),
+    }
+}
+
+pub fn OtelSettings.close(move s: OtelSettings) {
+    @codex-http-client@.factory.HttpClientFactory.close(move s.http_client_factory)
+}

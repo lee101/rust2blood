@@ -1,0 +1,147 @@
+// Composes Guardian prompts and rejection feedback from selected text and runtime inputs.
+
+pub const TENANT_POLICY_CONFIG_PLACEHOLDER: str = "{{ tenant_policy_config }}"
+pub const EXTRA_POLICY_PLACEHOLDER: str = "{{ extra_policy }}"
+
+/// Reviewer base instructions composed from the effective policy and caller-owned output contract.
+pub struct GuardianPolicyInstructions {
+    priv transcript_format: @codex-protocol@.TranscriptFormat,
+    priv tenant_policy_config: str,
+    priv extra_policy: str,
+    priv policy_template: str,
+    priv output_contract: str,
+}
+
+pub fn GuardianPolicyInstructions.new(
+    transcript_format: @codex-protocol@.TranscriptFormat,
+    tenant_policy_config: str,
+    extra_policy: str,
+    policy_template: str,
+    output_contract: str,
+) -> GuardianPolicyInstructions {
+    GuardianPolicyInstructions {
+        transcript_format,
+        tenant_policy_config: tenant_policy_config.clone(),
+        extra_policy: extra_policy.clone(),
+        policy_template: policy_template.clone(),
+        output_contract: output_contract.clone(),
+    }
+}
+
+priv fn render_policy_body(g: GuardianPolicyInstructions) -> str {
+    let trimmed_template = trim_end_str(g.policy_template)
+    let trimmed_extra = trim_str(g.extra_policy)
+    let trimmed_tenant = trim_str(g.tenant_policy_config)
+    // Split on TENANT_POLICY_CONFIG_PLACEHOLDER, substitute EXTRA_POLICY_PLACEHOLDER in each piece, join with trimmed_tenant.
+    let prompt = ""
+    let rest = trimmed_template
+    let first = true
+    while true {
+        match split_once_str(rest, TENANT_POLICY_CONFIG_PLACEHOLDER) {
+            .Some((before, after)) => {
+                if !first { prompt.push(trimmed_tenant) }
+                first = false
+                prompt.push(replace_all_str(before, EXTRA_POLICY_PLACEHOLDER, trimmed_extra))
+                rest = move after
+            },
+            .None => {
+                if !first { prompt.push(trimmed_tenant) }
+                prompt.push(replace_all_str(rest, EXTRA_POLICY_PLACEHOLDER, trimmed_extra))
+                break
+            },
+        }
+    }
+    let instructions = "${prompt}\n\n${g.output_contract}\n"
+    match g.transcript_format {
+        .Line => instructions,
+        .Json => "${instructions}\n\n${@codex-guardian-context@.TRANSCRIPT_JSON_INSTRUCTIONS}",
+    }
+}
+
+pub fn GuardianPolicyInstructions.body_text(g: GuardianPolicyInstructions) -> str {
+    render_policy_body(g)
+}
+
+impl @codex-context-fragments@.ContextualUserFragment for GuardianPolicyInstructions {
+    fn role(_f: Self) -> str { "developer" }
+    fn content_kind(_f: Self) -> str { "guardian.policy_instructions" }
+    fn content_metadata(_f: Self) -> @codex-context-fragments@.ContentItemMetadata {
+        @codex-context-fragments@.ContentItemMetadata.default()
+    }
+    fn markers(_f: Self) -> (str, str) { ("", "") }
+    fn type_markers() -> (str, str) { ("", "") }
+    fn body(f: Self) -> @codex-context-fragments@.ContentItem {
+        @codex-context-fragments@.input_text(render_policy_body(f))
+    }
+}
+
+/// Classifier instructions composed from selected text, policy, and the caller-owned output contract.
+pub struct GuardianClassifierInstructions {
+    priv transcript_format: @codex-protocol@.TranscriptFormat,
+    priv classifier_instructions: str,
+    priv policy: str,
+    priv output_contract: str,
+    priv max_tokens: Option<u64>,
+}
+
+pub fn GuardianClassifierInstructions.new(
+    transcript_format: @codex-protocol@.TranscriptFormat,
+    classifier_instructions: str,
+    policy: str,
+    output_contract: str,
+    max_tokens: Option<u64>,
+) -> GuardianClassifierInstructions {
+    GuardianClassifierInstructions {
+        transcript_format,
+        classifier_instructions: classifier_instructions.clone(),
+        policy: policy.clone(),
+        output_contract: output_contract.clone(),
+        max_tokens,
+    }
+}
+
+priv fn render_classifier_body(g: GuardianClassifierInstructions) -> str {
+    let instructions = if g.classifier_instructions.contains(TENANT_POLICY_CONFIG_PLACEHOLDER) {
+        replace_all_str(g.classifier_instructions, TENANT_POLICY_CONFIG_PLACEHOLDER, g.policy)
+    } else {
+        "${g.classifier_instructions}\n\n# Security Policy\n${g.policy}"
+    }
+    if !trim_end_str(instructions).ends_with(g.output_contract) {
+        instructions = "${instructions}\n\n${g.output_contract}"
+    }
+    if g.max_tokens is .Some(cap) {
+        instructions = @codex-guardian-context@.truncate_text(instructions, cap)
+    }
+    match g.transcript_format {
+        .Line => instructions,
+        .Json => "${instructions}\n\n${@codex-guardian-context@.TRANSCRIPT_JSON_INSTRUCTIONS}",
+    }
+}
+
+pub fn GuardianClassifierInstructions.body_text(g: GuardianClassifierInstructions) -> str {
+    render_classifier_body(g)
+}
+
+impl @codex-context-fragments@.ContextualUserFragment for GuardianClassifierInstructions {
+    fn role(_f: Self) -> str { "developer" }
+    fn content_kind(_f: Self) -> str { "guardian.classifier_instructions" }
+    fn content_metadata(_f: Self) -> @codex-context-fragments@.ContentItemMetadata {
+        @codex-context-fragments@.ContentItemMetadata.default()
+    }
+    fn markers(_f: Self) -> (str, str) { ("", "") }
+    fn type_markers() -> (str, str) { ("", "") }
+    fn body(f: Self) -> @codex-context-fragments@.ContentItem {
+        @codex-context-fragments@.input_text(render_classifier_body(f))
+    }
+}
+
+/// Renders feedback for an action the caller has already decided to reject.
+pub fn render_guardian_rejection(rationale: str, rejection_instructions: str) -> str {
+    let trimmed = trim_str(rationale)
+    let reason = if trimmed.is_empty() {
+        "Auto-reviewer denied the action without a specific rationale."
+    } else {
+        trimmed
+    }
+    "This action was rejected due to unacceptable risk.\nReason: ${reason}\n${rejection_instructions}"
+}

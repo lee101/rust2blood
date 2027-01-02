@@ -1,0 +1,310 @@
+// Parsing and validating YAML frontmatter from SKILL.md files.
+
+priv const PARSER_MAX_NAME_LEN: u64 = 64u64
+
+/// Validated metadata parsed from a `SKILL.md` frontmatter block.
+@derive(std.Eq)
+pub struct ParsedSkillFrontmatter {
+    pub name: str,
+    pub description: str,
+    pub short_description: Option<str>,
+}
+
+/// Error produced while parsing or validating `SKILL.md` metadata.
+@derive(std.Eq)
+pub enum SkillParseError {
+    MissingFrontmatter,
+    InvalidYaml(str),
+    MissingField(str),
+    InvalidField { field: str, reason: str },
+}
+
+impl std.Show for SkillParseError {
+    fn show(e: Self, mut out: str) {
+        match e {
+            .MissingFrontmatter => out.push("missing YAML frontmatter delimited by ---"),
+            .InvalidYaml(msg) => out.push("invalid YAML: $msg"),
+            .MissingField(field) => out.push("missing field `$field`"),
+            .InvalidField { field, reason } => out.push("invalid $field: $reason"),
+        }
+    }
+}
+
+priv struct RawSkillFrontmatter {
+    name: Option<str>,
+    description: Option<str>,
+    short_description: Option<str>,
+}
+
+priv fn decode_skill_frontmatter(raw_yaml: str) -> RawSkillFrontmatter fails { YamlErr } {
+    let val = yaml_parse_str(raw_yaml)?
+    match val {
+        .Null => RawSkillFrontmatter { name: .None, description: .None, short_description: .None },
+        .Map(entries) => {
+            let name: Option<str> = match yaml_map_get(entries, "name") {
+                .Some(v) => match yaml_as_strict_str(v) {
+                    .Ok(s) => move s,
+                    .Err(e) => { fail move e },
+                },
+                .None => .None,
+            }
+            let description: Option<str> = match yaml_map_get(entries, "description") {
+                .Some(v) => match yaml_as_strict_str(v) {
+                    .Ok(s) => move s,
+                    .Err(e) => { fail move e },
+                },
+                .None => .None,
+            }
+            let short_description: Option<str> = match yaml_map_get(entries, "metadata") {
+                .None | .Some(.Null) => .None,
+                .Some(.Map(meta_entries)) => {
+                    match yaml_map_get(meta_entries, "short-description") {
+                        .Some(v) => match yaml_as_strict_str(v) {
+                            .Ok(s) => move s,
+                            .Err(e) => { fail move e },
+                        },
+                        .None => .None,
+                    }
+                },
+                .Some(_) => { fail yaml_err("metadata must be a mapping") },
+            }
+            RawSkillFrontmatter {
+                name: move name,
+                description: move description,
+                short_description: move short_description,
+            }
+        },
+        _ => { fail yaml_err("frontmatter must be a mapping") },
+    }
+}
+
+/// Parses and validates the metadata frontmatter from `SKILL.md` contents.
+pub fn parse_skill_frontmatter_metadata(
+    contents: str,
+    default_name: || -> str,
+) -> ParsedSkillFrontmatter fails { SkillParseError } {
+    let .Some(frontmatter) = extract_frontmatter(contents) else {
+        fail .MissingFrontmatter
+    }
+
+    let parsed = match try decode_skill_frontmatter(frontmatter) {
+        .Ok(p) => move p,
+        .Err(orig_err) => {
+            match repair_frontmatter_scalar_fields(frontmatter) {
+                .Some(repaired) => {
+                    decode_skill_frontmatter(repaired) catch {
+                        _ => { fail .InvalidYaml(orig_err.message) }
+                    }
+                },
+                .None => { fail .InvalidYaml(orig_err.message) },
+            }
+        },
+    }
+
+    let name = match parsed.name {
+        .Some(raw) => {
+            let s = iface_sanitize_ws(raw)
+            if s.is_empty() { default_name() } else { move s }
+        },
+        .None => default_name(),
+    }
+    let description = match parsed.description {
+        .Some(raw) => iface_sanitize_ws(raw),
+        .None => "",
+    }
+    let short_description: Option<str> = match parsed.short_description {
+        .Some(raw) => {
+            let s = iface_sanitize_ws(raw)
+            if s.is_empty() { .None } else { .Some(move s) }
+        },
+        .None => .None,
+    }
+
+    validate_len(name, PARSER_MAX_NAME_LEN, "name")?
+    if description.is_empty() {
+        fail .MissingField("description")
+    }
+
+    ParsedSkillFrontmatter {
+        name: move name,
+        description: move description,
+        short_description: move short_description,
+    }
+}
+
+priv fn validate_len(value: str, max_len: u64, field_name: str) fails { SkillParseError } {
+    if value.is_empty() {
+        fail .MissingField(field_name.clone())
+    }
+    if iface_char_count(value) > max_len {
+        fail .InvalidField {
+            field: field_name.clone(),
+            reason: "exceeds maximum length of $max_len characters",
+        }
+    }
+}
+
+priv fn extract_frontmatter(contents: str) -> Option<str> {
+    let lines = yaml_split_lines(contents)
+    if lines.is_empty() || lines[0].trim() != "---" {
+        return .None
+    }
+    let fm_lines = Vec.new<str>()
+    let found_closing = false
+    for i in 1..lines.len() {
+        if lines[i].trim() == "---" {
+            found_closing = true
+            break
+        }
+        fm_lines.push(lines[i].clone())
+    }
+    if fm_lines.is_empty() || !found_closing {
+        return .None
+    }
+    .Some(std.text.join(fm_lines, "\n"))
+}
+
+priv fn repair_frontmatter_scalar_fields(frontmatter: str) -> Option<str> {
+    let changed = false
+    let block_scalar_indent: Option<u64> = .None
+    let repaired_lines = Vec.new<str>()
+    let lines = yaml_split_lines(frontmatter)
+
+    for line in lines {
+        let indent = yaml_leading_spaces(line)
+        if block_scalar_indent is .Some(block_indent) {
+            if line.trim().is_empty() || indent > block_indent {
+                repaired_lines.push(line.clone())
+                continue
+            }
+            block_scalar_indent = .None
+        }
+
+        let colon_pos: Option<u64> = .None
+        for i in 0..line.len() {
+            if line.byte(i) == 58u8 {
+                colon_pos = .Some(i)
+                break
+            }
+        }
+        let .Some(cpos) = colon_pos else {
+            repaired_lines.push(line.clone())
+            continue
+        }
+        let key = line[0..cpos]
+        let value = line[cpos + 1..line.len()]
+        if key.trim().is_empty() {
+            repaired_lines.push(line.clone())
+            continue
+        }
+        if !value.is_empty() && !first_char_is_ws(value) {
+            repaired_lines.push(line.clone())
+            continue
+        }
+
+        let trimmed_start = trim_start_ws(value)
+        let leading_ws = value[0..value.len() - trimmed_start.len()]
+        let scalar_end = trimmed_start.len()
+        let comment = ""
+        let scan: u64 = 0
+        while scan < trimmed_start.len() {
+            let b = trimmed_start.byte(scan)
+            if b == 35u8 && (scan == 0 || prev_char_is_ws(trimmed_start, scan)) {
+                let cstart = trim_end_ws(trimmed_start[0..scan]).len()
+                scalar_end = cstart
+                comment = trimmed_start[cstart..trimmed_start.len()].clone()
+                break
+            }
+            if b < 128 {
+                scan += 1
+            } else {
+                let dec = std.text.decode_char(trimmed_start, scan)
+                scan += dec.len
+            }
+        }
+
+        let scalar = trim_end_ws(trimmed_start[0..scalar_end])
+        if scalar.is_empty() {
+            repaired_lines.push(line.clone())
+            continue
+        }
+        let first_b = scalar.byte(0)
+        if first_b == 124u8 || first_b == 62u8 {
+            block_scalar_indent = .Some(indent)
+            repaired_lines.push(line.clone())
+            continue
+        }
+        if first_b == 39u8 || first_b == 34u8 {
+            repaired_lines.push(line.clone())
+            continue
+        }
+
+        let has_colon_sep = false
+        for i in 0..scalar.len() {
+            if scalar.byte(i) == 58u8 && i + 1 < scalar.len() && first_char_is_ws(scalar[i + 1..scalar.len()]) {
+                has_colon_sep = true
+                break
+            }
+        }
+        let is_flow_start = first_b == 91u8 || first_b == 123u8 || first_b == 64u8 || first_b == 96u8
+        let invalid_flow_like = is_flow_start && (try yaml_parse_str(scalar)) is .Err(_)
+        if !has_colon_sep && !invalid_flow_like {
+            repaired_lines.push(line.clone())
+            continue
+        }
+
+        let quoted = "'${std.text.replace(scalar, "'", "''")}'"
+        repaired_lines.push("$key:$leading_ws$quoted$comment")
+        changed = true
+    }
+
+    if changed {
+        .Some(std.text.join(repaired_lines, "\n"))
+    } else {
+        .None
+    }
+}
+
+priv fn first_char_is_ws(s: str) -> bool {
+    if s.is_empty() { return false }
+    let b = s.byte(0)
+    if b < 128 {
+        return b == 32u8 || b == 9u8 || b == 10u8 || b == 11u8 || b == 12u8 || b == 13u8
+    }
+    std.text.is_whitespace(std.text.decode_char(s, 0).c)
+}
+
+priv fn prev_char_is_ws(s: str, pos: u64) -> bool {
+    if pos == 0 { return false }
+    let b = s.byte(pos - 1)
+    if b < 128 {
+        return b == 32u8 || b == 9u8 || b == 10u8 || b == 11u8 || b == 12u8 || b == 13u8
+    }
+    let start = pos - 1
+    while start > 0 && (s.byte(start) & 0xC0) == 0x80 {
+        start -= 1
+    }
+    std.text.is_whitespace(std.text.decode_char(s, start).c)
+}
+
+priv fn trim_start_ws(s: str) -> str {
+    let i: u64 = 0
+    while i < s.len() {
+        let b = s.byte(i)
+        if b < 128 {
+            if b == 32u8 || b == 9u8 || b == 10u8 || b == 11u8 || b == 12u8 || b == 13u8 {
+                i += 1
+            } else {
+                break
+            }
+        } else {
+            let dec = std.text.decode_char(s, i)
+            if std.text.is_whitespace(dec.c) {
+                i += dec.len
+            } else {
+                break
+            }
+        }
+    }
+    s[i..s.len()].clone()
+}

@@ -1,0 +1,200 @@
+// Parses optional skill YAML metadata (`agents/openai.yaml`) with shared validation.
+
+priv const MAX_DEPENDENCY_TYPE_LEN: u64 = 64u64
+priv const MAX_DEPENDENCY_TRANSPORT_LEN: u64 = 64u64
+priv const MAX_DEPENDENCY_VALUE_LEN: u64 = 1024u64
+priv const MAX_DEPENDENCY_DESCRIPTION_LEN: u64 = 1024u64
+priv const MAX_DEPENDENCY_COMMAND_LEN: u64 = 1024u64
+priv const MAX_DEPENDENCY_URL_LEN: u64 = 1024u64
+
+@derive(std.Eq)
+pub struct SkillMetadataError {
+    pub message: str,
+}
+
+impl std.Show for SkillMetadataError {
+    fn show(e: Self, mut out: str) {
+        out.push(e.message)
+    }
+}
+
+/// Parsed optional metadata; callers resolve interface assets for their filesystem.
+@derive(std.Eq)
+pub struct ParsedSkillMetadata {
+    pub interface: Option<SkillInterfaceFile>,
+    pub dependencies: Option<SkillDependencies>,
+    pub policy: Option<SkillPolicy>,
+}
+
+impl std.Default for ParsedSkillMetadata {
+    fn default() -> Self {
+        ParsedSkillMetadata {
+            interface: .None,
+            dependencies: .None,
+            policy: .None,
+        }
+    }
+}
+
+/// Parses `agents/openai.yaml`, dropping invalid individual dependency declarations.
+pub fn parse_skill_metadata(contents: str) -> ParsedSkillMetadata fails { SkillMetadataError } {
+    let root = yaml_parse_str(contents) catch {
+        err => { fail SkillMetadataError { message: err.message } }
+    }
+    match root {
+        .Null => ParsedSkillMetadata.default(),
+        .Map(entries) => {
+            let interface: Option<SkillInterfaceFile> = match yaml_map_get(entries, "interface") {
+                .None | .Some(.Null) => .None,
+                .Some(v) => .Some(meta_decode_interface(v) catch {
+                    err => { fail SkillMetadataError { message: err.message } }
+                }),
+            }
+            let dependencies: Option<SkillDependencies> = match yaml_map_get(entries, "dependencies") {
+                .None | .Some(.Null) => .None,
+                .Some(v) => meta_decode_dependencies(v) catch {
+                    err => { fail SkillMetadataError { message: err.message } }
+                },
+            }
+            let policy: Option<SkillPolicy> = match yaml_map_get(entries, "policy") {
+                .None | .Some(.Null) => .None,
+                .Some(v) => .Some(meta_decode_policy(v) catch {
+                    err => { fail SkillMetadataError { message: err.message } }
+                }),
+            }
+            ParsedSkillMetadata {
+                interface: move interface,
+                dependencies: move dependencies,
+                policy: move policy,
+            }
+        },
+        _ => { fail SkillMetadataError { message: "invalid skill metadata: expected YAML mapping" } },
+    }
+}
+
+priv fn meta_opt_str_field(entries: [(str, YamlVal)], key: str) -> Option<str> fails { YamlErr } {
+    match yaml_map_get(entries, key) {
+        .None => .None,
+        .Some(v) => match yaml_as_strict_str(v) {
+            .Ok(s) => move s,
+            .Err(e) => { fail move e },
+        },
+    }
+}
+
+priv fn meta_decode_interface(val: YamlVal) -> SkillInterfaceFile fails { YamlErr } {
+    let .Map(entries) = val else {
+        fail yaml_err("interface must be a mapping")
+    }
+    SkillInterfaceFile {
+        display_name: meta_opt_str_field(entries, "display_name")?,
+        short_description: meta_opt_str_field(entries, "short_description")?,
+        icon_small: meta_opt_str_field(entries, "icon_small")?,
+        icon_large: meta_opt_str_field(entries, "icon_large")?,
+        brand_color: meta_opt_str_field(entries, "brand_color")?,
+        default_prompt: meta_opt_str_field(entries, "default_prompt")?,
+    }
+}
+
+priv fn meta_decode_dependencies(val: YamlVal) -> Option<SkillDependencies> fails { YamlErr } {
+    let .Map(entries) = val else {
+        fail yaml_err("dependencies must be a mapping")
+    }
+    let tools_val = match yaml_map_get(entries, "tools") {
+        .None | .Some(.Null) => { return .None },
+        .Some(v) => move v,
+    }
+    let .Seq(items) = tools_val else {
+        fail yaml_err("dependencies.tools must be a sequence")
+    }
+    let tools = Vec.new<SkillToolDependency>()
+    for item in items {
+        let .Map(tentries) = item else {
+            fail yaml_err("dependency tool entry must be a mapping")
+        }
+        let raw_type = meta_opt_str_field(tentries, "type")?
+        let raw_value = meta_opt_str_field(tentries, "value")?
+        let raw_desc = meta_opt_str_field(tentries, "description")?
+        let raw_transport = meta_opt_str_field(tentries, "transport")?
+        let raw_command = meta_opt_str_field(tentries, "command")?
+        let raw_url = meta_opt_str_field(tentries, "url")?
+        let oauth_port: Option<u16> = match yaml_map_get(tentries, "oauth") {
+            .None | .Some(.Null) => .None,
+            .Some(.Map(oentries)) => {
+                // #[serde(rename_all = "camelCase")] #[serde(alias = "callback_port")]
+                let port_val: Option<YamlVal> = match yaml_map_get(oentries, "callbackPort") {
+                    .Some(p) => .Some(move p),
+                    .None => yaml_map_get(oentries, "callback_port"),
+                }
+                match port_val {
+                    .None => .None,
+                    .Some(pv) => match yaml_as_opt_u16(pv) {
+                        .Ok(n) => n,
+                        .Err(e) => { fail move e },
+                    },
+                }
+            },
+            .Some(_) => { fail yaml_err("dependencies.tools.oauth must be a mapping") },
+        }
+
+        let .Some(kind) = iface_resolve_str(raw_type, MAX_DEPENDENCY_TYPE_LEN) else { continue }
+        let .Some(value) = iface_resolve_str(raw_value, MAX_DEPENDENCY_VALUE_LEN) else { continue }
+        tools.push(SkillToolDependency {
+            r#type: move kind,
+            value: move value,
+            description: iface_resolve_str(raw_desc, MAX_DEPENDENCY_DESCRIPTION_LEN),
+            transport: iface_resolve_str(raw_transport, MAX_DEPENDENCY_TRANSPORT_LEN),
+            command: iface_resolve_str(raw_command, MAX_DEPENDENCY_COMMAND_LEN),
+            url: iface_resolve_str(raw_url, MAX_DEPENDENCY_URL_LEN),
+            oauth_callback_port: oauth_port,
+        })
+    }
+    if tools.is_empty() {
+        .None
+    } else {
+        .Some(SkillDependencies { tools: move tools })
+    }
+}
+
+priv fn meta_decode_product(val: YamlVal) -> @codex-protocol@.Product fails { YamlErr } {
+    let .Str(s) = val else {
+        fail yaml_err("policy.products entry must be a string")
+    }
+    if s == "chatgpt" || s == "CHATGPT" {
+        return .Chatgpt
+    }
+    if s == "codex" || s == "CODEX" {
+        return .Codex
+    }
+    if s == "atlas" || s == "ATLAS" {
+        return .Atlas
+    }
+    fail yaml_err("unknown product `$s`")
+}
+
+priv fn meta_decode_policy(val: YamlVal) -> SkillPolicy fails { YamlErr } {
+    let .Map(entries) = val else {
+        fail yaml_err("policy must be a mapping")
+    }
+    let allow_implicit: Option<bool> = match yaml_map_get(entries, "allow_implicit_invocation") {
+        .None => .None,
+        .Some(v) => match yaml_as_opt_bool(v) {
+            .Ok(b) => b,
+            .Err(e) => { fail move e },
+        },
+    }
+    let products = Vec.new<@codex-protocol@.Product>()
+    match yaml_map_get(entries, "products") {
+        .None | .Some(.Null) => {},
+        .Some(.Seq(items)) => {
+            for item in items {
+                products.push(meta_decode_product(item)?)
+            }
+        },
+        .Some(_) => { fail yaml_err("policy.products must be a sequence") },
+    }
+    SkillPolicy {
+        allow_implicit_invocation: allow_implicit,
+        products: move products,
+    }
+}

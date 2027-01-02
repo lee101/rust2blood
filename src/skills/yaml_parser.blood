@@ -1,0 +1,920 @@
+// Clean, spec-faithful YAML 1.2 parser for skill frontmatter and agents/openai.yaml.
+// Handles block mappings, block sequences (including compact `- key: val`), flow sequences/mappings,
+// single/double quoted strings, block scalars (|, |-, |+, >, >-, >+, explicit indent), comments,
+// multiline plain scalars, and rejects invalid unquoted `: ` or malformed flow collections just like serde_yaml.
+
+priv enum YamlVal {
+    Null,
+    Bool(bool),
+    Int(i64),
+    Float(str),
+    Str(str),
+    Seq(Vec<YamlVal>),
+    Map(Vec<(str, YamlVal)>),
+}
+
+priv struct YamlErr {
+    message: str,
+}
+
+priv fn yaml_err(msg: str) -> YamlErr {
+    YamlErr { message: msg.clone() }
+}
+
+priv fn yaml_as_str(v: YamlVal) -> Option<str> {
+    match v {
+        .Str(s) => .Some(s.clone()),
+        .Int(n) => .Some(std.text.show(n)),
+        .Float(s) => .Some(s.clone()),
+        .Bool(b) => .Some(if b { "true" } else { "false" }),
+        .Null | .Seq(_) | .Map(_) => .None,
+    }
+}
+
+priv fn yaml_as_strict_str(v: YamlVal) -> Result<Option<str>, YamlErr> {
+    match v {
+        .Null => .Ok(.None),
+        .Str(s) => .Ok(.Some(s.clone())),
+        .Int(n) => .Ok(.Some(std.text.show(n))),
+        .Float(s) => .Ok(.Some(s.clone())),
+        .Bool(b) => .Ok(.Some(if b { "true" } else { "false" })),
+        .Seq(_) | .Map(_) => .Err(yaml_err("expected string")),
+    }
+}
+
+priv fn yaml_as_opt_bool(v: YamlVal) -> Result<Option<bool>, YamlErr> {
+    match v {
+        .Null => .Ok(.None),
+        .Bool(b) => .Ok(.Some(b)),
+        _ => .Err(yaml_err("expected boolean")),
+    }
+}
+
+priv fn yaml_as_opt_u16(v: YamlVal) -> Result<Option<u16>, YamlErr> {
+    match v {
+        .Null => .Ok(.None),
+        .Int(n) => {
+            if n < 0 || n > 65535 {
+                return .Err(yaml_err("u16 out of range"))
+            }
+            .Ok(.Some(n.to_u16()))
+        },
+        _ => .Err(yaml_err("expected integer")),
+    }
+}
+
+priv fn yaml_map_get(entries: [(str, YamlVal)], key: str) -> Option<YamlVal> {
+    // Later keys override earlier keys (standard YAML / serde_yaml behavior) or match exact key
+    let found: Option<YamlVal> = .None
+    for e in entries {
+        if e.0 == key {
+            found = .Some(e.1.clone())
+        }
+    }
+    move found
+}
+
+priv fn yaml_split_lines(input: str) -> Vec<str> {
+    let out = Vec.new<str>()
+    let n = input.len()
+    let i: u64 = 0
+    while i < n {
+        let start = i
+        while i < n && input.byte(i) != 10u8 {
+            i += 1
+        }
+        let end = i
+        if end > start && input.byte(end - 1) == 13u8 {
+            end -= 1
+        }
+        out.push(input[start..end].clone())
+        if i < n && input.byte(i) == 10u8 {
+            i += 1
+        }
+    }
+    move out
+}
+
+priv fn yaml_leading_spaces(line: str) -> u64 {
+    let i: u64 = 0
+    while i < line.len() && line.byte(i) == 32u8 {
+        i += 1
+    }
+    i
+}
+
+priv fn yaml_is_blank_or_comment(line: str) -> bool {
+    let i: u64 = 0
+    while i < line.len() && (line.byte(i) == 32u8 || line.byte(i) == 9u8) {
+        i += 1
+    }
+    i >= line.len() || line.byte(i) == 35u8
+}
+
+priv fn yaml_strip_inline_comment(s: str) -> str {
+    let n = s.len()
+    let i: u64 = 0
+    let in_single = false
+    let in_double = false
+    let escaped = false
+    while i < n {
+        let b = s.byte(i)
+        if in_double {
+            if escaped {
+                escaped = false
+            } else if b == 92u8 {
+                escaped = true
+            } else if b == 34u8 {
+                in_double = false
+            }
+        } else if in_single {
+            if b == 39u8 {
+                if i + 1 < n && s.byte(i + 1) == 39u8 {
+                    i += 2
+                    continue
+                }
+                in_single = false
+            }
+        } else {
+            if b == 39u8 {
+                in_single = true
+            } else if b == 34u8 {
+                in_double = true
+            } else if b == 35u8 {
+                if i == 0 || s.byte(i - 1) == 32u8 || s.byte(i - 1) == 9u8 {
+                    return s[0..i].trim().clone()
+                }
+            }
+        }
+        i += 1
+    }
+    s.trim().clone()
+}
+
+priv fn yaml_parse_single_quoted(s: str, mut pos: u64) -> str fails { YamlErr } {
+    let n = s.len()
+    if pos >= n || s.byte(pos) != 39u8 {
+        fail yaml_err("expected single quote")
+    }
+    pos += 1
+    let out = ""
+    while pos < n {
+        let b = s.byte(pos)
+        if b == 39u8 {
+            if pos + 1 < n && s.byte(pos + 1) == 39u8 {
+                out.push("'")
+                pos += 2
+                continue
+            }
+            pos += 1
+            return move out
+        }
+        if b < 128 {
+            std.text.push_scalar(mut out, b.to_u32())
+            pos += 1
+        } else {
+            let dec = std.text.decode_char(s, pos)
+            out.push(s[pos..pos + dec.len])
+            pos += dec.len
+        }
+    }
+    fail yaml_err("unterminated single-quoted string")
+}
+
+priv fn yaml_hex_val(b: u8) -> Option<u32> {
+    if b >= 48u8 && b <= 57u8 { return .Some((b - 48u8).to_u32()) }
+    if b >= 65u8 && b <= 70u8 { return .Some((b - 55u8).to_u32()) }
+    if b >= 97u8 && b <= 102u8 { return .Some((b - 87u8).to_u32()) }
+    .None
+}
+
+priv fn yaml_parse_hex_scalar(s: str, pos: u64, digits: u64) -> u32 fails { YamlErr } {
+    if pos + digits > s.len() {
+        fail yaml_err("truncated hex escape")
+    }
+    let val: u32 = 0
+    for i in 0..digits {
+        let .Some(d) = yaml_hex_val(s.byte(pos + i)) else {
+            fail yaml_err("invalid hex escape")
+        }
+        val = (val << 4) | d
+    }
+    val
+}
+
+priv fn yaml_parse_double_quoted(s: str, mut pos: u64) -> str fails { YamlErr } {
+    let n = s.len()
+    if pos >= n || s.byte(pos) != 34u8 {
+        fail yaml_err("expected double quote")
+    }
+    pos += 1
+    let out = ""
+    while pos < n {
+        let b = s.byte(pos)
+        if b == 34u8 {
+            pos += 1
+            return move out
+        }
+        if b == 92u8 {
+            pos += 1
+            if pos >= n { fail yaml_err("truncated escape in double-quoted string") }
+            let esc = s.byte(pos)
+            pos += 1
+            if esc == 110u8 { out.push("\n") }
+            else if esc == 114u8 { out.push("\r") }
+            else if esc == 116u8 { out.push("\t") }
+            else if esc == 92u8 { out.push("\\") }
+            else if esc == 34u8 { out.push("\"") }
+            else if esc == 47u8 { out.push("/") }
+            else if esc == 48u8 { std.text.push_scalar(mut out, 0u32) }
+            else if esc == 97u8 { std.text.push_scalar(mut out, 7u32) }
+            else if esc == 98u8 { std.text.push_scalar(mut out, 8u32) }
+            else if esc == 101u8 { std.text.push_scalar(mut out, 27u32) }
+            else if esc == 102u8 { std.text.push_scalar(mut out, 12u32) }
+            else if esc == 118u8 { std.text.push_scalar(mut out, 11u32) }
+            else if esc == 32u8 { out.push(" ") }
+            else if esc == 78u8 { std.text.push_scalar(mut out, 0x85u32) }
+            else if esc == 95u8 { std.text.push_scalar(mut out, 0xA0u32) }
+            else if esc == 76u8 { std.text.push_scalar(mut out, 0x2028u32) }
+            else if esc == 80u8 { std.text.push_scalar(mut out, 0x2029u32) }
+            else if esc == 120u8 {
+                let cp = yaml_parse_hex_scalar(s, pos, 2u64)?
+                std.text.push_scalar(mut out, cp)
+                pos += 2
+            } else if esc == 117u8 {
+                let cp = yaml_parse_hex_scalar(s, pos, 4u64)?
+                std.text.push_scalar(mut out, cp)
+                pos += 4
+            } else if esc == 85u8 {
+                let cp = yaml_parse_hex_scalar(s, pos, 8u64)?
+                std.text.push_scalar(mut out, cp)
+                pos += 8
+            } else {
+                fail yaml_err("unknown escape sequence")
+            }
+            continue
+        }
+        if b < 128 {
+            std.text.push_scalar(mut out, b.to_u32())
+            pos += 1
+        } else {
+            let dec = std.text.decode_char(s, pos)
+            out.push(s[pos..pos + dec.len])
+            pos += dec.len
+        }
+    }
+    fail yaml_err("unterminated double-quoted string")
+}
+
+priv fn yaml_validate_plain_scalar(s: str, in_flow: bool) fails { YamlErr } {
+    if s.is_empty() { return }
+    let first = s.byte(0)
+    // Reserved indicators cannot begin a plain scalar: @, `, *, &, !, %, [, ], {, }, comma
+    if first == 64u8 || first == 96u8 || first == 91u8 || first == 93u8 || first == 123u8 || first == 125u8 || first == 44u8 || first == 35u8 {
+        fail yaml_err("invalid leading indicator in plain scalar")
+    }
+    if (first == 58u8 || first == 45u8 || first == 63u8) && (s.len() == 1 || s.byte(1) == 32u8 || s.byte(1) == 9u8) {
+        fail yaml_err("invalid indicator in plain scalar")
+    }
+    let n = s.len()
+    for i in 0..n {
+        let b = s.byte(i)
+        if b == 58u8 {
+            // In YAML, `: ` or trailing `:` in plain scalar is invalid in block/flow mapping values
+            if i + 1 >= n || s.byte(i + 1) == 32u8 || s.byte(i + 1) == 9u8 {
+                fail yaml_err("mapping values are not allowed in this context")
+            }
+            if in_flow && (s.byte(i + 1) == 44u8 || s.byte(i + 1) == 93u8 || s.byte(i + 1) == 125u8) {
+                fail yaml_err("mapping values are not allowed in this context")
+            }
+        }
+        if b == 35u8 && i > 0 && (s.byte(i - 1) == 32u8 || s.byte(i - 1) == 9u8) {
+            fail yaml_err("unexpected comment in plain scalar")
+        }
+    }
+}
+
+priv fn yaml_parse_plain_typed(s: str) -> YamlVal {
+    if s.is_empty() || s == "~" || s == "null" || s == "Null" || s == "NULL" {
+        return .Null
+    }
+    if s == "true" || s == "True" || s == "TRUE" {
+        return .Bool(true)
+    }
+    if s == "false" || s == "False" || s == "FALSE" {
+        return .Bool(false)
+    }
+    // Check base-10 integer
+    if yaml_try_parse_int(s) is .Some(num) {
+        return .Int(num)
+    }
+    .Str(s.clone())
+}
+
+priv fn yaml_try_parse_int(s: str) -> Option<i64> {
+    if s.is_empty() { return .None }
+    let i: u64 = 0
+    if s.byte(0) == 43u8 || s.byte(0) == 45u8 {
+        if s.len() == 1 { return .None }
+        i = 1
+    }
+    for j in i..s.len() {
+        let b = s.byte(j)
+        if b < 48u8 || b > 57u8 { return .None }
+    }
+    let parsed = std.num.parse_i64(s) catch { _ => { return .None } }
+    .Some(parsed)
+}
+
+priv fn yaml_skip_flow_ws(s: str, mut pos: u64) {
+    while pos < s.len() {
+        let b = s.byte(pos)
+        if b == 32u8 || b == 9u8 || b == 10u8 || b == 13u8 {
+            pos += 1
+        } else {
+            break
+        }
+    }
+}
+
+priv fn yaml_parse_flow_value(s: str, mut pos: u64) -> YamlVal fails { YamlErr } {
+    yaml_skip_flow_ws(s, mut pos)
+    if pos >= s.len() {
+        return .Null
+    }
+    let b = s.byte(pos)
+    if b == 91u8 {
+        return yaml_parse_flow_seq(s, mut pos)?
+    }
+    if b == 123u8 {
+        return yaml_parse_flow_map(s, mut pos)?
+    }
+    if b == 39u8 {
+        let text = yaml_parse_single_quoted(s, mut pos)?
+        return .Str(move text)
+    }
+    if b == 34u8 {
+        let text = yaml_parse_double_quoted(s, mut pos)?
+        return .Str(move text)
+    }
+    // Plain scalar inside flow until , ] } or : followed by ws/flow-sep
+    let start = pos
+    while pos < s.len() {
+        let c = s.byte(pos)
+        if c == 44u8 || c == 93u8 || c == 125u8 || c == 91u8 || c == 123u8 {
+            break
+        }
+        if c == 58u8 && (pos + 1 >= s.len() || s.byte(pos + 1) == 32u8 || s.byte(pos + 1) == 9u8 || s.byte(pos + 1) == 44u8 || s.byte(pos + 1) == 93u8 || s.byte(pos + 1) == 125u8) {
+            break
+        }
+        pos += 1
+    }
+    let raw = s[start..pos].trim()
+    yaml_validate_plain_scalar(raw, true)?
+    yaml_parse_plain_typed(raw)
+}
+
+priv fn yaml_parse_flow_seq(s: str, mut pos: u64) -> YamlVal fails { YamlErr } {
+    pos += 1 // skip '['
+    let items = Vec.new<YamlVal>()
+    yaml_skip_flow_ws(s, mut pos)
+    if pos < s.len() && s.byte(pos) == 93u8 {
+        pos += 1
+        return .Seq(move items)
+    }
+    loop {
+        yaml_skip_flow_ws(s, mut pos)
+        if pos >= s.len() { fail yaml_err("unterminated flow sequence") }
+        if s.byte(pos) == 93u8 {
+            pos += 1
+            return .Seq(move items)
+        }
+        let item = yaml_parse_flow_value(s, mut pos)?
+        items.push(move item)
+        yaml_skip_flow_ws(s, mut pos)
+        if pos >= s.len() { fail yaml_err("unterminated flow sequence") }
+        let sep = s.byte(pos)
+        if sep == 44u8 {
+            pos += 1
+            yaml_skip_flow_ws(s, mut pos)
+            if pos < s.len() && s.byte(pos) == 93u8 {
+                pos += 1
+                return .Seq(move items)
+            }
+        } else if sep == 93u8 {
+            pos += 1
+            return .Seq(move items)
+        } else {
+            fail yaml_err("expected ',' or ']' in flow sequence")
+        }
+    }
+}
+
+priv fn yaml_parse_flow_map(s: str, mut pos: u64) -> YamlVal fails { YamlErr } {
+    pos += 1 // skip '{'
+    let entries = Vec.new<(str, YamlVal)>()
+    yaml_skip_flow_ws(s, mut pos)
+    if pos < s.len() && s.byte(pos) == 125u8 {
+        pos += 1
+        return .Map(move entries)
+    }
+    loop {
+        yaml_skip_flow_ws(s, mut pos)
+        if pos >= s.len() { fail yaml_err("unterminated flow mapping") }
+        if s.byte(pos) == 125u8 {
+            pos += 1
+            return .Map(move entries)
+        }
+        let key_val = yaml_parse_flow_value(s, mut pos)?
+        let .Some(key_str) = yaml_as_str(key_val) else {
+            fail yaml_err("non-scalar key in flow mapping")
+        }
+        yaml_skip_flow_ws(s, mut pos)
+        if pos >= s.len() || s.byte(pos) != 58u8 {
+            fail yaml_err("expected ':' in flow mapping")
+        }
+        pos += 1
+        yaml_skip_flow_ws(s, mut pos)
+        let val = if pos < s.len() && (s.byte(pos) == 44u8 || s.byte(pos) == 125u8) {
+            YamlVal.Null
+        } else {
+            yaml_parse_flow_value(s, mut pos)?
+        }
+        entries.push((move key_str, move val))
+        yaml_skip_flow_ws(s, mut pos)
+        if pos >= s.len() { fail yaml_err("unterminated flow mapping") }
+        let sep = s.byte(pos)
+        if sep == 44u8 {
+            pos += 1
+            yaml_skip_flow_ws(s, mut pos)
+            if pos < s.len() && s.byte(pos) == 125u8 {
+                pos += 1
+                return .Map(move entries)
+            }
+        } else if sep == 125u8 {
+            pos += 1
+            return .Map(move entries)
+        } else {
+            fail yaml_err("expected ',' or '}' in flow mapping")
+        }
+    }
+}
+
+priv fn yaml_parse_inline_scalar(raw: str) -> YamlVal fails { YamlErr } {
+    let trimmed = yaml_strip_inline_comment(raw)
+    if trimmed.is_empty() { return .Null }
+    let first = trimmed.byte(0)
+    if first == 91u8 || first == 123u8 {
+        let pos: u64 = 0
+        let v = yaml_parse_flow_value(trimmed, mut pos)?
+        yaml_skip_flow_ws(trimmed, mut pos)
+        if pos < trimmed.len() {
+            fail yaml_err("trailing characters after flow collection")
+        }
+        return move v
+    }
+    if first == 39u8 {
+        let pos: u64 = 0
+        let s = yaml_parse_single_quoted(trimmed, mut pos)?
+        let rest = yaml_strip_inline_comment(trimmed[pos..trimmed.len()])
+        if !rest.is_empty() {
+            fail yaml_err("trailing characters after single-quoted string")
+        }
+        return .Str(move s)
+    }
+    if first == 34u8 {
+        let pos: u64 = 0
+        let s = yaml_parse_double_quoted(trimmed, mut pos)?
+        let rest = yaml_strip_inline_comment(trimmed[pos..trimmed.len()])
+        if !rest.is_empty() {
+            fail yaml_err("trailing characters after double-quoted string")
+        }
+        return .Str(move s)
+    }
+    yaml_validate_plain_scalar(trimmed, false)?
+    yaml_parse_plain_typed(trimmed)
+}
+
+priv fn yaml_parse_block_scalar(
+    lines: [str],
+    mut idx: u64,
+    parent_indent: u64,
+    header: str,
+) -> str fails { YamlErr } {
+    let trimmed = yaml_strip_inline_comment(header)
+    let style = trimmed.byte(0) // '|' (124) or '>' (62)
+    let folded = style == 62u8
+    let chomp: u8 = 0u8 // 0 = clip, 1 = strip (-), 2 = keep (+)
+    let explicit_indent: u64 = 0u64
+
+    for i in 1..trimmed.len() {
+        let b = trimmed.byte(i)
+        if b == 45u8 {
+            chomp = 1u8
+        } else if b == 43u8 {
+            chomp = 2u8
+        } else if b >= 49u8 && b <= 57u8 {
+            explicit_indent = (b - 48u8).to_u64()
+        } else {
+            fail yaml_err("invalid block scalar header")
+        }
+    }
+
+    // Determine content indentation from first non-empty line if not explicitly specified.
+    let content_indent: Option<u64> = if explicit_indent > 0 {
+        .Some(parent_indent + explicit_indent)
+    } else {
+        .None
+    }
+
+    let raw_lines = Vec.new<(bool, str)>() // (is_empty, content_after_indent)
+    while idx < lines.len {
+        let line = lines[idx]
+        let sp = yaml_leading_spaces(line)
+        if sp == line.len() {
+            // Blank line
+            raw_lines.push((true, ""))
+            idx += 1
+            continue
+        }
+        let target_indent = match content_indent {
+            .Some(ci) => ci,
+            .None => {
+                if sp <= parent_indent {
+                    break
+                }
+                content_indent = .Some(sp)
+                sp
+            },
+        }
+        if sp < target_indent {
+            break
+        }
+        raw_lines.push((false, line[target_indent..line.len()].clone()))
+        idx += 1
+    }
+
+    // Count trailing blank lines
+    let trailing_blanks: u64 = 0
+    while trailing_blanks < raw_lines.len() && raw_lines[raw_lines.len() - 1 - trailing_blanks].0 {
+        trailing_blanks += 1
+    }
+    let body_count = raw_lines.len() - trailing_blanks
+    if body_count == 0 {
+        if chomp == 2u8 {
+            let out = ""
+            for _ in 0..trailing_blanks { out.push("\n") }
+            return move out
+        }
+        return ""
+    }
+
+    let out = ""
+    if !folded {
+        for i in 0..body_count {
+            if i > 0 { out.push("\n") }
+            if !raw_lines[i].0 {
+                out.push(raw_lines[i].1)
+            }
+        }
+    } else {
+        let prev_more_indented = false
+        let blank_run: u64 = 0
+        for i in 0..body_count {
+            if raw_lines[i].0 {
+                blank_run += 1
+                continue
+            }
+            let text = raw_lines[i].1
+            let more_indented = !text.is_empty() && (text.byte(0) == 32u8 || text.byte(0) == 9u8)
+            if i > 0 {
+                if blank_run > 0 {
+                    if prev_more_indented || more_indented {
+                        for _ in 0..(blank_run + 1) { out.push("\n") }
+                    } else {
+                        for _ in 0..blank_run { out.push("\n") }
+                    }
+                } else if prev_more_indented || more_indented {
+                    out.push("\n")
+                } else {
+                    out.push(" ")
+                }
+            }
+            blank_run = 0
+            out.push(text)
+            prev_more_indented = more_indented
+        }
+    }
+
+    if chomp == 0u8 {
+        out.push("\n")
+    } else if chomp == 2u8 {
+        out.push("\n")
+        for _ in 0..trailing_blanks { out.push("\n") }
+    }
+    move out
+}
+
+// Finds unquoted key: value split on a mapping line (returns (key_str, value_slice_str)).
+priv fn yaml_split_mapping_line(content: str) -> Option<(str, str)> fails { YamlErr } {
+    if content.is_empty() { return .None }
+    let n = content.len()
+    let first = content.byte(0)
+    if first == 39u8 {
+        let pos: u64 = 0
+        let k = yaml_parse_single_quoted(content, mut pos)?
+        while pos < n && content.byte(pos) == 32u8 { pos += 1 }
+        if pos < n && content.byte(pos) == 58u8 && (pos + 1 >= n || content.byte(pos + 1) == 32u8 || content.byte(pos + 1) == 9u8) {
+            let rest = if pos + 1 < n { content[pos + 1..n].clone() } else { "" }
+            return .Some((move k, move rest))
+        }
+        return .None
+    }
+    if first == 34u8 {
+        let pos: u64 = 0
+        let k = yaml_parse_double_quoted(content, mut pos)?
+        while pos < n && content.byte(pos) == 32u8 { pos += 1 }
+        if pos < n && content.byte(pos) == 58u8 && (pos + 1 >= n || content.byte(pos + 1) == 32u8 || content.byte(pos + 1) == 9u8) {
+            let rest = if pos + 1 < n { content[pos + 1..n].clone() } else { "" }
+            return .Some((move k, move rest))
+        }
+        return .None
+    }
+    if first == 91u8 || first == 123u8 {
+        return .None
+    }
+    // Plain key: scan until ':' followed by space, tab, or EOL
+    let i: u64 = 0
+    while i < n {
+        let b = content.byte(i)
+        if b == 58u8 && (i + 1 >= n || content.byte(i + 1) == 32u8 || content.byte(i + 1) == 9u8) {
+            let key = content[0..i].trim()
+            if key.is_empty() { return .None }
+            let rest = if i + 1 < n { content[i + 1..n].clone() } else { "" }
+            return .Some((key.clone(), move rest))
+        }
+        if b == 35u8 && i > 0 && (content.byte(i - 1) == 32u8 || content.byte(i - 1) == 9u8) {
+            return .None
+        }
+        i += 1
+    }
+    .None
+}
+
+priv fn yaml_is_seq_item(content: str) -> bool {
+    !content.is_empty() && content.byte(0) == 45u8 && (content.len() == 1 || content.byte(1) == 32u8 || content.byte(1) == 9u8)
+}
+
+priv fn yaml_skip_blanks(lines: [str], mut idx: u64) {
+    while idx < lines.len && yaml_is_blank_or_comment(lines[idx]) {
+        idx += 1
+    }
+}
+
+priv fn yaml_parse_value_after_colon(
+    lines: [str],
+    mut idx: u64,
+    parent_indent: u64,
+    rest_raw: str,
+) -> YamlVal fails { YamlErr } {
+    let rest_no_comment = yaml_strip_inline_comment(rest_raw)
+    if rest_no_comment.is_empty() {
+        idx += 1
+        yaml_skip_blanks(lines, mut idx)
+        if idx >= lines.len {
+            return .Null
+        }
+        let next_indent = yaml_leading_spaces(lines[idx])
+        let next_content = lines[idx][next_indent..lines[idx].len()]
+        if next_indent > parent_indent || (next_indent == parent_indent && yaml_is_seq_item(next_content)) {
+            return yaml_parse_block(lines, mut idx, next_indent)?
+        }
+        return .Null
+    }
+
+    let first = rest_no_comment.byte(0)
+    if first == 124u8 || first == 62u8 {
+        idx += 1
+        let text = yaml_parse_block_scalar(lines, mut idx, parent_indent, rest_no_comment)?
+        return .Str(move text)
+    }
+
+    // Check multiline flow collection
+    if first == 91u8 || first == 123u8 {
+        let combined = rest_no_comment.clone()
+        idx += 1
+        let res = try yaml_parse_inline_scalar(combined)
+        if res is .Ok(v) {
+            return move v
+        }
+        // Try appending indented continuation lines if flow collection spans lines
+        let saved_idx = idx
+        while idx < lines.len {
+            let line = lines[idx]
+            if yaml_is_blank_or_comment(line) {
+                idx += 1
+                continue
+            }
+            let sp = yaml_leading_spaces(line)
+            if sp <= parent_indent {
+                break
+            }
+            combined.push(" ")
+            combined.push(yaml_strip_inline_comment(line[sp..line.len()]))
+            idx += 1
+            let try_v = try yaml_parse_inline_scalar(combined)
+            if try_v is .Ok(v) {
+                return move v
+            }
+        }
+        let _ = saved_idx
+        return yaml_parse_inline_scalar(combined)?
+    }
+
+    // Check single-line quoted or plain scalar (with optional multiline plain continuation!)
+    idx += 1
+    if first == 39u8 || first == 34u8 {
+        return yaml_parse_inline_scalar(rest_raw)?
+    }
+
+    // Plain scalar: may continue onto more-indented lines
+    yaml_validate_plain_scalar(rest_no_comment, false)?
+    let acc = rest_no_comment.clone()
+    let pending_blanks: u64 = 0
+    while idx < lines.len {
+        let line = lines[idx]
+        if yaml_is_blank_or_comment(line) {
+            if line.trim().is_empty() {
+                pending_blanks += 1
+                idx += 1
+                continue
+            }
+            break
+        }
+        let sp = yaml_leading_spaces(line)
+        if sp <= parent_indent {
+            break
+        }
+        let cont = yaml_strip_inline_comment(line[sp..line.len()])
+        yaml_validate_plain_scalar(cont, false)?
+        if pending_blanks > 0 {
+            for _ in 0..pending_blanks { acc.push("\n") }
+            pending_blanks = 0
+        } else {
+            acc.push(" ")
+        }
+        acc.push(cont)
+        idx += 1
+    }
+    yaml_parse_plain_typed(acc)
+}
+
+priv fn yaml_parse_block(
+    lines: [str],
+    mut idx: u64,
+    indent: u64,
+) -> YamlVal fails { YamlErr } {
+    yaml_skip_blanks(lines, mut idx)
+    if idx >= lines.len {
+        return .Null
+    }
+    let cur_indent = yaml_leading_spaces(lines[idx])
+    let content = lines[idx][cur_indent..lines[idx].len()]
+
+    if yaml_is_seq_item(content) {
+        return yaml_parse_block_seq(lines, mut idx, cur_indent)?
+    }
+    if yaml_split_mapping_line(content)? is .Some(_) {
+        return yaml_parse_block_map(lines, mut idx, cur_indent)?
+    }
+    let _ = indent
+    let v = yaml_parse_inline_scalar(content)?
+    idx += 1
+    move v
+}
+
+priv fn yaml_parse_block_seq(
+    lines: [str],
+    mut idx: u64,
+    indent: u64,
+) -> YamlVal fails { YamlErr } {
+    let items = Vec.new<YamlVal>()
+    while idx < lines.len {
+        yaml_skip_blanks(lines, mut idx)
+        if idx >= lines.len { break }
+        let line = lines[idx]
+        if line.trim() == "..." || line.trim() == "---" { break }
+        let sp = yaml_leading_spaces(line)
+        if sp < indent { break }
+        if sp > indent {
+            fail yaml_err("unexpected indentation in sequence")
+        }
+        let content = line[sp..line.len()]
+        if !yaml_is_seq_item(content) { break }
+
+        let after_dash = if content.len() > 1 { content[1..content.len()] } else { "" }
+        let extra_spaces: u64 = 0
+        while extra_spaces < after_dash.len() && after_dash.byte(extra_spaces) == 32u8 {
+            extra_spaces += 1
+        }
+        let item_content = after_dash[extra_spaces..after_dash.len()]
+        let item_indent = indent + 1 + extra_spaces
+
+        let stripped = yaml_strip_inline_comment(item_content)
+        if stripped.is_empty() {
+            idx += 1
+            yaml_skip_blanks(lines, mut idx)
+            if idx < lines.len && yaml_leading_spaces(lines[idx]) > indent {
+                let next_indent = yaml_leading_spaces(lines[idx])
+                let elem = yaml_parse_block(lines, mut idx, next_indent)?
+                items.push(move elem)
+            } else {
+                items.push(.Null)
+            }
+            continue
+        }
+
+        // Compact nested mapping inside sequence item: `- key: val`
+        if yaml_split_mapping_line(item_content)? is .Some((first_k, first_rest)) {
+            let entries = Vec.new<(str, YamlVal)>()
+            let first_val = yaml_parse_value_after_colon(lines, mut idx, item_indent, first_rest)?
+            entries.push((move first_k, move first_val))
+            // Parse any subsequent keys aligned at `item_indent`
+            while idx < lines.len {
+                yaml_skip_blanks(lines, mut idx)
+                if idx >= lines.len { break }
+                let mline = lines[idx]
+                let msp = yaml_leading_spaces(mline)
+                if msp < item_indent { break }
+                if msp > item_indent {
+                    fail yaml_err("unexpected indentation in sequence mapping")
+                }
+                let mcontent = mline[msp..mline.len()]
+                let .Some((mk, mrest)) = yaml_split_mapping_line(mcontent)? else {
+                    fail yaml_err("expected mapping key in sequence item")
+                }
+                let mv = yaml_parse_value_after_colon(lines, mut idx, item_indent, mrest)?
+                entries.push((move mk, move mv))
+            }
+            items.push(.Map(move entries))
+            continue
+        }
+
+        let elem = yaml_parse_value_after_colon(lines, mut idx, indent, item_content)?
+        items.push(move elem)
+    }
+    .Seq(move items)
+}
+
+priv fn yaml_parse_block_map(
+    lines: [str],
+    mut idx: u64,
+    indent: u64,
+) -> YamlVal fails { YamlErr } {
+    let entries = Vec.new<(str, YamlVal)>()
+    while idx < lines.len {
+        yaml_skip_blanks(lines, mut idx)
+        if idx >= lines.len { break }
+        let line = lines[idx]
+        if line.trim() == "..." || line.trim() == "---" { break }
+        let sp = yaml_leading_spaces(line)
+        if sp < indent { break }
+        if sp > indent {
+            fail yaml_err("unexpected indentation in mapping")
+        }
+        let content = line[sp..line.len()]
+        let .Some((key, rest)) = yaml_split_mapping_line(content)? else {
+            fail yaml_err("expected mapping key")
+        }
+        let val = yaml_parse_value_after_colon(lines, mut idx, indent, rest)?
+        entries.push((move key, move val))
+    }
+    .Map(move entries)
+}
+
+priv fn yaml_parse_str(input: str) -> YamlVal fails { YamlErr } {
+    let lines = yaml_split_lines(input)
+    let idx: u64 = 0
+    yaml_skip_blanks(lines, mut idx)
+    if idx < lines.len() && lines[idx].trim() == "---" {
+        idx += 1
+        yaml_skip_blanks(lines, mut idx)
+    }
+    if idx >= lines.len() {
+        return .Null
+    }
+    if lines[idx].trim() == "..." {
+        return .Null
+    }
+    let indent = yaml_leading_spaces(lines[idx])
+    let val = yaml_parse_block(lines, mut idx, indent)?
+    yaml_skip_blanks(lines, mut idx)
+    if idx < lines.len() && lines[idx].trim() == "..." {
+        idx += 1
+        yaml_skip_blanks(lines, mut idx)
+    }
+    if idx < lines.len() {
+        fail yaml_err("unexpected trailing content in YAML")
+    }
+    move val
+}

@@ -1,0 +1,755 @@
+namespace codex_otel
+
+test "export target filters separate log-only and trace-safe targets and drop tokio/h2/runtime root spans" {
+    assert is_log_export_target("codex_otel.log_only")
+    assert is_log_export_target("codex_otel.network_proxy")
+    assert !is_log_export_target("codex_otel.trace_safe")
+    assert !is_log_export_target("codex_otel.trace_safe.debug")
+    assert !is_log_export_target("other.target")
+
+    assert is_trace_safe_target("codex_otel.trace_safe")
+    assert is_trace_safe_target("codex_otel.trace_safe.summary")
+    assert !is_trace_safe_target("codex_otel.log_only")
+    assert !is_trace_safe_target("codex_otel.network_proxy")
+
+    assert OtelProvider.codex_export_filter("codex_otel.log_only")
+    assert OtelProvider.log_export_filter("codex_otel.log_only")
+    assert !OtelProvider.log_export_filter("codex_otel.trace_safe")
+    assert OtelProvider.trace_export_filter("codex_otel.trace_safe", false)
+    assert !OtelProvider.trace_export_filter("codex_otel.log_only", false)
+    assert OtelProvider.trace_export_filter("codex_core::turn", true)
+    assert !OtelProvider.trace_export_filter("h2::proto::streams", true)
+    assert !OtelProvider.trace_export_filter("tokio::task", true)
+    assert !OtelProvider.trace_export_filter("runtime::spawn", true)
+}
+
+test "resolve_exporter handles debug vs release Statsig and preserves explicit exporters" {
+    assert resolve_exporter_for_build(.Statsig, true) is .None
+    let rel = resolve_exporter_for_build(.Statsig, false)
+    match rel {
+        .OtlpHttp { endpoint, headers, protocol, .. } => {
+            assert endpoint == STATSIG_OTLP_HTTP_ENDPOINT
+            assert protocol == .Json
+            assert headers.get_cloned(STATSIG_API_KEY_HEADER) == .Some(STATSIG_API_KEY)
+        },
+        _ => assert false,
+    }
+    assert resolve_exporter(.None) is .None
+}
+
+test "resource attribute merging preserves reserved identity keys and signal builtins" {
+    let builtins: Vec<KeyValue> = [
+        KeyValue.new("service.version", "1"),
+        KeyValue.new("env", "test"),
+        KeyValue.new("os", "detected-os"),
+        KeyValue.new("os_version", "detected-version"),
+    ]
+    let configured = Map.new<str, str>()
+    configured.insert("service.name", "spoofed")
+    configured.insert("service.version", "spoofed")
+    configured.insert("env", "spoofed")
+    configured.insert("host.name", "spoofed")
+    configured.insert("os", "spoofed")
+    configured.insert("os_version", "spoofed")
+    configured.insert("deployment.team.name", "platform")
+    let merged = merge_resource_attributes(move builtins, configured)
+    assert merged.len() == 5u64
+    let found_team = false
+    for kv in merged {
+        assert kv.value != "spoofed"
+        if kv.key == "deployment.team.name" && kv.value == "platform" {
+            found_team = true
+        }
+    }
+    assert found_team
+
+    let bad = Map.new<str, str>()
+    bad.insert("", "v")
+    assert (try validate_resource_attributes(bad)) is .Err(_)
+    assert (try validate_span_attributes(bad)) is .Err(_)
+}
+
+test "otlp timeout env resolution and metrics temporality preference" {
+    provide { std.sys.Env.Test } {
+        assert resolve_otlp_timeout(OTEL_EXPORTER_OTLP_TRACES_TIMEOUT_ENV) == std.time.millis(10000i64)
+        std.sys.Env.Test.set(OTEL_EXPORTER_OTLP_TIMEOUT_ENV, "4500")
+        assert resolve_otlp_timeout(OTEL_EXPORTER_OTLP_TRACES_TIMEOUT_ENV) == std.time.millis(4500i64)
+        std.sys.Env.Test.set(OTEL_EXPORTER_OTLP_TRACES_TIMEOUT_ENV, "2500")
+        assert resolve_otlp_timeout(OTEL_EXPORTER_OTLP_TRACES_TIMEOUT_ENV) == std.time.millis(2500i64)
+        std.sys.Env.Test.set(OTEL_EXPORTER_OTLP_TRACES_TIMEOUT_ENV, "-5")
+        assert resolve_otlp_timeout(OTEL_EXPORTER_OTLP_TRACES_TIMEOUT_ENV) == std.time.millis(4500i64)
+    }
+
+    let http_exp = OtelExporter.OtlpHttp {
+        auth: .None,
+        endpoint: "http://127.0.0.1:4318/v1/metrics",
+        headers: Map.new<str, str>(),
+        protocol: .Json,
+        tls: .None,
+    }
+    assert otlp_metrics_temporality(.Statsig, .Some("cumulative")) == .Delta
+    assert otlp_metrics_temporality(http_exp, .Some("cumulative")) == .Cumulative
+    assert otlp_metrics_temporality(http_exp, .Some("CUMULATIVE")) == .Cumulative
+    assert otlp_metrics_temporality(http_exp, .Some("LowMemory")) == .LowMemory
+    assert otlp_metrics_temporality(http_exp, .Some("unknown")) == .Delta
+    assert otlp_metrics_temporality(http_exp, .None) == .Delta
+}
+
+test "metric names, tag validation, originator bounding, and session metric tag order" {
+    validate_metric_name("codex.tool.call_1-a")?
+    assert (try validate_metric_name("")) is .Err(.EmptyMetricName)
+    assert (try validate_metric_name("bad metric")) is .Err(.InvalidMetricName { .. })
+
+    validate_tag_key("app.version+1/a_b-c")?
+    assert (try validate_tag_key("")) is .Err(.EmptyTagComponent { .. })
+    assert (try validate_tag_key("bad:key")) is .Err(.InvalidTagComponent { .. })
+    validate_tag_value("gpt-5:preview+1/a_b.c")?
+    assert (try validate_tag_value("")) is .Err(.EmptyTagComponent { .. })
+    assert (try validate_tag_value("bad value")) is .Err(.InvalidTagComponent { .. })
+
+    assert bounded_originator_tag_value("codex_cli_rs") == "codex_cli_rs"
+    assert bounded_originator_tag_value("codex_desktop") == "codex_desktop"
+    assert bounded_originator_tag_value("codex-app-server") == "codex-app-server"
+    assert bounded_originator_tag_value("custom_internal_tool") == "other"
+    assert bounded_originator_tag_value("!!!") == "other"
+
+    let tags = SessionMetricTagValues {
+        auth_mode: .Some("api_key"),
+        session_source: "cli",
+        originator: "codex_cli",
+        service_name: .Some("desktop_app"),
+        model: "gpt-5.1",
+        app_version: "0.164.0-alpha.1+internal",
+    }.into_tags()?
+    assert tags.len() == 6u64
+    assert tags[0] == (AUTH_MODE_TAG, "api_key")
+    assert tags[1] == (SESSION_SOURCE_TAG, "cli")
+    assert tags[2] == (ORIGINATOR_TAG, "codex_cli")
+    assert tags[3] == (SERVICE_NAME_TAG, "desktop_app")
+    assert tags[4] == (MODEL_TAG, "gpt-5.1")
+    assert tags[5] == (APP_VERSION_TAG, "0.164.0-alpha.1+internal")
+
+    let skipped = SessionMetricTagValues {
+        auth_mode: .None,
+        session_source: "exec",
+        originator: "codex_exec",
+        service_name: .None,
+        model: "gpt-5.1",
+        app_version: "1.2.3",
+    }.into_tags()?
+    assert skipped.len() == 4u64
+    assert skipped[0] == (SESSION_SOURCE_TAG, "exec")
+    assert skipped[3] == (APP_VERSION_TAG, "1.2.3")
+}
+
+test "histogram bucket builders and v2 histogram naming" {
+    assert v2_histogram_name("codex.api_request.duration_ms") == "codex.api_request.v2.duration_ms"
+    assert v2_histogram_name("rpc_duration_seconds") == "rpc_v2_duration_seconds"
+    assert v2_histogram_name("latency") == "v2.latency"
+
+    let ctx_b = additional_context_value_bytes_buckets()
+    assert ctx_b.len() == 513u64
+    assert ctx_b[0] == 0.0
+    for i in 1u64..ctx_b.len() {
+        assert ctx_b[i] > ctx_b[i - 1u64]
+    }
+    let has_4096 = false
+    let has_40960 = false
+    for b in ctx_b {
+        if b == 4096.0 { has_4096 = true }
+        if b == 40960.0 { has_40960 = true }
+    }
+    assert has_4096 && has_40960
+
+    let skills_b = thread_skills_count_metric_buckets()
+    assert skills_b.len() == 513u64 && skills_b[0] == 0.0 && skills_b[512] == 512.0
+    let tools_b = thread_tools_metric_buckets()
+    assert tools_b.len() == 511u64 && tools_b[0] == 0.0
+    let tcp_b = turn_critical_path_duration_boundaries()
+    assert tcp_b.len() == millisecond_duration_boundaries().len() + 7u64
+}
+
+test "MetricsClient records counters, gauges, histograms, durations, runtime snapshots, and encodes OTLP JSON" {
+    let mem = InMemoryMetricExporter.default()
+    defer InMemoryMetricExporter.close(move mem)
+    let cfg = MetricsConfig.in_memory("test", "codex-test", "0.1.0", mem.share())
+        .with_runtime_reader()
+        .with_tag("service", "unit")?
+    let client = MetricsClient.new(move cfg)?
+    defer MetricsClient.close(move client)
+
+    client.counter(TOOL_CALL_COUNT_METRIC, 2i64, [("tool", "shell")])?
+    client.record_duration(TOOL_CALL_DURATION_METRIC, std.time.millis(150i64), [("tool", "shell")])?
+    client.counter(API_CALL_COUNT_METRIC, 1i64, [("status", "200")])?
+    client.record_duration(API_CALL_DURATION_METRIC, std.time.millis(250i64), [("status", "200")])?
+    client.gauge("codex.active_workers", 4i64, [])?
+    client.record_catalog_lookup(.Warmup, .Hit, .CoreMemory)
+    assert (try client.counter("codex.bad", -1i64, [])) is .Err(.NegativeCounterIncrement { .. })
+
+    let snap = client.snapshot()?
+    let summary = RuntimeMetricsSummary.from_snapshot(snap)
+    assert summary.tool_calls.count == 2u64 && summary.tool_calls.duration_ms == 150u64
+    assert summary.api_calls.count == 1u64 && summary.api_calls.duration_ms == 250u64
+    assert !summary.is_empty()
+
+    // Second snapshot is delta-empty
+    let snap2 = client.snapshot()?
+    assert RuntimeMetricsSummary.from_snapshot(snap2).is_empty()
+
+    client.shutdown()?
+    let batches = mem.get_finished_metrics()
+    assert batches.len() == 1u64
+    let otlp_json = encode_otlp_metrics_json(batches[0])
+    assert otlp_json.contains("\"resourceMetrics\"")
+    assert otlp_json.contains("codex.tool.call")
+    assert otlp_json.contains("codex.remote_models.lookup.outcome")
+}
+
+test "Statsig disabled metrics and resource attributes are excluded on built-in exporter" {
+    let mem = InMemoryMetricExporter.default()
+    defer InMemoryMetricExporter.close(move mem)
+    let extra = Map.new<str, str>()
+    extra.insert("deployment.team.name", "private-team")
+    let cfg = MetricsConfig.otlp("test", "codex-cli", "0.1.0", .Statsig)
+        .with_resource_attributes(extra)
+        .with_exporter(.InMemory(mem.share()))
+    let client = MetricsClient.new(move cfg)?
+    defer MetricsClient.close(move client)
+
+    client.counter(API_CALL_COUNT_METRIC, 1i64, [])?
+    client.record_duration(API_CALL_DURATION_METRIC, std.time.millis(100i64), [])?
+    client.counter_with_description(EXEC_SERVER_CLIENT_REQUEST_COUNT_METRIC, "RPCs", 1i64, [("method", "fs/readFile")])?
+    client.counter(CONVERSATION_TURN_COUNT_METRIC, 1i64, [])?
+    client.counter(TOOL_CALL_COUNT_METRIC, 1i64, [])?
+    client.counter(TURN_COST_MICROUSD_METRIC, 10i64, [])?
+    client.histogram(TURN_TOKEN_USAGE_METRIC, 100i64, [])?
+    client.counter(EXEC_COMMAND_DURATION_TOTAL_METRIC, 25i64, [])?
+    client.counter(EXEC_COMMAND_COUNT_METRIC, 1i64, [])?
+    client.counter("codex.turns", 1i64, [])?
+    client.counter_with_analytics_consent("codex.consent_blocked", 1i64, [], false)?
+    client.counter_with_analytics_consent("codex.consent_allowed", 1i64, [], true)?
+    client.shutdown()?
+
+    let batches = mem.get_finished_metrics()
+    assert batches.len() == 1u64
+    assert batches[0].resource_get("deployment.team.name") is .None
+    let names = Vec.new<str>()
+    for sm in batches[0].scope_metrics {
+        for m in sm.metrics { names.push(m.name.clone()) }
+    }
+    names.sort_by { a, b => a.cmp(b) }
+    assert names == [
+        "codex.consent_allowed",
+        EXEC_COMMAND_COUNT_METRIC,
+        EXEC_COMMAND_DURATION_TOTAL_METRIC,
+        "codex.turns",
+    ]
+}
+
+test "BufferedMetrics validates limits, drains on enable, discards on disable, and resumes on suspend" {
+    let buf = BufferedMetrics.new()
+    defer BufferedMetrics.close(move buf)
+
+    // Validation rejects bad names and oversized metadata / >16 tags
+    assert (try buf.record_operation("1bad", "codex.dur", std.time.millis(5i64), [])) is .Err(.InvalidMetricName { .. })
+    let many_tags = Vec.new<(str, str)>()
+    for i in 0u64..17u64 { many_tags.push(("k${i}", "v")) }
+    assert (try buf.record_operation("codex.op", "codex.dur", std.time.millis(5i64), many_tags.view_of())) is .Err(.OperationMetadataTooLarge)
+
+    buf.record_operation("codex.startup.op", "codex.startup.dur", std.time.millis(42i64), [("kind", "a")])?
+    buf.record_duration("codex.startup.only_dur", std.time.millis(12i64), [("kind", "b")])?
+    assert buf.pending_len() == 2u64
+
+    let mem = InMemoryMetricExporter.default()
+    defer InMemoryMetricExporter.close(move mem)
+    let client = MetricsClient.new(MetricsConfig.in_memory("test", "svc", "1", mem.share()))?
+    defer MetricsClient.close(move client)
+    buf.enable(client)
+    assert buf.pending_len() == 0u64
+
+    // Suspend returns to startup buffering
+    buf.suspend(client)
+    buf.record_duration("codex.after_suspend", std.time.millis(9i64), [])?
+    assert buf.pending_len() == 1u64
+
+    // Disable discards pending
+    buf.disable(.None)
+    assert buf.pending_len() == 0u64
+
+    client.shutdown()?
+    let batches = mem.get_finished_metrics()
+    assert batches.len() == 1u64
+    let saw_op = false
+    let saw_only_dur = false
+    for sm in batches[0].scope_metrics {
+        for m in sm.metrics {
+            if m.name == "codex.startup.op" { saw_op = true }
+            if m.name == "codex.startup.only_dur" { saw_only_dur = true }
+        }
+    }
+    assert saw_op && saw_only_dur
+}
+
+test "OtelGlobal tracks cached global metrics across disable and reinstall and process start once" {
+    let reg = OtelGlobal.new()
+    defer OtelGlobal.close(move reg)
+
+    let mem1 = InMemoryMetricExporter.default()
+    defer InMemoryMetricExporter.close(move mem1)
+    let c1 = MetricsClient.new(
+        MetricsConfig.otlp("prod", "codex", "1", .Statsig).with_exporter(.InMemory(mem1.share()))
+    )?
+    let installed1 = reg.install_metrics(move c1)
+    defer MetricsClient.close(move installed1)
+
+    let settings = reg.global_statsig_settings()
+    assert settings == .Some(StatsigMetricsSettings { environment: "prod" })
+
+    let .Some(cached) = reg.global_metrics() else { assert false; return }
+    defer MetricsClient.close(move cached)
+    assert cached.is_active()
+
+    reg.disable_global_recording(installed1)
+    assert !cached.is_active()
+    assert reg.global_statsig_settings() is .None
+
+    let mem2 = InMemoryMetricExporter.default()
+    defer InMemoryMetricExporter.close(move mem2)
+    let c2 = MetricsClient.new(MetricsConfig.in_memory("prod", "custom", "1", mem2.share()))?
+    let installed2 = reg.install_metrics(move c2)
+    defer MetricsClient.close(move installed2)
+
+    assert cached.is_active()
+    assert reg.global_statsig_settings() is .None
+    cached.counter("codex.after_transition", 1i64, [])?
+    assert reg.record_process_start_once(cached, "codex_cli_rs")?
+    assert !(reg.record_process_start_once(cached, "codex_cli_rs")?)
+
+    installed2.shutdown()?
+    let batches = mem2.get_finished_metrics()
+    assert batches.len() == 1u64
+    let saw_transition = false
+    let saw_start = false
+    for sm in batches[0].scope_metrics {
+        for m in sm.metrics {
+            if m.name == "codex.after_transition" { saw_transition = true }
+            if m.name == PROCESS_START_METRIC { saw_start = true }
+        }
+    }
+    assert saw_transition && saw_start
+}
+
+test "W3C traceparent parsing, SpanLink verified_callback_parent, and tracestate validation/merging" {
+    let valid = "00-00000000000000000000000000000001-0000000000000002-01"
+    let .Some(ctx) = context_from_trace_headers(.Some(valid), .Some("vendor=a:1;b:2,other=x")) else {
+        assert false
+        return
+    }
+    assert ctx.span_context.trace_id == "00000000000000000000000000000001"
+    assert ctx.span_context.span_id == "0000000000000002"
+    assert ctx.span_context.is_remote
+
+    let .Some(link) = SpanLink.from_span_context(ctx.span_context) else { assert false; return }
+    let .Some(verified) = link.verified_callback_parent("00-00000000000000000000000000000001-abcdef0123456789-00") else {
+        assert false
+        return
+    }
+    assert verified.span_context.span_id == "abcdef0123456789"
+    assert verified.span_context.trace_flags == 1u8
+
+    for malformed in [
+        "00-00000000000000000000000000000001-2-01",
+        "00-1-0000000000000002-01",
+        "00-00000000000000000000000000000001-+000000000000002-01",
+        "00-00000000000000000000000000000001-0000000000000002-01-",
+        "00-00000000000000000000000000000009-0000000000000002-01",
+        "ff-00000000000000000000000000000001-0000000000000002-01",
+    ] {
+        assert link.verified_callback_parent(malformed) is .None
+    }
+
+    let cfg = Map.new<str, Map<str, str>>()
+    let vf = Map.new<str, str>()
+    vf.insert("b", "20")
+    vf.insert("c", "30")
+    cfg.insert("vendor", move vf)
+    validate_tracestate_entries(cfg)?
+
+    let merged = merge_tracestate_entries(.Some("vendor=a:1;b:2,other=x"), cfg)
+    assert merged == .Some("vendor=a:1;b:20;c:30,other=x")
+
+    let bad_fields = Map.new<str, str>()
+    bad_fields.insert("bad:key", "1")
+    assert (try validate_tracestate_member("vendor", bad_fields)) is .Err(_)
+}
+
+test "auth_storage StorageTelemetry records fallback reasons, secure error kinds, and save failure dimensions" {
+    provide { std.sys.Clock.Test } {
+        assert AuthStorageOriginator.from_client_name("Codex Desktop").as_str() == "codex_desktop"
+        assert AuthStorageOriginator.from_client_name("private-client").as_str() == "other"
+        assert secure_error_kind(.PermissionDenied) == .Some("access_denied")
+        assert secure_error_kind(.NotConnected) == .Some("unavailable")
+        assert secure_error_kind(.WouldBlock) == .Some("locked")
+        assert secure_error_kind(.Unsupported) == .Some("unsupported")
+        assert secure_error_kind(.TimedOut) == .Some("timeout")
+        assert secure_error_kind(.Other) is .None
+
+        let st = StorageTelemetry.new(
+            .Codex,
+            .Auto,
+            .DirectKeyring,
+            .Save,
+            AuthStorageOriginator.from_client_name("Codex Desktop"),
+        )
+        st.record_secure_error_kind(.PermissionDenied)
+        st.record_save_failure("write_entry", .None)
+        st.record_save_attempt<str>(.DirectKeyring, .Err("denied"))
+        st.record_save_attempt<str>(.File, .Ok(()))
+        let .Some(obs) = st.build_observation(std.time.millis(15i64)) else { assert false; return }
+        assert obs.count_metric == "codex.auth_storage.operation"
+        assert obs.fallback_reason == "secure_error"
+        let map = Map.new<str, str>()
+        for (k, v) in obs.tags { map.insert(k.clone(), v.clone()) }
+        assert map.get_cloned("failure_stage") == .Some("write_entry")
+        assert map.get_cloned("failure_reason") == .Some("access_denied")
+        assert map.get_cloned("originator") == .Some("codex_desktop")
+    }
+}
+
+test "tool_result telemetry_preview handles UTF-8 char boundaries, newlines, and truncation notice" {
+    let default_cfg = codex_protocol.ToolResultLogConfig { max_bytes: 2048u64 }
+    let p0 = telemetry_preview(TRUNCATION_NOTICE, default_cfg)
+    assert !p0.truncated && p0.text == TRUNCATION_NOTICE
+
+    let p1 = telemetry_preview("éé", codex_protocol.ToolResultLogConfig { max_bytes: 3u64 })
+    assert p1.truncated && p1.text == "é\n${TRUNCATION_NOTICE}"
+
+    let p2 = telemetry_preview("", codex_protocol.ToolResultLogConfig { max_bytes: 0u64 })
+    assert !p2.truncated && p2.text == ""
+
+    let p3 = telemetry_preview("\nsecret", codex_protocol.ToolResultLogConfig { max_bytes: 0u64 })
+    assert p3.truncated && p3.text == TRUNCATION_NOTICE
+
+    let p4 = telemetry_preview("first\r\nsecond", codex_protocol.ToolResultLogConfig { max_bytes: 7u64 })
+    assert p4.truncated && p4.text == "first\r\n${TRUNCATION_NOTICE}"
+
+    let p5 = telemetry_preview("first\r\n", codex_protocol.ToolResultLogConfig { max_bytes: 7u64 })
+    assert !p5.truncated && p5.text == "first\r\n"
+}
+
+test "parse_estimated_usd_to_microusd matches exact fixed-point rounding and overflow checks" {
+    assert parse_estimated_usd_to_microusd("0") == .Some(0i64)
+    assert parse_estimated_usd_to_microusd("1.25") == .Some(1250000i64)
+    assert parse_estimated_usd_to_microusd("0.000001") == .Some(1i64)
+    assert parse_estimated_usd_to_microusd("0.0000015") == .Some(2i64)
+    assert parse_estimated_usd_to_microusd("0.0000014") == .Some(1i64)
+    assert parse_estimated_usd_to_microusd("12.3456789") == .Some(12345679i64)
+    assert parse_estimated_usd_to_microusd("-1.0") is .None
+    assert parse_estimated_usd_to_microusd("1.2a") is .None
+    assert parse_estimated_usd_to_microusd("99999999999999999999.0") is .None
+}
+
+test "SessionTelemetry emits turn cost, websocket timing metrics, user prompt redaction, and tool events" {
+    provide { std.sys.Clock.Test } {
+        let mem = InMemoryMetricExporter.default()
+        defer InMemoryMetricExporter.close(move mem)
+        let sink = EventSink.new()
+        defer EventSink.close(move sink)
+        let metrics = MetricsClient.new(
+            MetricsConfig.in_memory("test", "codex-cli", "0.1.0", mem.share()).with_runtime_reader()
+        )?
+        let tid = codex_protocol.ThreadId.from_u128(1u64, 2u64)
+        let tel = SessionTelemetry.new(
+            tid,
+            "gpt-5.1",
+            "gpt-5.1",
+            .Some("acct-1"),
+            .Some("u@example.com"),
+            .Some(TelemetryAuthMode.from_auth_mode(.Chatgpt)),
+            "codex_cli_rs",
+            false,
+            "xterm",
+            .Cli,
+        ).with_metrics(move metrics)
+            .with_event_sink(sink.share())
+            .with_product_sku(.Some("codex"))
+        defer SessionTelemetry.close(move tel)
+
+        tel.user_prompt([codex_protocol.UserInput.Text { text: "secret prompt", text_elements: [] }])
+        tel.record_turn_cost("turn-1", "0.0123456", false, .Some("fast"), .Some("high"))
+        tel.record_websocket_text_event(
+            r#"{"type":"responsesapi.websocket_timing","timing_metrics":{"responses_duration_excl_engine_and_client_tool_time_ms":42.4,"engine_service_total_ms":300,"engine_iapi_ttft_total_ms":110,"engine_service_ttft_total_ms":120,"engine_iapi_tbt_across_engine_calls_ms":12.5,"engine_service_tbt_across_engine_calls_ms":15.25}}"#,
+            .None,
+            std.time.millis(10i64),
+        )
+        tel.tool_result_with_tags(
+            codex_protocol.ToolName.plain("shell"),
+            "call-1",
+            "{}",
+            std.time.millis(25i64),
+            true,
+            "line1\nline2",
+            [],
+            [("mcp_server", ""), ("mcp_server_origin", "")],
+        )
+
+        let .Some(summary) = tel.runtime_metrics_summary() else { assert false; return }
+        assert summary.responses_api_overhead_ms == 42u64
+        assert summary.responses_api_inference_time_ms == 300u64
+        assert summary.responses_api_engine_iapi_ttft_ms == 110u64
+        assert summary.responses_api_engine_service_ttft_ms == 120u64
+        assert summary.responses_api_engine_iapi_tbt_ms == 12.5
+        assert summary.responses_api_engine_service_tbt_ms == 15.25
+        assert summary.tool_calls.count == 1u64
+        assert summary.websocket_events.count == 1u64
+
+        let evs = sink.events()
+        let saw_redacted = false
+        for ev in evs {
+            if ev.event_name == "codex.user_prompt" && ev.target == OTEL_LOG_ONLY_TARGET {
+                assert ev.fields.get_cloned("prompt") == .Some("[REDACTED]")
+                assert ev.fields.get_cloned("prompt_length") == .Some("13")
+                saw_redacted = true
+            }
+        }
+        assert saw_redacted
+    }
+}
+
+test "AgentResponseLogger deduplicates by item id, strips citations, and ignores internal sources" {
+    provide { std.sys.Clock.Test } {
+        let sink = EventSink.new()
+        defer EventSink.close(move sink)
+        let tid = codex_protocol.ThreadId.from_u128(3u64, 4u64)
+        let tel = SessionTelemetry.new(
+            tid, "gpt-5", "gpt-5", .None, .None, .None, "codex_cli_rs", false, "xterm", .Cli
+        ).with_event_sink(sink.share())
+        defer SessionTelemetry.close(move tel)
+
+        let logger = AgentResponseLogger.default()
+        defer AgentResponseLogger.close(move logger)
+
+        let msg = codex_protocol.ResponseItem.Message {
+            encrypted_content: .None,
+            status: .None,
+            id: .Some(codex_protocol.ResponseItemId.from_server("msg_1")),
+            role: "assistant",
+            content: [codex_protocol.ContentItem.OutputText {
+                text: "Hello<oai-mem-citation>hidden</oai-mem-citation> world",
+                annotations: .None,
+                logprobs: .None,
+            }],
+            phase: .Some(.FinalAnswer),
+            internal_chat_message_metadata_passthrough: .None,
+        }
+        let ctx = AgentResponseContext { turn_id: "t1", session_source: .Cli }
+        assert logger.record(tel, msg, ctx)
+        // Duplicate item id must not log twice
+        assert !logger.record(tel, msg, ctx)
+        // Review subagent must be ignored
+        let msg2 = codex_protocol.ResponseItem.Message {
+            encrypted_content: .None,
+            status: .None,
+            id: .Some(codex_protocol.ResponseItemId.from_server("msg_2")),
+            role: "assistant",
+            content: [codex_protocol.ContentItem.OutputText {
+                text: "review",
+                annotations: .None,
+                logprobs: .None,
+            }],
+            phase: .Some(.FinalAnswer),
+            internal_chat_message_metadata_passthrough: .None,
+        }
+        let review_ctx = AgentResponseContext { turn_id: "t1", session_source: .SubAgent(.Review) }
+        assert !logger.record(tel, msg2, review_ctx)
+
+        let evs = sink.events()
+        assert evs.len() == 1u64
+        assert evs[0].fields.get_cloned("response") == .Some("Hello world")
+        assert evs[0].fields.get_cloned("agent.type") == .Some("main")
+    }
+}
+
+test "SessionTelemetry emits skill invocation, world state, guardian assessment, and subagent lifecycle events" {
+    provide { std.sys.Clock.Test } {
+        let mem = InMemoryMetricExporter.default()
+        defer InMemoryMetricExporter.close(move mem)
+        let sink = EventSink.new()
+        defer EventSink.close(move sink)
+        let metrics = MetricsClient.new(MetricsConfig.in_memory("test", "codex", "1", mem.share()))?
+        let tid = codex_protocol.ThreadId.from_u128(10u64, 20u64)
+        let child = codex_protocol.ThreadId.from_u128(30u64, 40u64)
+        let root_sid = codex_protocol.SessionId.from_thread(tid)
+        let tel = SessionTelemetry.new(
+            tid, "gpt-5", "gpt-5", .None, .None, .Some(.ApiKey), "codex_cli_rs", false, "xterm", .Cli
+        ).with_metrics(move metrics)
+            .with_event_sink(sink.share())
+            .with_product_sku(.Some("codex"))
+        defer SessionTelemetry.close(move tel)
+
+        tel.skill_invocation(SkillInvocationEvent {
+            turn_id: "t1",
+            skill_name: "deploy",
+            scope: .Some(.Repo),
+            plugin_id: .Some("plug-1"),
+            invocation_type: .Explicit,
+        })
+        tel.world_state_key(WorldStateKeyEvent {
+            turn_id: "t1",
+            key: "git_status",
+            slug: "gpt-5",
+            listed: .Some(false),
+            getter_enabled: true,
+            can_defer: true,
+            byte_count: 128u64,
+        })
+        tel.record_multi_agent_spawned(root_sid, "t1", child)
+        tel.record_multi_agent_turn_lifecycle("t2", "child", .Interrupted {
+            reason: .BudgetLimited,
+            error: .Some(.ContextWindowExceeded),
+        })
+        tel.record_multi_agent_stop_accepted(root_sid, child, "call-9", .Interrupt, .Some(.Running))
+
+        let evs = sink.events()
+        assert evs.len() == 5u64
+        assert evs[0].event_name == "codex.skill_invocation"
+        assert evs[0].fields.get_cloned("skill.scope") == .Some("repo")
+        assert evs[1].fields.get_cloned("delivery") == .Some("deferred")
+        assert evs[3].fields.get_cloned("abort_reason") == .Some("budget_limited")
+        assert evs[3].fields.get_cloned("error_kind") == .Some("context_window_exceeded")
+        assert evs[4].fields.get_cloned("caller") == .Some("root")
+        assert evs[4].fields.get_cloned("previous_status") == .Some("running")
+    }
+}
+
+priv fn assert_unsupported_provider(move res: Result<Option<OtelProvider>, OtelError>) {
+    match move res {
+        .Err(.Unsupported(_)) => {},
+        .Err(_) => assert false,
+        .Ok(.None) => assert false,
+        .Ok(.Some(p)) => { OtelProvider.close(move p); assert false },
+    }
+}
+
+test "OtelProvider rejects unsupported signals, gRPC on HTTP-only providers, and invalid metadata" {
+    provide { std.sys.Env.Test } {
+        let base = OtelSettings.default_with_factory(
+            codex_http_client.factory.HttpClientFactory.new(.ReqwestDefault),
+            "test",
+            "codex-test",
+            "0.0.0",
+        )
+        defer OtelSettings.close(move base)
+
+        match move (OtelProvider.try_new(base)?) {
+            .None => {},
+            .Some(p) => { OtelProvider.close(move p); assert false },
+        }
+
+        let s1 = base.share()
+        defer OtelSettings.close(move s1)
+        s1.metrics_exporter = .Statsig
+        assert_unsupported_provider(try OtelProvider.try_new_http_traces(s1))
+
+        let s2 = base.share()
+        defer OtelSettings.close(move s2)
+        s2.trace_exporter = .Statsig
+        assert_unsupported_provider(try OtelProvider.try_new_http_metrics(s2))
+
+        let grpc = OtelExporter.OtlpGrpc {
+            endpoint: "http://127.0.0.1:4317",
+            headers: Map.new<str, str>(),
+            tls: .None,
+        }
+        let s3 = base.share()
+        defer OtelSettings.close(move s3)
+        s3.trace_exporter = grpc.clone()
+        assert_unsupported_provider(try OtelProvider.try_new_http_traces(s3))
+
+        let s4 = base.share()
+        defer OtelSettings.close(move s4)
+        s4.metrics_exporter = grpc
+        assert_unsupported_provider(try OtelProvider.try_new_http_metrics(s4))
+    }
+}
+
+test "GatewayAuth validates destination, strips SDK headers, and refreshes token once on 401" {
+    let auth = GatewayAuth {
+        endpoint: "https://gw.example/v1/traces",
+        delivery: .Header { name: "X-Gateway-Auth", scheme: "Bearer" },
+    }
+    let incoming = Map.new<str, str>()
+    incoming.insert("content-type", "application/json")
+    incoming.insert("x-sdk-leaked", "secret")
+    let prepared = auth.prepare_headers("https://gw.example/v1/traces", incoming, "tok-1")?
+    assert prepared.get_cloned("content-type") == .Some("application/json")
+    assert prepared.get_cloned("x-gateway-auth") == .Some("Bearer tok-1")
+    assert prepared.get_cloned("x-sdk-leaked") is .None
+
+    // Wrong URI rejected
+    assert (try auth.prepare_headers("https://evil.example/v1/traces", incoming, "tok-1")) is .Err(.InvalidInput(_))
+
+    // Pre-existing Authorization header rejected
+    let with_auth = incoming.clone()
+    with_auth.insert("Authorization", "Bearer spoof")
+    assert (try auth.prepare_headers("https://gw.example/v1/traces", with_auth, "tok-1")) is .Err(.InvalidInput(_))
+}
+
+test "OtelProvider encodes OTLP JSON traces and posts via HttpTransport stub" {
+    let sp = Span.new("turn.run", SpanContext {
+        trace_id: "0123456789abcdef0123456789abcdef",
+        span_id: "0123456789abcdef",
+        trace_flags: 1u8,
+        is_remote: false,
+        trace_state: TraceState.default(),
+    })
+    sp.record("codex.turn", "1")
+    let body = encode_otlp_traces_json("codex-test", [KeyValue.new("env", "test")], [sp])
+    assert body.contains("\"resourceSpans\"")
+    assert body.contains("\"0123456789abcdef0123456789abcdef\"")
+    assert body.contains("\"turn.run\"")
+
+    let t = codex_http_client.transport.ReqwestTransport.new()
+    defer codex_http_client.transport.ReqwestTransport.close(move t)
+    provide {
+        std.sys.Clock.Test,
+        std.tasks.PoolTasks,
+        http.Client.Stub(http.ClientStubConfig.empty()),
+        codex_http_client.transport.SingleHop,
+        codex_http_client.transport.Using(t),
+    } {
+        http.ClientStubCtrl.on_post("/v1/traces", 200, "{}")
+        let hdrs = Map.new<str, str>()
+        hdrs.insert("x-custom", "yes")
+        let resp = export_otlp_http_json("http://127.0.0.1:4318/v1/traces", hdrs, body)?
+        assert resp.status == 200u64
+        let reqs = http.ClientStubCtrl.requests()
+        assert reqs.len() == 1u64
+        assert reqs[0].headers.get("content-type") == .Some("application/json")
+        assert reqs[0].headers.get("x-custom") == .Some("yes")
+    }
+}
+
+test "BlockingHttpService constructs single-signal HTTP traces and metrics providers" {
+    provide { std.sys.Env.Test } {
+        let svc = BlockingHttpService { environment: "test", name: "codex-host", version: "0.1.0" }
+        let tp = svc.traces("http://127.0.0.1:4318/v1/traces")?
+        defer OtelProvider.close(move tp)
+        assert tp.trace_exporter is .Some(_)
+        assert tp.log_exporter is .None
+
+        match move (svc.metrics(.Statsig, true)?) {
+            .None => {},
+            .Some(p) => { OtelProvider.close(move p); assert false },
+        }
+
+        let mp = svc.metrics(.OtlpJson("http://127.0.0.1:4318/v1/metrics"), false)?
+        match move mp {
+            .Some(p) => {
+                assert p.metrics is .Some(_)
+                OtelProvider.close(move p)
+            },
+            .None => assert false,
+        }
+    }
+}

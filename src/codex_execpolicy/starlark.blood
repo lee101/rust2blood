@@ -2791,21 +2791,32 @@ priv fn EvalCtx.eval_std_builtin(
         "sorted" => {
             if pos.len() != 1 { fail star_err(ctx.module.path, span, "sorted() takes 1 argument") }
             let items = ctx.to_items(pos[0], span)?
-            // Simple insertion sort using star_cmp
-            let i: u64 = 1
-            while i < items.len() {
-                let j = i
-                while j > 0 {
-                    if star_cmp(ctx.module.path, items[j], items[j - 1], span)? is .Less {
-                        let tmp = items[j].clone()
-                        items[j] = items[j - 1].clone()
-                        items[j - 1] = move tmp
-                        j -= 1
-                    } else {
-                        break
+            // Stable O(n log n) bottom-up merge sort using fallible star_cmp.
+            let n = items.len()
+            let width: u64 = 1
+            while width < n {
+                let merged = Vec.with_capacity<StarVal>(n)
+                let left: u64 = 0
+                while left < n {
+                    let mid = if left + width < n { left + width } else { n }
+                    let right = if left + width * 2 < n { left + width * 2 } else { n }
+                    let a = left
+                    let b = mid
+                    while a < mid && b < right {
+                        if star_cmp(ctx.module.path, items[b], items[a], span)? is .Less {
+                            merged.push(items[b].clone())
+                            b += 1
+                        } else {
+                            merged.push(items[a].clone())
+                            a += 1
+                        }
                     }
+                    while a < mid { merged.push(items[a].clone()); a += 1 }
+                    while b < right { merged.push(items[b].clone()); b += 1 }
+                    left = right
                 }
-                i += 1
+                items = move merged
+                width *= 2
             }
             .ListVal(move items)
         },

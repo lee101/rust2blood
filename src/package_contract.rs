@@ -27,6 +27,21 @@ pub(super) fn dependencies(
     entries: &[Value],
     expected: &[(&str, bool, &[&str])],
 ) -> Result<(), String> {
+    check_dependencies(entries, expected, false)
+}
+
+pub(super) fn pinned_dependencies(
+    entries: &[Value],
+    expected: &[(&str, bool, &[&str])],
+) -> Result<(), String> {
+    check_dependencies(entries, expected, true)
+}
+
+fn check_dependencies(
+    entries: &[Value],
+    expected: &[(&str, bool, &[&str])],
+    allow_build_and_active_target: bool,
+) -> Result<(), String> {
     let mut seen = BTreeSet::new();
     for dep in entries {
         let name = string(dep, "name")?;
@@ -34,13 +49,19 @@ pub(super) fn dependencies(
             return Err(format!("unexpected dependency {name}"));
         };
         let local = name.starts_with("codex-");
-        let kind_ok = dep["kind"].is_null() || dep["kind"] == "build";
+        let kind_ok = if allow_build_and_active_target {
+            dep["kind"].is_null() || dep["kind"] == "build"
+        } else {
+            dep["kind"].is_null()
+        };
+        let target_ok = allow_build_and_active_target || dep["target"].is_null();
         let flags = array(dep, "features")?
             .iter()
             .map(|v| v.as_str().ok_or("invalid feature name"))
             .collect::<Result<BTreeSet<_>, _>>()?;
         if !seen.insert(name)
             || !kind_ok
+            || !target_ok
             || !dep["rename"].is_null()
             || dep["optional"] != false
             || dep["uses_default_features"] != defaults

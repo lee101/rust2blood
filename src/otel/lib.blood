@@ -1,0 +1,101 @@
+
+// Codex OpenTelemetry library entry module.
+//
+// Integrates:
+// - `targets`: OTEL target prefixes and log/trace export filters
+// - `config`: OtelSettings, OtelExporter, OtelHttpProtocol, OtelTlsConfig, OtelHeadersHelper, StatsigMetricsSettings, GatewayAuth
+// - `metrics_names`: all codex metric name constants, Statsig disabled list, logarithmic bucket builders, v2 histogram naming
+// - `metrics_tags`: MetricsError, metric/tag validation, bounded_originator_tag_value, SessionMetricTagValues
+// - `metrics_client`: MetricsClient, MetricsConfig, MetricsExporter, InMemoryMetricExporter, Timer, BufferedMetrics, CatalogLookups, RuntimeMetricsSummary, OtelGlobal, OTLP JSON export
+// - `trace_context`: W3C traceparent/tracestate validation, merging, SpanLink callback verification, Span & TraceContext propagation
+// - `auth_storage`: AuthStorageOriginator, StorageTelemetry, secure_error_kind, CredentialKind, StoreMode, Store, Operation, StoragePhase
+// - `events`: SessionTelemetry, ToolDecisionSource, TelemetryAuthMode, AgentResponseLogger, GuardianAssessment, SkillInvocation, Subagent lifecycle, ToolResultPreview
+// - `provider`: OtelProvider, HeadersHelper, GatewayAuth HTTP delivery, BlockingHttpService, OTLP/HTTP JSON trace/metrics export
+
+/// Process-wide OTel registry service for ergonomic global helpers.
+pub shareable service OtelGlobalService {
+    fn registry() -> OtelGlobal
+}
+
+pub layer WithOtelGlobal(reg: OtelGlobal): OtelGlobalService {
+    fn registry() -> OtelGlobal { reg.share() }
+}
+
+pub fn install_global_metrics(move metrics: MetricsClient) -> MetricsClient needs { OtelGlobalService } {
+    let reg = OtelGlobalService.registry()
+    defer OtelGlobal.close(move reg)
+    reg.install_metrics(move metrics)
+}
+
+pub fn global() -> Option<MetricsClient> needs { OtelGlobalService } {
+    let reg = OtelGlobalService.registry()
+    defer OtelGlobal.close(move reg)
+    reg.global_metrics()
+}
+
+pub fn start_global_timer(
+    name: str,
+    tags: [(str, str)],
+) -> Timer needs { OtelGlobalService, std.sys.Clock } fails { MetricsError } {
+    let reg = OtelGlobalService.registry()
+    defer OtelGlobal.close(move reg)
+    let .Some(m) = reg.global_metrics() else { fail .ExporterDisabled }
+    defer MetricsClient.close(move m)
+    m.start_timer(name, tags)?
+}
+
+pub fn global_statsig_metrics_settings() -> Option<StatsigMetricsSettings> needs { OtelGlobalService } {
+    let reg = OtelGlobalService.registry()
+    defer OtelGlobal.close(move reg)
+    reg.global_statsig_settings()
+}
+
+pub fn record_global_operation(
+    count_name: str,
+    duration_name: str,
+    duration: std.time.Duration,
+    tags: [(str, str)],
+) needs { OtelGlobalService } fails { MetricsError } {
+    let reg = OtelGlobalService.registry()
+    defer OtelGlobal.close(move reg)
+    reg.buffered.record_operation(count_name, duration_name, duration, tags)?
+}
+
+pub fn record_global_duration(
+    duration_name: str,
+    duration: std.time.Duration,
+    tags: [(str, str)],
+) needs { OtelGlobalService } fails { MetricsError } {
+    let reg = OtelGlobalService.registry()
+    defer OtelGlobal.close(move reg)
+    reg.buffered.record_duration(duration_name, duration, tags)?
+}
+
+pub fn record_model_catalog_lookup(
+    purpose: CatalogLookupPurpose,
+    outcome: CatalogLookupResult,
+    source: CatalogLookupSource,
+) needs { OtelGlobalService } {
+    let reg = OtelGlobalService.registry()
+    defer OtelGlobal.close(move reg)
+    reg.record_model_catalog_lookup(purpose, outcome, source)
+}
+
+pub fn record_process_start_once(
+    metrics: MetricsClient,
+    originator: str,
+) -> bool needs { OtelGlobalService } fails { MetricsError } {
+    let reg = OtelGlobalService.registry()
+    defer OtelGlobal.close(move reg)
+    reg.record_process_start_once(metrics, originator)?
+}
+
+pub fn SessionTelemetry.with_provider_metrics(
+    move s: SessionTelemetry,
+    provider: OtelProvider,
+) -> SessionTelemetry {
+    match provider.metrics() {
+        .Some(m) => s.with_metrics(move m),
+        .None => move s,
+    }
+}

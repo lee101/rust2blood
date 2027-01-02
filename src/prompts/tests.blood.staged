@@ -1,0 +1,246 @@
+namespace codex_prompts
+
+test "test_compact_and_review_constants_nonempty" {
+    assert !SUMMARIZATION_PROMPT.is_empty()
+    assert !SUMMARY_PREFIX.is_empty()
+    assert !REVIEW_PROMPT.is_empty()
+    assert BACKEND_PROMPT.starts_with("## Identity, tone, and role")
+    assert !START_INSTRUCTIONS.is_empty()
+    assert !END_INSTRUCTIONS.is_empty()
+}
+
+test "test_review_exit_rendering" {
+    let ok = render_review_exit_success("All clear.")
+    assert ok.contains("All clear.")
+    assert ok.contains("<user_action>")
+    assert !ok.contains("\r")
+    let interrupted = render_review_exit_interrupted()
+    assert interrupted.contains("<user_action>")
+    assert !interrupted.contains("\r")
+}
+
+test "test_review_request_hints_and_prompts" {
+    provide { std.sys.Host } {
+        assert user_facing_hint(.UncommittedChanges) == "current changes"
+        assert user_facing_hint(.BaseBranch { branch: "main" }) == "changes against 'main'"
+        assert user_facing_hint(.Commit { sha: "1234567890abcdef", title: .Some("Fix bug") }) == "commit 1234567: Fix bug"
+        assert user_facing_hint(.Commit { sha: "1234567890abcdef", title: .None }) == "commit 1234567"
+        assert user_facing_hint(.Custom { instructions: "  check security  " }) == "check security"
+
+        let cwd = codex_utils_absolute_path.AbsolutePathBuf.from_wire_path("/tmp") ?? codex_utils_absolute_path.AbsolutePathBuf.current_dir()?
+        assert review_prompt(.UncommittedChanges, cwd) == .Ok("Review the current code changes (staged, unstaged, and untracked files) and provide prioritized findings.")
+        assert review_prompt(.Commit { sha: "abc1234", title: .Some("Add feature") }, cwd) == .Ok("Review the code changes introduced by commit abc1234 (\"Add feature\"). Provide prioritized, actionable findings.")
+        assert review_prompt(.Commit { sha: "abc1234", title: .None }, cwd) == .Ok("Review the code changes introduced by commit abc1234. Provide prioritized, actionable findings.")
+        assert review_prompt(.Custom { instructions: "   " }, cwd) is .Err(_)
+        assert review_prompt(.Custom { instructions: "  Audit auth  " }, cwd) == .Ok("Audit auth")
+    }
+}
+
+test "test_without_update_plan_instructions" {
+    let input = "# Intro\nKeep this.\n## `update_plan`\nRemove this section.\n## Keep Section\nProgress visibility:\nIf update_plan is available, update it.\n\n- Use the plan tool for big tasks.\n  continued line\n- Normal bullet\n"
+    let out = without_update_plan_instructions(input)
+    assert out.contains("# Intro\nKeep this.\n")
+    assert !out.contains("## `update_plan`")
+    assert !out.contains("Remove this section.")
+    assert out.contains("## Keep Section\n")
+    assert !out.contains("Progress visibility:")
+    assert !out.contains("Use the plan tool")
+    assert !out.contains("continued line")
+    assert out.contains("- Normal bullet\n")
+
+    // Non-checklist ## Planning section stays intact
+    let planning_keep = "## Planning\nThink carefully before editing.\n## Next\nDone.\n"
+    assert without_update_plan_instructions(planning_keep) == planning_keep
+}
+
+test "test_realtime_backend_prompt" {
+    provide { std.sys.Host } {
+        assert prepare_realtime_backend_prompt(.Some(.Some("req")), .Some("cfg")) == "cfg"
+        assert prepare_realtime_backend_prompt(.Some(.Some("req")), .None) == "req"
+        assert prepare_realtime_backend_prompt(.Some(.Some("")), .None) == ""
+        assert prepare_realtime_backend_prompt(.Some(.None), .None) == ""
+        let def_prompt = prepare_realtime_backend_prompt(.None, .None)
+        assert def_prompt.starts_with("## Identity, tone, and role")
+        assert !def_prompt.contains("{{ user_first_name }}")
+    }
+}
+
+test "test_guardian_policy_and_classifier_instructions" {
+    let pol = GuardianPolicyInstructions.new(
+        .Line,
+        "Tenant with {{ extra_policy }} literal",
+        "Extra rule",
+        "Header\n{{ tenant_policy_config }}\nExtra: {{ extra_policy }}\n",
+        "Return JSON.",
+    )
+    let body = pol.body_text()
+    // {{ extra_policy }} inside tenant_policy_config MUST remain untouched!
+    assert body.contains("Tenant with {{ extra_policy }} literal")
+    assert body.contains("Extra: Extra rule")
+    assert body.ends_with("\n\nReturn JSON.\n")
+
+    let pol_json = GuardianPolicyInstructions.new(.Json, "T", "E", "{{ tenant_policy_config }}", "OUT")
+    assert pol_json.body_text().contains("# Transcript provenance")
+
+    let cls = GuardianClassifierInstructions.new(.Line, "Base", "Policy text", "Contract", .None)
+    assert cls.body_text() == "Base\n\n# Security Policy\nPolicy text\n\nContract"
+
+    let cls_sub = GuardianClassifierInstructions.new(.Json, "Base {{ tenant_policy_config }}\n\nContract", "Policy", "Contract", .Some(8))
+    let cls_body = cls_sub.body_text()
+    assert cls_body.contains("# Transcript provenance")
+
+    assert render_guardian_rejection("   ", "Follow rules.") == "This action was rejected due to unacceptable risk.\nReason: Auto-reviewer denied the action without a specific rationale.\nFollow rules."
+    assert render_guardian_rejection(" Unsafe ", "Stop.") == "This action was rejected due to unacceptable risk.\nReason: Unsafe\nStop."
+}
+
+test "test_multi_agent_role_instructions" {
+    let c = MultiAgentRoleInstructions.concurrency_only(4, true)
+    assert c.body_text().contains("4 available concurrency slots")
+    assert c.body_text().contains("match-settings-to-the-task")
+
+    let wrapped = MultiAgentRoleInstructions.Configured("<multi_agent_role>hi</multi_agent_role>")
+    let rendered_wrapped = codex_context_fragments.render(wrapped)
+    let .InputText { text: rw } = rendered_wrapped else { assert false; return }
+    assert rw == "<multi_agent_role>hi</multi_agent_role>"
+
+    let comp = MultiAgentRoleInstructions.Composed {
+        version: .V2,
+        base: "Role base",
+        omit_update_plan_instructions: false,
+        max_concurrency: 3,
+        config_tools_enabled: false,
+        tools_in_code_mode: false,
+        wait_agent_enabled: true,
+        expose_model_overrides: true,
+    }
+    let text = comp.body_text()
+    assert text.contains("Role base")
+    assert text.contains("cannot be called from inside `functions.exec`")
+    assert text.contains("prefer longer waits")
+    assert text.contains("fork_turns")
+    let frag = codex_context_fragments.render(comp)
+    let .InputText { text: wrapped_text } = frag else { assert false; return }
+    assert wrapped_text.starts_with("<multi_agent_role>")
+    assert wrapped_text.ends_with("</multi_agent_role>")
+}
+
+test "test_resolved_model_messages_bundled_and_apps" {
+    let bundled = ResolvedModelMessages.bundled()
+    assert bundled.instructions_template() == .None
+    let apps = bundled.apps_usage_instructions("codex_apps")
+    assert !apps.catalog_override
+    assert apps.usage_instructions.contains("`codex_apps` MCP")
+    assert !bundled.persistent_instructions().is_empty()
+    assert !bundled.content_filter_guidance().is_empty()
+    assert bundled.async_compaction_framing() == .None
+    assert bundled.intelligent_ui_instructions() == .None
+
+    let mm = std.json.decode<codex_protocol.ModelMessages>(r#"{"apps":{"usage_instructions":"Custom apps guide"},"content_filter_guidance":"Custom filter","async_compaction":{"before_suffix":"before","after_suffix":"after"}}"#)?
+    let resolved = ResolvedModelMessages.from_messages(.Some(move mm))
+    let custom_apps = resolved.apps_usage_instructions("ignored")
+    assert custom_apps.catalog_override
+    assert custom_apps.usage_instructions == "Custom apps guide"
+    assert resolved.content_filter_guidance() == "Custom filter"
+    assert resolved.async_compaction_framing() == .Some(("before", "after"))
+}
+
+test "test_resolved_model_messages_plugins_validation" {
+    let mm = std.json.decode<codex_protocol.ModelMessages>(r#"{"plugins":{"generic":{"intro":"Custom intro","usage_instructions":"<plugins_instructions>bad"},"selected":{"intro":"From {{ plugin_name }}!","apps":"Bad {{ apps }} {{ extra }}"},"recommendations":{"intro":"   "}}}"#)?
+    let resolved = ResolvedModelMessages.from_messages(.Some(move mm))
+    let g = resolved.generic_plugin()
+    assert g.catalog_override
+    assert g.intro == "Custom intro"
+    assert g.usage_instructions.contains("Skill naming:")
+
+    let s = resolved.selected_plugin()
+    assert s.intro == "From {{ plugin_name }}!"
+    assert s.apps == "- Apps from this plugin available in this session: {{ apps }}."
+
+    let r = resolved.plugin_recommendations()
+    assert r.intro == "Here is a list of plugins that are available but not installed."
+}
+
+test "test_resolved_model_messages_incremental_tools_and_prefix_budget" {
+    let mm = std.json.decode<codex_protocol.ModelMessages>(r#"{"tools":{"description_prefix_budget_bytes":5,"functions_namespace_functions_description_prefixes":{"a":"123456"},"incremental_tools":{"removed_tools_header":"Custom removed","added_direct_tool_namespaces_header":"   "}}}"#)?
+    let resolved = ResolvedModelMessages.from_messages(.Some(move mm))
+    assert resolved.validate_description_prefix_budget() is .Err(_)
+    let inc = resolved.incremental_tools()
+    assert inc.removed_tools_header == "Custom removed"
+    assert inc.added_direct_tool_namespaces_header == "Restored direct tool namespaces (call directly again):"
+}
+
+test "test_permissions_instructions_read_only_and_full_access" {
+    provide { std.sys.Host } {
+        let ctx = ApprovalPromptContext.new(.User, ResolvedModelMessages.bundled())
+        let policy = codex_execpolicy_rules.Policy.empty()
+        let ro_profile = codex_protocol.PermissionProfile.read_only()
+        let (inst, without) = PermissionsInstructions.with_and_without_approved_prefixes(
+            ro_profile,
+            .OnRequest,
+            ctx,
+            policy,
+            "/tmp",
+            .None,
+            false,
+            false,
+        )
+        assert !inst.is_empty()
+        assert without is .None
+        assert inst.body_text().contains("read-only")
+
+        let dfa_profile = codex_protocol.PermissionProfile.from_runtime_permissions(
+            codex_protocol.FileSystemSandboxPolicy.unrestricted(),
+            .Enabled,
+        )
+        let (dfa_inst, _) = PermissionsInstructions.with_and_without_approved_prefixes(
+            dfa_profile,
+            .Never,
+            ctx,
+            policy,
+            "/tmp",
+            .None,
+            false,
+            false,
+        )
+        assert dfa_inst.body_text().contains("danger-full-access")
+        assert dfa_inst.body_text().contains("Approval policy is currently never.")
+    }
+}
+
+test "test_permissions_instructions_approved_prefixes_and_granular" {
+    provide { std.sys.Host } {
+        let ctx = ApprovalPromptContext.new(.AutoReview, ResolvedModelMessages.bundled())
+        let policy = codex_execpolicy_rules.Policy.empty()
+        let pref = Vec.new<str>()
+        pref.push("git")
+        pref.push("status")
+        policy.add_prefix_rule(pref, .Allow)?
+        let ro_profile = codex_protocol.PermissionProfile.read_only()
+        let granular = codex_protocol.GranularApprovalConfig {
+            sandbox_approval: true,
+            rules: false,
+            skill_approval: true,
+            request_permissions: false,
+            mcp_elicitations: true,
+        }
+        let (inst, without) = PermissionsInstructions.with_and_without_approved_prefixes(
+            ro_profile,
+            .Granular(granular),
+            ctx,
+            policy,
+            "/tmp",
+            .None,
+            true,
+            true,
+        )
+        assert without is .Some(_)
+        let text = inst.body_text()
+        assert text.contains("Approval policy is `granular`")
+        assert text.contains("- `sandbox_approval`")
+        assert text.contains("- `rules`")
+        assert text.contains("- [\"git\", \"status\"]")
+        assert text.contains("`approvals_reviewer` is `auto_review`")
+        let .Some(wo) = without else { assert false; return }
+        assert !wo.body_text().contains("- [\"git\", \"status\"]")
+    }
+}

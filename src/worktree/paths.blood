@@ -1,0 +1,40 @@
+// Allocates Desktop-compatible worktree buckets and removes empty buckets.
+
+priv fn wt_allocate_worktree_root(
+    root: str,
+    repository_name: str,
+) -> str needs { std.sys.Fs, std.sys.Random } fails { WorktreeError } {
+    std.sys.Fs.make_dir_all(root) catch {
+        err => { fail wt_ctx("cannot create worktree root $root", std.text.show(err)) }
+    }
+
+    for _attempt in 0..65536u64 {
+        let uuid = std.Uuid.v4() catch {
+            err => { fail wt_ctx("cannot generate worktree identifier", std.text.show(err)) }
+        }
+        let uuid_str = std.text.show(uuid)
+        let bucket_id = uuid_str[0..4].clone()
+        let bucket = wt_join_path(root, bucket_id)
+        let created = true
+        std.sys.Fs.create_dir_mode(bucket, 493u32) catch {
+            err => {
+                if err.kind is .Exists {
+                    created = false
+                } else {
+                    fail wt_ctx("cannot create worktree bucket $bucket", std.text.show(err))
+                }
+            }
+        }
+        if created {
+            return wt_join_path(bucket, repository_name)
+        }
+    }
+
+    fail wt_err("all managed worktree identifiers are in use")
+}
+
+priv fn wt_remove_empty_bucket(checkout: str) needs { std.sys.Fs } {
+    if wt_parent_dir(checkout) is .Some(bucket) {
+        std.sys.Fs.remove(bucket) catch { _ => {} }
+    }
+}

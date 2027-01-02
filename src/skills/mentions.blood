@@ -1,0 +1,321 @@
+// Extracting $tool-name mentions and linked resource mentions from prompt text.
+
+priv const APP_PATH_PREFIX: str = "app://"
+priv const MCP_PATH_PREFIX: str = "mcp://"
+priv const PLUGIN_PATH_PREFIX: str = "plugin://"
+priv const SKILL_PATH_PREFIX: str = "skill://"
+priv const SKILL_FILENAME: str = "SKILL.md"
+
+@derive(std.Eq)
+pub struct ToolMentions {
+    pub names: Set<str>,
+    pub paths: Set<str>,
+    pub plain_names: Set<str>,
+}
+
+impl std.Default for ToolMentions {
+    fn default() -> Self {
+        ToolMentions {
+            names: Set.new<str>(),
+            paths: Set.new<str>(),
+            plain_names: Set.new<str>(),
+        }
+    }
+}
+
+pub fn ToolMentions.is_empty(m: ToolMentions) -> bool {
+    m.names.is_empty() && m.paths.is_empty()
+}
+
+pub fn ToolMentions.plain_names(m: ToolMentions) -> Vec<str> {
+    let out = Vec.new<str>()
+    m.plain_names.for_each { s => out.push(s.clone()) }
+    move out
+}
+
+pub fn ToolMentions.contains_plain_name(m: ToolMentions, name: str) -> bool {
+    m.plain_names.contains(name)
+}
+
+pub fn ToolMentions.paths(m: ToolMentions) -> Vec<str> {
+    let out = Vec.new<str>()
+    m.paths.for_each { s => out.push(s.clone()) }
+    move out
+}
+
+pub fn ToolMentions.names(m: ToolMentions) -> Vec<str> {
+    let out = Vec.new<str>()
+    m.names.for_each { s => out.push(s.clone()) }
+    move out
+}
+
+@derive(std.Eq, Copy)
+pub enum ToolMentionKind {
+    App,
+    Mcp,
+    Plugin,
+    Skill,
+    Other,
+}
+
+pub fn tool_kind_for_path(path: str) -> ToolMentionKind {
+    if path.starts_with(APP_PATH_PREFIX) {
+        .App
+    } else if path.starts_with(MCP_PATH_PREFIX) {
+        .Mcp
+    } else if path.starts_with(PLUGIN_PATH_PREFIX) {
+        .Plugin
+    } else if path.starts_with(SKILL_PATH_PREFIX) || is_skill_filename(path) {
+        .Skill
+    } else {
+        .Other
+    }
+}
+
+priv fn is_skill_filename(path: str) -> bool {
+    let start: u64 = 0
+    for i in 0..path.len() {
+        let b = path.byte(i)
+        if b == 47 || b == 92 {
+            start = i + 1
+        }
+    }
+    let file_name = path[start..path.len()]
+    std.text.eq_ignore_ascii_case(file_name, SKILL_FILENAME)
+}
+
+pub fn app_id_from_path(path: str) -> Option<str> {
+    if !path.starts_with(APP_PATH_PREFIX) { return .None }
+    let rest = path[APP_PATH_PREFIX.len()..path.len()]
+    if rest.is_empty() { return .None }
+    .Some(rest.clone())
+}
+
+/// Desktop app/browser mentions append `?app=...` or `?browserFamily=...`.
+/// Ignore these targeting parameters when matching the plugin ID.
+pub fn plugin_config_name_from_path(path: str) -> Option<str> {
+    if !path.starts_with(PLUGIN_PATH_PREFIX) { return .None }
+    let rest = path[PLUGIN_PATH_PREFIX.len()..path.len()]
+    let end = rest.len()
+    for i in 0..rest.len() {
+        if rest.byte(i) == 63u8 {
+            end = i
+            break
+        }
+    }
+    if end == 0 { return .None }
+    .Some(rest[0..end].clone())
+}
+
+pub fn normalize_skill_path(path: str) -> str {
+    if path.starts_with(SKILL_PATH_PREFIX) {
+        path[SKILL_PATH_PREFIX.len()..path.len()].clone()
+    } else {
+        path.clone()
+    }
+}
+
+/// Extract `$tool-name` mentions from a single text input.
+pub fn extract_tool_mentions(text: str) -> ToolMentions {
+    extract_tool_mentions_with_sigil(text, 36u8)
+}
+
+/// Scan each stretch of editable input separately so a linked mention cannot
+/// span a generated question. Preserve ordinary quotes and multiline links.
+pub fn mention_sections(text: str) -> Vec<(u64, u64)> {
+    let prefix = @codex-protocol@.QUESTION_QUOTE_PREFIX
+    let n = text.len()
+    let positions = Vec.new<u64>()
+    let search_from: u64 = 0
+    while search_from < n {
+        let found = std.text.find_from(text, prefix, search_from) catch { _ => { break } }
+        positions.push(found)
+        search_from = found + prefix.len()
+    }
+    positions.push(n)
+
+    let sections = Vec.new<(u64, u64)>()
+    let start: u64 = 0
+    for at in positions {
+        if at < start || (at != n && at > 0 && text.byte(at - 1) != 10u8) {
+            continue
+        }
+        if at > start {
+            sections.push((start, at))
+        }
+        // Advance start past contiguous quote lines (starting with "> " or trim_end() == ">").
+        let cur = at
+        while cur < n {
+            let line_end = cur
+            while line_end < n && text.byte(line_end) != 10u8 {
+                line_end += 1
+            }
+            let incl_end = if line_end < n { line_end + 1 } else { n }
+            let line = text[cur..incl_end]
+            let is_quote = line.starts_with("> ") || trim_end_ws(line) == ">"
+            if !is_quote {
+                break
+            }
+            cur = incl_end
+        }
+        start = cur
+    }
+    move sections
+}
+
+priv fn trim_end_ws(s: str) -> str {
+    let end = s.len()
+    while end > 0 {
+        let b = s.byte(end - 1)
+        if b < 128 {
+            if b == 32 || b == 9 || b == 10 || b == 11 || b == 12 || b == 13 {
+                end -= 1
+            } else {
+                break
+            }
+        } else {
+            let start = end - 1
+            while start > 0 && (s.byte(start) & 0xC0) == 0x80 {
+                start -= 1
+            }
+            let dec = std.text.decode_char(s, start)
+            if std.text.is_whitespace(dec.c) {
+                end = start
+            } else {
+                break
+            }
+        }
+    }
+    s[0..end].clone()
+}
+
+pub fn extract_tool_mentions_with_sigil(text: str, sigil: u8) -> ToolMentions {
+    let mentions = ToolMentions.default()
+    for sec in mention_sections(text) {
+        collect_section(text[sec.0..sec.1], sigil, mut mentions)
+    }
+    move mentions
+}
+
+priv fn collect_section(text: str, sigil: u8, mut mentions: ToolMentions) {
+    let n = text.len()
+    let index: u64 = 0
+    while index < n {
+        let b = text.byte(index)
+        if b == 91u8 {
+            if parse_linked_tool_mention(text, index, sigil) is .Some((name, path, end_index)) {
+                if !is_common_env_var(name) {
+                    let kind = tool_kind_for_path(path)
+                    if !(kind is .App || kind is .Mcp || kind is .Plugin) {
+                        mentions.names.insert(name.clone())
+                    }
+                    mentions.paths.insert(path.clone())
+                }
+                index = end_index
+                continue
+            }
+        }
+
+        if b != sigil {
+            index += 1
+            continue
+        }
+
+        let name_start = index + 1
+        if name_start >= n || !is_mention_name_char(text.byte(name_start)) {
+            index += 1
+            continue
+        }
+
+        let name_end = name_start + 1
+        while name_end < n && is_mention_name_char(text.byte(name_end)) {
+            name_end += 1
+        }
+
+        let name = text[name_start..name_end].clone()
+        if !is_common_env_var(name) {
+            mentions.names.insert(name.clone())
+            mentions.plain_names.insert(move name)
+        }
+        index = name_end
+    }
+}
+
+priv fn parse_linked_tool_mention(
+    text: str,
+    start: u64,
+    sigil: u8,
+) -> Option<(str, str, u64)> {
+    let n = text.len()
+    let sigil_index = start + 1
+    if sigil_index >= n || text.byte(sigil_index) != sigil {
+        return .None
+    }
+
+    let name_start = sigil_index + 1
+    if name_start >= n || !is_mention_name_char(text.byte(name_start)) {
+        return .None
+    }
+
+    let name_end = name_start + 1
+    while name_end < n && is_mention_name_char(text.byte(name_end)) {
+        name_end += 1
+    }
+
+    if name_end >= n || text.byte(name_end) != 93u8 {
+        return .None
+    }
+
+    let path_start = name_end + 1
+    while path_start < n {
+        let ws = text.byte(path_start)
+        if ws == 32 || ws == 9 || ws == 10 || ws == 12 || ws == 13 {
+            path_start += 1
+        } else {
+            break
+        }
+    }
+    if path_start >= n || text.byte(path_start) != 40u8 {
+        return .None
+    }
+
+    let path_end = path_start + 1
+    while path_end < n && text.byte(path_end) != 41u8 {
+        path_end += 1
+    }
+    if path_end >= n || text.byte(path_end) != 41u8 {
+        return .None
+    }
+
+    let path = text[path_start + 1..path_end].trim()
+    if path.is_empty() {
+        return .None
+    }
+
+    let name = text[name_start..name_end].clone()
+    .Some((move name, path.clone(), path_end + 1))
+}
+
+priv fn is_common_env_var(name: str) -> bool {
+    let upper = std.text.ascii_upper_str(name)
+    upper == "PATH"
+        || upper == "HOME"
+        || upper == "USER"
+        || upper == "SHELL"
+        || upper == "PWD"
+        || upper == "TMPDIR"
+        || upper == "TEMP"
+        || upper == "TMP"
+        || upper == "LANG"
+        || upper == "TERM"
+        || upper == "XDG_CONFIG_HOME"
+}
+
+priv fn is_mention_name_char(b: u8) -> bool {
+    (b >= 97 && b <= 122)
+        || (b >= 65 && b <= 90)
+        || (b >= 48 && b <= 57)
+        || b == 95
+        || b == 45
+        || b == 58
+}

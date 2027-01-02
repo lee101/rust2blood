@@ -1,0 +1,762 @@
+// Native TOML value representation, parser, and Display formatter matching Rust `toml::Value`.
+
+pub enum TomlValue {
+    String(str),
+    Integer(i64),
+    Float(f64),
+    Boolean(bool),
+    Datetime(str),
+    Array(Vec<TomlValue>),
+    Table(Map<str, TomlValue>),
+}
+
+pub fn TomlValue.as_str(v: TomlValue) -> Option<str> {
+    match v {
+        .String(s) => .Some(s.clone()),
+        _ => .None,
+    }
+}
+
+pub fn TomlValue.as_integer(v: TomlValue) -> Option<i64> {
+    match v {
+        .Integer(n) => .Some(n),
+        _ => .None,
+    }
+}
+
+pub fn TomlValue.as_float(v: TomlValue) -> Option<f64> {
+    match v {
+        .Float(f) => .Some(f),
+        _ => .None,
+    }
+}
+
+pub fn TomlValue.as_bool(v: TomlValue) -> Option<bool> {
+    match v {
+        .Boolean(b) => .Some(b),
+        _ => .None,
+    }
+}
+
+pub fn TomlValue.as_datetime(v: TomlValue) -> Option<str> {
+    match v {
+        .Datetime(s) => .Some(s.clone()),
+        _ => .None,
+    }
+}
+
+pub fn TomlValue.clone_val(v: TomlValue) -> TomlValue {
+    match v {
+        .String(s) => .String(s.clone()),
+        .Integer(n) => .Integer(n),
+        .Float(f) => .Float(f),
+        .Boolean(b) => .Boolean(b),
+        .Datetime(d) => .Datetime(d.clone()),
+        .Array(items) => {
+            let out = Vec.with_capacity<TomlValue>(items.len())
+            for item in items { out.push(item.clone_val()) }
+            .Array(move out)
+        },
+        .Table(tbl) => {
+            let out = Map.new<str, TomlValue>()
+            for k in tbl.keys() {
+                if tbl.get_view(k) is .Some(val) {
+                    out.insert(k.clone(), val.clone_val())
+                }
+            }
+            .Table(move out)
+        },
+    }
+}
+
+priv fn is_bare_key_char(b: u8) -> bool {
+    (b >= 65 && b <= 90) || (b >= 97 && b <= 122) || (b >= 48 && b <= 57) || b == 95 || b == 45
+}
+
+priv fn is_bare_key(s: str) -> bool {
+    if s.is_empty() { return false }
+    for i in 0..s.len() {
+        if !is_bare_key_char(s.byte(i)) { return false }
+    }
+    true
+}
+
+priv fn hex_digit_char(n: u8) -> str {
+    let digits = "0123456789ABCDEF"
+    let idx = n.to_u64()
+    digits[idx..idx + 1].clone()
+}
+
+priv fn format_toml_basic_string(s: str) -> str {
+    let out = "\""
+    let n = s.len()
+    for i in 0..n {
+        let b = s.byte(i)
+        if b == 8 { out.push("\\b") }
+        else if b == 9 { out.push("\\t") }
+        else if b == 10 { out.push("\\n") }
+        else if b == 12 { out.push("\\f") }
+        else if b == 13 { out.push("\\r") }
+        else if b == 34 { out.push("\\\"") }
+        else if b == 92 { out.push("\\\\") }
+        else if b < 0x20 || b == 0x7F {
+            out.push("\\u00")
+            out.push(hex_digit_char(b / 16))
+            out.push(hex_digit_char(b % 16))
+        } else {
+            out.push(s[i..i + 1])
+        }
+    }
+    out.push("\"")
+    out
+}
+
+priv fn format_toml_key(k: str) -> str {
+    if is_bare_key(k) { k.clone() } else { format_toml_basic_string(k) }
+}
+
+/// Format a `TomlValue` matching Rust `toml::Value::to_string()` (inline format).
+pub fn TomlValue.to_toml_string(v: TomlValue) -> str {
+    match v {
+        .String(s) => format_toml_basic_string(s),
+        .Integer(n) => "$n",
+        .Float(f) => {
+            if f != f { return "nan" }
+            if f == (1.0 / 0.0) { return "inf" }
+            if f == (-1.0 / 0.0) { return "-inf" }
+            let s = "$f"
+            if !s.contains(".") && !s.contains("e") && !s.contains("E") {
+                "${s}.0"
+            } else {
+                s
+            }
+        },
+        .Boolean(b) => if b { "true" } else { "false" },
+        .Datetime(d) => d.clone(),
+        .Array(items) => {
+            let out = "["
+            for i in 0..items.len() {
+                if i > 0 { out.push(", ") }
+                out.push(items[i].to_toml_string())
+            }
+            out.push("]")
+            out
+        },
+        .Table(tbl) => {
+            let keys = tbl.keys()
+            keys.sort()
+            let out = "{ "
+            if keys.is_empty() {
+                return "{}"
+            }
+            for i in 0..keys.len() {
+                if i > 0 { out.push(", ") }
+                let k = keys[i]
+                out.push(format_toml_key(k))
+                out.push(" = ")
+                if tbl.get_view(k) is .Some(val) {
+                    out.push(val.to_toml_string())
+                }
+            }
+            out.push(" }")
+            out
+        },
+    }
+}
+
+/// Convert `TomlValue` to a canonical JSON string (keys sorted lexicographically).
+pub fn TomlValue.to_canonical_json(v: TomlValue) -> str {
+    match v {
+        .String(s) => std.json.encode<str>(s),
+        .Integer(n) => "$n",
+        .Float(f) => {
+            if f != f { return "\"nan\"" }
+            if f == (1.0 / 0.0) { return "\"inf\"" }
+            if f == (-1.0 / 0.0) { return "\"-inf\"" }
+            let s = "$f"
+            if !s.contains(".") && !s.contains("e") && !s.contains("E") {
+                "${s}.0"
+            } else {
+                s
+            }
+        },
+        .Boolean(b) => if b { "true" } else { "false" },
+        .Datetime(d) => "{\"$$datetime\":${std.json.encode<str>(d)}}",
+        .Array(items) => {
+            let out = "["
+            for i in 0..items.len() {
+                if i > 0 { out.push(",") }
+                out.push(items[i].to_canonical_json())
+            }
+            out.push("]")
+            out
+        },
+        .Table(tbl) => {
+            let keys = tbl.keys()
+            keys.sort()
+            let out = "{"
+            for i in 0..keys.len() {
+                if i > 0 { out.push(",") }
+                let k = keys[i]
+                out.push(std.json.encode<str>(k))
+                out.push(":")
+                if tbl.get_view(k) is .Some(val) {
+                    out.push(val.to_canonical_json())
+                }
+            }
+            out.push("}")
+            out
+        },
+    }
+}
+
+// --- TOML 1.0 value parser ---
+
+priv fn skip_ws_inline(s: str, mut pos: u64) {
+    let n = s.len()
+    while pos < n {
+        let b = s.byte(pos)
+        if b == 32 || b == 9 { pos += 1 } else { break }
+    }
+}
+
+priv fn skip_ws_and_comments(s: str, mut pos: u64) {
+    let n = s.len()
+    while pos < n {
+        let b = s.byte(pos)
+        if b == 32 || b == 9 || b == 10 || b == 13 {
+            pos += 1
+        } else if b == 35 {
+            pos += 1
+            while pos < n && s.byte(pos) != 10 { pos += 1 }
+        } else {
+            break
+        }
+    }
+}
+
+priv fn hex_val(b: u8) -> Option<u32> {
+    if b >= 48 && b <= 57 { return .Some((b - 48).to_u32()) }
+    if b >= 65 && b <= 70 { return .Some((b - 55).to_u32()) }
+    if b >= 97 && b <= 102 { return .Some((b - 87).to_u32()) }
+    .None
+}
+
+priv fn push_unicode_scalar(mut out: str, cp: u32) -> Result<(), str> {
+    if cp > 0x10FFFF || (cp >= 0xD800 && cp <= 0xDFFF) {
+        return .Err("invalid unicode scalar")
+    }
+    let bytes = Vec.new<u8>()
+    if cp < 0x80 {
+        bytes.push(cp.to_u8())
+    } else if cp < 0x800 {
+        bytes.push((0xC0 | (cp >> 6)).to_u8())
+        bytes.push((0x80 | (cp & 0x3F)).to_u8())
+    } else if cp < 0x10000 {
+        bytes.push((0xE0 | (cp >> 12)).to_u8())
+        bytes.push((0x80 | ((cp >> 6) & 0x3F)).to_u8())
+        bytes.push((0x80 | (cp & 0x3F)).to_u8())
+    } else {
+        bytes.push((0xF0 | (cp >> 18)).to_u8())
+        bytes.push((0x80 | ((cp >> 12) & 0x3F)).to_u8())
+        bytes.push((0x80 | ((cp >> 6) & 0x3F)).to_u8())
+        bytes.push((0x80 | (cp & 0x3F)).to_u8())
+    }
+    let decoded = std.text.from_utf8_slice(bytes.view_of()) catch { _ => { return .Err("utf8 encode error") } }
+    out.push(decoded)
+    .Ok(())
+}
+
+priv fn parse_escape(s: str, mut pos: u64, mut out: str) -> Result<(), str> {
+    let n = s.len()
+    if pos >= n { return .Err("unterminated escape") }
+    let c = s.byte(pos)
+    pos += 1
+    if c == 98 { out.push("\x08") }
+    else if c == 116 { out.push("\t") }
+    else if c == 110 { out.push("\n") }
+    else if c == 102 { out.push("\x0C") }
+    else if c == 114 { out.push("\r") }
+    else if c == 34 { out.push("\"") }
+    else if c == 92 { out.push("\\") }
+    else if c == 117 || c == 85 {
+        let count: u64 = if c == 117 { 4 } else { 8 }
+        if pos + count > n { return .Err("short unicode escape") }
+        let cp: u32 = 0
+        for _ in 0..count {
+            let .Some(d) = hex_val(s.byte(pos)) else { return .Err("invalid hex escape") }
+            cp = (cp << 4) | d
+            pos += 1
+        }
+        let res = push_unicode_scalar(mut out, cp)
+        if res is .Err(e) { return .Err(e) }
+    } else {
+        return .Err("invalid escape sequence")
+    }
+    .Ok(())
+}
+
+priv fn parse_basic_string(s: str, mut pos: u64) -> Result<str, str> {
+    let n = s.len()
+    // Check multiline """
+    if pos + 2 < n && s.byte(pos) == 34 && s.byte(pos + 1) == 34 && s.byte(pos + 2) == 34 {
+        pos += 3
+        if pos < n && s.byte(pos) == 10 { pos += 1 }
+        else if pos + 1 < n && s.byte(pos) == 13 && s.byte(pos + 1) == 10 { pos += 2 }
+        let out = ""
+        while pos < n {
+            if s.byte(pos) == 34 && pos + 2 < n && s.byte(pos + 1) == 34 && s.byte(pos + 2) == 34 {
+                pos += 3
+                // Handle 1 or 2 extra quotes before closing """
+                let extra: u64 = 0
+                while pos < n && s.byte(pos) == 34 && extra < 2 {
+                    out.push("\"")
+                    pos += 1
+                    extra += 1
+                }
+                return .Ok(out)
+            }
+            let b = s.byte(pos)
+            if b == 92 {
+                pos += 1
+                // Line-ending backslash trims whitespace and newlines
+                let look = pos
+                while look < n && (s.byte(look) == 32 || s.byte(look) == 9) { look += 1 }
+                if look < n && (s.byte(look) == 10 || (s.byte(look) == 13 && look + 1 < n && s.byte(look + 1) == 10)) {
+                    pos = look
+                    while pos < n && (s.byte(pos) == 32 || s.byte(pos) == 9 || s.byte(pos) == 10 || s.byte(pos) == 13) {
+                        pos += 1
+                    }
+                    continue
+                }
+                let res = parse_escape(s, mut pos, mut out)
+                if res is .Err(e) { return .Err(e) }
+            } else {
+                if (b < 0x20 && b != 9 && b != 10 && b != 13) || b == 0x7F {
+                    return .Err("control char in multiline string")
+                }
+                out.push(s[pos..pos + 1])
+                pos += 1
+            }
+        }
+        return .Err("unterminated multiline basic string")
+    }
+    // Single-line basic string
+    if pos >= n || s.byte(pos) != 34 { return .Err("expected '\"'") }
+    pos += 1
+    let out = ""
+    while pos < n {
+        let b = s.byte(pos)
+        if b == 34 {
+            pos += 1
+            return .Ok(out)
+        }
+        if b == 10 || b == 13 || (b < 0x20 && b != 9) || b == 0x7F {
+            return .Err("invalid char in basic string")
+        }
+        if b == 92 {
+            pos += 1
+            let res = parse_escape(s, mut pos, mut out)
+            if res is .Err(e) { return .Err(e) }
+        } else {
+            out.push(s[pos..pos + 1])
+            pos += 1
+        }
+    }
+    .Err("unterminated basic string")
+}
+
+priv fn parse_literal_string(s: str, mut pos: u64) -> Result<str, str> {
+    let n = s.len()
+    if pos + 2 < n && s.byte(pos) == 39 && s.byte(pos + 1) == 39 && s.byte(pos + 2) == 39 {
+        pos += 3
+        if pos < n && s.byte(pos) == 10 { pos += 1 }
+        else if pos + 1 < n && s.byte(pos) == 13 && s.byte(pos + 1) == 10 { pos += 2 }
+        let out = ""
+        while pos < n {
+            if s.byte(pos) == 39 && pos + 2 < n && s.byte(pos + 1) == 39 && s.byte(pos + 2) == 39 {
+                pos += 3
+                let extra: u64 = 0
+                while pos < n && s.byte(pos) == 39 && extra < 2 {
+                    out.push("'")
+                    pos += 1
+                    extra += 1
+                }
+                return .Ok(out)
+            }
+            let b = s.byte(pos)
+            if (b < 0x20 && b != 9 && b != 10 && b != 13) || b == 0x7F {
+                return .Err("control char in literal string")
+            }
+            out.push(s[pos..pos + 1])
+            pos += 1
+        }
+        return .Err("unterminated multiline literal string")
+    }
+    if pos >= n || s.byte(pos) != 39 { return .Err("expected '\''") }
+    pos += 1
+    let start = pos
+    while pos < n {
+        let b = s.byte(pos)
+        if b == 39 {
+            let content = s[start..pos].clone()
+            pos += 1
+            return .Ok(content)
+        }
+        if b == 10 || b == 13 || (b < 0x20 && b != 9) || b == 0x7F {
+            return .Err("invalid char in literal string")
+        }
+        pos += 1
+    }
+    .Err("unterminated literal string")
+}
+
+priv fn is_digit(b: u8) -> bool { b >= 48 && b <= 57 }
+
+priv fn is_scalar_delim(b: u8) -> bool {
+    b == 32 || b == 9 || b == 10 || b == 13 || b == 44 || b == 93 || b == 125 || b == 35
+}
+
+priv fn parse_radix_int(digits: str, base: u64) -> Result<i64, str> {
+    if digits.is_empty() { return .Err("empty radix int") }
+    let prev_under = true
+    let acc: u64 = 0
+    for i in 0..digits.len() {
+        let b = digits.byte(i)
+        if b == 95 {
+            if prev_under || i + 1 == digits.len() { return .Err("bad underscore") }
+            prev_under = true
+            continue
+        }
+        prev_under = false
+        let d: u64 = if b >= 48 && b <= 57 { (b - 48).to_u64() }
+            else if b >= 65 && b <= 70 { (b - 55).to_u64() }
+            else if b >= 97 && b <= 102 { (b - 87).to_u64() }
+            else { return .Err("bad radix digit") }
+        if d >= base { return .Err("digit out of range") }
+        if acc > (9223372036854775807u64 - d) / base {
+            return .Err("integer overflow")
+        }
+        acc = acc * base + d
+    }
+    .Ok(acc.to_i64())
+}
+
+priv fn validate_dec_digits(s: str, allow_leading_zero: bool) -> Result<str, str> {
+    if s.is_empty() { return .Err("empty digits") }
+    if !allow_leading_zero && s.len() > 1 && s.byte(0) == 48 {
+        return .Err("leading zero")
+    }
+    let clean = ""
+    let prev_under = true
+    for i in 0..s.len() {
+        let b = s.byte(i)
+        if b == 95 {
+            if prev_under || i + 1 == s.len() { return .Err("bad underscore") }
+            prev_under = true
+        } else if is_digit(b) {
+            prev_under = false
+            clean.push(s[i..i + 1])
+        } else {
+            return .Err("bad digit")
+        }
+    }
+    if clean.is_empty() { return .Err("no digits") }
+    .Ok(clean)
+}
+
+priv fn is_datetime_token(tok: str) -> bool {
+    let n = tok.len()
+    // Local time HH:MM(:SS)?(.frac)?
+    if n >= 5 && is_digit(tok.byte(0)) && is_digit(tok.byte(1)) && tok.byte(2) == 58
+        && is_digit(tok.byte(3)) && is_digit(tok.byte(4))
+    {
+        return true
+    }
+    // Date YYYY-MM-DD...
+    if n >= 10 && is_digit(tok.byte(0)) && is_digit(tok.byte(1))
+        && is_digit(tok.byte(2)) && is_digit(tok.byte(3))
+        && tok.byte(4) == 45
+        && is_digit(tok.byte(5)) && is_digit(tok.byte(6))
+        && tok.byte(7) == 45
+        && is_digit(tok.byte(8)) && is_digit(tok.byte(9))
+    {
+        return true
+    }
+    false
+}
+
+priv fn parse_number_or_bool_or_dt(s: str, mut pos: u64) -> Result<TomlValue, str> {
+    let n = s.len()
+    let start = pos
+    while pos < n && !is_scalar_delim(s.byte(pos)) {
+        pos += 1
+    }
+    let tok = s[start..pos].clone()
+    // Check for space-separated datetime `YYYY-MM-DD HH:MM:SS...`
+    if tok.len() == 10 && is_datetime_token(tok) && pos < n && s.byte(pos) == 32 {
+        let look = pos + 1
+        if look + 4 < n && is_digit(s.byte(look)) && is_digit(s.byte(look + 1)) && s.byte(look + 2) == 58 {
+            let end_time = look
+            while end_time < n && !is_scalar_delim(s.byte(end_time)) {
+                end_time += 1
+            }
+            let full = s[start..end_time].clone()
+            pos = end_time
+            return .Ok(.Datetime(full))
+        }
+    }
+    if tok == "true" { return .Ok(.Boolean(true)) }
+    if tok == "false" { return .Ok(.Boolean(false)) }
+    if tok == "inf" || tok == "+inf" { return .Ok(.Float(1.0 / 0.0)) }
+    if tok == "-inf" { return .Ok(.Float(-1.0 / 0.0)) }
+    if tok == "nan" || tok == "+nan" || tok == "-nan" { return .Ok(.Float(0.0 / 0.0)) }
+
+    if is_datetime_token(tok) {
+        return .Ok(.Datetime(tok))
+    }
+
+    // Radix ints (no sign allowed)
+    if tok.starts_with("0x") {
+        let v = parse_radix_int(tok[2..tok.len()], 16)
+        if v is .Ok(num) { return .Ok(.Integer(num)) } else { return .Err("bad hex") }
+    }
+    if tok.starts_with("0o") {
+        let v = parse_radix_int(tok[2..tok.len()], 8)
+        if v is .Ok(num) { return .Ok(.Integer(num)) } else { return .Err("bad oct") }
+    }
+    if tok.starts_with("0b") {
+        let v = parse_radix_int(tok[2..tok.len()], 2)
+        if v is .Ok(num) { return .Ok(.Integer(num)) } else { return .Err("bad bin") }
+    }
+
+    // Decimal int or float
+    let neg = false
+    let body_start: u64 = 0
+    if !tok.is_empty() && (tok.byte(0) == 43 || tok.byte(0) == 45) {
+        neg = tok.byte(0) == 45
+        body_start = 1
+    }
+    let body = tok[body_start..tok.len()].clone()
+    if body.is_empty() { return .Err("invalid scalar") }
+
+    let has_dot = body.contains(".")
+    let has_exp = body.contains("e") || body.contains("E")
+    if !has_dot && !has_exp {
+        let clean_res = validate_dec_digits(body, false)
+        let .Ok(clean) = clean_res else { return .Err("invalid integer") }
+        let signed = if neg { "-${clean}" } else { clean }
+        let parsed = std.num.parse_i64(signed) catch { _ => { return .Err("integer out of range") } }
+        return .Ok(.Integer(parsed))
+    }
+
+    // Float: split optional exponent, then optional dot
+    let mantissa = body.clone()
+    let exp_part = ""
+    let exp_idx: Option<u64> = .None
+    for i in 0..body.len() {
+        let b = body.byte(i)
+        if b == 101 || b == 69 {
+            exp_idx = .Some(i)
+            break
+        }
+    }
+    if exp_idx is .Some(ei) {
+        mantissa = body[0..ei].clone()
+        let raw_exp = body[ei + 1..body.len()].clone()
+        if raw_exp.is_empty() { return .Err("empty exponent") }
+        let exp_sign = ""
+        let exp_digits_start: u64 = 0
+        if raw_exp.byte(0) == 43 || raw_exp.byte(0) == 45 {
+            exp_sign = raw_exp[0..1].clone()
+            exp_digits_start = 1
+        }
+        let exp_clean_res = validate_dec_digits(raw_exp[exp_digits_start..raw_exp.len()], true)
+        let .Ok(ec) = exp_clean_res else { return .Err("bad exponent") }
+        exp_part = "e${exp_sign}${ec}"
+    }
+    let float_clean = if neg { "-" } else { "" }
+    let dot_idx: Option<u64> = .None
+    for i in 0..mantissa.len() {
+        if mantissa.byte(i) == 46 { dot_idx = .Some(i); break }
+    }
+    if dot_idx is .Some(di) {
+        let int_res = validate_dec_digits(mantissa[0..di], false)
+        let .Ok(ic) = int_res else { return .Err("bad float int part") }
+        let frac_res = validate_dec_digits(mantissa[di + 1..mantissa.len()], true)
+        let .Ok(fc) = frac_res else { return .Err("bad float frac part") }
+        float_clean.push(ic)
+        float_clean.push(".")
+        float_clean.push(fc)
+    } else {
+        let int_res = validate_dec_digits(mantissa, false)
+        let .Ok(ic) = int_res else { return .Err("bad float mantissa") }
+        float_clean.push(ic)
+    }
+    float_clean.push(exp_part)
+    let f = std.num.parse_f64(float_clean) catch { _ => { return .Err("float parse failed") } }
+    .Ok(.Float(f))
+}
+
+priv fn parse_key_segment(s: str, mut pos: u64) -> Result<str, str> {
+    let n = s.len()
+    if pos >= n { return .Err("expected key") }
+    let b = s.byte(pos)
+    if b == 34 {
+        return parse_basic_string(s, mut pos)
+    }
+    if b == 39 {
+        return parse_literal_string(s, mut pos)
+    }
+    let start = pos
+    while pos < n && is_bare_key_char(s.byte(pos)) { pos += 1 }
+    if pos == start { return .Err("empty bare key") }
+    .Ok(s[start..pos].clone())
+}
+
+priv fn parse_dotted_key(s: str, mut pos: u64) -> Result<Vec<str>, str> {
+    let parts = Vec.new<str>()
+    let first = parse_key_segment(s, mut pos)
+    let .Ok(k0) = first else { return .Err("invalid key") }
+    parts.push(k0)
+    while true {
+        skip_ws_inline(s, mut pos)
+        if pos < s.len() && s.byte(pos) == 46 {
+            pos += 1
+            skip_ws_inline(s, mut pos)
+            let next = parse_key_segment(s, mut pos)
+            let .Ok(kn) = next else { return .Err("invalid dotted key segment") }
+            parts.push(kn)
+        } else {
+            break
+        }
+    }
+    .Ok(move parts)
+}
+
+priv fn insert_dotted(mut tbl: Map<str, TomlValue>, keys: [str], idx: u64, move val: TomlValue) -> Result<(), str> {
+    let key = keys[idx]
+    if idx + 1 == keys.len {
+        if tbl.get_view(key) is .Some(_) {
+            return .Err("duplicate key: ${key}")
+        }
+        tbl.insert(key.clone(), move val)
+        return .Ok(())
+    }
+    let sub: Map<str, TomlValue> = match tbl.remove(key) {
+        .Some(existing) => match existing {
+            .Table(m) => move m,
+            _ => return .Err("key conflict: ${key}"),
+        },
+        .None => Map.new<str, TomlValue>(),
+    }
+    let res = insert_dotted(mut sub, keys, idx + 1, move val)
+    tbl.insert(key.clone(), .Table(move sub))
+    res
+}
+
+priv fn parse_value_inner(s: str, mut pos: u64, depth: u64) -> Result<TomlValue, str> {
+    if depth > 128 { return .Err("TOML nesting too deep") }
+    let n = s.len()
+    if pos >= n { return .Err("unexpected EOF") }
+    let b = s.byte(pos)
+    if b == 34 {
+        let r = parse_basic_string(s, mut pos)
+        return match r { .Ok(v) => .Ok(.String(v)), .Err(e) => .Err(e) }
+    }
+    if b == 39 {
+        let r = parse_literal_string(s, mut pos)
+        return match r { .Ok(v) => .Ok(.String(v)), .Err(e) => .Err(e) }
+    }
+    if b == 91 {
+        // Array
+        pos += 1
+        let items = Vec.new<TomlValue>()
+        skip_ws_and_comments(s, mut pos)
+        if pos < n && s.byte(pos) == 93 {
+            pos += 1
+            return .Ok(.Array(move items))
+        }
+        while true {
+            skip_ws_and_comments(s, mut pos)
+            if pos < n && s.byte(pos) == 93 {
+                pos += 1
+                return .Ok(.Array(move items))
+            }
+            let item: TomlValue = match parse_value_inner(s, mut pos, depth + 1) {
+                .Ok(v) => move v,
+                .Err(e) => return .Err(e),
+            }
+            items.push(move item)
+            skip_ws_and_comments(s, mut pos)
+            if pos < n && s.byte(pos) == 44 {
+                pos += 1
+                continue
+            }
+            if pos < n && s.byte(pos) == 93 {
+                pos += 1
+                return .Ok(.Array(move items))
+            }
+            return .Err("expected ',' or ']' in array")
+        }
+    }
+    if b == 123 {
+        // Inline table
+        pos += 1
+        let tbl = Map.new<str, TomlValue>()
+        skip_ws_and_comments(s, mut pos)
+        if pos < n && s.byte(pos) == 125 {
+            pos += 1
+            return .Ok(.Table(move tbl))
+        }
+        while true {
+            skip_ws_and_comments(s, mut pos)
+            if pos < n && s.byte(pos) == 125 {
+                pos += 1
+                return .Ok(.Table(move tbl))
+            }
+            let keys: Vec<str> = match parse_dotted_key(s, mut pos) {
+                .Ok(ks) => move ks,
+                .Err(e) => return .Err(e),
+            }
+            skip_ws_inline(s, mut pos)
+            if pos >= n || s.byte(pos) != 61 {
+                return .Err("expected '=' in inline table")
+            }
+            pos += 1
+            skip_ws_inline(s, mut pos)
+            let val: TomlValue = match parse_value_inner(s, mut pos, depth + 1) {
+                .Ok(v) => move v,
+                .Err(e) => return .Err(e),
+            }
+            let ins = insert_dotted(mut tbl, keys.view_of(), 0, move val)
+            if ins is .Err(e) { return .Err(e) }
+            skip_ws_and_comments(s, mut pos)
+            if pos < n && s.byte(pos) == 44 {
+                pos += 1
+                continue
+            }
+            if pos < n && s.byte(pos) == 125 {
+                pos += 1
+                return .Ok(.Table(move tbl))
+            }
+            return .Err("expected ',' or '}' in inline table")
+        }
+    }
+    parse_number_or_bool_or_dt(s, mut pos)
+}
+
+/// Parse a standalone TOML value (matching `toml::from_str(&format!("_x_ = {raw}"))`).
+pub fn parse_toml_value(raw: str) -> Result<TomlValue, str> {
+    let pos: u64 = 0
+    skip_ws_inline(raw, mut pos)
+    let val: TomlValue = match parse_value_inner(raw, mut pos, 0) {
+        .Ok(v) => move v,
+        .Err(e) => return .Err(e),
+    }
+    skip_ws_and_comments(raw, mut pos)
+    if pos != raw.len() {
+        return .Err("trailing characters after TOML value")
+    }
+    .Ok(move val)
+}

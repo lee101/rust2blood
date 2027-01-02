@@ -1,0 +1,593 @@
+// Composes selected permission text and prepared runtime facts into a stored fragment body.
+
+priv const REQUEST_PERMISSIONS_TOOL: str = "# request_permissions Tool\n\nThe built-in `request_permissions` tool is available in this session. Invoke it when you need to request additional `network` or `file_system` permissions before later shell-like commands need them. Request only the specific permissions required for the task."
+priv const AUTO_REVIEW_SUFFIX: str = "`approvals_reviewer` is `auto_review`: Sandbox escalations with require_escalated will be reviewed for compliance with the policy. If a rejection happens, you should proceed only with a materially safer alternative, or inform the user of the risk and send a final message to ask for approval."
+priv const GRANULAR_INTRO: str = "# Approval Requests\n\nApproval policy is `granular`. Categories set to `false` are automatically rejected instead of prompting the user."
+priv const GRANULAR_PROMPTED_CATEGORIES: str = "These approval categories may still prompt the user when needed:"
+priv const GRANULAR_REJECTED_CATEGORIES: str = "These approval categories are automatically rejected instead of prompting the user:"
+priv const MAX_PERMISSION_PATH_BYTES: u64 = 32_768
+priv const OMITTED_PERMISSION_PATHS: str = "Additional permission paths/globs are omitted. All restrictions still apply; do not use escalation or additional permissions to bypass omitted read denials."
+priv const DENIED_READS_POLICY: str = "The active permission profile denies reading these paths/globs. Do not request escalation or additional permissions to read them; these denials are policy restrictions."
+priv const DENIED_READS_PLACEHOLDER: str = "{{ denied_reads }}"
+priv const MAX_PRESENTATION_BYTES: u64 = 500
+priv const ROOTS_PLACEHOLDER: str = "{{ roots }}"
+priv const MAX_ROOTS_TEMPLATE_BYTES: u64 = 1_000
+priv const MAX_ROOTS_SENTENCE_BYTES: u64 = 33_768
+priv const PERM_OPEN_MARKER: str = "<permissions instructions>"
+priv const PERM_CLOSE_MARKER: str = "</permissions instructions>"
+
+pub struct ApprovalPromptContext {
+    priv reviewer: @codex-protocol@.ApprovalsReviewer,
+    priv messages: ResolvedApprovalMessages,
+    priv permission_messages: ResolvedPermissionMessages,
+}
+
+pub fn ApprovalPromptContext.new(
+    reviewer: @codex-protocol@.ApprovalsReviewer,
+    model_messages: ResolvedModelMessages,
+) -> ApprovalPromptContext {
+    ApprovalPromptContext {
+        reviewer,
+        messages: resolved_model_approvals(model_messages),
+        permission_messages: resolved_model_permissions(model_messages),
+    }
+}
+
+/// Resolves a plain heading for the standalone notification about newly saved prefixes.
+pub fn ApprovalPromptContext.approved_command_prefix_saved_heading(ctx: ApprovalPromptContext) -> Option<str> {
+    let .Some(text) = ctx.permission_messages.approved_command_prefix_saved else { return .None }
+    if text.len() <= 500
+        && !trim_str(text).is_empty()
+        && !has_control_or_line_sep(text)
+        && !contains_angle_or_brace(text)
+    {
+        .Some(text.clone())
+    } else {
+        .None
+    }
+}
+
+// --- Heading / presentation validation helpers ---
+
+priv fn valid_heading(text: str) -> bool {
+    text.len() <= 500
+        && !trim_str(text).is_empty()
+        && !has_control_or_line_sep(text)
+        && !contains_brace(text)
+        && !text.contains(PERM_OPEN_MARKER)
+        && !text.contains(PERM_CLOSE_MARKER)
+}
+
+priv fn with_heading(heading: Option<str>, bundled: str) -> str {
+    if heading is .Some(h) {
+        if valid_heading(h) {
+            let newline_pos: Option<u64> = .None
+            for i in 0..bundled.len() {
+                let b = bundled.byte(i)
+                if b == 13 || b == 10 { newline_pos = .Some(i); break }
+            }
+            if newline_pos is .Some(end) {
+                return "${h}${bundled[end..bundled.len()]}"
+            }
+        }
+    }
+    bundled.clone()
+}
+
+priv fn approval_tool_text(ctx: ApprovalPromptContext) -> str {
+    let heading: Option<str> = match ctx.messages.catalog {
+        .Some(m) => m.request_permissions.clone(),
+        .None => .None,
+    }
+    with_heading(heading, REQUEST_PERMISSIONS_TOOL)
+}
+
+priv fn approval_auto_review_text(ctx: ApprovalPromptContext) -> str {
+    if ctx.messages.catalog is .Some(m) {
+        if m.auto_review_suffix is .Some(h) {
+            if valid_heading(h) {
+                return "${h}\n\n${AUTO_REVIEW_SUFFIX}"
+            }
+        }
+    }
+    AUTO_REVIEW_SUFFIX
+}
+
+priv fn valid_presentation(text: str) -> bool {
+    !trim_str(text).is_empty()
+        && text.len() <= MAX_PRESENTATION_BYTES
+        && !has_control_except_nl_or_line_sep(text)
+        && !text.contains(PERM_OPEN_MARKER)
+        && !text.contains(PERM_CLOSE_MARKER)
+}
+
+priv fn omitted_paths_text(messages: ResolvedPermissionMessages) -> str {
+    if messages.omitted_paths.catalog_override() is .Some(text) {
+        if valid_presentation(text) && !contains_brace(text) {
+            return "${text}\n${OMITTED_PERMISSION_PATHS}"
+        }
+    }
+    OMITTED_PERMISSION_PATHS
+}
+
+priv fn denied_reads_text(
+    paths: [str],
+    globs: [str],
+    messages: ResolvedPermissionMessages,
+) -> Option<str> {
+    if paths.len == 0 && globs.len == 0 {
+        return .None
+    }
+    let entries = ""
+    let first = true
+    for p in paths {
+        if !first { entries.push("\n") }
+        first = false
+        entries.push("- path `${p}`")
+    }
+    for g in globs {
+        if !first { entries.push("\n") }
+        first = false
+        entries.push("- glob `${g}`")
+    }
+    let facts = "${DENIED_READS_POLICY}\n${entries}"
+    let max_len = MAX_PERMISSION_PATH_BYTES + DENIED_READS_POLICY.len() + 1 + MAX_PRESENTATION_BYTES
+    let pair: Option<(str, str)> = .None
+    if messages.denied_reads.catalog_override() is .Some(tmpl) {
+        if valid_presentation(tmpl) {
+            if split_once_str(tmpl, DENIED_READS_PLACEHOLDER) is .Some((b, a)) {
+                if !contains_brace(b) && !contains_brace(a) && b.len() + facts.len() + a.len() <= max_len {
+                    pair = .Some((move b, move a))
+                }
+            }
+        }
+    }
+    if pair is .None {
+        pair = split_once_str(DENIED_READS_TEMPLATE, DENIED_READS_PLACEHOLDER)
+    }
+    match move pair {
+        .Some((before, after)) => .Some("${before}${facts}${after}"),
+        .None => .Some(move facts),
+    }
+}
+
+priv fn render_roots_override(tmpl: str, roots: str) -> Option<str> {
+    if tmpl.len() > MAX_ROOTS_TEMPLATE_BYTES || has_control_or_line_sep(tmpl) {
+        return .None
+    }
+    let .Some((before, after)) = split_once_str(tmpl, ROOTS_PLACEHOLDER) else { return .None }
+    if contains_brace(before) || contains_brace(after) {
+        return .None
+    }
+    if tmpl.contains(PERM_OPEN_MARKER) || tmpl.contains(PERM_CLOSE_MARKER) {
+        return .None
+    }
+    if before.len() + roots.len() + after.len() > MAX_ROOTS_SENTENCE_BYTES {
+        return .None
+    }
+    .Some("${before}${roots}${after}")
+}
+
+priv fn writable_roots_text(roots: [str], messages: ResolvedPermissionMessages) -> Option<str> {
+    if roots.len == 0 { return .None }
+    let selected = if roots.len == 1 { messages.writable_root.clone() } else { messages.writable_roots.clone() }
+    let fallback = if roots.len == 1 { WRITABLE_ROOT_TEMPLATE } else { WRITABLE_ROOTS_TEMPLATE }
+    if selected.catalog_override() == .Some("") {
+        return .None
+    }
+    let roots_list = ""
+    for i in 0..roots.len {
+        if i > 0 { roots_list.push(", ") }
+        roots_list.push("`${roots[i]}`")
+    }
+    if selected.catalog_override() is .Some(tmpl) {
+        if render_roots_override(tmpl, roots_list) is .Some(rendered) {
+            return .Some(move rendered)
+        }
+    }
+    .Some(replace_all_str(fallback, ROOTS_PLACEHOLDER, roots_list))
+}
+
+priv fn append_section(mut text: str, section: str) {
+    if !text.ends_with("\n") {
+        text.push("\n")
+    }
+    text.push(section)
+}
+
+priv fn join_paragraphs(parts: Vec<str>) -> str {
+    let out = ""
+    for i in 0..parts.len() {
+        if i > 0 { out.push("\n\n") }
+        out.push(parts[i])
+    }
+    out
+}
+
+priv fn join_lines(parts: Vec<str>) -> str {
+    let out = ""
+    for i in 0..parts.len() {
+        if i > 0 { out.push("\n") }
+        out.push(parts[i])
+    }
+    out
+}
+
+priv fn approved_command_prefixes_text(prefixes: [Vec<str>], tmpl: str) -> Option<str> {
+    if tmpl.is_empty() || prefixes.len == 0 { return .None }
+    let copied = Vec.with_capacity<Vec<str>>(prefixes.len)
+    for row in prefixes {
+        let r = Vec.with_capacity<str>(row.len())
+        for tok in row { r.push(tok.clone()) }
+        copied.push(move r)
+    }
+    let .Some(formatted) = @codex-protocol@.format_allow_prefixes(move copied) else { return .None }
+    .Some(replace_all_str(tmpl, "{{ approved_prefixes }}", formatted))
+}
+
+priv fn granular_instructions(
+    granular: @codex-protocol@.GranularApprovalConfig,
+    ctx: ApprovalPromptContext,
+    approved_prefixes: Option<str>,
+    exec_permission_approvals_enabled: bool,
+    request_permissions_tool_enabled: bool,
+) -> str {
+    let sandbox_allowed = granular.allows_sandbox_approval()
+    let shell_perm_available = exec_permission_approvals_enabled && sandbox_allowed
+    let req_perm_tool_allowed = request_permissions_tool_enabled && granular.allows_request_permissions()
+
+    let prompted = Vec.new<str>()
+    let rejected = Vec.new<str>()
+    if granular.allows_sandbox_approval() { prompted.push("- `sandbox_approval`") } else { rejected.push("- `sandbox_approval`") }
+    if granular.allows_rules_approval() { prompted.push("- `rules`") } else { rejected.push("- `rules`") }
+    if granular.allows_skill_approval() { prompted.push("- `skill_approval`") } else { rejected.push("- `skill_approval`") }
+    if request_permissions_tool_enabled {
+        if granular.allows_request_permissions() { prompted.push("- `request_permissions`") } else { rejected.push("- `request_permissions`") }
+    }
+    if granular.allows_mcp_elicitations() { prompted.push("- `mcp_elicitations`") } else { rejected.push("- `mcp_elicitations`") }
+
+    let sections = Vec.new<str>()
+    sections.push(GRANULAR_INTRO.clone())
+    if !prompted.is_empty() {
+        sections.push("${GRANULAR_PROMPTED_CATEGORIES}\n${join_lines(prompted)}")
+    }
+    if !rejected.is_empty() {
+        sections.push("${GRANULAR_REJECTED_CATEGORIES}\n${join_lines(rejected)}")
+    }
+    if shell_perm_available {
+        sections.push(REQUEST_PERMISSION_RULE.clone())
+    }
+    if req_perm_tool_allowed {
+        sections.push(approval_tool_text(ctx))
+    }
+    if approved_prefixes is .Some(ap) {
+        sections.push(ap.clone())
+    }
+    join_paragraphs(sections)
+}
+
+priv fn approval_text(
+    approval_policy: @codex-protocol@.AskForApproval,
+    ctx: ApprovalPromptContext,
+    approved_command_prefixes: [Vec<str>],
+    exec_permission_approvals_enabled: bool,
+    request_permissions_tool_enabled: bool,
+) -> str {
+    let selected: ResolvedMessage = match approval_policy {
+        .OnRequest => match ctx.reviewer {
+            .User => ctx.messages.on_request.clone(),
+            .AutoReview => ctx.messages.on_request_auto_review.clone(),
+        },
+        .Never => ctx.messages.never.clone(),
+        .UnlessTrusted => ctx.messages.unless_trusted.clone(),
+        .Granular(_) => .Bundled(GRANULAR_INTRO),
+    }
+    let prefix_tmpl = ctx.permission_messages.approved_prefixes.clone()
+    let prefix_tmpl_text = prefix_tmpl.text()
+
+    if selected is .Catalog(cat_text) {
+        if approval_policy == .OnRequest && prefix_tmpl is .Catalog(_) {
+            if approved_command_prefixes_text(approved_command_prefixes, prefix_tmpl_text) is .Some(prefixes) {
+                if cat_text.is_empty() { return move prefixes }
+                return "${cat_text}\n\n${prefixes}"
+            }
+        }
+        return cat_text.clone()
+    }
+    let base = selected.text()
+    let text: str = match approval_policy {
+        .Never => return move base,
+        .UnlessTrusted => {
+            if request_permissions_tool_enabled {
+                "${base}\n\n${approval_tool_text(ctx)}"
+            } else {
+                move base
+            }
+        },
+        .OnRequest => {
+            let sections = Vec.new<str>()
+            if exec_permission_approvals_enabled {
+                sections.push(REQUEST_PERMISSION_RULE.clone())
+            } else {
+                sections.push(move base)
+            }
+            if request_permissions_tool_enabled {
+                sections.push(approval_tool_text(ctx))
+            }
+            if approved_command_prefixes_text(approved_command_prefixes, prefix_tmpl_text) is .Some(ap) {
+                sections.push(move ap)
+            }
+            join_paragraphs(sections)
+        },
+        .Granular(cfg) => {
+            let ap = approved_command_prefixes_text(approved_command_prefixes, prefix_tmpl_text)
+            granular_instructions(cfg, ctx, ap, exec_permission_approvals_enabled, request_permissions_tool_enabled)
+        },
+    }
+    if ctx.reviewer == .AutoReview {
+        "${text}\n\n${approval_auto_review_text(ctx)}"
+    } else {
+        text
+    }
+}
+
+priv fn sandbox_text(
+    mode: @codex-protocol@.SandboxMode,
+    network_access: @codex-protocol@.NetworkAccess,
+    messages: ResolvedPermissionMessages,
+) -> str {
+    let selected = match mode {
+        .DangerFullAccess => messages.danger_full_access.clone(),
+        .WorkspaceWrite => messages.workspace_write.clone(),
+        .ReadOnly => messages.read_only.clone(),
+    }
+    let net_str = network_access.wire_name()
+    match selected {
+        .Catalog(text) => replace_all_str(text, "{{ network_access }}", net_str),
+        .Bundled(tmpl) => {
+            let trimmed = trim_end_str(tmpl)
+            let vars = Vec.new<(str, str)>()
+            vars.push(("network_access", net_str.clone()))
+            match @codex-utils-template@.render(trimmed, vars) {
+                .Ok(s) => move s,
+                .Err(_) => replace_all_str(trimmed, "{{ network_access }}", net_str),
+            }
+        },
+    }
+}
+
+priv fn filter_bounded_paths(paths: [str], mut remaining: u64, mut omitted: bool) -> Vec<str> {
+    let out = Vec.new<str>()
+    for p in paths {
+        let cost = p.len() + 10
+        if remaining >= cost {
+            remaining -= cost
+            out.push(p.clone())
+        } else {
+            omitted = true
+        }
+    }
+    move out
+}
+
+/// Developer fragment describing the active sandbox and approval policy.
+@derive(std.Eq)
+pub struct PermissionsInstructions {
+    priv text: str,
+}
+
+pub fn PermissionsInstructions.is_empty(p: PermissionsInstructions) -> bool {
+    trim_str(p.text).is_empty()
+}
+
+pub fn PermissionsInstructions.body_text(p: PermissionsInstructions) -> str {
+    p.text.clone()
+}
+
+priv fn build_permissions_instructions(
+    sandbox_mode: @codex-protocol@.SandboxMode,
+    network_access: @codex-protocol@.NetworkAccess,
+    approval_policy: @codex-protocol@.AskForApproval,
+    approved_command_prefixes: [Vec<str>],
+    raw_writable_roots: [str],
+    raw_denied_read_paths: [str],
+    raw_denied_read_globs: [str],
+    exec_permission_approvals_enabled: bool,
+    request_permissions_tool_enabled: bool,
+    approval_context: ApprovalPromptContext,
+) -> PermissionsInstructions {
+    let initial_bytes = MAX_PERMISSION_PATH_BYTES - OMITTED_PERMISSION_PATHS.len() - 1
+    let remaining = initial_bytes
+    let paths_omitted = false
+
+    let writable_roots = filter_bounded_paths(raw_writable_roots, mut remaining, mut paths_omitted)
+    let w_text = writable_roots_text(writable_roots.view_of(), approval_context.permission_messages)
+    let roots_suppressed = if writable_roots.is_empty() {
+        if raw_writable_roots.len == 1 {
+            approval_context.permission_messages.writable_root.catalog_override() == .Some("")
+        } else if raw_writable_roots.len >= 2 {
+            approval_context.permission_messages.writable_roots.catalog_override() == .Some("")
+        } else {
+            false
+        }
+    } else {
+        w_text is .None
+    }
+    if roots_suppressed {
+        remaining = initial_bytes
+        paths_omitted = false
+    }
+
+    let denied_paths = filter_bounded_paths(raw_denied_read_paths, mut remaining, mut paths_omitted)
+    let denied_globs = filter_bounded_paths(raw_denied_read_globs, mut remaining, mut paths_omitted)
+
+    let text = ""
+    let sandbox = sandbox_text(sandbox_mode, network_access, approval_context.permission_messages)
+    if !sandbox.is_empty() {
+        append_section(mut text, sandbox)
+    }
+
+    let is_full_never_bundled = sandbox_mode == .DangerFullAccess
+        && network_access == .Enabled
+        && approval_policy == .Never
+        && approval_context.messages.never is .Bundled(_)
+
+    let approval = if is_full_never_bundled {
+        FULL_ACCESS_APPROVAL_POLICY_NEVER
+    } else {
+        approval_text(
+            approval_policy,
+            approval_context,
+            approved_command_prefixes,
+            exec_permission_approvals_enabled,
+            request_permissions_tool_enabled,
+        )
+    }
+    append_section(mut text, approval)
+
+    if w_text is .Some(wt) {
+        append_section(mut text, wt)
+    }
+    if denied_reads_text(denied_paths.view_of(), denied_globs.view_of(), approval_context.permission_messages) is .Some(dr) {
+        append_section(mut text, dr)
+    }
+    if paths_omitted {
+        append_section(mut text, omitted_paths_text(approval_context.permission_messages))
+    }
+    if !text.ends_with("\n") {
+        text.push("\n")
+    }
+    PermissionsInstructions { text: move text }
+}
+
+/// Render the displayed instructions and the version used to detect changes
+/// other than new approved prefixes.
+pub fn PermissionsInstructions.with_and_without_approved_prefixes(
+    permission_profile: @codex-protocol@.PermissionProfile,
+    approval_policy: @codex-protocol@.AskForApproval,
+    approval_context: ApprovalPromptContext,
+    exec_policy: @codex-execpolicy-rules@.Policy,
+    cwd: str,
+    paths: Option<@codex-protocol@.FileSystemSandboxPolicyContext>,
+    exec_permission_approvals_enabled: bool,
+    request_permissions_tool_enabled: bool,
+) -> (PermissionsInstructions, Option<PermissionsInstructions>) needs { std.sys.Env, std.sys.Fs } {
+    let fs_policy = permission_profile.file_system_sandbox_policy()
+    let full_disk_write = match paths {
+        .Some(ctx) => fs_policy.has_full_disk_write_access_with_context(ctx),
+        .None => fs_policy.has_full_disk_write_access(),
+    }
+
+    let writable_roots = Vec.new<str>()
+    let denied_read_paths = Vec.new<str>()
+    let denied_read_globs = Vec.new<str>()
+
+    match paths {
+        .Some(ctx) => {
+            let seen_wr = Map.new<str, bool>()
+            for (path_uri, access) in fs_policy.resolved_entries(ctx) {
+                if !full_disk_write && access.can_write() && fs_policy.can_write_path(path_uri, ctx) {
+                    let native = path_uri.inferred_native_path_string()
+                    seen_wr.insert(move native, true)
+                }
+            }
+            writable_roots = seen_wr.keys()
+            writable_roots.sort()
+
+            let seen_denied = Map.new<str, bool>()
+            let seen_globs = Map.new<str, bool>()
+            for entry in fs_policy.entries {
+                let single_entries = Vec.new<@codex-protocol@.FileSystemSandboxEntry>()
+                single_entries.push(entry.clone())
+                let entry_policy = @codex-protocol@.FileSystemSandboxPolicy {
+                    kind: fs_policy.kind,
+                    glob_scan_max_depth: fs_policy.glob_scan_max_depth,
+                    entries: move single_entries,
+                }
+                if (try entry_policy.get_unreadable_roots_with_context(ctx)) is .Ok(roots) {
+                    for p in roots {
+                        let key = "$p"
+                        if seen_denied.get_view(key) is .None {
+                            seen_denied.insert(move key, true)
+                            denied_read_paths.push(p.inferred_native_path_string())
+                        }
+                    }
+                }
+                if (try entry_policy.get_unreadable_globs_with_context(ctx)) is .Ok(globs) {
+                    for g in globs {
+                        seen_globs.insert(g.clone(), true)
+                    }
+                }
+            }
+            denied_read_globs = seen_globs.keys()
+            denied_read_globs.sort()
+        },
+        .None => {
+            let wr_bufs = fs_policy.configured_writable_roots_with_cwd(cwd)
+            for r in wr_bufs { writable_roots.push(r.to_string_lossy()) }
+            writable_roots.sort()
+            let ur_bufs = fs_policy.get_unreadable_roots_with_cwd(cwd)
+            for r in ur_bufs { denied_read_paths.push(r.to_string_lossy()) }
+            denied_read_globs = fs_policy.get_unreadable_globs_with_cwd(cwd)
+        },
+    }
+
+    let sandbox_mode: @codex-protocol@.SandboxMode = if full_disk_write {
+        .DangerFullAccess
+    } else if writable_roots.is_empty() {
+        .ReadOnly
+    } else {
+        .WorkspaceWrite
+    }
+
+    let network_access: @codex-protocol@.NetworkAccess = if permission_profile.network_sandbox_policy().is_enabled() {
+        .Enabled
+    } else {
+        .Restricted
+    }
+
+    let allowed_prefixes = exec_policy.get_allowed_prefixes()
+    let instructions = build_permissions_instructions(
+        sandbox_mode,
+        network_access,
+        approval_policy,
+        allowed_prefixes.view_of(),
+        writable_roots.view_of(),
+        denied_read_paths.view_of(),
+        denied_read_globs.view_of(),
+        exec_permission_approvals_enabled,
+        request_permissions_tool_enabled,
+        approval_context,
+    )
+    let without_prefixes: Option<PermissionsInstructions> = if !allowed_prefixes.is_empty() {
+        let empty_prefixes = Vec.new<Vec<str>>()
+        .Some(build_permissions_instructions(
+            sandbox_mode,
+            network_access,
+            approval_policy,
+            empty_prefixes.view_of(),
+            writable_roots.view_of(),
+            denied_read_paths.view_of(),
+            denied_read_globs.view_of(),
+            exec_permission_approvals_enabled,
+            request_permissions_tool_enabled,
+            approval_context,
+        ))
+    } else {
+        .None
+    }
+    (move instructions, move without_prefixes)
+}
+
+impl @codex-context-fragments@.ContextualUserFragment for PermissionsInstructions {
+    fn role(_f: Self) -> str { "developer" }
+    fn content_kind(_f: Self) -> str { "permissions.instructions" }
+    fn content_metadata(_f: Self) -> @codex-context-fragments@.ContentItemMetadata {
+        @codex-context-fragments@.ContentItemMetadata.default()
+    }
+    fn markers(_f: Self) -> (str, str) { (PERM_OPEN_MARKER, PERM_CLOSE_MARKER) }
+    fn type_markers() -> (str, str) { (PERM_OPEN_MARKER, PERM_CLOSE_MARKER) }
+    fn body(f: Self) -> @codex-context-fragments@.ContentItem {
+        @codex-context-fragments@.input_text(f.text.clone())
+    }
+}

@@ -1,0 +1,488 @@
+// Native Blood entry unit for codex-prompts.
+
+/// Interns a rendered prompt string in a shared cached string pool.
+pub fn intern_prompt_text(
+    pool: @codex-utils-cached-str@.StringPool,
+    text: str,
+) -> @codex-utils-cached-str@.CodexCachedStr {
+    @codex-utils-cached-str@.CodexCachedStr.from_str(pool, text)
+}
+
+// --- Shared Unicode-accurate text helpers (package-visible for cross-unit calls) ---
+
+fn trim_end_str(s: str) -> str {
+    let end = s.len()
+    while end > 0 {
+        let at = s.floor_char_boundary(end - 1)
+        let ch = std.text.decode_char(s, at)
+        if !std.text.is_whitespace(ch.c) { break }
+        end = at
+    }
+    s[0..end].clone()
+}
+
+fn trim_str(s: str) -> str {
+    let start: u64 = 0
+    while start < s.len() {
+        let ch = std.text.decode_char(s, start)
+        if !std.text.is_whitespace(ch.c) { break }
+        start += ch.len
+    }
+    let end = s.len()
+    while end > start {
+        let at = s.floor_char_boundary(end - 1)
+        let ch = std.text.decode_char(s, at)
+        if !std.text.is_whitespace(ch.c) { break }
+        end = at
+    }
+    s[start..end].clone()
+}
+
+fn is_unicode_control(c: u32) -> bool {
+    c <= 0x1F || (c >= 0x7F && c <= 0x9F)
+}
+
+fn has_control_char(s: str) -> bool {
+    let i: u64 = 0
+    while i < s.len() {
+        let ch = std.text.decode_char(s, i)
+        if is_unicode_control(ch.c) { return true }
+        i += ch.len
+    }
+    false
+}
+
+fn has_control_except_nrt(s: str) -> bool {
+    let i: u64 = 0
+    while i < s.len() {
+        let ch = std.text.decode_char(s, i)
+        if is_unicode_control(ch.c) && ch.c != 10 && ch.c != 13 && ch.c != 9 { return true }
+        i += ch.len
+    }
+    false
+}
+
+fn has_control_except_nl_or_line_sep(s: str) -> bool {
+    let i: u64 = 0
+    while i < s.len() {
+        let ch = std.text.decode_char(s, i)
+        if (is_unicode_control(ch.c) && ch.c != 10) || ch.c == 0x2028 || ch.c == 0x2029 {
+            return true
+        }
+        i += ch.len
+    }
+    false
+}
+
+fn has_control_or_line_sep(s: str) -> bool {
+    let i: u64 = 0
+    while i < s.len() {
+        let ch = std.text.decode_char(s, i)
+        if is_unicode_control(ch.c) || ch.c == 0x2028 || ch.c == 0x2029 {
+            return true
+        }
+        i += ch.len
+    }
+    false
+}
+
+fn contains_brace(s: str) -> bool {
+    for i in 0..s.len() {
+        let b = s.byte(i)
+        if b == 123 || b == 125 { return true }
+    }
+    false
+}
+
+fn contains_angle_or_brace(s: str) -> bool {
+    for i in 0..s.len() {
+        let b = s.byte(i)
+        if b == 60 || b == 62 || b == 123 || b == 125 { return true }
+    }
+    false
+}
+
+fn split_once_str(s: str, needle: str) -> Option<(str, str)> {
+    let pair = std.text.split_once(s, needle) catch { _ => { return .None } }
+    .Some((pair.before.clone(), pair.after.clone()))
+}
+
+fn replace_all_str(s: str, from: str, to: str) -> str {
+    if from.is_empty() { return s.clone() }
+    let out = ""
+    let rest = s.clone()
+    while true {
+        match split_once_str(rest, from) {
+            .Some((before, after)) => {
+                out.push(before)
+                out.push(to)
+                rest = move after
+            },
+            .None => {
+                out.push(rest)
+                break
+            },
+        }
+    }
+    out
+}
+
+fn normalize_crlf(s: str) -> str {
+    if !s.contains("\r") { return s.clone() }
+    let step1 = replace_all_str(s, "\r\n", "\n")
+    replace_all_str(step1, "\r", "\n")
+}
+
+// --- model_instructions ---
+
+/// Renders base instructions from the caller's captured model.
+pub fn render_model_instructions(model_info: @codex-protocol@.ModelInfo) -> str {
+    match ResolvedModelMessages.from_model(model_info).instructions_template() {
+        .Some(t) => t.clone(),
+        .None => "",
+    }
+}
+
+// --- update_plan_instructions ---
+
+priv fn split_inclusive_newlines(text: str) -> Vec<str> {
+    let out = Vec.new<str>()
+    let start: u64 = 0
+    let n = text.len()
+    for i in 0..n {
+        if text.byte(i) == 10 {
+            out.push(text[start..i + 1].clone())
+            start = i + 1
+        }
+    }
+    if start < n {
+        out.push(text[start..n].clone())
+    }
+    move out
+}
+
+/// Purely omits checklist-tool guidance from Codex-owned prompts, before adding caller text.
+pub fn without_update_plan_instructions(instructions: str) -> str {
+    let lines = split_inclusive_newlines(instructions)
+    let rendered = ""
+    let index: u64 = 0
+    let total = lines.len()
+    while index < total {
+        let line = trim_end_str(lines[index])
+        if line == "## Planning"
+            || line == "## `update_plan`"
+            || line == "## Plan tool"
+            || line == "## Plan Mode vs update_plan tool"
+        {
+            let end = total
+            let next = index + 1
+            while next < total {
+                if lines[next].starts_with("# ") || lines[next].starts_with("## ") {
+                    end = next
+                    break
+                }
+                next += 1
+            }
+            let is_checklist_section = line != "## Planning"
+            if !is_checklist_section {
+                let k = index
+                while k < end {
+                    if lines[k].starts_with("You have access to an `update_plan` tool")
+                        || lines[k].starts_with("When `update_plan` is available, follow this section")
+                    {
+                        is_checklist_section = true
+                        break
+                    }
+                    k += 1
+                }
+            }
+            if is_checklist_section {
+                index = end
+                continue
+            }
+        }
+
+        if line == "Progress visibility:" && index + 1 < total {
+            if lines[index + 1].starts_with("If update_plan is available") {
+                index += 2
+                if index < total && trim_str(lines[index]).is_empty() {
+                    index += 1
+                }
+                continue
+            }
+        }
+
+        if line.starts_with("- Use the plan tool ")
+            || line.starts_with("- If you create a checklist or task list,")
+        {
+            index += 1
+            while index < total && (lines[index].starts_with(" ") || lines[index].starts_with("\t")) {
+                index += 1
+            }
+            continue
+        }
+
+        rendered.push(lines[index])
+        index += 1
+    }
+    rendered
+}
+
+// --- realtime ---
+
+priv const DEFAULT_USER_FIRST_NAME: str = "there"
+priv const USER_FIRST_NAME_PLACEHOLDER: str = "{{ user_first_name }}"
+
+priv fn first_ws_token(s: str) -> Option<str> {
+    let i: u64 = 0
+    while i < s.len() {
+        let ch = std.text.decode_char(s, i)
+        if !std.text.is_whitespace(ch.c) { break }
+        i += ch.len
+    }
+    let start = i
+    while i < s.len() {
+        let ch = std.text.decode_char(s, i)
+        if std.text.is_whitespace(ch.c) { break }
+        i += ch.len
+    }
+    if i > start { .Some(s[start..i].clone()) } else { .None }
+}
+
+priv fn split_colon_fields(line: str) -> Vec<str> {
+    let out = Vec.new<str>()
+    let start: u64 = 0
+    for i in 0..line.len() {
+        if line.byte(i) == 58 {
+            out.push(line[start..i].clone())
+            start = i + 1
+        }
+    }
+    out.push(line[start..line.len()].clone())
+    move out
+}
+
+priv fn current_euid_str() -> Option<str> needs { std.sys.Fs } {
+    let text = std.sys.Fs.read_text("/proc/self/status") catch { _ => { return .None } }
+    for line in std.text.lines(text) {
+        if line.starts_with("Uid:") {
+            let rest = trim_str(line[4..line.len()])
+            // Format: real effective saved fs (tab/space separated)
+            let tokens = Vec.new<str>()
+            let i: u64 = 0
+            while i < rest.len() {
+                while i < rest.len() && (rest.byte(i) == 32 || rest.byte(i) == 9) { i += 1 }
+                let s = i
+                while i < rest.len() && rest.byte(i) != 32 && rest.byte(i) != 9 { i += 1 }
+                if i > s { tokens.push(rest[s..i].clone()) }
+            }
+            if tokens.len() >= 2 { return .Some(tokens[1].clone()) }
+            if tokens.len() == 1 { return .Some(tokens[0].clone()) }
+        }
+    }
+    .None
+}
+
+priv fn passwd_realname_and_username() -> (str, str) needs { std.sys.Fs, std.sys.Env } {
+    let euid = current_euid_str()
+    let env_user = std.sys.Env.var("USER") ?? (std.sys.Env.var("LOGNAME") ?? "")
+    let text_opt: Option<str> = try std.sys.Fs.read_text("/etc/passwd")
+    if text_opt is .Some(text) {
+        for line in std.text.lines(text) {
+            let fields = split_colon_fields(line)
+            if fields.len() >= 5 {
+                let matched = match euid {
+                    .Some(uid) => fields[2] == uid,
+                    .None => !env_user.is_empty() && fields[0] == env_user,
+                }
+                if matched {
+                    let uname = fields[0].clone()
+                    let gecos = fields[4].clone()
+                    let real = match split_once_str(gecos, ",") {
+                        .Some((before, _)) => before,
+                        .None => gecos,
+                    }
+                    return (real, uname)
+                }
+            }
+        }
+    }
+    ("", env_user)
+}
+
+priv fn current_user_first_name() -> str needs { std.sys.Fs, std.sys.Env } {
+    let (real, uname) = passwd_realname_and_username()
+    if first_ws_token(real) is .Some(tok) {
+        if !tok.is_empty() { return tok }
+    }
+    if first_ws_token(uname) is .Some(tok) {
+        if !tok.is_empty() { return tok }
+    }
+    DEFAULT_USER_FIRST_NAME
+}
+
+/// Resolve the configured, requested, or default realtime instructions.
+pub fn prepare_realtime_backend_prompt(
+    prompt: Option<Option<str>>,
+    config_prompt: Option<str>,
+) -> str needs { std.sys.Fs, std.sys.Env } {
+    if config_prompt is .Some(cp) {
+        if !trim_str(cp).is_empty() {
+            return cp.clone()
+        }
+    }
+    match prompt {
+        .Some(.Some(p)) => return p.clone(),
+        .Some(.None) => return "",
+        .None => {},
+    }
+    replace_all_str(trim_end_str(BACKEND_PROMPT), USER_FIRST_NAME_PLACEHOLDER, current_user_first_name())
+}
+
+// --- review_exit ---
+
+pub fn render_review_exit_success(results: str) -> str {
+    let normalized = normalize_crlf(REVIEW_EXIT_SUCCESS_TEMPLATE_TEXT)
+    let vars = Vec.new<(str, str)>()
+    vars.push(("results", results.clone()))
+    match @codex-utils-template@.render(normalized, vars) {
+        .Ok(rendered) => move rendered,
+        .Err(_) => replace_all_str(normalized, "{{ results }}", results),
+    }
+}
+
+pub fn render_review_exit_interrupted() -> str {
+    normalize_crlf(REVIEW_EXIT_INTERRUPTED_TEMPLATE_TEXT)
+}
+
+// --- review_request ---
+
+@derive(std.Eq)
+pub struct ResolvedReviewRequest {
+    pub target: @codex-protocol@.ReviewTarget,
+    pub prompt: str,
+    pub user_facing_hint: str,
+}
+
+pub fn ResolvedReviewRequest.into_review_request(move resolved: ResolvedReviewRequest) -> @codex-protocol@.ReviewRequest {
+    @codex-protocol@.ReviewRequest {
+        target: move resolved.target,
+        user_facing_hint: .Some(move resolved.user_facing_hint),
+    }
+}
+
+priv const UNCOMMITTED_PROMPT: str = "Review the current code changes (staged, unstaged, and untracked files) and provide prioritized findings."
+priv const BASE_BRANCH_PROMPT_BACKUP: str = "Review the code changes against the base branch '{{branch}}'. Start by finding the merge diff between the current branch and {{branch}}'s upstream e.g. (`git merge-base HEAD \"$$(git rev-parse --abbrev-ref \"{{branch}}@{upstream}\")\"`), then run `git diff` against that SHA to see what changes we would merge into the {{branch}} branch. Provide prioritized, actionable findings."
+priv const BASE_BRANCH_PROMPT: str = "Review the code changes against the base branch '{{base_branch}}'. The merge base commit for this comparison is {{merge_base_sha}}. Run `git diff {{merge_base_sha}}` to inspect the changes relative to {{base_branch}}. Provide prioritized, actionable findings."
+priv const COMMIT_PROMPT_WITH_TITLE: str = "Review the code changes introduced by commit {{sha}} (\"{{title}}\"). Provide prioritized, actionable findings."
+priv const COMMIT_PROMPT: str = "Review the code changes introduced by commit {{sha}}. Provide prioritized, actionable findings."
+
+pub fn resolve_review_request(
+    request: @codex-protocol@.ReviewRequest,
+    cwd: @codex-utils-absolute-path@.AbsolutePathBuf,
+) -> Result<ResolvedReviewRequest, str> needs { std.sys.Env, std.sys.Process } {
+    let p_res = review_prompt(request.target, cwd)
+    let prompt: str = match move p_res {
+        .Ok(p) => move p,
+        .Err(e) => return .Err(e),
+    }
+    let hint = match request.user_facing_hint {
+        .Some(h) => h.clone(),
+        .None => user_facing_hint(request.target),
+    }
+    .Ok(ResolvedReviewRequest {
+        target: request.target.clone(),
+        prompt: move prompt,
+        user_facing_hint: move hint,
+    })
+}
+
+pub fn review_prompt(
+    target: @codex-protocol@.ReviewTarget,
+    cwd: @codex-utils-absolute-path@.AbsolutePathBuf,
+) -> Result<str, str> needs { std.sys.Env, std.sys.Process } {
+    match target {
+        .UncommittedChanges => .Ok(UNCOMMITTED_PROMPT),
+        .BaseBranch { branch } => {
+            let repo_path = cwd.to_string_lossy()
+            let mb_res = try @codex-git-utils@.merge_base_with_head(repo_path, branch)
+            let commit_opt: Option<str> = match move mb_res {
+                .Ok(v) => move v,
+                .Err(e) => return .Err("$e"),
+            }
+            match commit_opt {
+                .Some(commit) => {
+                    let vars = Vec.new<(str, str)>()
+                    vars.push(("base_branch", branch.clone()))
+                    vars.push(("merge_base_sha", commit.clone()))
+                    match @codex-utils-template@.render(BASE_BRANCH_PROMPT, vars) {
+                        .Ok(s) => .Ok(move s),
+                        .Err(e) => .Err(e.display_text()),
+                    }
+                },
+                .None => {
+                    let vars = Vec.new<(str, str)>()
+                    vars.push(("branch", branch.clone()))
+                    match @codex-utils-template@.render(BASE_BRANCH_PROMPT_BACKUP, vars) {
+                        .Ok(s) => .Ok(move s),
+                        .Err(e) => .Err(e.display_text()),
+                    }
+                },
+            }
+        },
+        .Commit { sha, title } => {
+            match title {
+                .Some(t) => {
+                    let vars = Vec.new<(str, str)>()
+                    vars.push(("sha", sha.clone()))
+                    vars.push(("title", t.clone()))
+                    match @codex-utils-template@.render(COMMIT_PROMPT_WITH_TITLE, vars) {
+                        .Ok(s) => .Ok(move s),
+                        .Err(e) => .Err(e.display_text()),
+                    }
+                },
+                .None => {
+                    let vars = Vec.new<(str, str)>()
+                    vars.push(("sha", sha.clone()))
+                    match @codex-utils-template@.render(COMMIT_PROMPT, vars) {
+                        .Ok(s) => .Ok(move s),
+                        .Err(e) => .Err(e.display_text()),
+                    }
+                },
+            }
+        },
+        .Custom { instructions } => {
+            let prompt = trim_str(instructions)
+            if prompt.is_empty() {
+                return .Err("Review prompt cannot be empty")
+            }
+            .Ok(move prompt)
+        },
+    }
+}
+
+priv fn take_chars(s: str, max_chars: u64) -> str {
+    let i: u64 = 0
+    let count: u64 = 0
+    while i < s.len() && count < max_chars {
+        let ch = std.text.decode_char(s, i)
+        i += ch.len
+        count += 1
+    }
+    s[0..i].clone()
+}
+
+pub fn user_facing_hint(target: @codex-protocol@.ReviewTarget) -> str {
+    match target {
+        .UncommittedChanges => "current changes",
+        .BaseBranch { branch } => "changes against '${branch}'",
+        .Commit { sha, title } => {
+            let short_sha = take_chars(sha, 7)
+            match title {
+                .Some(t) => "commit ${short_sha}: ${t}",
+                .None => "commit ${short_sha}",
+            }
+        },
+        .Custom { instructions } => trim_str(instructions),
+    }
+}

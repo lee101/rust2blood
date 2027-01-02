@@ -1,0 +1,625 @@
+// SharedCliOptions, YoloMode, CloudOptions, and ServerStartupOptions.
+
+@derive(Copy, std.Eq)
+pub enum YoloMode {
+    None,
+    Yolo,
+    Yolo2,
+    Yolo3,
+    Yolo4,
+}
+
+pub fn YoloMode.default() -> YoloMode { .None }
+
+pub fn YoloMode.rank(m: YoloMode) -> u8 {
+    match m {
+        .None => 0,
+        .Yolo => 1,
+        .Yolo2 => 2,
+        .Yolo3 => 3,
+        .Yolo4 => 4,
+    }
+}
+
+pub fn YoloMode.bypasses_approvals_and_sandbox(m: YoloMode) -> bool {
+    m.rank() >= 1
+}
+
+pub fn YoloMode.disables_command_timeouts(m: YoloMode) -> bool {
+    m.rank() >= 2
+}
+
+pub fn YoloMode.uses_full_host_environment(m: YoloMode) -> bool {
+    m.rank() >= 3
+}
+
+pub fn YoloMode.streams_command_output_directly(m: YoloMode) -> bool {
+    m.rank() >= 4
+}
+
+pub fn YoloMode.shell_environment_policy_override(m: YoloMode) -> Option<@codex-protocol@.ShellEnvironmentPolicy> {
+    if !m.uses_full_host_environment() {
+        return .None
+    }
+    .Some(@codex-protocol@.ShellEnvironmentPolicy {
+        inherit: .All,
+        ignore_default_excludes: true,
+        exclude: Vec.new<@codex-protocol@.EnvironmentVariablePattern>(),
+        set_vars: Map.new<str, str>(),
+        include_only: Vec.new<@codex-protocol@.EnvironmentVariablePattern>(),
+        use_profile: false,
+    })
+}
+
+/// Shared command-line flags used by both interactive and non-interactive Codex entry points.
+pub struct SharedCliOptions {
+    pub override_usage: OverrideUsage,
+    pub images: Vec<str>,
+    pub model: Option<str>,
+    pub oss: bool,
+    pub oss_provider: Option<str>,
+    pub config_profile_v2: Option<@codex-protocol@.ProfileV2Name>,
+    pub sandbox_mode: Option<SandboxModeCliArg>,
+    pub auto_review: bool,
+    pub dangerously_bypass_approvals_and_sandbox: bool,
+    pub yolo2: bool,
+    pub yolo3: bool,
+    pub yolo4: bool,
+    pub bypass_hook_trust: bool,
+    pub cwd: Option<str>,
+    pub worktree: bool,
+    pub add_dir: Vec<str>,
+}
+
+pub fn SharedCliOptions.default() -> SharedCliOptions {
+    SharedCliOptions {
+        override_usage: OverrideUsage.default(),
+        images: Vec.new<str>(),
+        model: .None,
+        oss: false,
+        oss_provider: .None,
+        config_profile_v2: .None,
+        sandbox_mode: .None,
+        auto_review: false,
+        dangerously_bypass_approvals_and_sandbox: false,
+        yolo2: false,
+        yolo3: false,
+        yolo4: false,
+        bypass_hook_trust: false,
+        cwd: .None,
+        worktree: false,
+        add_dir: Vec.new<str>(),
+    }
+}
+
+pub fn SharedCliOptions.yolo_mode(opts: SharedCliOptions) -> YoloMode {
+    if opts.yolo4 { .Yolo4 }
+    else if opts.yolo3 { .Yolo3 }
+    else if opts.yolo2 { .Yolo2 }
+    else if opts.dangerously_bypass_approvals_and_sandbox { .Yolo }
+    else { .None }
+}
+
+pub fn SharedCliOptions.take_auto_review_config_overrides(
+    mut opts: SharedCliOptions,
+    mut overrides: CliConfigOverrides,
+) {
+    if opts.auto_review {
+        overrides.raw_overrides.push("approvals_reviewer=\"auto_review\"")
+        overrides.raw_overrides.push("approval_policy=\"on-request\"")
+        overrides.raw_overrides.push("sandbox_mode=\"workspace-write\"")
+        opts.auto_review = false
+    }
+}
+
+pub fn SharedCliOptions.inherit_exec_root_options(mut opts: SharedCliOptions, root: SharedCliOptions) {
+    opts.override_usage = root.override_usage.duplicate()
+    let self_selected_sandbox = opts.sandbox_mode is .Some(_)
+        || opts.auto_review
+        || opts.yolo_mode().bypasses_approvals_and_sandbox()
+
+    if opts.model is .None {
+        if root.model is .Some(m) { opts.model = .Some(m.clone()) }
+    }
+    if root.oss { opts.oss = true }
+    if opts.oss_provider is .None {
+        if root.oss_provider is .Some(p) { opts.oss_provider = .Some(p.clone()) }
+    }
+    if opts.config_profile_v2 is .None {
+        if root.config_profile_v2 is .Some(p) {
+            let name_s = "$p"
+            if (try @codex-protocol@.ProfileV2Name.parse(name_s)) is .Ok(cloned) {
+                opts.config_profile_v2 = .Some(move cloned)
+            }
+        }
+    }
+    if !self_selected_sandbox {
+        opts.sandbox_mode = root.sandbox_mode
+        opts.auto_review = root.auto_review
+        opts.dangerously_bypass_approvals_and_sandbox = root.dangerously_bypass_approvals_and_sandbox
+        opts.yolo2 = root.yolo2
+        opts.yolo3 = root.yolo3
+        opts.yolo4 = root.yolo4
+    }
+    if !opts.bypass_hook_trust {
+        opts.bypass_hook_trust = root.bypass_hook_trust
+    }
+    if opts.cwd is .None {
+        if root.cwd is .Some(c) { opts.cwd = .Some(c.clone()) }
+    }
+    if root.worktree { opts.worktree = true }
+    if !root.images.is_empty() {
+        let merged = Vec.with_capacity<str>(root.images.len() + opts.images.len())
+        for img in root.images { merged.push(img.clone()) }
+        for img in opts.images { merged.push(img.clone()) }
+        opts.images = move merged
+    }
+    if !root.add_dir.is_empty() {
+        let merged = Vec.with_capacity<str>(root.add_dir.len() + opts.add_dir.len())
+        for d in root.add_dir { merged.push(d.clone()) }
+        for d in opts.add_dir { merged.push(d.clone()) }
+        opts.add_dir = move merged
+    }
+}
+
+pub fn SharedCliOptions.apply_subcommand_overrides(mut opts: SharedCliOptions, sub: SharedCliOptions) {
+    let sub_selected_sandbox = sub.sandbox_mode is .Some(_)
+        || sub.auto_review
+        || sub.yolo_mode().bypasses_approvals_and_sandbox()
+
+    if sub.model is .Some(m) { opts.model = .Some(m.clone()) }
+    if sub.oss { opts.oss = true }
+    if sub.oss_provider is .Some(p) { opts.oss_provider = .Some(p.clone()) }
+    if sub.config_profile_v2 is .Some(p) {
+        let name_s = "$p"
+        if (try @codex-protocol@.ProfileV2Name.parse(name_s)) is .Ok(cloned) {
+            opts.config_profile_v2 = .Some(move cloned)
+        }
+    }
+    if sub_selected_sandbox {
+        opts.sandbox_mode = sub.sandbox_mode
+        opts.auto_review = sub.auto_review
+        opts.dangerously_bypass_approvals_and_sandbox = sub.dangerously_bypass_approvals_and_sandbox
+        opts.yolo2 = sub.yolo2
+        opts.yolo3 = sub.yolo3
+        opts.yolo4 = sub.yolo4
+    }
+    if sub.bypass_hook_trust { opts.bypass_hook_trust = true }
+    if sub.cwd is .Some(c) { opts.cwd = .Some(c.clone()) }
+    if sub.worktree { opts.worktree = true }
+    if !sub.images.is_empty() {
+        let imgs = Vec.with_capacity<str>(sub.images.len())
+        for img in sub.images { imgs.push(img.clone()) }
+        opts.images = move imgs
+    }
+    if !sub.add_dir.is_empty() {
+        for d in sub.add_dir { opts.add_dir.push(d.clone()) }
+    }
+}
+
+priv fn split_comma_list(s: str) -> Vec<str> {
+    let out = Vec.new<str>()
+    let start: u64 = 0
+    for i in 0..s.len() {
+        if s.byte(i) == 44 {
+            out.push(s[start..i].clone())
+            start = i + 1
+        }
+    }
+    out.push(s[start..s.len()].clone())
+    move out
+}
+
+/// Parse shared CLI flags (excluding argv[0]).
+pub fn SharedCliOptions.parse_args(args: [str]) -> Result<SharedCliOptions, str> {
+    let opts = SharedCliOptions.default()
+    let i: u64 = 0
+    while i < args.len {
+        let arg = args[i]
+        if arg == "--" { break }
+        if arg == "-m" || arg == "--model" {
+            if i + 1 >= args.len { return .Err("missing value for ${arg}") }
+            opts.model = .Some(args[i + 1].clone())
+            i += 2
+        } else if arg.starts_with("--model=") {
+            opts.model = .Some(arg[8..arg.len()].clone())
+            i += 1
+        } else if arg == "--oss" {
+            opts.oss = true
+            i += 1
+        } else if arg == "--local-provider" {
+            if i + 1 >= args.len { return .Err("missing value for --local-provider") }
+            opts.oss_provider = .Some(args[i + 1].clone())
+            i += 2
+        } else if arg.starts_with("--local-provider=") {
+            opts.oss_provider = .Some(arg[17..arg.len()].clone())
+            i += 1
+        } else if arg == "-p" || arg == "--profile" {
+            if i + 1 >= args.len { return .Err("missing value for ${arg}") }
+            let prof = try @codex-protocol@.ProfileV2Name.parse(args[i + 1])
+            let .Ok(p) = prof else { return .Err("invalid profile name: ${args[i + 1]}") }
+            opts.config_profile_v2 = .Some(move p)
+            i += 2
+        } else if arg.starts_with("--profile=") {
+            let v = arg[10..arg.len()].clone()
+            let prof = try @codex-protocol@.ProfileV2Name.parse(v)
+            let .Ok(p) = prof else { return .Err("invalid profile name: ${v}") }
+            opts.config_profile_v2 = .Some(move p)
+            i += 1
+        } else if arg == "-s" || arg == "--sandbox" {
+            if i + 1 >= args.len { return .Err("missing value for ${arg}") }
+            let sm = SandboxModeCliArg.parse(args[i + 1])
+            let .Ok(mode) = sm else {
+                let .Err(e) = sm else { return .Err("invalid sandbox mode") }
+                return .Err(e)
+            }
+            opts.sandbox_mode = .Some(mode)
+            i += 2
+        } else if arg.starts_with("--sandbox=") {
+            let sm = SandboxModeCliArg.parse(arg[10..arg.len()])
+            let .Ok(mode) = sm else {
+                let .Err(e) = sm else { return .Err("invalid sandbox mode") }
+                return .Err(e)
+            }
+            opts.sandbox_mode = .Some(mode)
+            i += 1
+        } else if arg == "--approve-for-me" || arg == "--not-so-yolo" || arg == "--full-auto" {
+            opts.auto_review = true
+            i += 1
+        } else if arg == "--dangerously-bypass-approvals-and-sandbox" || arg == "--yolo" {
+            opts.dangerously_bypass_approvals_and_sandbox = true
+            i += 1
+        } else if arg == "--yolo2" {
+            opts.yolo2 = true
+            i += 1
+        } else if arg == "--yolo3" {
+            opts.yolo3 = true
+            i += 1
+        } else if arg == "--yolo4" {
+            opts.yolo4 = true
+            i += 1
+        } else if arg == "--dangerously-bypass-hook-trust" {
+            opts.bypass_hook_trust = true
+            i += 1
+        } else if arg == "-C" || arg == "--cd" {
+            if i + 1 >= args.len { return .Err("missing value for ${arg}") }
+            opts.cwd = .Some(args[i + 1].clone())
+            i += 2
+        } else if arg.starts_with("--cd=") {
+            opts.cwd = .Some(arg[5..arg.len()].clone())
+            i += 1
+        } else if arg == "--worktree" {
+            opts.worktree = true
+            i += 1
+        } else if arg == "--add-dir" {
+            if i + 1 >= args.len { return .Err("missing value for --add-dir") }
+            opts.add_dir.push(args[i + 1].clone())
+            i += 2
+        } else if arg.starts_with("--add-dir=") {
+            opts.add_dir.push(arg[10..arg.len()].clone())
+            i += 1
+        } else if arg == "-i" || arg == "--image" {
+            if i + 1 >= args.len { return .Err("missing value for ${arg}") }
+            i += 1
+            let consumed: u64 = 0
+            while i < args.len && (!args[i].starts_with("-") || consumed == 0) {
+                for item in split_comma_list(args[i]) { opts.images.push(item.clone()) }
+                i += 1
+                consumed += 1
+            }
+        } else if arg.starts_with("--image=") {
+            for item in split_comma_list(arg[8..arg.len()]) { opts.images.push(item.clone()) }
+            i += 1
+        } else {
+            return .Err("unexpected argument '${arg}'")
+        }
+    }
+    if opts.auto_review && (opts.sandbox_mode is .Some(_) || opts.dangerously_bypass_approvals_and_sandbox) {
+        return .Err("--approve-for-me conflicts with --sandbox and --dangerously-bypass-approvals-and-sandbox")
+    }
+    .Ok(move opts)
+}
+
+// --- CloudOptions ---
+
+/// Cloud selection for commands that open threads. Validate after merging command scopes.
+pub struct CloudOptions {
+    pub enabled: bool,
+    pub environment: Option<str>,
+}
+
+pub fn CloudOptions.default() -> CloudOptions {
+    CloudOptions { enabled: false, environment: .None }
+}
+
+pub fn CloudOptions.inherit(mut opts: CloudOptions, root: CloudOptions) {
+    if root.enabled { opts.enabled = true }
+    if opts.environment is .None {
+        if root.environment is .Some(env) { opts.environment = .Some(env.clone()) }
+    }
+}
+
+/// Reject explicit execution settings that the native Cloud backend cannot enforce.
+pub fn CloudOptions.validate(
+    cloud: CloudOptions,
+    options: SharedCliOptions,
+    overrides: CliConfigOverrides,
+    use_saved_settings: bool,
+) -> Result<(), str> {
+    if !cloud.enabled {
+        if cloud.environment is .Some(_) {
+            return .Err("--env requires --cloud")
+        }
+        return .Ok(())
+    }
+    if options.oss
+        || options.oss_provider is .Some(_)
+        || options.config_profile_v2 is .Some(_)
+        || options.sandbox_mode is .Some(_)
+        || options.auto_review
+        || options.dangerously_bypass_approvals_and_sandbox
+        || options.bypass_hook_trust
+        || options.worktree
+        || !options.add_dir.is_empty()
+    {
+        return .Err("--cloud cannot apply local provider, profile, permission, or worktree options")
+    }
+    if cloud.environment is .Some(id) {
+        if std.text.trim(id).is_empty() {
+            return .Err("--env requires a saved environment ID")
+        }
+    }
+    let parsed_res = overrides.parse_overrides()
+    let .Ok(parsed) = parsed_res else {
+        let .Err(e) = parsed_res else { return .Err("invalid overrides") }
+        return .Err(e)
+    }
+    let has_model_override = false
+    for (k, _) in parsed {
+        if k == "model" { has_model_override = true }
+    }
+    if use_saved_settings && (cloud.environment is .Some(_) || options.model is .Some(_) || has_model_override) {
+        return .Err("Cloud manages the environment and model when you resume or fork")
+    }
+    for (key, _) in parsed {
+        if key == "model"
+            || key == "forced_login_method"
+            || key == "forced_chatgpt_workspace_id"
+            || key == "cli_auth_credentials_store"
+            || key == "features.tui_multi_backend"
+            || key.starts_with("tui.")
+        {
+            continue
+        }
+        return .Err("--cloud cannot enforce the local config override ${key}")
+    }
+    .Ok(())
+}
+
+// --- ServerStartupOptions ---
+
+/// Options resolved once for a directly launched app server.
+@derive(std.Eq)
+pub struct ServerStartupOptions {
+    pub auth_credentials_store: Option<str>,
+    pub model_provider: Option<str>,
+    pub model_catalog_file: Option<str>,
+    pub forced_login_method: Option<str>,
+    pub log_dir: Option<str>,
+}
+
+pub fn ServerStartupOptions.default() -> ServerStartupOptions {
+    ServerStartupOptions {
+        auth_credentials_store: .None,
+        model_provider: .None,
+        model_catalog_file: .None,
+        forced_login_method: .None,
+        log_dir: .None,
+    }
+}
+
+pub fn ServerStartupOptions.log_dir_requested(opts: ServerStartupOptions) -> bool {
+    opts.log_dir is .Some(_)
+}
+
+/// Resolve a startup path lexically against cwd without requiring existence.
+/// Preserves leading `~` component so the config loader can expand home-relative paths.
+pub fn startup_path(value: str) -> Result<str, str> needs { std.sys.Fs } {
+    if value == "~" || value.starts_with("~/") {
+        return .Ok(value.clone())
+    }
+    if value.is_empty() {
+        return .Err("cannot make an empty path absolute")
+    }
+    let combined = if value.starts_with("/") {
+        value.clone()
+    } else {
+        let cwd = std.sys.Fs.resolve(".") catch { e => { return .Err("$e") } }
+        if cwd.ends_with("/") { "${cwd}${value}" } else { "${cwd}/${value}" }
+    }
+    // Strip `.` components and redundant slashes while preserving `..` (matches Rust std::path::absolute).
+    let parts = Vec.new<str>()
+    let start: u64 = 0
+    for i in 0..combined.len() {
+        if combined.byte(i) == 47 {
+            if i > start {
+                let seg = combined[start..i].clone()
+                if seg != "." { parts.push(seg) }
+            }
+            start = i + 1
+        }
+    }
+    if start < combined.len() {
+        let seg = combined[start..combined.len()].clone()
+        if seg != "." { parts.push(seg) }
+    }
+    if parts.is_empty() {
+        return .Ok("/")
+    }
+    let out = ""
+    for p in parts {
+        out.push("/")
+        out.push(p)
+    }
+    .Ok(out)
+}
+
+pub fn ServerStartupOptions.parse_args(args: [str]) -> Result<ServerStartupOptions, str> needs { std.sys.Fs } {
+    let opts = ServerStartupOptions.default()
+    let i: u64 = 0
+    while i < args.len {
+        let arg = args[i]
+        let key = arg.clone()
+        let val_opt: Option<str> = .None
+        for j in 0..arg.len() {
+            if arg.byte(j) == 61 {
+                key = arg[0..j].clone()
+                val_opt = .Some(arg[j + 1..arg.len()].clone())
+                break
+            }
+        }
+        let val: str = match val_opt {
+            .Some(v) => { i += 1; v },
+            .None => {
+                if i + 1 >= args.len { return .Err("missing value for ${key}") }
+                let v = args[i + 1].clone()
+                i += 2
+                v
+            },
+        }
+        if key == "--auth-credentials-store" {
+            if val != "file" && val != "keyring" && val != "auto" && val != "ephemeral" {
+                return .Err("invalid value '${val}' for '--auth-credentials-store <STORE>'")
+            }
+            opts.auth_credentials_store = .Some(val)
+        } else if key == "--model-provider" {
+            if val.is_empty() {
+                return .Err("a value is required for '--model-provider <ID>' but none was supplied")
+            }
+            opts.model_provider = .Some(val)
+        } else if key == "--model-catalog-file" {
+            match startup_path(val) {
+                .Ok(resolved) => { opts.model_catalog_file = .Some(move resolved) },
+                .Err(e) => return .Err(e),
+            }
+        } else if key == "--forced-login-method" {
+            if val != "chatgpt" && val != "api" {
+                return .Err("invalid value '${val}' for '--forced-login-method <METHOD>'")
+            }
+            opts.forced_login_method = .Some(val)
+        } else if key == "--log-dir" {
+            match startup_path(val) {
+                .Ok(resolved) => { opts.log_dir = .Some(move resolved) },
+                .Err(e) => return .Err(e),
+            }
+        } else {
+            return .Err("unexpected argument '${arg}'")
+        }
+    }
+    .Ok(move opts)
+}
+
+priv fn server_option_specs(opts: ServerStartupOptions) -> Vec<(str, str, Option<TomlValue>)> {
+    let out = Vec.new<(str, str, Option<TomlValue>)>()
+    out.push(("log_dir", "--log-dir <DIR>", match opts.log_dir { .Some(s) => .Some(.String(s.clone())), .None => .None }))
+    out.push(("forced_login_method", "--forced-login-method <METHOD>", match opts.forced_login_method { .Some(s) => .Some(.String(s.clone())), .None => .None }))
+    out.push((
+        "model_catalog_json",
+        "--model-catalog-file <PATH> to select a catalog from the launch directory. For a trusted project's threads, set model_catalog_json in its .codex/config.toml instead (paths are relative to .codex). By default, model/list uses the launch catalog",
+        match opts.model_catalog_file { .Some(s) => .Some(.String(s.clone())), .None => .None },
+    ))
+    out.push(("model_provider", "--model-provider <ID>", match opts.model_provider { .Some(s) => .Some(.String(s.clone())), .None => .None }))
+    out.push(("cli_auth_credentials_store", "--auth-credentials-store <STORE>", match opts.auth_credentials_store { .Some(s) => .Some(.String(s.clone())), .None => .None }))
+    move out
+}
+
+priv fn has_raw_override_key(overrides: CliConfigOverrides, key: str) -> bool {
+    for raw in overrides.raw_overrides {
+        for i in 0..raw.len() {
+            if raw.byte(i) == 61 {
+                if std.text.trim(raw[0..i]) == key { return true }
+                break
+            }
+        }
+    }
+    false
+}
+
+/// Apply options after explicit config overrides and return migration messages.
+pub fn ServerStartupOptions.apply(opts: ServerStartupOptions, mut overrides: CliConfigOverrides) -> Vec<str> {
+    let warnings = Vec.new<str>()
+    let specs = server_option_specs(opts)
+    for (key, flag, val) in specs {
+        if has_raw_override_key(overrides, key) {
+            warnings.push("-c/--config for ${key} is deprecated. Use ${flag}.")
+        }
+        if val is .Some(v) {
+            overrides.raw_overrides.push("${key}=${v.to_toml_string()}")
+        }
+    }
+    move warnings
+}
+
+/// Group explicit overrides being migrated into one client-local launch notice.
+pub fn OverrideUsage.tui_migration_hint(usage: OverrideUsage) -> Option<str> {
+    let keys = Vec.new<str>()
+    for k in conversation_flag_keys() {
+        if usage.contains(k) { keys.push(k.clone()) }
+    }
+    for (k, _, _) in server_option_specs(ServerStartupOptions.default()) {
+        if usage.contains(k) { keys.push(k.clone()) }
+    }
+    if keys.is_empty() { return .None }
+    let joined = ""
+    for i in 0..keys.len() {
+        if i > 0 { joined.push(", ") }
+        joined.push(keys[i])
+    }
+    let hint = "-c/--config is deprecated for ${joined}."
+    if usage.contains("model") {
+        hint.push(" Use --model <MODEL> for new conversations.")
+    }
+    let only_model = keys.len() == 1 && keys[0] == "model"
+    if !only_model {
+        hint.push(" Save defaults in config.toml.")
+    }
+    let path_keys = Vec.new<str>()
+    if usage.contains("log_dir") { path_keys.push("log_dir") }
+    if usage.contains("model_catalog_json") { path_keys.push("model_catalog_json") }
+    if !path_keys.is_empty() {
+        let paths = ""
+        for i in 0..path_keys.len() {
+            if i > 0 { paths.push(" and ") }
+            paths.push(path_keys[i])
+        }
+        hint.push(" Use an absolute path for ${paths}. Relative paths start in the folder containing config.toml.")
+    }
+    .Some(hint)
+}
+
+/// Pure list of server option deprecation warning lines (without trailing newline).
+pub fn OverrideUsage.server_option_warnings(usage: OverrideUsage) -> Vec<str> {
+    let out = Vec.new<str>()
+    for (key, _, _) in server_option_specs(ServerStartupOptions.default()) {
+        if usage.contains(key) {
+            let path_hint = if key == "log_dir" || key == "model_catalog_json" {
+                " Use an absolute path to keep the same location. Relative paths resolve from the directory containing config.toml."
+            } else {
+                ""
+            }
+            let config_hint = if key == "model_catalog_json" {
+                "config.toml. A trusted project's catalog takes precedence over --profile NAME. To override that catalog, keep using -c for now."
+            } else {
+                "config.toml on the client or server that uses it. Restart a shared server after changing its startup settings. For a separate local launch, use a named profile (--profile NAME)."
+            }
+            out.push("Warning: -c/--config for ${key} is deprecated. Set ${key} in ${config_hint}${path_hint}")
+        }
+    }
+    move out
+}
+
+pub fn OverrideUsage.warn_about_server_options(usage: OverrideUsage) needs { std.sys.Stdio } {
+    for msg in usage.server_option_warnings() {
+        std.sys.Stdio.eprintln(msg)
+    }
+}

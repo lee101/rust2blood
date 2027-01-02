@@ -1,0 +1,370 @@
+
+// Credential-storage telemetry: bounded classifications, fallback policy, and originator scoping.
+
+@derive(std.Eq)
+pub struct AuthStorageOriginator {
+    priv value: str
+}
+
+pub fn AuthStorageOriginator.none() -> AuthStorageOriginator {
+    AuthStorageOriginator { value: "none" }
+}
+
+pub fn AuthStorageOriginator.from_client_name(name: str) -> AuthStorageOriginator {
+    let normalized = if name == "Codex Desktop" { "codex_desktop" } else { name }
+    AuthStorageOriginator { value: bounded_originator_tag_value(normalized) }
+}
+
+pub fn AuthStorageOriginator.as_str(o: AuthStorageOriginator) -> str {
+    o.value.clone()
+}
+
+pub shareable service AuthStorageOriginatorScope {
+    fn current() -> AuthStorageOriginator
+}
+
+pub layer AuthStorageOriginatorLayer(originator: AuthStorageOriginator): AuthStorageOriginatorScope {
+    fn current() -> AuthStorageOriginator { originator.clone() }
+}
+
+pub fn current_auth_storage_originator() -> AuthStorageOriginator needs { AuthStorageOriginatorScope } {
+    AuthStorageOriginatorScope.current()
+}
+
+@derive(Copy, std.Eq)
+pub enum CredentialKind {
+    Codex,
+    Mcp,
+}
+
+pub fn CredentialKind.as_str(k: CredentialKind) -> str {
+    match k {
+        .Codex => "codex",
+        .Mcp => "mcp",
+    }
+}
+
+@derive(Copy, std.Eq)
+pub enum StoreMode {
+    File,
+    Auto,
+    Keyring,
+    Ephemeral,
+}
+
+pub fn StoreMode.as_str(m: StoreMode) -> str {
+    match m {
+        .File => "file",
+        .Auto => "auto",
+        .Keyring => "keyring",
+        .Ephemeral => "ephemeral",
+    }
+}
+
+@derive(Copy, std.Eq)
+pub enum Store {
+    File,
+    DirectKeyring,
+    Secrets,
+    Ephemeral,
+    Multiple,
+}
+
+pub fn Store.as_str(s: Store) -> str {
+    match s {
+        .File => "file",
+        .DirectKeyring => "direct_keyring",
+        .Secrets => "secrets",
+        .Ephemeral => "ephemeral",
+        .Multiple => "multiple",
+    }
+}
+
+@derive(Copy, std.Eq)
+pub enum Operation {
+    Load,
+    Save,
+    Delete,
+    Cleanup,
+    RefreshPersist,
+}
+
+pub fn Operation.as_str(op: Operation) -> str {
+    match op {
+        .Load => "load",
+        .Save => "save",
+        .Delete => "delete",
+        .Cleanup => "cleanup",
+        .RefreshPersist => "refresh_persist",
+    }
+}
+
+@derive(Copy, std.Eq)
+pub enum StoragePhase {
+    Policy,
+    Pinned,
+}
+
+pub fn StoragePhase.as_str(p: StoragePhase) -> str {
+    match p {
+        .Policy => "policy",
+        .Pinned => "pinned",
+    }
+}
+
+@derive(Copy, std.Eq)
+priv enum StorageOutcome {
+    NotAttempted,
+    Success,
+    NotFound,
+    Error,
+}
+
+priv fn storage_outcome_str(o: StorageOutcome) -> str {
+    match o {
+        .NotAttempted => "not_attempted",
+        .Success => "success",
+        .NotFound => "not_found",
+        .Error => "error",
+    }
+}
+
+@derive(Copy, std.Eq)
+pub enum SecureIoErrorKind {
+    PermissionDenied,
+    NotConnected,
+    WouldBlock,
+    Unsupported,
+    TimedOut,
+    Other,
+}
+
+/// Stable secure-store categories shared by the aggregate and detailed save metrics.
+pub fn secure_error_kind(kind: SecureIoErrorKind) -> Option<str> {
+    match kind {
+        .PermissionDenied => .Some("access_denied"),
+        .NotConnected => .Some("unavailable"),
+        .WouldBlock => .Some("locked"),
+        .Unsupported => .Some("unsupported"),
+        .TimedOut => .Some("timeout"),
+        .Other => .None,
+    }
+}
+
+pub fn secure_error_kind_from_io(kind: std.sys.IoKind) -> Option<str> {
+    match kind {
+        .Denied | .NotPermitted => .Some("access_denied"),
+        .WouldBlock => .Some("locked"),
+        .TimedOut => .Some("timeout"),
+        .Other { code: 107i32 } => .Some("unavailable"),
+        .Other { code: 95i32 } => .Some("unsupported"),
+        _ => .None,
+    }
+}
+
+@derive(std.Eq)
+pub struct StorageObservation {
+    pub count_metric: str
+    pub duration_metric: str
+    pub duration: std.time.Duration
+    pub fallback_reason: str
+    pub tags: Vec<(str, str)>
+}
+
+pub struct StorageTelemetry {
+    priv credential_kind: CredentialKind
+    priv mode: StoreMode
+    priv selected_store: Store
+    priv actual_store: Store
+    priv operation: Operation
+    priv secure_outcome: StorageOutcome
+    priv outcome: StorageOutcome
+    priv phase: StoragePhase
+    priv secure_error: str
+    priv save_failure_stage: Option<str>
+    priv save_failure_reason: Option<str>
+    priv originator: AuthStorageOriginator
+    priv started_ns: u64
+}
+
+pub fn StorageTelemetry.new(
+    credential_kind: CredentialKind,
+    mode: StoreMode,
+    selected_store: Store,
+    operation: Operation,
+    originator: AuthStorageOriginator,
+) -> StorageTelemetry needs { std.sys.Clock } {
+    StorageTelemetry {
+        credential_kind,
+        mode,
+        selected_store,
+        actual_store: selected_store,
+        operation,
+        secure_outcome: .NotAttempted,
+        outcome: .NotAttempted,
+        phase: .Policy,
+        secure_error: "none",
+        save_failure_stage: .None,
+        save_failure_reason: .None,
+        originator: originator.clone(),
+        started_ns: std.sys.Clock.now(),
+    }
+}
+
+pub fn StorageTelemetry.with_phase(move s: StorageTelemetry, phase: StoragePhase) -> StorageTelemetry {
+    s.phase = phase
+    move s
+}
+
+pub fn StorageTelemetry.record_secure_error_kind(mut s: StorageTelemetry, kind: SecureIoErrorKind) {
+    match secure_error_kind(kind) {
+        .Some(category) => { s.secure_error = category },
+        .None => { s.secure_error = "other" },
+    }
+}
+
+pub fn StorageTelemetry.record_secure_io_kind(mut s: StorageTelemetry, kind: std.sys.IoKind) {
+    match secure_error_kind_from_io(kind) {
+        .Some(category) => { s.secure_error = category },
+        .None => { s.secure_error = "other" },
+    }
+}
+
+pub fn StorageTelemetry.record_secure_error_other(mut s: StorageTelemetry) {
+    s.secure_error = "other"
+}
+
+pub fn StorageTelemetry.record_save_failure(
+    mut s: StorageTelemetry,
+    stage: str,
+    reason: Option<str>,
+) {
+    s.save_failure_stage = .Some(stage.clone())
+    s.save_failure_reason = reason.clone()
+}
+
+priv fn record_storage_attempt(mut s: StorageTelemetry, store: Store, outcome: StorageOutcome) {
+    s.actual_store = store
+    s.outcome = outcome
+    if store == .DirectKeyring || store == .Secrets {
+        s.secure_outcome = outcome
+        if outcome != .Error {
+            s.secure_error = "none"
+            s.save_failure_stage = .None
+            s.save_failure_reason = .None
+        } else if s.secure_error == "none" {
+            s.secure_error = "other"
+        }
+    }
+}
+
+pub fn StorageTelemetry.record_load_attempt<T, E>(
+    mut s: StorageTelemetry,
+    store: Store,
+    result: Result<Option<T>, E>,
+) {
+    let outcome: StorageOutcome = match result {
+        .Ok(.Some(_)) => .Success,
+        .Ok(.None) => .NotFound,
+        .Err(_) => .Error,
+    }
+    record_storage_attempt(mut s, store, outcome)
+}
+
+pub fn StorageTelemetry.record_save_attempt<E>(
+    mut s: StorageTelemetry,
+    store: Store,
+    result: Result<(), E>,
+) {
+    let outcome: StorageOutcome = match result {
+        .Ok(()) => .Success,
+        .Err(_) => .Error,
+    }
+    record_storage_attempt(mut s, store, outcome)
+}
+
+pub fn StorageTelemetry.record_delete_attempt<E>(
+    mut s: StorageTelemetry,
+    store: Store,
+    result: Result<bool, E>,
+) {
+    let outcome: StorageOutcome = match result {
+        .Ok(true) => .Success,
+        .Ok(false) => .NotFound,
+        .Err(_) => .Error,
+    }
+    record_storage_attempt(mut s, store, outcome)
+}
+
+pub fn StorageTelemetry.build_observation(
+    s: StorageTelemetry,
+    duration: std.time.Duration,
+) -> Option<StorageObservation> {
+    if s.outcome == .NotAttempted {
+        return .None
+    }
+    let fallback = if s.mode == .Auto && s.phase == .Policy && s.actual_store == .File {
+        match s.secure_outcome {
+            .Error => "secure_error",
+            .NotFound => "secure_entry_missing",
+            _ => "none",
+        }
+    } else {
+        "none"
+    }
+    let (count_metric, duration_metric) = match s.operation {
+        .RefreshPersist => (
+            "codex.auth_storage.refresh_persist",
+            "codex.auth_storage.refresh_persist.duration",
+        ),
+        _ => (
+            "codex.auth_storage.operation",
+            "codex.auth_storage.duration",
+        ),
+    }
+    let tags = Vec.with_capacity<(str, str)>(13)
+    tags.push(("credential_kind", s.credential_kind.as_str()))
+    tags.push(("store_mode", s.mode.as_str()))
+    tags.push(("selected_store", s.selected_store.as_str()))
+    tags.push(("actual_store", s.actual_store.as_str()))
+    tags.push(("operation", s.operation.as_str()))
+    tags.push(("secure_outcome", storage_outcome_str(s.secure_outcome)))
+    tags.push(("outcome", storage_outcome_str(s.outcome)))
+    tags.push(("fallback_reason", fallback.clone()))
+    tags.push(("secure_error", s.secure_error.clone()))
+    tags.push(("storage_phase", s.phase.as_str()))
+    tags.push((ORIGINATOR_TAG, s.originator.as_str()))
+    if s.credential_kind == .Codex && s.operation == .Save && s.secure_outcome == .Error {
+        if s.save_failure_stage is .Some(stage) {
+            let reason = match s.save_failure_reason {
+                .Some(r) => r.clone(),
+                .None => if s.secure_error == "other" { "unknown" } else { s.secure_error.clone() },
+            }
+            tags.push(("failure_stage", stage.clone()))
+            tags.push(("failure_reason", move reason))
+        }
+    }
+    .Some(StorageObservation {
+        count_metric,
+        duration_metric,
+        duration,
+        fallback_reason: fallback,
+        tags: move tags,
+    })
+}
+
+pub fn StorageTelemetry.finish(
+    s: StorageTelemetry,
+    buffered: BufferedMetrics,
+) -> Option<StorageObservation> needs { std.sys.Clock } {
+    let now = std.sys.Clock.now()
+    let elapsed_ns = if now >= s.started_ns { now - s.started_ns } else { 0u64 }
+    let obs = s.build_observation(std.time.nanos(elapsed_ns))?
+    let _ = try buffered.record_operation(
+        obs.count_metric,
+        obs.duration_metric,
+        obs.duration,
+        obs.tags.view_of(),
+    )
+    .Some(move obs)
+}

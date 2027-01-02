@@ -1,0 +1,125 @@
+// Native Blood entry unit for codex-utils-cli.
+
+/// Standard type to use with the `--approval-mode` CLI option.
+@derive(Copy, std.Eq)
+pub enum ApprovalModeCliArg {
+    /// The model decides when to ask the user for approval.
+    OnRequest,
+    /// Never ask for user approval. Execution failures are immediately returned to the model.
+    Never,
+}
+
+pub fn ApprovalModeCliArg.parse(value: str) -> Result<ApprovalModeCliArg, str> {
+    match value {
+        "on-request" => .Ok(.OnRequest),
+        "never" => .Ok(.Never),
+        _ => .Err("invalid approval mode: ${value}"),
+    }
+}
+
+pub fn ApprovalModeCliArg.as_str(value: ApprovalModeCliArg) -> str {
+    match value {
+        .OnRequest => "on-request",
+        .Never => "never",
+    }
+}
+
+pub fn ApprovalModeCliArg.to_ask_for_approval(value: ApprovalModeCliArg) -> @codex-protocol@.AskForApproval {
+    match value {
+        .OnRequest => .OnRequest,
+        .Never => .Never,
+    }
+}
+
+/// Standard type to use with the `--sandbox` (`-s`) CLI option.
+@derive(Copy, std.Eq)
+pub enum SandboxModeCliArg {
+    ReadOnly,
+    WorkspaceWrite,
+    DangerFullAccess,
+}
+
+pub fn SandboxModeCliArg.parse(value: str) -> Result<SandboxModeCliArg, str> {
+    match value {
+        "read-only" => .Ok(.ReadOnly),
+        "workspace-write" => .Ok(.WorkspaceWrite),
+        "danger-full-access" => .Ok(.DangerFullAccess),
+        _ => .Err("invalid sandbox mode: ${value}"),
+    }
+}
+
+pub fn SandboxModeCliArg.as_str(value: SandboxModeCliArg) -> str {
+    match value {
+        .ReadOnly => "read-only",
+        .WorkspaceWrite => "workspace-write",
+        .DangerFullAccess => "danger-full-access",
+    }
+}
+
+pub fn SandboxModeCliArg.to_sandbox_mode(value: SandboxModeCliArg) -> @codex-protocol@.SandboxMode {
+    match value {
+        .ReadOnly => .ReadOnly,
+        .WorkspaceWrite => .WorkspaceWrite,
+        .DangerFullAccess => .DangerFullAccess,
+    }
+}
+
+/// Format environment variable names and key-value pairs with redacted values.
+pub fn format_env_display(env: Option<Map<str, str>>, env_vars: [str]) -> str {
+    let parts = Vec.new<str>()
+    if env is .Some(map) {
+        let keys = map.keys()
+        keys.sort()
+        for k in keys {
+            parts.push("${k}=*****")
+        }
+    }
+    for v in env_vars {
+        parts.push("${v}=*****")
+    }
+    if parts.is_empty() {
+        return "-"
+    }
+    let out = ""
+    for i in 0..parts.len() {
+        if i > 0 { out.push(", ") }
+        out.push(parts[i])
+    }
+    out
+}
+
+/// Shared formatting for user-facing `codex resume` command hints.
+pub fn resume_command(thread_name: Option<str>, thread_id: Option<@codex-protocol@.ThreadId>) -> Option<str> {
+    let target: Option<str> = match thread_name {
+        .Some(name) => if !name.is_empty() { .Some(name.clone()) } else {
+            match thread_id {
+                .Some(id) => .Some("$id"),
+                .None => .None,
+            }
+        },
+        .None => match thread_id {
+            .Some(id) => .Some("$id"),
+            .None => .None,
+        },
+    }
+    let .Some(t) = target else { return .None }
+    let needs_double_dash = t.starts_with("-")
+    let tokens = Vec.new<str>()
+    tokens.push(t)
+    let escaped = @codex-shell-command@.shlex_join(tokens.view_of())
+    if needs_double_dash {
+        .Some("codex resume -- ${escaped}")
+    } else {
+        .Some("codex resume ${escaped}")
+    }
+}
+
+pub fn resume_hint(thread_name: Option<str>, thread_id: Option<@codex-protocol@.ThreadId>) -> Option<str> {
+    let .Some(id) = thread_id else { return .None }
+    if thread_name is .Some(name) {
+        if !name.is_empty() {
+            return .Some("codex resume, then select ${name} ($id)")
+        }
+    }
+    resume_command(.None, .Some(id))
+}

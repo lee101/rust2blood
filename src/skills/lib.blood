@@ -1,0 +1,270 @@
+// Native Blood port of codex-skills.
+
+/// The bundled settings skill is offered only when its tools are enabled.
+pub const SETTINGS_SKILL_NAME: str = "match-settings-to-the-task"
+
+priv const SYSTEM_SKILLS_DIR_NAME: str = ".system"
+priv const SKILLS_DIR_NAME: str = "skills"
+priv const SYSTEM_SKILLS_MARKER_FILENAME: str = ".codex-system-skills.marker"
+priv const SYSTEM_SKILLS_MARKER_SALT: str = "v1"
+
+@derive(std.Eq)
+pub enum SystemSkillsError {
+    Io { action: str, message: str },
+}
+
+impl std.Show for SystemSkillsError {
+    fn show(e: Self, mut out: str) {
+        match e {
+            .Io { action, message } => out.push("io error while $action: $message"),
+        }
+    }
+}
+
+priv fn sys_io_err(action: str, err: std.sys.IoError) -> SystemSkillsError {
+    .Io {
+        action: action.clone(),
+        message: std.text.show(err),
+    }
+}
+
+/// Returns the on-disk cache location for embedded system skills from an absolute CODEX_HOME.
+pub fn system_cache_root_dir(
+    codex_home: @codex-utils-absolute-path@.AbsolutePathBuf,
+) -> @codex-utils-absolute-path@.AbsolutePathBuf needs { std.sys.Env } {
+    codex_home.join(SKILLS_DIR_NAME).join(SYSTEM_SKILLS_DIR_NAME)
+}
+
+/// Installs embedded system skills into `CODEX_HOME/skills/.system`.
+///
+/// Clears any existing system skills directory first and then writes the embedded
+/// skills directory into place.
+///
+/// To avoid doing unnecessary work on every startup, a marker file is written
+/// with a fingerprint of the embedded directory. When the marker matches, the
+/// install is skipped.
+pub fn install_system_skills(
+    codex_home: @codex-utils-absolute-path@.AbsolutePathBuf,
+) needs { std.sys.Fs, std.sys.Env } fails { SystemSkillsError } {
+    let skills_root_dir = codex_home.join(SKILLS_DIR_NAME)
+    std.sys.Fs.make_dir_all(skills_root_dir.as_path()) catch {
+        err => { fail sys_io_err("create skills root dir", err) }
+    }
+
+    let dest_system = system_cache_root_dir(codex_home)
+    let marker_path = dest_system.join(SYSTEM_SKILLS_MARKER_FILENAME)
+    let expected_fingerprint = embedded_system_skills_fingerprint()
+
+    let dest_is_dir = match try std.sys.Fs.stat_follow_os(std.path.OsPath.from_str(dest_system.as_path())) {
+        .Ok(info) => info.kind is .Dir,
+        .Err(_) => false,
+    }
+    if dest_is_dir {
+        let existing = read_marker(marker_path) catch { _ => "" }
+        if !existing.is_empty() && existing == expected_fingerprint {
+            return
+        }
+    }
+
+    let dest_exists = std.sys.Fs.exists(dest_system.as_path()) catch { _ => false }
+    if dest_exists {
+        std.sys.Fs.remove_tree(dest_system.as_path()) catch {
+            err => { fail sys_io_err("remove existing system skills dir", err) }
+        }
+    }
+
+    write_embedded_system_skills(dest_system)?
+    let marker_body = "$expected_fingerprint\n"
+    std.sys.Fs.write(marker_path.as_path(), std.bytes.of_str(marker_body)) catch {
+        err => { fail sys_io_err("write system skills marker", err) }
+    }
+}
+
+priv fn read_marker(
+    path: @codex-utils-absolute-path@.AbsolutePathBuf,
+) -> str needs { std.sys.Fs } fails { SystemSkillsError } {
+    let bytes = std.sys.Fs.read(path.as_path()) catch {
+        err => { fail sys_io_err("read system skills marker", err) }
+    }
+    let text = std.text.from_utf8_slice(bytes) catch {
+        _ => { fail .Io { action: "read system skills marker", message: "invalid UTF-8" } }
+    }
+    text.trim().clone()
+}
+
+priv fn write_embedded_system_skills(
+    dest: @codex-utils-absolute-path@.AbsolutePathBuf,
+) needs { std.sys.Fs, std.sys.Env } fails { SystemSkillsError } {
+    std.sys.Fs.make_dir_all(dest.as_path()) catch {
+        err => { fail sys_io_err("create system skills dir", err) }
+    }
+    for rel_dir in bundled_system_skill_dirs() {
+        let subdir_dest = dest.join(rel_dir)
+        std.sys.Fs.make_dir_all(subdir_dest.as_path()) catch {
+            err => { fail sys_io_err("create system skills subdir", err) }
+        }
+    }
+    for entry in bundled_system_skill_files() {
+        let path = dest.join(entry.0)
+        if path.parent() is .Some(parent) {
+            std.sys.Fs.make_dir_all(parent.as_path()) catch {
+                err => { fail sys_io_err("create system skills file parent", err) }
+            }
+        }
+        std.sys.Fs.write(path.as_path(), entry.1) catch {
+            err => { fail sys_io_err("write system skill file", err) }
+        }
+    }
+}
+
+// --- Exact SipHash-1-3(0, 0) matching Rust std::collections::hash_map::DefaultHasher ---
+
+priv struct Sip13State {
+    v0: u64,
+    v1: u64,
+    v2: u64,
+    v3: u64,
+    tail: u64,
+    ntail: u64,
+    length: u64,
+}
+
+priv fn sip13_new() -> Sip13State {
+    Sip13State {
+        v0: 0x736f6d6570736575u64,
+        v1: 0x646f72616e646f6du64,
+        v2: 0x6c7967656e657261u64,
+        v3: 0x7465646279746573u64,
+        tail: 0u64,
+        ntail: 0u64,
+        length: 0u64,
+    }
+}
+
+priv fn rotl64(x: u64, b: u64) -> u64 {
+    (x << b) | (x >> (64u64 - b))
+}
+
+priv fn sip13_round(mut s: Sip13State) {
+    s.v0 = std.u64.wrapping_add(s.v0, s.v1)
+    s.v1 = rotl64(s.v1, 13u64)
+    s.v1 = s.v1 ^ s.v0
+    s.v0 = rotl64(s.v0, 32u64)
+    s.v2 = std.u64.wrapping_add(s.v2, s.v3)
+    s.v3 = rotl64(s.v3, 16u64)
+    s.v3 = s.v3 ^ s.v2
+    s.v0 = std.u64.wrapping_add(s.v0, s.v3)
+    s.v3 = rotl64(s.v3, 21u64)
+    s.v3 = s.v3 ^ s.v0
+    s.v2 = std.u64.wrapping_add(s.v2, s.v1)
+    s.v1 = rotl64(s.v1, 17u64)
+    s.v1 = s.v1 ^ s.v2
+    s.v2 = rotl64(s.v2, 32u64)
+}
+
+priv fn sip13_write_bytes(mut s: Sip13State, data: [u8]) {
+    let i: u64 = 0
+    while i < data.len {
+        let b = data[i].to_u64()
+        s.tail = s.tail | (b << (s.ntail * 8u64))
+        s.ntail += 1
+        s.length = std.u64.wrapping_add(s.length, 1u64)
+        if s.ntail == 8u64 {
+            let m = s.tail
+            s.v3 = s.v3 ^ m
+            sip13_round(mut s)
+            s.v0 = s.v0 ^ m
+            s.tail = 0u64
+            s.ntail = 0u64
+        }
+        i += 1
+    }
+}
+
+priv fn sip13_write_u8(mut s: Sip13State, b: u8) {
+    let arr: [u8; 1] = [b]
+    sip13_write_bytes(mut s, arr)
+}
+
+priv fn sip13_write_u64_le(mut s: Sip13State, v: u64) {
+    let arr: [u8; 8] = [
+        (v & 255u64).to_u8(),
+        ((v >> 8u64) & 255u64).to_u8(),
+        ((v >> 16u64) & 255u64).to_u8(),
+        ((v >> 24u64) & 255u64).to_u8(),
+        ((v >> 32u64) & 255u64).to_u8(),
+        ((v >> 40u64) & 255u64).to_u8(),
+        ((v >> 48u64) & 255u64).to_u8(),
+        ((v >> 56u64) & 255u64).to_u8(),
+    ]
+    sip13_write_bytes(mut s, arr)
+}
+
+priv fn sip13_hash_str(mut s: Sip13State, text: str) {
+    // Rust str::hash calls write(bytes); write_u8(0xff)
+    sip13_write_bytes(mut s, std.bytes.of_str(text))
+    sip13_write_u8(mut s, 0xffu8)
+}
+
+priv fn sip13_hash_byte_slice(mut s: Sip13State, bytes: [u8]) {
+    // Rust [u8]::hash calls write_length_prefix(len) (= write_usize(len)) then write(bytes)
+    sip13_write_u64_le(mut s, bytes.len)
+    sip13_write_bytes(mut s, bytes)
+}
+
+priv fn sip13_finish(mut s: Sip13State) -> u64 {
+    let b = ((s.length & 255u64) << 56u64) | s.tail
+    s.v3 = s.v3 ^ b
+    sip13_round(mut s)
+    s.v0 = s.v0 ^ b
+    s.v2 = s.v2 ^ 0xffu64
+    sip13_round(mut s)
+    sip13_round(mut s)
+    sip13_round(mut s)
+    s.v0 ^ s.v1 ^ s.v2 ^ s.v3
+}
+
+priv fn format_u64_hex_lower(v: u64) -> str {
+    if v == 0u64 { return "0" }
+    let hex_chars = "0123456789abcdef"
+    let out = ""
+    let started = false
+    let shift: u64 = 60u64
+    loop {
+        let nib = ((v >> shift) & 15u64)
+        if nib != 0u64 || started {
+            started = true
+            std.text.push_scalar(mut out, hex_chars.byte(nib).to_u32())
+        }
+        if shift == 0u64 { break }
+        shift -= 4u64
+    }
+    move out
+}
+
+priv fn embedded_system_skills_fingerprint() -> str {
+    let items = Vec.new<(str, Option<u64>)>()
+    for d in bundled_system_skill_dirs() {
+        items.push((d.clone(), .None))
+    }
+    for f in bundled_system_skill_files() {
+        let fh = sip13_new()
+        sip13_hash_byte_slice(mut fh, f.1)
+        items.push((f.0.clone(), .Some(sip13_finish(mut fh))))
+    }
+    items.sort_by { a, b => std.text.cmp(a.0, b.0) }
+
+    let h = sip13_new()
+    sip13_hash_str(mut h, SYSTEM_SKILLS_MARKER_SALT)
+    for item in items {
+        sip13_hash_str(mut h, item.0)
+        match item.1 {
+            .None => sip13_write_u64_le(mut h, 0u64),
+            .Some(v) => {
+                sip13_write_u64_le(mut h, 1u64)
+                sip13_write_u64_le(mut h, v)
+            },
+        }
+    }
+    format_u64_hex_lower(sip13_finish(mut h))
+}

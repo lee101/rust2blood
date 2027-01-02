@@ -1,0 +1,205 @@
+// Implicit skill invocation detection from shell commands.
+
+/// A skill document read or script execution identified in a shell command.
+@derive(std.Eq)
+pub enum ImplicitSkillAccess {
+    Document(@codex-utils-path-uri@.PathUri),
+    Script(@codex-utils-path-uri@.PathUri),
+}
+
+/// Provides the indexed skill lookups used to recognize implicit invocations.
+pub service ImplicitSkillLookup {
+    fn implicit_skill_for_scripts_dir(path: @codex-utils-absolute-path@.AbsolutePathBuf) -> Option<SkillMetadata>
+    fn implicit_skill_for_doc_path(path: @codex-utils-absolute-path@.AbsolutePathBuf) -> Option<SkillMetadata>
+}
+
+pub layer MapImplicitSkillLookup(
+    by_scripts_dir: Map<@codex-utils-absolute-path@.AbsolutePathBuf, SkillMetadata>,
+    by_doc_path: Map<@codex-utils-absolute-path@.AbsolutePathBuf, SkillMetadata>,
+): ImplicitSkillLookup {
+    fn implicit_skill_for_scripts_dir(path: @codex-utils-absolute-path@.AbsolutePathBuf) -> Option<SkillMetadata> {
+        by_scripts_dir.get_cloned(path)
+    }
+    fn implicit_skill_for_doc_path(path: @codex-utils-absolute-path@.AbsolutePathBuf) -> Option<SkillMetadata> {
+        by_doc_path.get_cloned(path)
+    }
+}
+
+pub fn detect_implicit_skill_invocation_for_command(
+    command: str,
+    workdir_in: @codex-utils-absolute-path@.AbsolutePathBuf,
+) -> Option<SkillMetadata> needs { ImplicitSkillLookup, std.sys.Fs, std.sys.Env } {
+    let workdir = canonicalize_if_exists(workdir_in)
+    let tokens = if @codex-utils-path-uri@.PathConvention.native() == .Windows {
+        @codex-shell-command@.tokenize_powershell_command(command)
+    } else {
+        tokenize_command(command)
+    }
+
+    if detect_skill_script_run(tokens, workdir) is .Some(candidate) {
+        return .Some(move candidate)
+    }
+    detect_skill_doc_read(tokens, workdir)
+}
+
+/// Resolves statically recognizable skill accesses without consulting the host filesystem.
+pub fn implicit_skill_accesses_for_command(
+    command: str,
+    workdir: @codex-utils-path-uri@.PathUri,
+) -> Vec<ImplicitSkillAccess> {
+    let tokens = if workdir.infer_path_convention() == .Some(.Windows) {
+        @codex-shell-command@.tokenize_powershell_command(command)
+    } else {
+        tokenize_command(command)
+    }
+    let accesses = Vec.new<ImplicitSkillAccess>()
+    if script_run_token(tokens) is .Some(script) {
+        if (try workdir.join(script)) is .Ok(path) {
+            accesses.push(.Script(move path))
+        }
+    }
+
+    for parsed in @codex-shell-command@.parse_command_impl(tokens) {
+        if parsed is @codex-protocol@.ParsedCommand.Read { path, .. } {
+            if (try workdir.join(path)) is .Ok(joined) {
+                accesses.push(.Document(move joined))
+            }
+        }
+    }
+
+    move accesses
+}
+
+priv fn tokenize_command(command: str) -> Vec<str> {
+    match @codex-shell-command@.shlex_split(command) {
+        .Some(tokens) => move tokens,
+        .None => split_ascii_and_unicode_ws(command),
+    }
+}
+
+priv fn split_ascii_and_unicode_ws(s: str) -> Vec<str> {
+    let out = Vec.new<str>()
+    let n = s.len()
+    let i: u64 = 0
+    while i < n {
+        while i < n {
+            let b = s.byte(i)
+            if b < 128 {
+                if b == 32u8 || b == 9u8 || b == 10u8 || b == 11u8 || b == 12u8 || b == 13u8 {
+                    i += 1
+                } else {
+                    break
+                }
+            } else {
+                let dec = std.text.decode_char(s, i)
+                if std.text.is_whitespace(dec.c) {
+                    i += dec.len
+                } else {
+                    break
+                }
+            }
+        }
+        if i >= n { break }
+        let start = i
+        while i < n {
+            let b = s.byte(i)
+            if b < 128 {
+                if b == 32u8 || b == 9u8 || b == 10u8 || b == 11u8 || b == 12u8 || b == 13u8 {
+                    break
+                }
+                i += 1
+            } else {
+                let dec = std.text.decode_char(s, i)
+                if std.text.is_whitespace(dec.c) {
+                    break
+                }
+                i += dec.len
+            }
+        }
+        out.push(s[start..i].clone())
+    }
+    move out
+}
+
+priv fn script_run_token(tokens: [str]) -> Option<str> {
+    if tokens.len == 0 { return .None }
+    let runner = std.text.ascii_lower_str(command_basename(tokens[0]))
+    if runner.ends_with(".exe") {
+        runner = runner[0..runner.len() - 4].clone()
+    }
+    let is_runner = runner == "python"
+        || runner == "python3"
+        || runner == "bash"
+        || runner == "zsh"
+        || runner == "sh"
+        || runner == "node"
+        || runner == "deno"
+        || runner == "ruby"
+        || runner == "perl"
+        || runner == "pwsh"
+    if !is_runner { return .None }
+
+    let script_token: Option<str> = .None
+    for i in 1..tokens.len {
+        let tok = tokens[i]
+        if tok == "--" || tok.starts_with("-") {
+            continue
+        }
+        script_token = .Some(tok.clone())
+        break
+    }
+    let .Some(script) = script_token else { return .None }
+    let lower = std.text.ascii_lower_str(script)
+    let is_script = lower.ends_with(".py")
+        || lower.ends_with(".sh")
+        || lower.ends_with(".js")
+        || lower.ends_with(".ts")
+        || lower.ends_with(".rb")
+        || lower.ends_with(".pl")
+        || lower.ends_with(".ps1")
+    if is_script { .Some(move script) } else { .None }
+}
+
+priv fn detect_skill_script_run(
+    tokens: [str],
+    workdir: @codex-utils-absolute-path@.AbsolutePathBuf,
+) -> Option<SkillMetadata> needs { ImplicitSkillLookup, std.sys.Fs, std.sys.Env } {
+    let .Some(script_token) = script_run_token(tokens) else { return .None }
+    let script_path = canonicalize_if_exists(workdir.join(script_token))
+    for path in script_path.ancestors() {
+        if ImplicitSkillLookup.implicit_skill_for_scripts_dir(path) is .Some(candidate) {
+            return .Some(move candidate)
+        }
+    }
+    .None
+}
+
+priv fn detect_skill_doc_read(
+    tokens: [str],
+    workdir: @codex-utils-absolute-path@.AbsolutePathBuf,
+) -> Option<SkillMetadata> needs { ImplicitSkillLookup, std.sys.Fs, std.sys.Env } {
+    for cmd in @codex-shell-command@.parse_command_impl(tokens) {
+        if cmd is @codex-protocol@.ParsedCommand.Read { path, .. } {
+            let candidate_path = canonicalize_if_exists(workdir.join(path))
+            if ImplicitSkillLookup.implicit_skill_for_doc_path(candidate_path) is .Some(candidate) {
+                return .Some(move candidate)
+            }
+        }
+    }
+    .None
+}
+
+priv fn command_basename(command: str) -> str {
+    let trimmed = command.clone()
+    while trimmed.len() > 1 && trimmed.byte(trimmed.len() - 1) == 47u8 {
+        trimmed = trimmed[0..trimmed.len() - 1].clone()
+    }
+    let name = std.path.file_name(trimmed) catch { _ => command.clone() }
+    if name.is_empty() { command.clone() } else { move name }
+}
+
+priv fn canonicalize_if_exists(
+    path: @codex-utils-absolute-path@.AbsolutePathBuf,
+) -> @codex-utils-absolute-path@.AbsolutePathBuf needs { std.sys.Fs } {
+    path.canonicalize() catch { _ => path.clone() }
+}

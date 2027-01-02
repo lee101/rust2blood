@@ -1,0 +1,590 @@
+// Native Blood port of codex-worktree.
+
+@derive(std.Eq)
+pub struct WorktreeError {
+    pub message: str,
+}
+
+impl std.Show for WorktreeError {
+    fn show(e: Self, mut out: str) {
+        out.push(e.message)
+    }
+}
+
+pub fn WorktreeError.new(message: str) -> WorktreeError {
+    WorktreeError { message: message.clone() }
+}
+
+priv fn wt_err(message: str) -> WorktreeError {
+    WorktreeError { message: message.clone() }
+}
+
+priv fn wt_ctx(context: str, cause: str) -> WorktreeError {
+    if cause.is_empty() {
+        WorktreeError { message: context.clone() }
+    } else {
+        WorktreeError { message: "$context: $cause" }
+    }
+}
+
+/// A Desktop-compatible checkout and the cwd that should be used to start its thread.
+@derive(std.Eq, std.Json)
+pub struct ManagedWorktree {
+    pub root: str,
+    pub cwd: str,
+    @std.Json(rename: "sourceRoot") pub source_root: str,
+    @std.Json(rename: "sourceCwd") pub source_cwd: str,
+    @std.Json(rename: "headSha") pub head_sha: str,
+    /// A UTF-8 branch label, when available; absence does not imply detached HEAD.
+    pub branch: Option<str>,
+}
+
+@derive(std.Eq)
+pub struct CreateWorktree {
+    pub source_cwd: str,
+    pub base: Option<str>,
+}
+
+/// Creates and identifies worktrees using the existing Codex Desktop contract.
+@derive(std.Eq)
+pub struct WorktreeManager {
+    priv settings: WorktreeSettings,
+}
+
+pub fn WorktreeManager.new(settings: WorktreeSettings) -> WorktreeManager {
+    WorktreeManager {
+        settings: WorktreeSettings {
+            root: wt_simplify_path(settings.root),
+            auto_cleanup_enabled: settings.auto_cleanup_enabled,
+            keep_count: settings.keep_count,
+        },
+    }
+}
+
+pub fn WorktreeManager.settings(m: WorktreeManager) -> view WorktreeSettings from { m } {
+    m.settings
+}
+
+pub fn WorktreeManager.create(
+    m: WorktreeManager,
+    request: CreateWorktree,
+) -> ManagedWorktree needs { std.sys.Fs, std.sys.Process, std.sys.Env, std.sys.Random } fails { WorktreeError } {
+    if !std.path.is_abs(m.settings.root) {
+        fail wt_err("managed worktree root must be an absolute path")
+    }
+
+    let source_cwd = wt_canonicalize(request.source_cwd) catch {
+        err => { fail wt_ctx("cannot resolve ${request.source_cwd}", err.message) }
+    }
+    let source_root = wt_repository_root(source_cwd)?
+    let relative_cwd = wt_strip_prefix(source_cwd, source_root) ?? {
+        fail wt_err("working directory is outside the repository root")
+    }
+    let repository_name = wt_file_name(source_root) ?? {
+        fail wt_err("repository root has no directory name")
+    }
+    let base_ref = match request.base {
+        .Some(b) => b.clone(),
+        .None => "HEAD",
+    }
+    let revision = "$base_ref^{commit}"
+    let head_sha = wt_git_stdout(
+        source_root,
+        ["rev-parse", "--verify", "--end-of-options", revision],
+    )?
+    let root = wt_allocate_worktree_root(m.settings.root, repository_name)?
+
+    let add_ok = true
+    let add_err_msg = ""
+    let _ = wt_git_output(
+        source_root,
+        .WorkingTree,
+        ["worktree", "add", "--detach", "--no-checkout", root.clone(), head_sha.clone()],
+    ) catch {
+        err => {
+            add_ok = false
+            add_err_msg = err.message.clone()
+            std.sys.BytesOutput {
+                status: .Unknown,
+                stdout: Vec.new<u8>(),
+                stderr: Vec.new<u8>(),
+                timed_out: false,
+                truncated: false,
+                spawn: .None,
+            }
+        }
+    }
+    if !add_ok {
+        wt_remove_empty_bucket(root)
+        fail wt_ctx("cannot create managed worktree", add_err_msg)
+    }
+
+    // Write only the destination's config, without changing shared settings or
+    // enabling worktreeConfig for the source repository.
+    let pop_ok = true
+    let pop_err_msg = ""
+    let _ = wt_populate_worktree(root, head_sha) catch {
+        err => {
+            pop_ok = false
+            pop_err_msg = err.message.clone()
+        }
+    }
+    if !pop_ok {
+        wt_remove_worktree(source_root, root) catch {
+            rb_err => { fail wt_ctx("cannot roll back an incomplete managed worktree", rb_err.message) }
+        }
+        fail wt_ctx("cannot populate managed worktree", pop_err_msg)
+    }
+
+    let cwd = wt_join_rel(root, relative_cwd)
+    if !wt_is_safe_worktree_cwd(root, cwd) {
+        wt_remove_worktree(source_root, root) catch {
+            rb_err => { fail wt_ctx("cannot roll back a worktree missing its working directory", rb_err.message) }
+        }
+        fail wt_err("requested base does not contain a safe working directory $relative_cwd")
+    }
+
+    ManagedWorktree {
+        cwd: move cwd,
+        root: move root,
+        source_root: move source_root,
+        source_cwd: move source_cwd,
+        head_sha: move head_sha,
+        branch: .None,
+    }
+}
+
+priv fn wt_populate_worktree(
+    root: str,
+    head_sha: str,
+) needs { std.sys.Process, std.sys.Env } fails { WorktreeError } {
+    let config = wt_git_path(
+        root,
+        ["rev-parse", "--path-format=absolute", "--git-path", "config.worktree"],
+    )?
+    let _ = wt_git_output(
+        root,
+        .Metadata,
+        ["config", "--file", config.clone(), "core.worktree", root.clone()],
+    )?
+    let _ = wt_git_output(
+        root,
+        .WorkingTree,
+        ["--work-tree=.", "reset", "--hard", "--no-recurse-submodules", head_sha.clone()],
+    )?
+}
+
+pub fn WorktreeManager.list(
+    m: WorktreeManager,
+    source_cwd_in: str,
+) -> Vec<ManagedWorktree> needs { std.sys.Fs, std.sys.Process, std.sys.Env } fails { WorktreeError } {
+    let source_cwd = wt_canonicalize(source_cwd_in) catch {
+        err => { fail wt_ctx("cannot resolve $source_cwd_in", err.message) }
+    }
+    let source_root = wt_repository_root(source_cwd)?
+    let relative_cwd = wt_strip_prefix(source_cwd, source_root) ?? {
+        fail wt_err("working directory is outside the repository root")
+    }
+    let managed_root = wt_canonicalize(m.settings.root) catch { _ => m.settings.root.clone() }
+    let source_common_dir = wt_resolve_git_path(source_root, "--git-common-dir")?
+    let output = wt_git_output(
+        source_cwd,
+        .Metadata,
+        ["worktree", "list", "--porcelain", "-z"],
+    )?
+
+    let fields = wt_split_bytes(output.stdout, 0)
+    let worktrees = Vec.new<ManagedWorktree>()
+
+    let field_idx: u64 = 0
+    while field_idx < fields.len() {
+        // Skip empty field separators between porcelain records.
+        if fields[field_idx].is_empty() {
+            field_idx += 1
+            continue
+        }
+        let root: Option<str> = .None
+        let head_sha: Option<str> = .None
+        let branch_bytes: Option<Vec<u8>> = .None
+
+        while field_idx < fields.len() && !fields[field_idx].is_empty() {
+            let field = fields[field_idx]
+            if wt_bytes_starts_with(field, "worktree ") {
+                let slice = wt_slice_from(field, 9)
+                root = .Some(wt_git_path_from_bytes(slice)?)
+            } else if wt_bytes_starts_with(field, "HEAD ") {
+                let slice = wt_slice_from(field, 5)
+                let head = std.text.from_utf8_slice(slice) catch {
+                    _ => { fail wt_err("worktree HEAD is not valid UTF-8") }
+                }
+                head_sha = .Some(move head)
+            } else if wt_bytes_starts_with(field, "branch ") {
+                let slice = wt_slice_from(field, 7)
+                if wt_bytes_starts_with(slice, "refs/heads/") {
+                    branch_bytes = .Some(wt_slice_from(slice, 11))
+                } else {
+                    branch_bytes = .Some(move slice)
+                }
+            }
+            field_idx += 1
+        }
+
+        let .Some(wt_root) = root else { continue }
+        let .Some(bucket) = wt_parent_dir(wt_root) else { continue }
+        // Keep aliases from changing which registration supplies the metadata.
+        if !wt_is_real_dir(wt_root) || !wt_is_real_dir(bucket) {
+            continue
+        }
+        let canonical_root = wt_canonicalize(wt_root) catch { _ => wt_root.clone() }
+        let linked_git_file = wt_is_real_file(wt_join_path(canonical_root, ".git"))
+        if !wt_has_managed_layout(managed_root, canonical_root) || !linked_git_file {
+            continue
+        }
+        let common_dir = wt_linked_worktree_common_dir(canonical_root) catch { _ => { continue } }
+        if common_dir != source_common_dir {
+            continue
+        }
+        // A different linked checkout can occupy a stale registration's path.
+        // Require its administration directory to point back to this checkout.
+        let git_dir = wt_resolve_git_path(canonical_root, "--git-dir") catch { _ => { continue } }
+        let backlink_raw = std.sys.Fs.read(wt_join_path(git_dir, "gitdir")) catch { _ => { continue } }
+        let backlink_trimmed = wt_strip_trailing_nl(backlink_raw)
+        let backlink_path = wt_git_path_from_bytes(backlink_trimmed) catch { _ => { continue } }
+        let backlink_joined = wt_join_path(git_dir, backlink_path)
+        let backlink = wt_canonicalize(backlink_joined) catch { _ => { continue } }
+        let git_file = wt_canonicalize(wt_join_path(canonical_root, ".git")) catch { _ => { continue } }
+        if backlink != git_file {
+            continue
+        }
+        let cwd = wt_join_rel(wt_root, relative_cwd)
+        if !wt_is_safe_worktree_cwd(canonical_root, cwd) {
+            continue
+        }
+
+        let .Some(sha) = head_sha else {
+            fail wt_err("managed worktree $wt_root has no HEAD")
+        }
+        let branch: Option<str> = match branch_bytes {
+            .Some(b) => {
+                let s = std.text.from_utf8_slice(b) catch { _ => { "" } }
+                if s.is_empty() && !b.is_empty() { .None } else { .Some(move s) }
+            },
+            .None => .None,
+        }
+        worktrees.push(ManagedWorktree {
+            cwd: move cwd,
+            root: move wt_root,
+            source_root: source_root.clone(),
+            source_cwd: source_cwd.clone(),
+            head_sha: move sha,
+            branch: move branch,
+        })
+    }
+
+    worktrees.sort_by { a, b => std.text.cmp(a.root, b.root) }
+    move worktrees
+}
+
+pub fn WorktreeManager.bind_thread(
+    m: WorktreeManager,
+    checkout: str,
+    thread_id: str,
+) needs { std.sys.Fs, std.sys.Process, std.sys.Env, std.sys.Random } fails { WorktreeError } {
+    let resolved = wt_managed_checkout(m.settings, checkout)?
+    wt_metadata_bind_thread(resolved, thread_id)?
+}
+
+pub fn WorktreeManager.owner(
+    m: WorktreeManager,
+    checkout: str,
+) -> Option<str> needs { std.sys.Fs, std.sys.Process, std.sys.Env } fails { WorktreeError } {
+    let resolved = wt_managed_checkout(m.settings, checkout)?
+    wt_metadata_owner(resolved)?
+}
+
+/// Remove a currently registered checkout from this repository, refusing local changes.
+pub fn WorktreeManager.remove(
+    m: WorktreeManager,
+    source_cwd_in: str,
+    root: str,
+) needs { std.sys.Fs, std.sys.Process, std.sys.Env } fails { WorktreeError } {
+    let listed = m.list(source_cwd_in)?
+    let found: Option<ManagedWorktree> = .None
+    for item in listed {
+        if item.root == root {
+            found = .Some(item.clone())
+            break
+        }
+    }
+    let .Some(checkout) = found else {
+        fail wt_err("$root is not a managed worktree in this repository")
+    }
+    let source_cwd = wt_canonicalize(source_cwd_in) catch {
+        err => { fail wt_ctx("cannot resolve current directory $source_cwd_in", err.message) }
+    }
+    let checkout_root = wt_canonicalize(checkout.root) catch {
+        err => { fail wt_ctx("cannot resolve worktree ${checkout.root}", err.message) }
+    }
+    if wt_path_starts_with(source_cwd, checkout_root) {
+        fail wt_err("switch to another checkout before deleting the current worktree")
+    }
+    let ignored = wt_git_output(
+        checkout.root,
+        .WorkingTree,
+        ["ls-files", "--others", "--ignored", "--exclude-standard", "-z"],
+    )?
+    if ignored.stdout.len() > 0 {
+        fail wt_err("worktree contains ignored local files; remove them before deleting it")
+    }
+    let _ = wt_git_output(
+        checkout.source_root,
+        .WorkingTree,
+        ["worktree", "remove", root.clone()],
+    )?
+    wt_remove_empty_bucket(root)
+}
+
+priv fn wt_managed_checkout(
+    settings: WorktreeSettings,
+    checkout_in: str,
+) -> str needs { std.sys.Fs, std.sys.Process, std.sys.Env } fails { WorktreeError } {
+    let managed_root = wt_canonicalize(settings.root) catch {
+        err => { fail wt_ctx("cannot resolve managed worktree root ${settings.root}", err.message) }
+    }
+    let checkout = wt_canonicalize(checkout_in) catch {
+        err => { fail wt_ctx("cannot resolve worktree $checkout_in", err.message) }
+    }
+    if !wt_has_managed_layout(managed_root, checkout) {
+        fail wt_err("$checkout is not a managed worktree")
+    }
+    let _ = wt_linked_worktree_common_dir(checkout)?
+    move checkout
+}
+
+priv fn wt_remove_worktree(
+    source_root: str,
+    root: str,
+) needs { std.sys.Fs, std.sys.Process, std.sys.Env } fails { WorktreeError } {
+    let ok = true
+    let err_msg = ""
+    let _ = wt_git_output(
+        source_root,
+        .WorkingTree,
+        ["worktree", "remove", "--force", root.clone()],
+    ) catch {
+        err => {
+            ok = false
+            err_msg = err.message.clone()
+            std.sys.BytesOutput {
+                status: .Unknown,
+                stdout: Vec.new<u8>(),
+                stderr: Vec.new<u8>(),
+                timed_out: false,
+                truncated: false,
+                spawn: .None,
+            }
+        }
+    }
+    wt_remove_empty_bucket(root)
+    if !ok {
+        fail wt_err(err_msg)
+    }
+}
+
+priv fn wt_is_safe_worktree_cwd(root: str, cwd: str) -> bool needs { std.sys.Fs } {
+    let resolved_root = wt_canonicalize(root) catch { _ => { return false } }
+    let resolved_cwd = wt_canonicalize(cwd) catch { _ => { return false } }
+    if !wt_path_starts_with(resolved_cwd, resolved_root) {
+        return false
+    }
+    let info = std.sys.Fs.stat_follow_os(std.path.OsPath.from_str(resolved_cwd)) catch { _ => { return false } }
+    info.kind is .Dir
+}
+
+priv fn wt_linked_worktree_common_dir(
+    checkout: str,
+) -> str needs { std.sys.Fs, std.sys.Process, std.sys.Env } fails { WorktreeError } {
+    let repo_root = wt_repository_root(checkout)?
+    if checkout != repo_root {
+        fail wt_err("$checkout is not a worktree root")
+    }
+    let git_dir = wt_resolve_git_path(checkout, "--git-dir")?
+    let common_dir = wt_resolve_git_path(checkout, "--git-common-dir")?
+    if git_dir == common_dir {
+        fail wt_err("$checkout is not a linked worktree")
+    }
+    move common_dir
+}
+
+priv fn wt_has_managed_layout(root: str, checkout: str) -> bool {
+    let .Some(relative) = wt_strip_prefix(checkout, root) else { return false }
+    if relative.is_empty() { return false }
+    let parts = Vec.new<str>()
+    for part in relative.split("/") {
+        if !part.is_empty() {
+            parts.push(part.clone())
+        }
+    }
+    if parts.len() != 2 { return false }
+    let bucket = parts[0]
+    if bucket.len() != 4 { return false }
+    for i in 0..4u64 {
+        let b = bucket.byte(i)
+        let is_hex = (b >= 48 && b <= 57) || (b >= 65 && b <= 70) || (b >= 97 && b <= 102)
+        if !is_hex { return false }
+    }
+    true
+}
+
+priv fn wt_resolve_git_path(
+    checkout: str,
+    argument: str,
+) -> str needs { std.sys.Fs, std.sys.Process, std.sys.Env } fails { WorktreeError } {
+    let raw = wt_git_path(checkout, ["rev-parse", argument.clone()])?
+    let path = wt_join_path(checkout, raw)
+    wt_canonicalize(path) catch {
+        err => { fail wt_ctx("cannot resolve Git path $path", err.message) }
+    }
+}
+
+priv fn wt_repository_root(
+    cwd: str,
+) -> str needs { std.sys.Fs, std.sys.Process, std.sys.Env } fails { WorktreeError } {
+    let path = wt_git_path(cwd, ["rev-parse", "--show-toplevel"])?
+    wt_canonicalize(path) catch {
+        err => { fail wt_ctx("cannot resolve repository root $path", err.message) }
+    }
+}
+
+priv fn wt_simplify_path(path: str) -> str {
+    path.clone()
+}
+
+priv fn wt_canonicalize(path: str) -> str needs { std.sys.Fs } fails { WorktreeError } {
+    let resolved = std.sys.Fs.resolve(path) catch {
+        err => { fail wt_err(std.text.show(err)) }
+    }
+    move resolved
+}
+
+priv fn wt_is_real_dir(path: str) -> bool needs { std.sys.Fs } {
+    let info = std.sys.Fs.lstat(path) catch { _ => { return false } }
+    info.kind is .Dir
+}
+
+priv fn wt_is_real_file(path: str) -> bool needs { std.sys.Fs } {
+    let info = std.sys.Fs.lstat(path) catch { _ => { return false } }
+    info.kind is .File
+}
+
+priv fn wt_join_path(base: str, suffix: str) -> str {
+    if suffix.is_empty() { return base.clone() }
+    if std.path.is_abs(suffix) { return suffix.clone() }
+    std.path.join(base, suffix)
+}
+
+priv fn wt_join_rel(base: str, rel: str) -> str {
+    if rel.is_empty() { return base.clone() }
+    std.path.join(base, rel)
+}
+
+priv fn wt_parent_dir(path: str) -> Option<str> {
+    let p = std.path.parent(path) catch { _ => { return .None } }
+    .Some(move p)
+}
+
+priv fn wt_file_name(path: str) -> Option<str> {
+    let trimmed = path.clone()
+    while trimmed.len() > 1 && trimmed.byte(trimmed.len() - 1) == 47 {
+        trimmed = trimmed[0..trimmed.len() - 1].clone()
+    }
+    if trimmed.is_empty() || trimmed == "/" { return .None }
+    let name = std.path.file_name(trimmed) catch { _ => { return .None } }
+    if name.is_empty() { return .None }
+    .Some(move name)
+}
+
+priv fn wt_path_starts_with(path: str, prefix: str) -> bool {
+    wt_strip_prefix(path, prefix) is .Some(_)
+}
+
+priv fn wt_strip_prefix(path: str, prefix: str) -> Option<str> {
+    let p = prefix.clone()
+    while p.len() > 1 && p.byte(p.len() - 1) == 47 {
+        p = p[0..p.len() - 1].clone()
+    }
+    if p == "/" {
+        if !path.starts_with("/") { return .None }
+        let rest = path[1..path.len()].clone()
+        while rest.starts_with("/") { rest = rest[1..rest.len()].clone() }
+        return .Some(move rest)
+    }
+    if path == p {
+        return .Some("")
+    }
+    if path.starts_with(p) && path.len() > p.len() && path.byte(p.len()) == 47 {
+        let rest = path[p.len() + 1..path.len()].clone()
+        while rest.starts_with("/") { rest = rest[1..rest.len()].clone() }
+        return .Some(move rest)
+    }
+    .None
+}
+
+priv fn wt_split_bytes(bytes: [u8], sep: u8) -> Vec<Vec<u8>> {
+    let out = Vec.new<Vec<u8>>()
+    let start: u64 = 0
+    for i in 0..bytes.len {
+        if bytes[i] == sep {
+            let chunk = Vec.with_capacity<u8>(i - start)
+            for j in start..i { chunk.push(bytes[j]) }
+            out.push(move chunk)
+            start = i + 1
+        }
+    }
+    let tail = Vec.with_capacity<u8>(bytes.len - start)
+    for j in start..bytes.len { tail.push(bytes[j]) }
+    out.push(move tail)
+    move out
+}
+
+priv fn wt_bytes_starts_with(haystack: [u8], prefix: str) -> bool {
+    if haystack.len < prefix.len() { return false }
+    for i in 0..prefix.len() {
+        if haystack[i] != prefix.byte(i) { return false }
+    }
+    true
+}
+
+priv fn wt_bytes_ends_with(haystack: [u8], suffix: str) -> bool {
+    if haystack.len < suffix.len() { return false }
+    let off = haystack.len - suffix.len()
+    for i in 0..suffix.len() {
+        if haystack[off + i] != suffix.byte(i) { return false }
+    }
+    true
+}
+
+priv fn wt_bytes_eq_str(haystack: [u8], expected: str) -> bool {
+    if haystack.len != expected.len() { return false }
+    for i in 0..expected.len() {
+        if haystack[i] != expected.byte(i) { return false }
+    }
+    true
+}
+
+priv fn wt_slice_from(bytes: [u8], start: u64) -> Vec<u8> {
+    if start >= bytes.len { return Vec.new<u8>() }
+    let out = Vec.with_capacity<u8>(bytes.len - start)
+    for i in start..bytes.len { out.push(bytes[i]) }
+    move out
+}
+
+priv fn wt_strip_trailing_nl(bytes: [u8]) -> Vec<u8> {
+    let end = bytes.len
+    if end > 0 && bytes[end - 1] == 10 {
+        end -= 1
+    }
+    let out = Vec.with_capacity<u8>(end)
+    for i in 0..end { out.push(bytes[i]) }
+    move out
+}
