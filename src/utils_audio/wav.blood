@@ -1,0 +1,181 @@
+
+priv fn read_u16_le(bytes:[u8], at:u64) -> Option<u16> {
+    if at + 2 > bytes.len() { return .None }
+    let v = bytes[at].to_u16() | (bytes[at + 1].to_u16() << 8)
+    .Some(v)
+}
+
+priv fn read_u32_le(bytes:[u8], at:u64) -> Option<u32> {
+    if at + 4 > bytes.len() { return .None }
+    let v = bytes[at].to_u32()
+        | (bytes[at + 1].to_u32() << 8)
+        | (bytes[at + 2].to_u32() << 16)
+        | (bytes[at + 3].to_u32() << 24)
+    .Some(v)
+}
+
+priv fn bytes_eq(bytes:[u8], at:u64, expected:[u8]) -> bool {
+    if at + expected.len() > bytes.len() { return false }
+    for i in 0..expected.len() {
+        if bytes[at + i] != expected[i] { return false }
+    }
+    true
+}
+
+priv fn pcm_frames(bytes:[u8], streamed:bool) -> Option<(u64, u32)> {
+    if bytes.len() < 12 { return .None }
+    if !bytes_eq(bytes, 0, [82u8, 73u8, 70u8, 70u8]) || !bytes_eq(bytes, 8, [87u8, 65u8, 86u8, 69u8]) {
+        return .None
+    }
+    let pos:u64 = 12
+    let fmt_rate:u32 = 0
+    let fmt_align:u16 = 0
+    let has_fmt = false
+    while pos + 8 <= bytes.len() {
+        let size = read_u32_le(bytes, pos + 4)?.to_u64()
+        let rem_start = pos + 8
+        let rem_len = bytes.len() - rem_start
+        let chunk_len = if size < rem_len { size } else { rem_len }
+        if bytes_eq(bytes, pos, [102u8, 109u8, 116u8, 32u8]) {
+            if chunk_len < 14 { return .None }
+            let encoding = read_u16_le(bytes, rem_start)?
+            if encoding == 65534u16 {
+                if chunk_len < 40 { return .None }
+                let guid:[u8] = [0u8, 0u8, 0u8, 0u8, 16u8, 0u8, 128u8, 0u8, 0u8, 170u8, 0u8, 56u8, 155u8, 113u8]
+                if !bytes_eq(bytes, rem_start + 26, guid) { return .None }
+                encoding = read_u16_le(bytes, rem_start + 24)?
+            }
+            if encoding != 1u16 && encoding != 3u16 { return .None }
+            let sample_rate = read_u32_le(bytes, rem_start + 4)?
+            let block_align = read_u16_le(bytes, rem_start + 12)?
+            if sample_rate == 0 || block_align == 0 { return .None }
+            if streamed {
+                if chunk_len < 16 { return .None }
+                let channels = read_u16_le(bytes, rem_start + 2)?
+                let byte_rate = read_u32_le(bytes, rem_start + 8)?
+                let bits = read_u16_le(bytes, rem_start + 14)?
+                if encoding == 3u16 && bits != 32u16 && bits != 64u16 { return .None }
+                let bytes_per_sample = (bits.to_u64() + 7) / 8
+                if channels.to_u64() * bytes_per_sample != block_align.to_u64() { return .None }
+                if sample_rate.to_u64() * block_align.to_u64() != byte_rate.to_u64() { return .None }
+            }
+            fmt_rate = sample_rate
+            fmt_align = block_align
+            has_fmt = true
+        } else if bytes_eq(bytes, pos, [100u8, 97u8, 116u8, 97u8]) {
+            if !has_fmt { return .None }
+            let stride = fmt_align.to_u64()
+            if streamed {
+                let riff_size = read_u32_le(bytes, 4)?
+                if size != 4294967295u64 { return .None }
+                if riff_size != 4294967295u32 && riff_size.to_u64() != bytes.len() - 8 { return .None }
+                if chunk_len == 0 || (chunk_len % stride) != 0 { return .None }
+            }
+            return .Some((chunk_len / stride, fmt_rate))
+        }
+        let step = size + (size % 2)
+        if step > rem_len { return .None }
+        pos = rem_start + step
+    }
+    .None
+}
+
+/// Measure the frames present, even if the writer overstated the data length.
+pub fn wav_duration_seconds(bytes:[u8]) -> Option<f64> {
+    let .Some(pair) = pcm_frames(bytes, false) else { return .None }
+    .Some(pair.0.to_f64() / pair.1.to_f64())
+}
+
+priv fn streamed_sample_count(bytes:[u8]) -> Option<u64> {
+    let .Some(pair) = pcm_frames(bytes, true) else { return .None }
+    .Some(normalized_samples(pair.0, 1u32, pair.1))
+}
+
+priv fn short_pcm16_riff_samples(bytes:[u8]) -> Option<u64> {
+    if bytes.len() <= 44 { return .None }
+    if !bytes_eq(bytes, 0, [82u8, 73u8, 70u8, 70u8])
+        || !bytes_eq(bytes, 8, [87u8, 65u8, 86u8, 69u8, 102u8, 109u8, 116u8, 32u8])
+        || !bytes_eq(bytes, 36, [100u8, 97u8, 116u8, 97u8])
+    {
+        return .None
+    }
+    let channels = read_u16_le(bytes, 22)?
+    let rate = read_u32_le(bytes, 24)?
+    let stride = read_u16_le(bytes, 32)?
+    let data_len = read_u32_le(bytes, 40)?
+    let size64 = bytes.len() - 8
+    if size64 > 4294967295u64 { return .None }
+    let size = size64.to_u32()
+    if read_u32_le(bytes, 4)? != size - 4u32
+        || read_u32_le(bytes, 16)? != 16u32
+        || read_u16_le(bytes, 20)? != 1u16
+        || read_u16_le(bytes, 34)? != 16u16
+        || channels == 0
+        || channels.to_u64() * 2 != stride.to_u64()
+        || rate == 0
+        || rate.to_u64() * stride.to_u64() != read_u32_le(bytes, 28)?.to_u64()
+        || data_len != size - 36u32
+        || (data_len.to_u64() % stride.to_u64()) != 0
+    {
+        return .None
+    }
+    let frames = data_len.to_u64() / stride.to_u64()
+    .Some(normalized_samples(frames, 1u32, rate))
+}
+
+priv fn probed_wav_samples(bytes:[u8]) -> Option<u64> {
+    if bytes.len() < 12 { return .None }
+    if !bytes_eq(bytes, 0, [82u8, 73u8, 70u8, 70u8]) || !bytes_eq(bytes, 8, [87u8, 65u8, 86u8, 69u8]) {
+        return .None
+    }
+    let riff_size = read_u32_le(bytes, 4)?.to_u64()
+    // Finite RIFF size must not be smaller than what the file needs for chunks (matches Symphonia).
+    let riff_end = if riff_size == 4294967295u64 {
+        bytes.len()
+    } else {
+        if riff_size + 8 > bytes.len() { return .None }
+        riff_size + 8
+    }
+    let pos:u64 = 12
+    let fmt_rate:u32 = 0
+    let fmt_align:u16 = 0
+    let has_fmt = false
+    while pos + 8 <= riff_end {
+        let size = read_u32_le(bytes, pos + 4)?.to_u64()
+        let rem_start = pos + 8
+        let rem_len = riff_end - rem_start
+        if bytes_eq(bytes, pos, [102u8, 109u8, 116u8, 32u8]) {
+            if size > rem_len || size < 16 { return .None }
+            let encoding = read_u16_le(bytes, rem_start)?
+            let channels = read_u16_le(bytes, rem_start + 2)?
+            let sample_rate = read_u32_le(bytes, rem_start + 4)?
+            let block_align = read_u16_le(bytes, rem_start + 12)?
+            let bits = read_u16_le(bytes, rem_start + 14)?
+            if encoding == 65534u16 {
+                if size < 40 { return .None }
+                let guid:[u8] = [0u8, 0u8, 0u8, 0u8, 16u8, 0u8, 128u8, 0u8, 0u8, 170u8, 0u8, 56u8, 155u8, 113u8]
+                if !bytes_eq(bytes, rem_start + 26, guid) { return .None }
+                encoding = read_u16_le(bytes, rem_start + 24)?
+            }
+            if encoding != 1u16 && encoding != 3u16 { return .None }
+            if encoding == 3u16 && bits != 32u16 && bits != 64u16 { return .None }
+            if channels == 0 || sample_rate == 0 || block_align == 0 { return .None }
+            fmt_rate = sample_rate
+            fmt_align = block_align
+            has_fmt = true
+        } else if bytes_eq(bytes, pos, [100u8, 97u8, 116u8, 97u8]) {
+            if !has_fmt { return .None }
+            if size == 4294967295u64 {
+                if riff_size != 4294967295u64 { return .None }
+                return streamed_sample_count(bytes)
+            }
+            if size > rem_len { return .None }
+            let frames = size / fmt_align.to_u64()
+            return .Some(normalized_samples(frames, 1u32, fmt_rate))
+        }
+        let step = size + (size % 2)
+        if step > rem_len { return .None }
+        pos = rem_start + step
+    }
+    .None
+}

@@ -1,0 +1,62 @@
+
+priv fn wire_error(at:u64, expected:str) -> std.json.Bad {
+    std.json.Bad { at, expected:expected.clone(), found:.Other }
+}
+
+priv fn write_field<T:std.Json>(key:str, value:T, mut comma:bool, mut out:[u8], mut at:u64) {
+    if comma { std.json.put(mut out,mut at,",") }
+    std.json.put_str(mut out,mut at,key)
+    std.json.put(mut out,mut at,":")
+    std.Json.to_json<T>(value,mut out,mut at)
+    comma = true
+}
+
+priv fn merge_fields<T:std.Json>(value:T, mut comma:bool, mut out:[u8], mut at:u64) {
+    let before = at
+    if !comma && at > 0 { at -= 1 }
+    let start = at
+    std.Json.to_json<T>(value,mut out,mut at)
+    if at == start + 2 { at = before; return }
+    if comma && start < out.len() { out[start] = 44 }
+    at -= 1
+    comma = true
+}
+
+@derive(std.Json)
+priv struct TypeTag { @std.Json(rename:"type") label:str }
+
+priv fn floor_char_boundary(s:str, limit:u64) -> u64 {
+    if limit >= s.len() { return s.len() }
+    let pos = limit
+    while pos > 0 && (s.byte(pos) & 192u8) == 128u8 {
+        pos -= 1
+    }
+    pos
+}
+
+priv fn truncate_utf8(s:str, limit:u64) -> str {
+    let end = floor_char_boundary(s, limit)
+    if end == s.len() { return s.clone() }
+    s[0..end].clone()
+}
+
+priv fn set_to_sorted_vec(s:Set<str>) -> Vec<str> {
+    let out = Vec.new<str>()
+    std.Set.for_each(s) { item => out.push(item.clone()) }
+    std.Vec.sort(mut out)
+    out
+}
+
+priv fn write_string_map(m:Map<str,str>, mut out:[u8], mut at:u64) {
+    let keys = Vec.new<str>()
+    for k in m.keys_view() { keys.push(k.clone()) }
+    std.Vec.sort(mut keys)
+    std.json.put(mut out, mut at, "{")
+    let comma = false
+    for k in keys {
+        if m.get_view(k) is .Some(v) {
+            write_field(k, v.to_owned(), mut comma, mut out, mut at)
+        }
+    }
+    std.json.put(mut out, mut at, "}")
+}

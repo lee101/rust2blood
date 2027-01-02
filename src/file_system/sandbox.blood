@@ -1,0 +1,585 @@
+
+@derive(std.Eq)
+pub enum ExecFileSystemPath {
+    Path { path:@codex-utils-path-uri@.PathUri },
+    GlobPattern { pattern:str },
+    Special { value:@codex-protocol@.FileSystemSpecialPath },
+}
+pub fn ExecFileSystemPath.from_file_system_path(value:@codex-protocol@.FileSystemPath) -> ExecFileSystemPath {
+    match value {
+        .Path { path } => .Path { path:path.clone() },
+        .GlobPattern { pattern } => .GlobPattern { pattern:pattern.clone() },
+        .Special { value:special } => .Special { value:special.clone() },
+    }
+}
+pub fn ExecFileSystemPath.into_file_system_path(value:ExecFileSystemPath) -> @codex-protocol@.FileSystemPath {
+    match value {
+        .Path { path } => .Path { path:path.clone() },
+        .GlobPattern { pattern } => .GlobPattern { pattern:pattern.clone() },
+        .Special { value:special } => .Special { value:special.clone() },
+    }
+}
+@derive(std.Json)
+priv struct IncomingExecPath { path:@codex-utils-path-uri@.PathUri }
+@derive(std.Json)
+priv struct IncomingExecGlob { pattern:str }
+@derive(std.Json)
+priv struct IncomingExecSpecial { value:@codex-protocol@.FileSystemSpecialPath }
+impl std.Json for ExecFileSystemPath {
+    fn to_json(x:Self, mut out:[u8], mut at:u64) {
+        match x {
+            .Path { path } => {
+                std.json.put(mut out,mut at,"{\"type\":\"path\"")
+                let comma = true
+                write_field("path",path,mut comma,mut out,mut at)
+                std.json.put(mut out,mut at,"}")
+            },
+            .GlobPattern { pattern } => {
+                std.json.put(mut out,mut at,"{\"type\":\"glob_pattern\"")
+                let comma = true
+                write_field("pattern",pattern,mut comma,mut out,mut at)
+                std.json.put(mut out,mut at,"}")
+            },
+            .Special { value } => {
+                std.json.put(mut out,mut at,"{\"type\":\"special\"")
+                let comma = true
+                write_field("value",value,mut comma,mut out,mut at)
+                std.json.put(mut out,mut at,"}")
+            },
+        }
+    }
+    fn from_json(bytes:[u8], mut at:u64) -> Self fails { std.json.Bad } {
+        ExecFileSystemPath.from_json_at(bytes,mut at,0)?
+    }
+    fn from_json_at(bytes:[u8], mut at:u64, depth:u64) -> Self fails { std.json.Bad } {
+        let pos = at
+        let label = TypeTag.from_json_at(bytes,mut at,depth)?.label
+        match label {
+            "path" => {
+                let raw = IncomingExecPath.from_json_at(bytes,mut pos,depth)?
+                .Path { path:move raw.path }
+            },
+            "glob_pattern" => {
+                let raw = IncomingExecGlob.from_json_at(bytes,mut pos,depth)?
+                .GlobPattern { pattern:move raw.pattern }
+            },
+            "special" => {
+                let raw = IncomingExecSpecial.from_json_at(bytes,mut pos,depth)?
+                .Special { value:move raw.value }
+            },
+            _ => fail wire_error(pos,"ExecFileSystemPath"),
+        }
+    }
+    fn absent() -> Self fails { std.json.Bad } { fail wire_error(0,"ExecFileSystemPath") }
+}
+
+@derive(std.Eq)
+pub struct ExecFileSystemSandboxEntry {
+    pub path:ExecFileSystemPath
+    pub access:@codex-protocol@.FileSystemAccessMode
+    pub missing_path_behavior:Option<@codex-protocol@.FileSystemSandboxEntryMissingPathBehavior> = .None
+}
+pub fn ExecFileSystemSandboxEntry.from_entry(value:@codex-protocol@.FileSystemSandboxEntry) -> ExecFileSystemSandboxEntry {
+    ExecFileSystemSandboxEntry {
+        path:ExecFileSystemPath.from_file_system_path(value.path),
+        access:value.access,
+        missing_path_behavior:value.missing_path_behavior,
+    }
+}
+pub fn ExecFileSystemSandboxEntry.into_entry(value:ExecFileSystemSandboxEntry) -> @codex-protocol@.FileSystemSandboxEntry {
+    @codex-protocol@.FileSystemSandboxEntry {
+        path:value.path.into_file_system_path(),
+        access:value.access,
+        missing_path_behavior:value.missing_path_behavior,
+    }
+}
+@derive(std.Json)
+priv struct IncomingExecFileSystemSandboxEntry {
+    path:ExecFileSystemPath
+    access:@codex-protocol@.FileSystemAccessMode
+    missing_path_behavior:Option<@codex-protocol@.FileSystemSandboxEntryMissingPathBehavior>
+}
+impl std.Json for ExecFileSystemSandboxEntry {
+    fn to_json(x:Self, mut out:[u8], mut at:u64) {
+        std.json.put(mut out,mut at,"{")
+        let comma = false
+        write_field("path",x.path,mut comma,mut out,mut at)
+        write_field("access",x.access,mut comma,mut out,mut at)
+        if x.missing_path_behavior is .Some(_) {
+            write_field("missing_path_behavior",x.missing_path_behavior,mut comma,mut out,mut at)
+        }
+        std.json.put(mut out,mut at,"}")
+    }
+    fn from_json(bytes:[u8], mut at:u64) -> Self fails { std.json.Bad } {
+        ExecFileSystemSandboxEntry.from_json_at(bytes,mut at,0)?
+    }
+    fn from_json_at(bytes:[u8], mut at:u64, depth:u64) -> Self fails { std.json.Bad } {
+        let raw = IncomingExecFileSystemSandboxEntry.from_json_at(bytes,mut at,depth)?
+        ExecFileSystemSandboxEntry {
+            path:move raw.path,
+            access:raw.access,
+            missing_path_behavior:raw.missing_path_behavior,
+        }
+    }
+    fn absent() -> Self fails { std.json.Bad } { fail wire_error(0,"ExecFileSystemSandboxEntry") }
+}
+
+@derive(std.Eq)
+pub enum ExecManagedFileSystemPermissions {
+    Restricted {
+        entries:Vec<ExecFileSystemSandboxEntry>,
+        glob_scan_max_depth:Option<@codex-protocol@.Nonzero>,
+    },
+    Unrestricted,
+}
+pub fn ExecManagedFileSystemPermissions.from_managed(value:@codex-protocol@.ManagedFileSystemPermissions) -> ExecManagedFileSystemPermissions {
+    match value {
+        .Restricted { entries, glob_scan_max_depth } => {
+            let out = Vec.new<ExecFileSystemSandboxEntry>()
+            for entry in entries { out.push(ExecFileSystemSandboxEntry.from_entry(entry)) }
+            .Restricted { entries:move out, glob_scan_max_depth }
+        },
+        .Unrestricted => .Unrestricted,
+    }
+}
+pub fn ExecManagedFileSystemPermissions.into_managed(value:ExecManagedFileSystemPermissions) -> @codex-protocol@.ManagedFileSystemPermissions {
+    match value {
+        .Restricted { entries, glob_scan_max_depth } => {
+            let out = Vec.new<@codex-protocol@.FileSystemSandboxEntry>()
+            for entry in entries { out.push(entry.into_entry()) }
+            .Restricted { entries:move out, glob_scan_max_depth }
+        },
+        .Unrestricted => .Unrestricted,
+    }
+}
+@derive(std.Json)
+priv struct IncomingExecManagedRestricted {
+    entries:Vec<ExecFileSystemSandboxEntry>
+    glob_scan_max_depth:Option<@codex-protocol@.Nonzero>
+}
+impl std.Json for ExecManagedFileSystemPermissions {
+    fn to_json(x:Self, mut out:[u8], mut at:u64) {
+        match x {
+            .Restricted { entries, glob_scan_max_depth } => {
+                std.json.put(mut out,mut at,"{\"type\":\"restricted\"")
+                let comma = true
+                write_field("entries",entries,mut comma,mut out,mut at)
+                if glob_scan_max_depth is .Some(_) {
+                    write_field("glob_scan_max_depth",glob_scan_max_depth,mut comma,mut out,mut at)
+                }
+                std.json.put(mut out,mut at,"}")
+            },
+            .Unrestricted => std.json.put(mut out,mut at,"{\"type\":\"unrestricted\"}"),
+        }
+    }
+    fn from_json(bytes:[u8], mut at:u64) -> Self fails { std.json.Bad } {
+        ExecManagedFileSystemPermissions.from_json_at(bytes,mut at,0)?
+    }
+    fn from_json_at(bytes:[u8], mut at:u64, depth:u64) -> Self fails { std.json.Bad } {
+        let pos = at
+        let label = TypeTag.from_json_at(bytes,mut at,depth)?.label
+        match label {
+            "restricted" => {
+                let raw = IncomingExecManagedRestricted.from_json_at(bytes,mut pos,depth)?
+                .Restricted { entries:move raw.entries, glob_scan_max_depth:raw.glob_scan_max_depth }
+            },
+            "unrestricted" => .Unrestricted,
+            _ => fail wire_error(pos,"ExecManagedFileSystemPermissions"),
+        }
+    }
+    fn absent() -> Self fails { std.json.Bad } { fail wire_error(0,"ExecManagedFileSystemPermissions") }
+}
+
+@derive(std.Eq)
+pub enum ExecPermissionProfile {
+    Managed {
+        file_system:ExecManagedFileSystemPermissions,
+        network:@codex-protocol@.NetworkSandboxPolicy,
+    },
+    Disabled,
+    External {
+        network:@codex-protocol@.NetworkSandboxPolicy,
+    },
+}
+pub fn ExecPermissionProfile.from_permission_profile(value:@codex-protocol@.PermissionProfile) -> ExecPermissionProfile {
+    match value {
+        .Managed { file_system, network } => .Managed {
+            file_system:ExecManagedFileSystemPermissions.from_managed(file_system),
+            network,
+        },
+        .Disabled => .Disabled,
+        .External { network } => .External { network },
+    }
+}
+pub fn ExecPermissionProfile.into_permission_profile(value:ExecPermissionProfile) -> @codex-protocol@.PermissionProfile {
+    match value {
+        .Managed { file_system, network } => .Managed {
+            file_system:file_system.into_managed(),
+            network,
+        },
+        .Disabled => .Disabled,
+        .External { network } => .External { network },
+    }
+}
+@derive(std.Json)
+priv struct IncomingExecProfileManaged {
+    file_system:ExecManagedFileSystemPermissions
+    network:@codex-protocol@.NetworkSandboxPolicy
+}
+@derive(std.Json)
+priv struct IncomingExecProfileExternal {
+    network:@codex-protocol@.NetworkSandboxPolicy
+}
+impl std.Json for ExecPermissionProfile {
+    fn to_json(x:Self, mut out:[u8], mut at:u64) {
+        match x {
+            .Managed { file_system, network } => {
+                std.json.put(mut out,mut at,"{\"type\":\"managed\"")
+                let comma = true
+                write_field("file_system",file_system,mut comma,mut out,mut at)
+                write_field("network",network,mut comma,mut out,mut at)
+                std.json.put(mut out,mut at,"}")
+            },
+            .Disabled => std.json.put(mut out,mut at,"{\"type\":\"disabled\"}"),
+            .External { network } => {
+                std.json.put(mut out,mut at,"{\"type\":\"external\"")
+                let comma = true
+                write_field("network",network,mut comma,mut out,mut at)
+                std.json.put(mut out,mut at,"}")
+            },
+        }
+    }
+    fn from_json(bytes:[u8], mut at:u64) -> Self fails { std.json.Bad } {
+        ExecPermissionProfile.from_json_at(bytes,mut at,0)?
+    }
+    fn from_json_at(bytes:[u8], mut at:u64, depth:u64) -> Self fails { std.json.Bad } {
+        let pos = at
+        let label = TypeTag.from_json_at(bytes,mut at,depth)?.label
+        match label {
+            "managed" => {
+                let raw = IncomingExecProfileManaged.from_json_at(bytes,mut pos,depth)?
+                .Managed { file_system:move raw.file_system, network:raw.network }
+            },
+            "disabled" => .Disabled,
+            "external" => {
+                let raw = IncomingExecProfileExternal.from_json_at(bytes,mut pos,depth)?
+                .External { network:raw.network }
+            },
+            _ => fail wire_error(pos,"ExecPermissionProfile"),
+        }
+    }
+    fn absent() -> Self fails { std.json.Bad } { fail wire_error(0,"ExecPermissionProfile") }
+}
+
+@derive(std.Eq, Copy, std.Json)
+pub enum WindowsSandboxSelection {
+    @std.Json(rename:"disabled") Disabled,
+    @std.Json(rename:"restricted-token") RestrictedToken,
+    @std.Json(rename:"elevated") Elevated,
+    @std.Json(rename:"mxc") Mxc,
+}
+impl std.Default for WindowsSandboxSelection { fn default() -> Self { .Disabled } }
+pub fn WindowsSandboxSelection.from_windows_sandbox_level(level:@codex-protocol@.WindowsSandboxLevel) -> WindowsSandboxSelection {
+    match level {
+        .Disabled => .Disabled,
+        .RestrictedToken => .RestrictedToken,
+        .Elevated => .Elevated,
+    }
+}
+
+@derive(std.Eq)
+pub struct FileSystemSandboxContext {
+    pub permissions:@codex-protocol@.PermissionProfile
+    pub sandbox_override:@codex-protocol@.SandboxOverride = .NoOverride
+    pub cwd:@codex-utils-path-uri@.PathUri
+    pub workspace_roots:Vec<@codex-utils-path-uri@.PathUri> = []
+    pub user_home_dir:Option<@codex-utils-path-uri@.PathUri> = .None
+    pub temporary_directories:Option<Vec<@codex-utils-path-uri@.PathUri>> = .None
+    pub windows_sandbox_selection:WindowsSandboxSelection = .Disabled
+    pub windows_sandbox_proxy_settings_mode:Option<@codex-protocol@.WindowsSandboxProxySettingsMode> = .None
+    pub use_legacy_landlock:bool = false
+}
+
+pub fn FileSystemSandboxContext.from_permission_profile(permissions:@codex-protocol@.PermissionProfile, cwd:@codex-utils-path-uri@.PathUri) -> FileSystemSandboxContext {
+    FileSystemSandboxContext {
+        permissions:permissions.clone(),
+        sandbox_override:.NoOverride,
+        workspace_roots:[cwd.clone()],
+        cwd:cwd.clone(),
+        user_home_dir:.None,
+        temporary_directories:.None,
+        windows_sandbox_selection:.Disabled,
+        windows_sandbox_proxy_settings_mode:.None,
+        use_legacy_landlock:false,
+    }
+}
+
+pub fn FileSystemSandboxContext.should_read_from_sandbox(ctx:FileSystemSandboxContext) -> bool {
+    !ctx.permissions.file_system_sandbox_policy().has_full_disk_read_access_for_convention(ctx.cwd.infer_path_convention())
+}
+
+pub fn FileSystemSandboxContext.should_write_into_sandbox(ctx:FileSystemSandboxContext) -> bool {
+    !ctx.permissions.file_system_sandbox_policy().has_full_disk_write_access_for_convention(ctx.cwd.infer_path_convention())
+}
+
+pub fn FileSystemSandboxContext.windows_sandbox_is_requested(ctx:FileSystemSandboxContext) -> bool {
+    ctx.windows_sandbox_selection != .Disabled
+}
+
+pub fn FileSystemSandboxContext.validate_file_system_paths_for_current_host(ctx:FileSystemSandboxContext) needs { std.sys.Env } fails { std.sys.IoError } {
+    if ctx.permissions is .Managed { file_system:.Restricted { entries, .. }, .. } {
+        for entry in entries {
+            if entry.path is .Path { path } {
+                let _ = path.to_abs_path() catch {
+                    err => fail std.sys.io(.Invalid, "invalid sandbox permission path URI: ${err.reason}")
+                }
+            }
+        }
+    }
+}
+
+pub fn FileSystemSandboxContext.policy_context(ctx:FileSystemSandboxContext) -> @codex-protocol@.FileSystemSandboxPolicyContext {
+    @codex-protocol@.FileSystemSandboxPolicyContext {
+        cwd:ctx.cwd.clone(),
+        workspace_roots:ctx.workspace_roots.clone(),
+        user_home_dir:ctx.user_home_dir.clone(),
+        temporary_directories:ctx.temporary_directories.clone(),
+    }
+}
+
+@derive(std.Json)
+priv struct IncomingFileSystemSandboxContext {
+    permissions:ExecPermissionProfile
+    @std.Json(rename:"sandboxOverride") sandbox_override:Option<@codex-protocol@.SandboxOverride>
+    cwd:@codex-utils-path-uri@.PathUri
+    @std.Json(rename:"workspaceRoots", default) workspace_roots:Vec<@codex-utils-path-uri@.PathUri>
+    @std.Json(rename:"userHomeDir") user_home_dir:Option<@codex-utils-path-uri@.PathUri>
+    @std.Json(rename:"temporaryDirectories") temporary_directories:Option<Vec<@codex-utils-path-uri@.PathUri>>
+    @std.Json(rename:"windowsSandboxLevel") windows_sandbox_selection:WindowsSandboxSelection
+    @std.Json(rename:"windowsSandboxProxySettingsMode") windows_sandbox_proxy_settings_mode:Option<@codex-protocol@.WindowsSandboxProxySettingsMode>
+    @std.Json(rename:"useLegacyLandlock", default) use_legacy_landlock:bool
+}
+impl std.Json for FileSystemSandboxContext {
+    fn to_json(x:Self, mut out:[u8], mut at:u64) {
+        std.json.put(mut out,mut at,"{")
+        let comma = false
+        write_field("permissions",ExecPermissionProfile.from_permission_profile(x.permissions),mut comma,mut out,mut at)
+        if !x.sandbox_override.is_no_override() {
+            write_field("sandboxOverride",x.sandbox_override,mut comma,mut out,mut at)
+        }
+        write_field("cwd",x.cwd,mut comma,mut out,mut at)
+        if !x.workspace_roots.is_empty() {
+            write_field("workspaceRoots",x.workspace_roots,mut comma,mut out,mut at)
+        }
+        if x.user_home_dir is .Some(_) {
+            write_field("userHomeDir",x.user_home_dir,mut comma,mut out,mut at)
+        }
+        if x.temporary_directories is .Some(_) {
+            write_field("temporaryDirectories",x.temporary_directories,mut comma,mut out,mut at)
+        }
+        write_field("windowsSandboxLevel",x.windows_sandbox_selection,mut comma,mut out,mut at)
+        if x.windows_sandbox_proxy_settings_mode is .Some(_) {
+            write_field("windowsSandboxProxySettingsMode",x.windows_sandbox_proxy_settings_mode,mut comma,mut out,mut at)
+        }
+        write_field("useLegacyLandlock",x.use_legacy_landlock,mut comma,mut out,mut at)
+        std.json.put(mut out,mut at,"}")
+    }
+    fn from_json(bytes:[u8], mut at:u64) -> Self fails { std.json.Bad } {
+        FileSystemSandboxContext.from_json_at(bytes,mut at,0)?
+    }
+    fn from_json_at(bytes:[u8], mut at:u64, depth:u64) -> Self fails { std.json.Bad } {
+        let raw = IncomingFileSystemSandboxContext.from_json_at(bytes,mut at,depth)?
+        FileSystemSandboxContext {
+            permissions:raw.permissions.into_permission_profile(),
+            sandbox_override:raw.sandbox_override ?? .NoOverride,
+            cwd:move raw.cwd,
+            workspace_roots:move raw.workspace_roots,
+            user_home_dir:move raw.user_home_dir,
+            temporary_directories:move raw.temporary_directories,
+            windows_sandbox_selection:raw.windows_sandbox_selection,
+            windows_sandbox_proxy_settings_mode:raw.windows_sandbox_proxy_settings_mode,
+            use_legacy_landlock:raw.use_legacy_landlock,
+        }
+    }
+    fn absent() -> Self fails { std.json.Bad } { fail wire_error(0,"FileSystemSandboxContext") }
+}
+
+@derive(std.Eq)
+priv struct WireFileSystemPolicyContext {
+    cwd:Option<@codex-utils-path-uri@.PathUri> = .None
+    workspace_roots:Vec<@codex-utils-path-uri@.PathUri> = []
+}
+@derive(std.Json)
+priv struct IncomingWireFileSystemPolicyContext {
+    cwd:Option<@codex-utils-path-uri@.PathUri>
+    @std.Json(rename:"workspaceRoots", default) workspace_roots:Vec<@codex-utils-path-uri@.PathUri>
+}
+impl std.Json for WireFileSystemPolicyContext {
+    fn to_json(x:Self, mut out:[u8], mut at:u64) {
+        std.json.put(mut out,mut at,"{")
+        let comma = false
+        if x.cwd is .Some(_) { write_field("cwd",x.cwd,mut comma,mut out,mut at) }
+        write_field("workspaceRoots",x.workspace_roots,mut comma,mut out,mut at)
+        std.json.put(mut out,mut at,"}")
+    }
+    fn from_json(bytes:[u8], mut at:u64) -> Self fails { std.json.Bad } {
+        WireFileSystemPolicyContext.from_json_at(bytes,mut at,0)?
+    }
+    fn from_json_at(bytes:[u8], mut at:u64, depth:u64) -> Self fails { std.json.Bad } {
+        let raw = IncomingWireFileSystemPolicyContext.from_json_at(bytes,mut at,depth)?
+        WireFileSystemPolicyContext { cwd:move raw.cwd, workspace_roots:move raw.workspace_roots }
+    }
+    fn absent() -> Self fails { std.json.Bad } { fail wire_error(0,"WireFileSystemPolicyContext") }
+}
+
+@derive(std.Eq)
+pub struct WireFileSystemSandboxContext {
+    priv permissions:ExecPermissionProfile
+    priv sandbox_override:@codex-protocol@.SandboxOverride = .NoOverride
+    priv cwd_field:Option<@codex-utils-path-uri@.PathUri> = .None
+    priv policy_context:Option<WireFileSystemPolicyContext> = .None
+    priv workspace_roots:Vec<@codex-utils-path-uri@.PathUri> = []
+    priv user_home_dir:Option<@codex-utils-path-uri@.PathUri> = .None
+    priv temporary_directories:Option<Vec<@codex-utils-path-uri@.PathUri>> = .None
+    priv windows_sandbox_selection:WindowsSandboxSelection = .Disabled
+    priv windows_sandbox_proxy_settings_mode:Option<@codex-protocol@.WindowsSandboxProxySettingsMode> = .None
+    priv use_legacy_landlock:bool = false
+}
+
+priv fn legacy_entry_needs_cwd(entry:ExecFileSystemSandboxEntry, cwd:@codex-utils-path-uri@.PathUri) -> bool {
+    match entry.path {
+        .GlobPattern { pattern } => {
+            let .Some(convention) = cwd.infer_path_convention() else { return true }
+            let parsed = try @codex-utils-path-uri@.LegacyAppPathString.from_string(pattern).to_path_uri(convention)
+            parsed is .Err(_)
+        },
+        .Special { value:.ProjectRoots { .. } } => true,
+        .Path { .. } | .Special { .. } => false,
+    }
+}
+
+pub fn WireFileSystemSandboxContext.from_context(sandbox:FileSystemSandboxContext) -> WireFileSystemSandboxContext {
+    let permissions = ExecPermissionProfile.from_permission_profile(sandbox.permissions)
+    let legacy_needs_cwd = false
+    if permissions is .Managed { file_system:.Restricted { entries, .. }, .. } {
+        for entry in entries {
+            if legacy_entry_needs_cwd(entry, sandbox.cwd) {
+                legacy_needs_cwd = true
+                break
+            }
+        }
+    }
+    WireFileSystemSandboxContext {
+        permissions:move permissions,
+        sandbox_override:sandbox.sandbox_override,
+        cwd_field:if legacy_needs_cwd { .Some(sandbox.cwd.clone()) } else { .None },
+        workspace_roots:if legacy_needs_cwd { sandbox.workspace_roots.clone() } else { [] },
+        policy_context:.Some(WireFileSystemPolicyContext {
+            cwd:.Some(sandbox.cwd.clone()),
+            workspace_roots:sandbox.workspace_roots.clone(),
+        }),
+        user_home_dir:sandbox.user_home_dir.clone(),
+        temporary_directories:sandbox.temporary_directories.clone(),
+        windows_sandbox_selection:sandbox.windows_sandbox_selection,
+        windows_sandbox_proxy_settings_mode:sandbox.windows_sandbox_proxy_settings_mode,
+        use_legacy_landlock:sandbox.use_legacy_landlock,
+    }
+}
+
+pub fn WireFileSystemSandboxContext.cwd(w:WireFileSystemSandboxContext) -> Option<@codex-utils-path-uri@.PathUri> {
+    if w.policy_context is .Some(pc) && pc.cwd is .Some(c) { return .Some(c.clone()) }
+    w.cwd_field.clone()
+}
+
+pub fn WireFileSystemSandboxContext.requires_cwd(w:WireFileSystemSandboxContext) -> bool {
+    let .Managed { file_system:.Restricted { entries, .. }, .. } = w.permissions else { return false }
+    for entry in entries {
+        match entry.path {
+            .GlobPattern { pattern } => {
+                if !pattern.starts_with("/") { return true }
+            },
+            .Special { value:.ProjectRoots { .. } } => { return true },
+            .Path { .. } | .Special { .. } => {},
+        }
+    }
+    false
+}
+
+pub fn WireFileSystemSandboxContext.into_context(w:WireFileSystemSandboxContext, cwd:@codex-utils-path-uri@.PathUri) -> FileSystemSandboxContext {
+    let roots = if w.policy_context is .Some(pc) { pc.workspace_roots.clone() } else { w.workspace_roots.clone() }
+    FileSystemSandboxContext {
+        permissions:w.permissions.into_permission_profile(),
+        sandbox_override:w.sandbox_override,
+        cwd:cwd.clone(),
+        workspace_roots:move roots,
+        user_home_dir:w.user_home_dir.clone(),
+        temporary_directories:w.temporary_directories.clone(),
+        windows_sandbox_selection:w.windows_sandbox_selection,
+        windows_sandbox_proxy_settings_mode:w.windows_sandbox_proxy_settings_mode,
+        use_legacy_landlock:w.use_legacy_landlock,
+    }
+}
+
+@derive(std.Json)
+priv struct IncomingWireFileSystemSandboxContext {
+    permissions:ExecPermissionProfile
+    @std.Json(rename:"sandboxOverride") sandbox_override:Option<@codex-protocol@.SandboxOverride>
+    cwd:Option<@codex-utils-path-uri@.PathUri>
+    @std.Json(rename:"policyContext") policy_context:Option<WireFileSystemPolicyContext>
+    @std.Json(rename:"workspaceRoots", default) workspace_roots:Vec<@codex-utils-path-uri@.PathUri>
+    @std.Json(rename:"userHomeDir") user_home_dir:Option<@codex-utils-path-uri@.PathUri>
+    @std.Json(rename:"temporaryDirectories") temporary_directories:Option<Vec<@codex-utils-path-uri@.PathUri>>
+    @std.Json(rename:"windowsSandboxLevel") windows_sandbox_selection:WindowsSandboxSelection
+    @std.Json(rename:"windowsSandboxProxySettingsMode") windows_sandbox_proxy_settings_mode:Option<@codex-protocol@.WindowsSandboxProxySettingsMode>
+    @std.Json(rename:"useLegacyLandlock", default) use_legacy_landlock:bool
+}
+impl std.Json for WireFileSystemSandboxContext {
+    fn to_json(x:Self, mut out:[u8], mut at:u64) {
+        std.json.put(mut out,mut at,"{")
+        let comma = false
+        write_field("permissions",x.permissions,mut comma,mut out,mut at)
+        if !x.sandbox_override.is_no_override() {
+            write_field("sandboxOverride",x.sandbox_override,mut comma,mut out,mut at)
+        }
+        if x.cwd_field is .Some(_) {
+            write_field("cwd",x.cwd_field,mut comma,mut out,mut at)
+        }
+        if x.policy_context is .Some(_) {
+            write_field("policyContext",x.policy_context,mut comma,mut out,mut at)
+        }
+        if !x.workspace_roots.is_empty() {
+            write_field("workspaceRoots",x.workspace_roots,mut comma,mut out,mut at)
+        }
+        if x.user_home_dir is .Some(_) {
+            write_field("userHomeDir",x.user_home_dir,mut comma,mut out,mut at)
+        }
+        if x.temporary_directories is .Some(_) {
+            write_field("temporaryDirectories",x.temporary_directories,mut comma,mut out,mut at)
+        }
+        write_field("windowsSandboxLevel",x.windows_sandbox_selection,mut comma,mut out,mut at)
+        if x.windows_sandbox_proxy_settings_mode is .Some(_) {
+            write_field("windowsSandboxProxySettingsMode",x.windows_sandbox_proxy_settings_mode,mut comma,mut out,mut at)
+        }
+        write_field("useLegacyLandlock",x.use_legacy_landlock,mut comma,mut out,mut at)
+        std.json.put(mut out,mut at,"}")
+    }
+    fn from_json(bytes:[u8], mut at:u64) -> Self fails { std.json.Bad } {
+        WireFileSystemSandboxContext.from_json_at(bytes,mut at,0)?
+    }
+    fn from_json_at(bytes:[u8], mut at:u64, depth:u64) -> Self fails { std.json.Bad } {
+        let raw = IncomingWireFileSystemSandboxContext.from_json_at(bytes,mut at,depth)?
+        WireFileSystemSandboxContext {
+            permissions:move raw.permissions,
+            sandbox_override:raw.sandbox_override ?? .NoOverride,
+            cwd_field:move raw.cwd,
+            policy_context:move raw.policy_context,
+            workspace_roots:move raw.workspace_roots,
+            user_home_dir:move raw.user_home_dir,
+            temporary_directories:move raw.temporary_directories,
+            windows_sandbox_selection:raw.windows_sandbox_selection,
+            windows_sandbox_proxy_settings_mode:raw.windows_sandbox_proxy_settings_mode,
+            use_legacy_landlock:raw.use_legacy_landlock,
+        }
+    }
+    fn absent() -> Self fails { std.json.Bad } { fail wire_error(0,"WireFileSystemSandboxContext") }
+}

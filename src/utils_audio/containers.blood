@@ -1,0 +1,442 @@
+
+priv fn read_u32_be(bytes:[u8], at:u64) -> Option<u32> {
+    if at + 4 > bytes.len() { return .None }
+    let v = (bytes[at].to_u32() << 24)
+        | (bytes[at + 1].to_u32() << 16)
+        | (bytes[at + 2].to_u32() << 8)
+        | bytes[at + 3].to_u32()
+    .Some(v)
+}
+
+priv fn read_u64_be(bytes:[u8], at:u64) -> Option<u64> {
+    if at + 8 > bytes.len() { return .None }
+    let hi = read_u32_be(bytes, at)?.to_u64()
+    let lo = read_u32_be(bytes, at + 4)?.to_u64()
+    .Some((hi << 32) | lo)
+}
+
+/// Sample count at 48 kHz from the Opus TOC (RFC 6716 sections 3.1 and 3.2.5).
+priv fn opus_packet_samples(packet:[u8]) -> Option<u64> {
+    if packet.is_empty() { return .None }
+    let toc = packet[0]
+    let config = (toc >> 3).to_u64()
+    let samples_per_frame:u64 = if config <= 11 {
+        match config % 4 {
+            0 => 480u64,
+            1 => 960u64,
+            2 => 1920u64,
+            _ => 2880u64,
+        }
+    } else if config <= 15 {
+        if (config % 2) == 0 { 480u64 } else { 960u64 }
+    } else {
+        match config % 4 {
+            0 => 120u64,
+            1 => 240u64,
+            2 => 480u64,
+            _ => 960u64,
+        }
+    }
+    let code = toc & 3u8
+    let frames:u64 = if code == 0u8 {
+        1u64
+    } else if code == 1u8 || code == 2u8 {
+        2u64
+    } else {
+        if packet.len() < 2 { return .None }
+        (packet[1] & 63u8).to_u64()
+    }
+    let samples = frames * samples_per_frame
+    if samples >= 1 && samples <= 5760 { return .Some(samples) }
+    .None
+}
+
+@derive(Copy)
+priv struct BoxSpan {
+    kind:u32
+    data_start:u64
+    data_end:u64
+    next_pos:u64
+}
+
+priv fn next_mp4_box(bytes:[u8], start:u64, end:u64) -> Option<BoxSpan> {
+    if start + 8 > end { return .None }
+    let raw_size = read_u32_be(bytes, start)?.to_u64()
+    let kind = read_u32_be(bytes, start + 4)?
+    let size:u64 = 0
+    let header:u64 = 8
+    if raw_size == 0 {
+        size = end - start
+    } else if raw_size == 1 {
+        if start + 16 > end { return .None }
+        size = read_u64_be(bytes, start + 8)?
+        header = 16
+    } else {
+        size = raw_size
+    }
+    if size < header || size > end - start { return .None }
+    .Some(BoxSpan {
+        kind,
+        data_start:start + header,
+        data_end:start + size,
+        next_pos:start + size,
+    })
+}
+
+priv fn fourcc(a:u8, b:u8, c:u8, d:u8) -> u32 {
+    (a.to_u32() << 24) | (b.to_u32() << 16) | (c.to_u32() << 8) | d.to_u32()
+}
+
+priv fn find_mp4_box(bytes:[u8], start:u64, end:u64, target:u32) -> Option<BoxSpan> {
+    let pos = start
+    while pos < end {
+        let span = next_mp4_box(bytes, pos, end)?
+        if span.kind == target { return .Some(span) }
+        pos = span.next_pos
+    }
+    .None
+}
+
+priv fn aac_freq_for_index(idx:u64) -> Option<u32> {
+    match idx {
+        0 => .Some(96000u32),
+        1 => .Some(88200u32),
+        2 => .Some(64000u32),
+        3 => .Some(48000u32),
+        4 => .Some(44100u32),
+        5 => .Some(32000u32),
+        6 => .Some(24000u32),
+        7 => .Some(22050u32),
+        8 => .Some(16000u32),
+        9 => .Some(12000u32),
+        10 => .Some(11025u32),
+        11 => .Some(8000u32),
+        12 => .Some(7350u32),
+        _ => .None,
+    }
+}
+
+priv fn parse_aac_asc(bytes:[u8], start:u64, end:u64) -> Option<(u32, u64)> {
+    if start + 2 > end { return .None }
+    let b0 = bytes[start].to_u64()
+    let b1 = bytes[start + 1].to_u64()
+    let obj = b0 >> 3
+    if obj != 1 && obj != 2 && obj != 3 { return .None }
+    let freq_idx = ((b0 & 7) << 1) | (b1 >> 7)
+    let rate:u32 = 0
+    let frame_flag:u64 = 0
+    if freq_idx == 15 {
+        if start + 5 > end { return .None }
+        let b2 = bytes[start + 2].to_u64()
+        let b3 = bytes[start + 3].to_u64()
+        let b4 = bytes[start + 4].to_u64()
+        rate = (((b1 & 127) << 17) | (b2 << 9) | (b3 << 1) | (b4 >> 7)).to_u32()
+        frame_flag = (b4 >> 2) & 1
+    } else {
+        rate = aac_freq_for_index(freq_idx)?
+        frame_flag = (b1 >> 2) & 1
+    }
+    if rate == 0 { return .None }
+    let samples:u64 = if frame_flag == 1 { 960u64 } else { 1024u64 }
+    .Some((rate, samples))
+}
+
+priv fn read_esds_asc(bytes:[u8], start:u64, end:u64) -> Option<(u32, u64)> {
+    // FullBox header: 4 bytes version/flags, then ES_Descriptor tags.
+    let pos = start + 4
+    while pos + 2 <= end {
+        let tag = bytes[pos]
+        pos += 1
+        let len:u64 = 0
+        for _i in 0..4 {
+            if pos >= end { return .None }
+            let b = bytes[pos]
+            pos += 1
+            len = (len << 7) | (b & 127u8).to_u64()
+            if (b & 128u8) == 0u8 { break }
+        }
+        if tag == 3u8 {
+            if pos + 3 > end { return .None }
+            let flags = bytes[pos + 2]
+            pos += 3
+            if (flags & 128u8) != 0u8 { pos += 2 }
+            if (flags & 64u8) != 0u8 {
+                if pos >= end { return .None }
+                pos += 1 + bytes[pos].to_u64()
+            }
+            if (flags & 32u8) != 0u8 { pos += 2 }
+        } else if tag == 4u8 {
+            if pos + 13 > end { return .None }
+            pos += 13
+        } else if tag == 5u8 {
+            if pos + len > end { return .None }
+            return parse_aac_asc(bytes, pos, pos + len)
+        } else {
+            if pos + len > end { return .None }
+            pos += len
+        }
+    }
+    .None
+}
+
+priv fn mp4_audio_sample_count(bytes:[u8]) -> Option<u64> {
+    let f_moov = fourcc(109u8, 111u8, 111u8, 118u8)
+    let f_moof = fourcc(109u8, 111u8, 111u8, 102u8)
+    let f_mdat = fourcc(109u8, 100u8, 97u8, 116u8)
+    let f_trak = fourcc(116u8, 114u8, 97u8, 107u8)
+    let f_tkhd = fourcc(116u8, 107u8, 104u8, 100u8)
+    let f_mdia = fourcc(109u8, 100u8, 105u8, 97u8)
+    let f_mdhd = fourcc(109u8, 100u8, 104u8, 100u8)
+    let f_hdlr = fourcc(104u8, 100u8, 108u8, 114u8)
+    let f_minf = fourcc(109u8, 105u8, 110u8, 102u8)
+    let f_stbl = fourcc(115u8, 116u8, 98u8, 108u8)
+    let f_stsd = fourcc(115u8, 116u8, 115u8, 100u8)
+    let f_stsz = fourcc(115u8, 116u8, 115u8, 122u8)
+    let f_stz2 = fourcc(115u8, 116u8, 122u8, 50u8)
+    let f_mp4a = fourcc(109u8, 112u8, 52u8, 97u8)
+    let f_esds = fourcc(101u8, 115u8, 100u8, 115u8)
+    let f_soun = fourcc(115u8, 111u8, 117u8, 110u8)
+    let f_traf = fourcc(116u8, 114u8, 97u8, 102u8)
+    let f_tfhd = fourcc(116u8, 102u8, 104u8, 100u8)
+    let f_trun = fourcc(116u8, 114u8, 117u8, 110u8)
+
+    let moov:Option<BoxSpan> = .None
+    let pos:u64 = 0
+    let has_moof = false
+    while pos < bytes.len() {
+        let span = next_mp4_box(bytes, pos, bytes.len())?
+        if span.kind == f_moov {
+            if moov is .Some(_) { return .None }
+            moov = .Some(span)
+        } else if span.kind == f_moof {
+            has_moof = true
+        }
+        pos = span.next_pos
+    }
+    let .Some(movie) = moov else { return .None }
+
+    // Find audio track(s) in moov.
+    let audio_tracks:u64 = 0
+    let track_id:u32 = 0
+    let declared:Option<u64> = .None
+    let init_samples:Option<u64> = .None
+    let aac_asc:Option<(u32, u64)> = .None
+    let mpos = movie.data_start
+    while mpos < movie.data_end {
+        let span = next_mp4_box(bytes, mpos, movie.data_end)?
+        mpos = span.next_pos
+        if span.kind != f_trak { continue }
+        let .Some(mdia) = find_mp4_box(bytes, span.data_start, span.data_end, f_mdia) else { continue }
+        let .Some(hdlr) = find_mp4_box(bytes, mdia.data_start, mdia.data_end, f_hdlr) else { continue }
+        if hdlr.data_start + 12 > hdlr.data_end { continue }
+        if read_u32_be(bytes, hdlr.data_start + 8)? != f_soun { continue }
+        audio_tracks += 1
+        if audio_tracks > 1 { continue }
+        let .Some(tkhd) = find_mp4_box(bytes, span.data_start, span.data_end, f_tkhd) else { return .None }
+        if tkhd.data_start >= tkhd.data_end { return .None }
+        let ver = bytes[tkhd.data_start]
+        let id_off:u64 = if ver == 0u8 { 12 } else if ver == 1u8 { 20 } else { return .None }
+        track_id = read_u32_be(bytes, tkhd.data_start + id_off)?
+        if find_mp4_box(bytes, mdia.data_start, mdia.data_end, f_mdhd) is .Some(mdhd) {
+            if mdhd.data_start < mdhd.data_end {
+                let mv = bytes[mdhd.data_start]
+                if mv == 0u8 && mdhd.data_start + 20 <= mdhd.data_end {
+                    let ts = read_u32_be(bytes, mdhd.data_start + 12)?
+                    let dur = read_u32_be(bytes, mdhd.data_start + 16)?.to_u64()
+                    if ts > 0 && dur > 0 { declared = .Some(normalized_samples(dur, 1u32, ts)) }
+                } else if mv == 1u8 && mdhd.data_start + 32 <= mdhd.data_end {
+                    let ts = read_u32_be(bytes, mdhd.data_start + 20)?
+                    let dur = read_u64_be(bytes, mdhd.data_start + 24)?
+                    if ts > 0 && dur > 0 { declared = .Some(normalized_samples(dur, 1u32, ts)) }
+                }
+            }
+        }
+        if find_mp4_box(bytes, mdia.data_start, mdia.data_end, f_minf) is .Some(minf) {
+            if find_mp4_box(bytes, minf.data_start, minf.data_end, f_stbl) is .Some(stbl) {
+                if find_mp4_box(bytes, stbl.data_start, stbl.data_end, f_stsd) is .Some(stsd) {
+                    if stsd.data_start + 8 <= stsd.data_end && read_u32_be(bytes, stsd.data_start + 4)? == 1u32 {
+                        if next_mp4_box(bytes, stsd.data_start + 8, stsd.data_end) is .Some(entry) {
+                            if entry.kind == f_mp4a && entry.data_start + 28 <= entry.data_end {
+                                if find_mp4_box(bytes, entry.data_start + 28, entry.data_end, f_esds) is .Some(esds) {
+                                    aac_asc = read_esds_asc(bytes, esds.data_start, esds.data_end)
+                                }
+                            }
+                        }
+                        let sz:Option<BoxSpan> = if find_mp4_box(bytes, stbl.data_start, stbl.data_end, f_stsz) is .Some(b) {
+                            .Some(b)
+                        } else {
+                            find_mp4_box(bytes, stbl.data_start, stbl.data_end, f_stz2)
+                        }
+                        if sz is .Some(sbox) && sbox.data_start + 12 <= sbox.data_end {
+                            init_samples = .Some(read_u32_be(bytes, sbox.data_start + 8)?.to_u64())
+                        }
+                    }
+                }
+            }
+        }
+    }
+    if audio_tracks == 0 { return .None }
+    if !has_moof { return declared }
+    let .Some(asc) = aac_asc else { return declared }
+    if audio_tracks != 1 { return .None }
+
+    // Count fragmented samples across moof/mdat pairs.
+    let frag_samples:u64 = 0
+    let needs_media = false
+    let media_bytes:u64 = 0
+    let fpos:u64 = 0
+    while fpos < bytes.len() {
+        let span = next_mp4_box(bytes, fpos, bytes.len())?
+        fpos = span.next_pos
+        if span.kind == f_moof {
+            if needs_media { return .None }
+            let tpos = span.data_start
+            while tpos < span.data_end {
+                let tspan = next_mp4_box(bytes, tpos, span.data_end)?
+                tpos = tspan.next_pos
+                if tspan.kind != f_traf { continue }
+                let tfhd = find_mp4_box(bytes, tspan.data_start, tspan.data_end, f_tfhd)?
+                if read_u32_be(bytes, tfhd.data_start + 4)? != track_id { continue }
+                let rpos = tspan.data_start
+                while rpos < tspan.data_end {
+                    let rspan = next_mp4_box(bytes, rpos, tspan.data_end)?
+                    rpos = rspan.next_pos
+                    if rspan.kind == f_trun {
+                        let count = read_u32_be(bytes, rspan.data_start + 4)?.to_u64()
+                        if count > 18446744073709551615u64 - frag_samples { return .None }
+                        frag_samples += count
+                    }
+                }
+            }
+            needs_media = true
+        } else if span.kind == f_mdat {
+            media_bytes += span.data_end - span.data_start
+            needs_media = false
+        }
+    }
+    let .Some(initial) = init_samples else { return .None }
+    if frag_samples > 18446744073709551615u64 - initial { return .None }
+    let total_units = initial + frag_samples
+    if needs_media || total_units == 0 || total_units > media_bytes { return .None }
+    let rate = asc.0
+    let spf = asc.1
+    if total_units > 18446744073709551615u64 / spf { return .None }
+    .Some(normalized_samples(total_units * spf, 1u32, rate))
+}
+
+priv fn ogg_sample_count(bytes:[u8]) -> Option<u64> {
+    if bytes.len() < 27 || !bytes_eq(bytes, 0, [79u8, 103u8, 103u8, 83u8]) { return .None }
+    let pos:u64 = 0
+    let sample_rate:u32 = 0
+    let pre_skip:u64 = 0
+    let last_granule:u64 = 0
+    let has_granule = false
+    let page_idx:u64 = 0
+    while pos + 27 <= bytes.len() {
+        if !bytes_eq(bytes, pos, [79u8, 103u8, 103u8, 83u8]) { return .None }
+        let segs = bytes[pos + 26].to_u64()
+        if pos + 27 + segs > bytes.len() { return .None }
+        let payload_len:u64 = 0
+        for i in 0..segs { payload_len += bytes[pos + 27 + i].to_u64() }
+        let payload_start = pos + 27 + segs
+        if payload_start + payload_len > bytes.len() { return .None }
+        if page_idx == 0 {
+            if payload_len >= 19 && bytes_eq(bytes, payload_start, [79u8, 112u8, 117u8, 115u8, 72u8, 101u8, 97u8, 100u8]) {
+                sample_rate = 48000u32
+                pre_skip = read_u16_le(bytes, payload_start + 10)?.to_u64()
+            } else if payload_len >= 16 && bytes_eq(bytes, payload_start, [1u8, 118u8, 111u8, 114u8, 98u8, 105u8, 115u8]) {
+                sample_rate = read_u32_le(bytes, payload_start + 12)?
+            } else {
+                return .None
+            }
+        }
+        let g_lo = read_u32_le(bytes, pos + 6)?.to_u64()
+        let g_hi = read_u32_le(bytes, pos + 10)?.to_u64()
+        let granule = g_lo | (g_hi << 32)
+        if granule != 18446744073709551615u64 {
+            last_granule = granule
+            has_granule = true
+        }
+        page_idx += 1
+        pos = payload_start + payload_len
+    }
+    if sample_rate == 0 || !has_granule { return .None }
+    let ticks = std.u64.saturating_sub(last_granule, pre_skip)
+    .Some(normalized_samples(ticks, 1u32, sample_rate))
+}
+
+priv fn mp3_sample_count(bytes:[u8]) -> Option<u64> {
+    let pos:u64 = 0
+    if bytes.len() >= 10 && bytes_eq(bytes, 0, [73u8, 68u8, 51u8]) {
+        let tag_size = ((bytes[6] & 127u8).to_u64() << 21)
+            | ((bytes[7] & 127u8).to_u64() << 14)
+            | ((bytes[8] & 127u8).to_u64() << 7)
+            | (bytes[9] & 127u8).to_u64()
+        pos = 10 + tag_size
+    }
+    if pos + 4 > bytes.len() { return .None }
+    let b0 = bytes[pos]
+    let b1 = bytes[pos + 1]
+    let b2 = bytes[pos + 2]
+    if b0 != 255u8 || (b1 & 224u8) != 224u8 { return .None }
+    let version = (b1 >> 3) & 3u8
+    let layer = (b1 >> 1) & 3u8
+    let bitrate_idx = (b2 >> 4) & 15u8
+    let sr_idx = (b2 >> 2) & 3u8
+    if version == 1u8 || layer != 1u8 || bitrate_idx == 0u8 || bitrate_idx == 15u8 || sr_idx == 3u8 {
+        return .None
+    }
+    let sr:u32 = match (version, sr_idx) {
+        (3u8, 0u8) => 44100u32,
+        (3u8, 1u8) => 48000u32,
+        (3u8, 2u8) => 32000u32,
+        (2u8, 0u8) => 22050u32,
+        (2u8, 1u8) => 24000u32,
+        (2u8, 2u8) => 16000u32,
+        (0u8, 0u8) => 11025u32,
+        (0u8, 1u8) => 12000u32,
+        _ => 8000u32,
+    }
+    let spf:u64 = if version == 3u8 { 1152u64 } else { 576u64 }
+    let total_frames:u64 = 0
+    while pos + 4 <= bytes.len() {
+        if bytes[pos] != 255u8 || (bytes[pos + 1] & 224u8) != 224u8 { break }
+        let fv = (bytes[pos + 1] >> 3) & 3u8
+        let fl = (bytes[pos + 1] >> 1) & 3u8
+        let fb = (bytes[pos + 2] >> 4) & 15u8
+        let fs = (bytes[pos + 2] >> 2) & 3u8
+        let pad = ((bytes[pos + 2] >> 1) & 1u8).to_u64()
+        if fv == 1u8 || fl != 1u8 || fb == 0u8 || fb == 15u8 || fs == 3u8 { break }
+        let kbps:u64 = if fv == 3u8 {
+            match fb {
+                1u8 => 32, 2u8 => 40, 3u8 => 48, 4u8 => 56, 5u8 => 64, 6u8 => 80, 7u8 => 96,
+                8u8 => 112, 9u8 => 128, 10u8 => 160, 11u8 => 192, 12u8 => 224, 13u8 => 256, _ => 320,
+            }
+        } else {
+            match fb {
+                1u8 => 8, 2u8 => 16, 3u8 => 24, 4u8 => 32, 5u8 => 40, 6u8 => 48, 7u8 => 56,
+                8u8 => 64, 9u8 => 80, 10u8 => 96, 11u8 => 112, 12u8 => 128, 13u8 => 144, _ => 160,
+            }
+        }
+        let f_sr:u64 = match (fv, fs) {
+            (3u8, 0u8) => 44100, (3u8, 1u8) => 48000, (3u8, 2u8) => 32000,
+            (2u8, 0u8) => 22050, (2u8, 1u8) => 24000, (2u8, 2u8) => 16000,
+            (0u8, 0u8) => 11025, (0u8, 1u8) => 12000, _ => 8000,
+        }
+        let f_spf:u64 = if fv == 3u8 { 1152u64 } else { 576u64 }
+        let frame_len = (f_spf * kbps * 125) / f_sr + pad
+        if frame_len < 4 || pos + frame_len > bytes.len() { break }
+        total_frames += 1
+        pos += frame_len
+    }
+    if total_frames == 0 { return .None }
+    .Some(normalized_samples(total_frames * spf, 1u32, sr))
+}
+
+priv fn decoded_sample_count(canonical_mime:str, bytes:[u8]) -> Option<u64> {
+    if canonical_mime == "audio/wav" { return probed_wav_samples(bytes) }
+    if canonical_mime == "audio/mp4" { return mp4_audio_sample_count(bytes) }
+    if canonical_mime == "audio/ogg" { return ogg_sample_count(bytes) }
+    if canonical_mime == "audio/mpeg" { return mp3_sample_count(bytes) }
+    .None
+}

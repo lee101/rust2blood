@@ -1,0 +1,48 @@
+use super::{Platform, Port, Source};
+
+pub(super) const PORT: Port = Port {
+    package: "codex-aws-auth",
+    platform: Platform::Linux,
+    source: Source::Pinned("0.180.0-infinity.1", include_str!("sources.sha256")),
+    deps: &[
+        ("aws-config", true, &["credentials-login"]),
+        ("aws-credential-types", true, &[]),
+        ("aws-sigv4", true, &[]),
+        ("aws-smithy-runtime-api", true, &["client", "http-1x"]),
+        ("aws-smithy-types", true, &["http-body-1-x"]),
+        ("aws-types", true, &[]),
+        ("bytes", true, &[]),
+        ("codex-http-client", true, &[]),
+        ("http", true, &[]),
+        ("http-body", true, &[]),
+        ("http-body-util", true, &[]),
+        ("thiserror", true, &[]),
+        ("url", true, &[]),
+    ],
+    types: &[
+        "AwsAccessKeys",
+        "AwsAuthConfig",
+        "AwsAuthContext",
+        "AwsAuthError",
+        "AwsCredentialsProvider",
+        "AwsProfile",
+        "AwsRequestToSign",
+        "AwsSignedRequest",
+    ],
+    functions: &[
+        ("discover_aws_profiles", 0),
+        ("sign_request_at", 5),
+        ("validate_aws_profile", 3),
+    ],
+    code: concat!(
+        "namespace @SELF@\n",
+        "// blood unit: discovery.blood\n",
+        include_str!("discovery.blood"),
+        "// blood unit: lib.blood\n",
+        include_str!("lib.blood"),
+        "// blood unit: signing.blood\n",
+        include_str!("signing.blood"),
+        "// blood unit: types.blood\n",
+        include_str!("types.blood"),
+    ),
+};

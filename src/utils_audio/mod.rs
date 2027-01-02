@@ -1,0 +1,41 @@
+use super::{Platform, Port, Source};
+
+pub(super) const PORT: Port = Port {
+    package: "codex-utils-audio",
+    platform: Platform::Linux,
+    source: Source::Pinned("0.180.0-infinity.1", include_str!("sources.sha256")),
+    deps: &[
+        ("base64", true, &[]),
+        ("codex-protocol", true, &[]),
+        ("codex-utils-cache", true, &[]),
+        ("codex-utils-string", true, &[]),
+        ("symphonia", false, &["isomp4", "mkv", "mp3", "ogg", "wav"]),
+        ("symphonia-common", true, &[]),
+        ("thiserror", true, &[]),
+        ("tracing", true, &[]),
+    ],
+    types: &["AudioPreparationError", "PreparedAudio"],
+    functions: &[
+        ("audio_data_url", 2),
+        ("audio_sample_count", 1),
+        ("cached_audio_sample_count", 1),
+        ("decode_audio", 1),
+        ("estimate_file_audio_tokens", 1),
+        ("estimate_inline_audio_context_tokens", 1),
+        ("estimate_tool_audio_tokens", 1),
+        ("estimate_tool_audio_tokens_without_cache", 1),
+        ("prepare_inline_audio", 1),
+        ("prepare_message_content", 1),
+        ("prepare_response_items", 1),
+        ("wav_duration_seconds", 1),
+    ],
+    code: concat!(
+        "namespace @SELF@\n",
+        "// blood unit: containers.blood\n",
+        include_str!("containers.blood"),
+        "// blood unit: lib.blood\n",
+        include_str!("lib.blood"),
+        "// blood unit: wav.blood\n",
+        include_str!("wav.blood"),
+    ),
+};

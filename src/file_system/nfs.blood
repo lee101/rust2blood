@@ -1,0 +1,24 @@
+
+/// Returns whether the filesystem containing this path is NFS on Linux without opening `path`.
+pub fn is_nfs(path:str) -> bool needs { std.sys.Fs } fails { std.sys.IoError } {
+    let info = std.sys.Fs.stat_follow_os(std.path.OsPath.from_str(path))?
+    let d = info.dev
+    let major = ((d >> 8) & 4095u64) | ((d >> 32) & (18446744073709551615u64 ^ 4095u64))
+    let minor = (d & 255u64) | ((d >> 12) & (18446744073709551615u64 ^ 255u64))
+    let target = "$major:$minor"
+    let mountinfo = std.sys.Fs.read_text("/proc/self/mountinfo") catch { _ => return false }
+    for line in mountinfo.lines() {
+        let fields = line.split_whitespace()
+        if fields.len() < 7 { continue }
+        if fields[2] != target { continue }
+        let idx:u64 = 6
+        while idx + 1 < fields.len() {
+            if fields[idx] == "-" {
+                let fstype = fields[idx + 1]
+                return fstype == "nfs" || fstype == "nfs4"
+            }
+            idx += 1
+        }
+    }
+    false
+}

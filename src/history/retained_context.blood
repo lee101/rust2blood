@@ -1,0 +1,1012 @@
+
+priv const MAX_FAMILY_RECORDS:u64 = 8
+priv const MAX_RECORD_BYTES:u64 = 16384
+priv const MAX_FAMILY_BYTES:u64 = 65536
+priv const MAX_BOUNDED_ID_BYTES:u64 = 1024
+
+@derive(std.Eq, std.Json)
+pub struct VerifiedQuestionAnswer {
+    pub question:str
+    pub answer:str
+}
+
+@derive(std.Eq, std.Json)
+pub struct VerifiedAnswer {
+    pub turn_id:str
+    pub call_id:str
+    pub questions:Vec<VerifiedQuestionAnswer>
+}
+
+@derive(std.Eq)
+pub struct RetainedUserMessage {
+    pub turn_id:str
+    pub message_id:Option<str> = .None
+    pub text:str
+    pub complete:bool
+    pub origin:UserInputOrigin = .User
+    pub phase:Option<@codex-protocol@.MessagePhase> = .None
+}
+@derive(std.Json)
+priv struct IncomingRetainedUserMessage {
+    turn_id:str
+    message_id:Option<str>
+    text:str
+    complete:bool
+    origin:Option<UserInputOrigin>
+    phase:Option<@codex-protocol@.MessagePhase>
+}
+impl std.Json for RetainedUserMessage {
+    fn to_json(x:Self, mut out:[u8], mut at:u64) {
+        std.json.put(mut out,mut at,"{")
+        let comma = false
+        write_field("turn_id",x.turn_id,mut comma,mut out,mut at)
+        write_field("message_id",x.message_id,mut comma,mut out,mut at)
+        write_field("text",x.text,mut comma,mut out,mut at)
+        write_field("complete",x.complete,mut comma,mut out,mut at)
+        if !x.origin.is_user() { write_field("origin",x.origin,mut comma,mut out,mut at) }
+        if x.phase is .Some(_) { write_field("phase",x.phase,mut comma,mut out,mut at) }
+        std.json.put(mut out,mut at,"}")
+    }
+    fn from_json(bytes:[u8], mut at:u64) -> Self fails { std.json.Bad } {
+        RetainedUserMessage.from_json_at(bytes,mut at,0)?
+    }
+    fn from_json_at(bytes:[u8], mut at:u64, depth:u64) -> Self fails { std.json.Bad } {
+        let raw = IncomingRetainedUserMessage.from_json_at(bytes,mut at,depth)?
+        RetainedUserMessage {
+            turn_id:move raw.turn_id,
+            message_id:move raw.message_id,
+            text:move raw.text,
+            complete:raw.complete,
+            origin:raw.origin ?? .User,
+            phase:raw.phase,
+        }
+    }
+    fn absent() -> Self fails { std.json.Bad } { fail wire_error(0,"RetainedUserMessage") }
+}
+
+priv fn bound_user_message(mut msg:RetainedUserMessage, max_record_bytes:u64) {
+    if msg.text.len() > max_record_bytes || std.json.encode(msg).len() > max_record_bytes {
+        msg.text = ""
+        msg.complete = false
+        msg.turn_id = truncate_utf8(msg.turn_id, MAX_BOUNDED_ID_BYTES)
+        if msg.message_id is .Some(id) {
+            msg.message_id = .Some(truncate_utf8(id, MAX_BOUNDED_ID_BYTES))
+        }
+    }
+}
+
+@derive(std.Eq, Copy)
+pub enum RetainedInputSource {
+    Local(Option<u64>),
+    Inherited,
+}
+
+pub fn RetainedInputSource.acceptance_order(source:RetainedInputSource) -> Option<u64> {
+    match source {
+        .Local(order) => order,
+        .Inherited => .None,
+    }
+}
+
+pub fn RetainedInputSource.from_metadata(metadata:Option<CodexHarnessMetadata>) -> RetainedInputSource {
+    let .Some(m) = metadata else { return .Local(.None) }
+    if m.inherited_user_message { return .Inherited }
+    .Local(m.user_input_order)
+}
+
+@derive(std.Eq, Copy, std.Hash)
+pub enum RetainedContextOrder {
+    Inherited(u64),
+    Local(u64),
+}
+
+pub fn RetainedContextOrder.cmp_order(a:RetainedContextOrder, b:RetainedContextOrder) -> i32 {
+    match (a, b) {
+        (.Inherited(x), .Inherited(y)) => if x < y { -1 } else if x > y { 1 } else { 0 },
+        (.Inherited(_), .Local(_)) => -1,
+        (.Local(_), .Inherited(_)) => 1,
+        (.Local(x), .Local(y)) => if x < y { -1 } else if x > y { 1 } else { 0 },
+    }
+}
+
+pub fn RetainedContextOrder.lt(a:RetainedContextOrder, b:RetainedContextOrder) -> bool {
+    RetainedContextOrder.cmp_order(a, b) < 0
+}
+
+pub fn RetainedContextOrder.gt(a:RetainedContextOrder, b:RetainedContextOrder) -> bool {
+    RetainedContextOrder.cmp_order(a, b) > 0
+}
+
+@derive(std.Json)
+priv struct ExternalInherited { @std.Json(rename:"Inherited") value:u64 }
+@derive(std.Json)
+priv struct ExternalLocal { @std.Json(rename:"Local") value:u64 }
+impl std.Json for RetainedContextOrder {
+    fn to_json(x:Self, mut out:[u8], mut at:u64) {
+        match x {
+            .Inherited(n) => { std.json.put(mut out,mut at,"{\"Inherited\":"); n.to_json(mut out,mut at); std.json.put(mut out,mut at,"}") },
+            .Local(n) => { std.json.put(mut out,mut at,"{\"Local\":"); n.to_json(mut out,mut at); std.json.put(mut out,mut at,"}") },
+        }
+    }
+    fn from_json(bytes:[u8], mut at:u64) -> Self fails { std.json.Bad } { RetainedContextOrder.from_json_at(bytes,mut at,0)? }
+    fn from_json_at(bytes:[u8], mut at:u64, depth:u64) -> Self fails { std.json.Bad } {
+        let pos = at
+        if (try ExternalInherited.from_json_at(bytes,mut pos,depth)) is .Ok(v) { at = pos; return .Inherited(v.value) }
+        let v = ExternalLocal.from_json_at(bytes,mut at,depth)?
+        .Local(v.value)
+    }
+    fn absent() -> Self fails { std.json.Bad } { fail wire_error(0,"RetainedContextOrder") }
+}
+
+@derive(std.Eq)
+pub enum RetainedContextEntry {
+    UserMessage(RetainedUserMessage),
+    AssistantMessage(RetainedUserMessage),
+    VerifiedAnswer(VerifiedAnswer),
+}
+
+@derive(std.Eq)
+pub struct AcceptedFileAudio {
+    pub turn_id:str
+    pub model:str
+    pub provider:str
+    pub file_ids:Set<str> = Set.new<str>()
+}
+@derive(std.Json)
+priv struct IncomingAcceptedFileAudio {
+    turn_id:str
+    model:str
+    provider:str
+    file_ids:Vec<str>
+}
+impl std.Json for AcceptedFileAudio {
+    fn to_json(x:Self, mut out:[u8], mut at:u64) {
+        std.json.put(mut out,mut at,"{")
+        let comma = false
+        write_field("turn_id",x.turn_id,mut comma,mut out,mut at)
+        write_field("model",x.model,mut comma,mut out,mut at)
+        write_field("provider",x.provider,mut comma,mut out,mut at)
+        write_field("file_ids",set_to_sorted_vec(x.file_ids),mut comma,mut out,mut at)
+        std.json.put(mut out,mut at,"}")
+    }
+    fn from_json(bytes:[u8], mut at:u64) -> Self fails { std.json.Bad } { AcceptedFileAudio.from_json_at(bytes,mut at,0)? }
+    fn from_json_at(bytes:[u8], mut at:u64, depth:u64) -> Self fails { std.json.Bad } {
+        let raw = IncomingAcceptedFileAudio.from_json_at(bytes,mut at,depth)?
+        let ids = Set.new<str>()
+        for id in raw.file_ids { ids.insert(id.clone()) }
+        AcceptedFileAudio { turn_id:move raw.turn_id, model:move raw.model, provider:move raw.provider, file_ids:move ids }
+    }
+    fn absent() -> Self fails { std.json.Bad } { fail wire_error(0,"AcceptedFileAudio") }
+}
+
+priv fn audio_fits_record_budget(a:AcceptedFileAudio) -> bool {
+    std.json.encode(a).len() <= MAX_RECORD_BYTES
+}
+
+@derive(std.Eq)
+pub enum RetainedContextEvent {
+    AcceptedFileAudio { evidence:AcceptedFileAudio },
+    VerifiedAnswer { answer:VerifiedAnswer, acceptance_order:Option<u64> },
+    DeliveredAssistantMessage { message:RetainedUserMessage, acceptance_order:u64, retained_source:Option<RetainedSource> },
+}
+@derive(std.Json)
+priv struct IncomingEventAudio { evidence:AcceptedFileAudio }
+@derive(std.Json)
+priv struct IncomingEventAnswer { acceptance_order:Option<u64> }
+@derive(std.Json)
+priv struct IncomingEventDelivered { acceptance_order:u64, retained_source:Option<RetainedSource> }
+impl std.Json for RetainedContextEvent {
+    fn to_json(x:Self, mut out:[u8], mut at:u64) {
+        match x {
+            .AcceptedFileAudio { evidence } => {
+                std.json.put(mut out,mut at,"{\"type\":\"accepted_file_audio\"")
+                let comma = true
+                write_field("evidence",evidence,mut comma,mut out,mut at)
+                std.json.put(mut out,mut at,"}")
+            },
+            .VerifiedAnswer { answer, acceptance_order } => {
+                std.json.put(mut out,mut at,"{\"type\":\"verified_answer\"")
+                let comma = true
+                merge_fields(answer,mut comma,mut out,mut at)
+                if acceptance_order is .Some(_) { write_field("acceptance_order",acceptance_order,mut comma,mut out,mut at) }
+                std.json.put(mut out,mut at,"}")
+            },
+            .DeliveredAssistantMessage { message, acceptance_order, retained_source } => {
+                std.json.put(mut out,mut at,"{\"type\":\"delivered_assistant_message\"")
+                let comma = true
+                merge_fields(message,mut comma,mut out,mut at)
+                write_field("acceptance_order",acceptance_order,mut comma,mut out,mut at)
+                if retained_source is .Some(_) { write_field("retained_source",retained_source,mut comma,mut out,mut at) }
+                std.json.put(mut out,mut at,"}")
+            },
+        }
+    }
+    fn from_json(bytes:[u8], mut at:u64) -> Self fails { std.json.Bad } { RetainedContextEvent.from_json_at(bytes,mut at,0)? }
+    fn from_json_at(bytes:[u8], mut at:u64, depth:u64) -> Self fails { std.json.Bad } {
+        let pos = at
+        let label = TypeTag.from_json_at(bytes,mut at,depth)?.label
+        match label {
+            "accepted_file_audio" => {
+                let raw = IncomingEventAudio.from_json_at(bytes,mut pos,depth)?
+                .AcceptedFileAudio { evidence:move raw.evidence }
+            },
+            "verified_answer" => {
+                let p2 = pos
+                let answer = VerifiedAnswer.from_json_at(bytes,mut pos,depth)?
+                let extra = IncomingEventAnswer.from_json_at(bytes,mut p2,depth)?
+                .VerifiedAnswer { answer:move answer, acceptance_order:extra.acceptance_order }
+            },
+            "delivered_assistant_message" => {
+                let p2 = pos
+                let message = RetainedUserMessage.from_json_at(bytes,mut pos,depth)?
+                let extra = IncomingEventDelivered.from_json_at(bytes,mut p2,depth)?
+                .DeliveredAssistantMessage { message:move message, acceptance_order:extra.acceptance_order, retained_source:move extra.retained_source }
+            },
+            _ => fail wire_error(pos,"RetainedContextEvent"),
+        }
+    }
+    fn absent() -> Self fails { std.json.Bad } { fail wire_error(0,"RetainedContextEvent") }
+}
+
+priv fn bound_event(mut event:RetainedContextEvent, assistant_record_bytes:u64) {
+    match event {
+        .VerifiedAnswer { answer, acceptance_order } => {
+            if std.json.encode(answer).len() > MAX_RECORD_BYTES {
+                let next = VerifiedAnswer {
+                    turn_id:truncate_utf8(answer.turn_id, MAX_BOUNDED_ID_BYTES),
+                    call_id:truncate_utf8(answer.call_id, MAX_BOUNDED_ID_BYTES),
+                    questions:[],
+                }
+                event = .VerifiedAnswer { answer:move next, acceptance_order }
+            }
+        },
+        .DeliveredAssistantMessage { message, acceptance_order, retained_source } => {
+            let m = message.clone()
+            bound_user_message(mut m, assistant_record_bytes)
+            event = .DeliveredAssistantMessage { message:move m, acceptance_order, retained_source:retained_source.clone() }
+        },
+        .AcceptedFileAudio { .. } => {},
+    }
+}
+
+@derive(std.Eq, Copy)
+pub struct MessageRetention {
+    pub thread_id:@codex-protocol@.ThreadId
+    pub policy:@codex-protocol@.GuardianRetentionPolicy
+}
+@derive(std.Json)
+priv struct IncomingMessageRetention {
+    thread_id:@codex-protocol@.ThreadId
+}
+impl std.Json for MessageRetention {
+    fn to_json(x:Self, mut out:[u8], mut at:u64) {
+        std.json.put(mut out,mut at,"{")
+        let comma = false
+        write_field("thread_id",x.thread_id,mut comma,mut out,mut at)
+        merge_fields(x.policy,mut comma,mut out,mut at)
+        std.json.put(mut out,mut at,"}")
+    }
+    fn from_json(bytes:[u8], mut at:u64) -> Self fails { std.json.Bad } { MessageRetention.from_json_at(bytes,mut at,0)? }
+    fn from_json_at(bytes:[u8], mut at:u64, depth:u64) -> Self fails { std.json.Bad } {
+        let pos = at
+        let raw = IncomingMessageRetention.from_json_at(bytes,mut at,depth)?
+        let policy = @codex-protocol@.GuardianRetentionPolicy.from_json_at(bytes,mut pos,depth)?
+        MessageRetention { thread_id:raw.thread_id, policy }
+    }
+    fn absent() -> Self fails { std.json.Bad } { fail wire_error(0,"MessageRetention") }
+}
+
+pub fn MessageRetention.saved(items:[RolloutItem], thread_id:@codex-protocol@.ThreadId) -> Option<MessageRetention> {
+    let i = items.len()
+    while i > 0 {
+        i -= 1
+        match items[i] {
+            .EventMsg { event:.ThreadSettingsApplied(ev), .. } => {
+                if ev.thread_id == .Some(thread_id) {
+                    if ev.thread_settings.guardian_retention is .Some(policy) {
+                        return .Some(MessageRetention { thread_id, policy })
+                    }
+                    return .None
+                }
+            },
+            .Compacted(item) => {
+                if item.retained_context is .Some(rc) {
+                    if rc.message_retention is .Some(ret) && ret.thread_id == thread_id {
+                        return .Some(ret)
+                    }
+                }
+            },
+            _ => {},
+        }
+    }
+    .None
+}
+
+@derive(std.Eq)
+priv struct Ordered<T> {
+    revision:Option<@codex-protocol@.ResponseItemId> = .None
+    inherited:bool = false
+    order:u64 = 0
+    value:T
+}
+priv fn ordered_key<T>(item:Ordered<T>) -> RetainedContextOrder {
+    if item.inherited { .Inherited(item.order) } else { .Local(item.order) }
+}
+priv fn ordered_source(item:Ordered<RetainedUserMessage>, role:RetainedSourceRole) -> Option<RetainedSource> {
+    let .Some(msg_id) = item.value.message_id else { return .None }
+    let .Some(rev) = item.revision else { return .None }
+    .Some(RetainedSource {
+        id:RetainedSourceId { message_id:msg_id.clone(), turn_id:item.value.turn_id.clone(), role },
+        revision:rev.clone(),
+        complete:item.value.complete,
+    })
+}
+@derive(std.Json)
+priv struct IncomingOrderedMeta {
+    revision:Option<@codex-protocol@.ResponseItemId>
+    @std.Json(default) inherited:bool
+    @std.Json(default) order:u64
+}
+impl<T:std.Json> std.Json for Ordered<T> {
+    fn to_json(x:Self, mut out:[u8], mut at:u64) {
+        std.json.put(mut out,mut at,"{")
+        let comma = false
+        if x.revision is .Some(_) { write_field("revision",x.revision,mut comma,mut out,mut at) }
+        if x.inherited { write_field("inherited",true,mut comma,mut out,mut at) }
+        write_field("order",x.order,mut comma,mut out,mut at)
+        merge_fields(x.value,mut comma,mut out,mut at)
+        std.json.put(mut out,mut at,"}")
+    }
+    fn from_json(bytes:[u8], mut at:u64) -> Self fails { std.json.Bad } { Ordered.from_json_at<T>(bytes,mut at,0)? }
+    fn from_json_at(bytes:[u8], mut at:u64, depth:u64) -> Self fails { std.json.Bad } {
+        let pos = at
+        let meta = IncomingOrderedMeta.from_json_at(bytes,mut at,depth)?
+        let value = std.Json.from_json_at<T>(bytes,mut pos,depth)?
+        Ordered { revision:move meta.revision, inherited:meta.inherited, order:meta.order, value:move value }
+    }
+    fn absent() -> Self fails { std.json.Bad } { fail wire_error(0,"Ordered") }
+}
+
+priv fn sort_ordered<T>(mut items:Vec<Ordered<T>>) {
+    // Stable insertion sort preserving original tie order (matches Rust slice::sort_by_key).
+    for i in 1..items.len() {
+        let j = i
+        while j > 0 && RetainedContextOrder.gt(ordered_key(items[j - 1]), ordered_key(items[j])) {
+            items.swap(j - 1, j)
+            j -= 1
+        }
+    }
+}
+
+priv fn drain_prefix<T>(mut items:Vec<Ordered<T>>, count:u64) {
+    let n = count
+    if n >= items.len() { items.clear(); return }
+    while n > 0 {
+        let _ = try items.remove(0)
+        n -= 1
+    }
+}
+
+priv fn bound_family_with_limit<T:std.Json>(mut items:Vec<Ordered<T>>, mut incomplete:bool, max_records:u64, max_bytes:u64) {
+    sort_ordered(mut items)
+    let count_evicted = std.u64.saturating_sub(items.len(), max_records)
+    if count_evicted != 0 {
+        incomplete = true
+        drain_prefix(mut items, count_evicted)
+    }
+    if std.json.encode(items).len() <= max_bytes { return }
+    let bytes:u64 = 1
+    let keep:u64 = 0
+    let idx = items.len()
+    while idx > 0 {
+        idx -= 1
+        let encoded_len = std.json.encode(items[idx]).len()
+        bytes += encoded_len + 1
+        if bytes > max_bytes { break }
+        keep += 1
+    }
+    let evicted = items.len() - keep
+    if evicted != 0 {
+        incomplete = true
+        drain_prefix(mut items, evicted)
+    }
+}
+
+@derive(std.Eq)
+pub struct RetainedContext {
+    priv accepted_file_audio:Option<AcceptedFileAudio> = .None
+    priv verified_answers:Vec<Ordered<VerifiedAnswer>> = []
+    priv verified_answers_incomplete:bool = false
+    priv user_messages:Vec<Ordered<RetainedUserMessage>> = []
+    priv user_messages_incomplete:bool = false
+    priv assistant_messages:Vec<Ordered<RetainedUserMessage>> = []
+    priv message_retention:Option<MessageRetention> = .None
+    priv assistant_messages_incomplete:bool = false
+    priv next_order:u64 = 0
+    priv sender_deliveries:Vec<Ordered<SenderUserMessages>> = []
+}
+impl std.Default for RetainedContext { fn default() -> Self { RetainedContext {} } }
+
+@derive(std.Json)
+priv struct IncomingRetainedContext {
+    accepted_file_audio:Option<AcceptedFileAudio>
+    verified_answers:Vec<Ordered<VerifiedAnswer>>
+    @std.Json(rename:"incomplete") verified_answers_incomplete:bool
+    @std.Json(default) user_messages:Vec<Ordered<RetainedUserMessage>>
+    user_messages_incomplete:Option<bool>
+    @std.Json(default) assistant_messages:Vec<Ordered<RetainedUserMessage>>
+    message_retention:Option<MessageRetention>
+    @std.Json(default) assistant_messages_incomplete:bool
+    @std.Json(default) next_order:u64
+    @std.Json(default) sender_deliveries:Vec<Ordered<SenderUserMessages>>
+}
+impl std.Json for RetainedContext {
+    fn to_json(x:Self, mut out:[u8], mut at:u64) {
+        std.json.put(mut out,mut at,"{")
+        let comma = false
+        if x.accepted_file_audio is .Some(_) { write_field("accepted_file_audio",x.accepted_file_audio,mut comma,mut out,mut at) }
+        write_field("verified_answers",x.verified_answers,mut comma,mut out,mut at)
+        write_field("incomplete",x.verified_answers_incomplete,mut comma,mut out,mut at)
+        write_field("user_messages",x.user_messages,mut comma,mut out,mut at)
+        write_field("user_messages_incomplete",x.user_messages_incomplete,mut comma,mut out,mut at)
+        write_field("assistant_messages",x.assistant_messages,mut comma,mut out,mut at)
+        if x.message_retention is .Some(_) { write_field("message_retention",x.message_retention,mut comma,mut out,mut at) }
+        write_field("assistant_messages_incomplete",x.assistant_messages_incomplete,mut comma,mut out,mut at)
+        write_field("next_order",x.next_order,mut comma,mut out,mut at)
+        if !x.sender_deliveries.is_empty() { write_field("sender_deliveries",x.sender_deliveries,mut comma,mut out,mut at) }
+        std.json.put(mut out,mut at,"}")
+    }
+    fn from_json(bytes:[u8], mut at:u64) -> Self fails { std.json.Bad } { RetainedContext.from_json_at(bytes,mut at,0)? }
+    fn from_json_at(bytes:[u8], mut at:u64, depth:u64) -> Self fails { std.json.Bad } {
+        let raw = IncomingRetainedContext.from_json_at(bytes,mut at,depth)?
+        RetainedContext {
+            accepted_file_audio:move raw.accepted_file_audio,
+            verified_answers:move raw.verified_answers,
+            verified_answers_incomplete:raw.verified_answers_incomplete,
+            user_messages:move raw.user_messages,
+            user_messages_incomplete:raw.user_messages_incomplete ?? true,
+            assistant_messages:move raw.assistant_messages,
+            message_retention:raw.message_retention,
+            assistant_messages_incomplete:raw.assistant_messages_incomplete,
+            next_order:raw.next_order,
+            sender_deliveries:move raw.sender_deliveries,
+        }
+    }
+    fn absent() -> Self fails { std.json.Bad } { fail wire_error(0,"RetainedContext") }
+}
+
+pub fn RetainedContext.new(message_retention:Option<MessageRetention>) -> RetainedContext {
+    RetainedContext { message_retention }
+}
+pub fn RetainedContext.retains_original_assistant_messages(rc:RetainedContext) -> bool {
+    rc.message_retention is .Some(_)
+}
+pub fn RetainedContext.retains_original_user_messages(rc:RetainedContext) -> bool {
+    if rc.message_retention is .Some(ret) { return ret.policy.user_record_bytes is .Some(_) }
+    false
+}
+priv fn user_record_bytes(rc:RetainedContext) -> u64 {
+    if rc.message_retention is .Some(ret) {
+        if ret.policy.user_record_bytes is .Some(n) { return n }
+    }
+    MAX_RECORD_BYTES
+}
+pub fn RetainedContext.elastic_assistant_record_bytes(rc:RetainedContext) -> Option<u64> {
+    if rc.message_retention is .Some(ret) { return ret.policy.assistant_record_bytes }
+    .None
+}
+priv fn assistant_record_bytes(rc:RetainedContext) -> u64 {
+    rc.elastic_assistant_record_bytes() ?? MAX_RECORD_BYTES
+}
+pub fn RetainedContext.empty_with_same_limits(rc:RetainedContext) -> RetainedContext {
+    RetainedContext.new(rc.message_retention)
+}
+priv fn bound_assistant_family(mut rc:RetainedContext) {
+    let max_records = if rc.message_retention is .Some(_) { 18446744073709551615u64 } else { MAX_FAMILY_RECORDS }
+    bound_family_with_limit(mut rc.assistant_messages, mut rc.assistant_messages_incomplete, max_records, MAX_FAMILY_BYTES)
+}
+priv fn bound_user_family(mut rc:RetainedContext) {
+    let max_records = if rc.retains_original_user_messages() { 18446744073709551615u64 } else { MAX_FAMILY_RECORDS }
+    bound_family_with_limit(mut rc.user_messages, mut rc.user_messages_incomplete, max_records, MAX_FAMILY_BYTES)
+}
+priv fn bound_sender_deliveries(mut rc:RetainedContext) {
+    let ignored = false
+    bound_family_with_limit(mut rc.sender_deliveries, mut ignored, MAX_FAMILY_RECORDS, MAX_FAMILY_BYTES * MAX_FAMILY_RECORDS)
+}
+pub fn RetainedContext.fixed_message_view(rc:RetainedContext) -> RetainedContext {
+    if rc.assistant_messages.len() <= MAX_FAMILY_RECORDS
+        && rc.user_messages.len() <= MAX_FAMILY_RECORDS
+        && assistant_record_bytes(rc) <= MAX_RECORD_BYTES
+        && user_record_bytes(rc) <= MAX_RECORD_BYTES
+    {
+        return rc.clone()
+    }
+    let view_rc = rc.clone()
+    view_rc.message_retention = .None
+    for i in 0..view_rc.assistant_messages.len() {
+        let entry = view_rc.assistant_messages[i].clone()
+        bound_user_message(mut entry.value, MAX_RECORD_BYTES)
+        view_rc.assistant_messages[i] = move entry
+    }
+    for i in 0..view_rc.user_messages.len() {
+        let entry = view_rc.user_messages[i].clone()
+        bound_user_message(mut entry.value, MAX_RECORD_BYTES)
+        view_rc.user_messages[i] = move entry
+    }
+    bound_assistant_family(mut view_rc)
+    bound_user_family(mut view_rc)
+    view_rc
+}
+pub fn RetainedContext.accepted_file_audio(rc:RetainedContext, model:str, provider:str) -> Option<AcceptedFileAudio> {
+    let .Some(ev) = rc.accepted_file_audio else { return .None }
+    if ev.model == model && ev.provider == provider { return .Some(ev.clone()) }
+    .None
+}
+pub fn RetainedContext.sender_user_messages(rc:RetainedContext) -> Option<SenderUserMessages> {
+    if rc.sender_deliveries.is_empty() { return .None }
+    .Some(rc.sender_deliveries[rc.sender_deliveries.len() - 1].value.clone())
+}
+pub fn RetainedContext.reserve_order(mut rc:RetainedContext) -> u64 {
+    let order = rc.next_order
+    rc.next_order = std.u64.saturating_add(rc.next_order, 1u64)
+    order
+}
+priv fn record_order(mut rc:RetainedContext, acceptance_order:Option<u64>) -> u64 {
+    let order = acceptance_order ?? rc.next_order
+    let next = std.u64.saturating_add(order, 1u64)
+    if next > rc.next_order { rc.next_order = next }
+    order
+}
+priv fn next_inherited_order(rc:RetainedContext) -> u64 {
+    let best:u64 = 0
+    for entry in rc.user_messages {
+        if entry.inherited {
+            let cand = std.u64.saturating_add(entry.order, 1u64)
+            if cand > best { best = cand }
+        }
+    }
+    for entry in rc.assistant_messages {
+        if entry.inherited {
+            let cand = std.u64.saturating_add(entry.order, 1u64)
+            if cand > best { best = cand }
+        }
+    }
+    best
+}
+pub fn RetainedContext.record_sender_user_messages(mut rc:RetainedContext, metadata:CodexHarnessMetadata) -> bool {
+    let .Some(messages) = metadata.sender_user_messages else { return false }
+    for entry in rc.sender_deliveries {
+        if entry.value.receiver_message_id == messages.receiver_message_id { return false }
+    }
+    let bounded = messages.clone()
+    bounded.bound()
+    let order = record_order(mut rc, metadata.user_input_order)
+    rc.sender_deliveries.push(Ordered { revision:.None, inherited:false, order, value:move bounded })
+    bound_sender_deliveries(mut rc)
+    true
+}
+pub fn RetainedContext.verified_answers(rc:RetainedContext) -> Vec<VerifiedAnswer> {
+    let out = Vec.new<VerifiedAnswer>()
+    for entry in rc.verified_answers { out.push(entry.value.clone()) }
+    out
+}
+pub fn RetainedContext.verified_answers_complete(rc:RetainedContext) -> bool {
+    if rc.verified_answers_incomplete { return false }
+    for entry in rc.verified_answers {
+        if entry.value.questions.is_empty() { return false }
+    }
+    true
+}
+pub fn RetainedContext.has_missing_user_messages(rc:RetainedContext) -> bool {
+    rc.user_messages_incomplete
+}
+pub fn RetainedContext.user_messages_complete(rc:RetainedContext) -> bool {
+    if rc.has_missing_user_messages() { return false }
+    for entry in rc.user_messages {
+        if !entry.value.complete { return false }
+    }
+    true
+}
+pub fn RetainedContext.mark_user_messages_incomplete(mut rc:RetainedContext) {
+    rc.user_messages_incomplete = true
+}
+pub fn RetainedContext.has_inherited_user_messages(rc:RetainedContext) -> bool {
+    for entry in rc.user_messages {
+        if entry.inherited { return true }
+    }
+    false
+}
+pub fn RetainedContext.has_omitted_assistant_messages(rc:RetainedContext) -> bool {
+    if rc.assistant_messages_incomplete { return true }
+    for entry in rc.assistant_messages {
+        if !entry.value.complete { return true }
+    }
+    false
+}
+pub fn RetainedContext.ordered_entries(rc:RetainedContext) -> Vec<(RetainedContextOrder, RetainedContextEntry)> {
+    let entries = Vec.new<(RetainedContextOrder, RetainedContextEntry)>()
+    for entry in rc.verified_answers {
+        entries.push((ordered_key(entry), .VerifiedAnswer(entry.value.clone())))
+    }
+    for entry in rc.user_messages {
+        entries.push((ordered_key(entry), .UserMessage(entry.value.clone())))
+    }
+    for entry in rc.assistant_messages {
+        entries.push((ordered_key(entry), .AssistantMessage(entry.value.clone())))
+    }
+    for i in 1..entries.len() {
+        let j = i
+        while j > 0 && RetainedContextOrder.gt(entries[j - 1].0, entries[j].0) {
+            entries.swap(j - 1, j)
+            j -= 1
+        }
+    }
+    entries
+}
+pub fn RetainedContext.restore_source_revision(mut rc:RetainedContext, source:RetainedSource) -> bool {
+    match source.id.role {
+        .User => {
+            for i in 0..rc.user_messages.len() {
+                if rc.user_messages[i].value.message_id == .Some(source.id.message_id.clone())
+                    && rc.user_messages[i].value.turn_id == source.id.turn_id
+                    && rc.user_messages[i].value.complete == source.complete
+                {
+                    let updated = rc.user_messages[i].clone()
+                    updated.revision = .Some(source.revision.clone())
+                    rc.user_messages[i] = move updated
+                    return true
+                }
+            }
+            false
+        },
+        .Assistant => {
+            for i in 0..rc.assistant_messages.len() {
+                if rc.assistant_messages[i].value.message_id == .Some(source.id.message_id.clone())
+                    && rc.assistant_messages[i].value.turn_id == source.id.turn_id
+                    && rc.assistant_messages[i].value.complete == source.complete
+                {
+                    let updated = rc.assistant_messages[i].clone()
+                    updated.revision = .Some(source.revision.clone())
+                    rc.assistant_messages[i] = move updated
+                    return true
+                }
+            }
+            false
+        },
+        .Sender => false,
+    }
+}
+pub fn RetainedContext.source(rc:RetainedContext, entry:RetainedContextEntry) -> Option<RetainedSource> {
+    match entry {
+        .UserMessage(message) => {
+            for item in rc.user_messages {
+                if item.value == message { return ordered_source(item, .User) }
+            }
+            .None
+        },
+        .AssistantMessage(message) => {
+            for item in rc.assistant_messages {
+                if item.value == message { return ordered_source(item, .Assistant) }
+            }
+            .None
+        },
+        .VerifiedAnswer(_) => .None,
+    }
+}
+pub fn RetainedContext.record_user_message(
+    mut rc:RetainedContext,
+    message:RetainedUserMessage,
+    source:RetainedInputSource,
+    context_ids:@codex-thread-context-ids@.ThreadContextIds,
+) -> Option<RetainedSource> needs { std.sys.Clock, std.sys.Random } fails { std.os.Errno } {
+    let msg = message.clone()
+    bound_user_message(mut msg, user_record_bytes(rc))
+    let inherited = source == .Inherited
+    if msg.complete && msg.origin == .Heartbeat {
+        if Heartbeat.parse(msg.text) is .Some(current) {
+            let idx = rc.user_messages.len()
+            while idx > 0 {
+                idx -= 1
+                let entry = rc.user_messages[idx]
+                if entry.inherited != inherited || entry.value.origin != .Heartbeat { continue }
+                let .Some(previous) = Heartbeat.parse(entry.value.text) else { break }
+                if previous.automation_id == current.automation_id {
+                    if entry.value.complete && previous.instructions == current.instructions {
+                        if entry.value.message_id == msg.message_id && entry.value.turn_id == msg.turn_id {
+                            return ordered_source(entry, .User)
+                        }
+                        return .None
+                    }
+                    break
+                }
+            }
+        }
+    }
+    if inherited { rc.verified_answers_incomplete = true }
+    let prev_idx:Option<u64> = .None
+    if msg.message_id is .Some(_) {
+        for i in 0..rc.user_messages.len() {
+            if rc.user_messages[i].value.message_id == msg.message_id {
+                prev_idx = .Some(i)
+                break
+            }
+        }
+    }
+    if prev_idx is .Some(index) {
+        if rc.user_messages[index].value == msg && rc.user_messages[index].inherited == inherited {
+            return ordered_source(rc.user_messages[index], .User)
+        }
+        let _ = try rc.user_messages.remove(index)
+    }
+    let order = if inherited { next_inherited_order(rc) } else { record_order(mut rc, source.acceptance_order()) }
+    let revision:Option<@codex-protocol@.ResponseItemId> = if msg.message_id is .Some(_) {
+        .Some(@codex-protocol@.ResponseItemId.from_server(context_ids.next_item("retained")?))
+    } else {
+        .None
+    }
+    let entry = Ordered { revision:move revision, inherited, order, value:move msg }
+    let src = ordered_source(entry, .User)
+    rc.user_messages.push(move entry)
+    bound_user_family(mut rc)
+    src
+}
+priv fn record_assistant_message_with_revision(
+    mut rc:RetainedContext,
+    message:RetainedUserMessage,
+    source:RetainedInputSource,
+    context_ids:@codex-thread-context-ids@.ThreadContextIds,
+    revision:Option<@codex-protocol@.ResponseItemId>,
+) -> Option<RetainedSource> needs { std.sys.Clock, std.sys.Random } fails { std.os.Errno } {
+    if source == .Local(.None) { return .None }
+    let empty = message.complete && message.text.is_empty()
+    let inherited = source == .Inherited
+    let prev_idx:Option<u64> = .None
+    if message.message_id is .Some(_) {
+        for i in 0..rc.assistant_messages.len() {
+            if rc.assistant_messages[i].value.message_id == message.message_id {
+                prev_idx = .Some(i)
+                break
+            }
+        }
+    }
+    if prev_idx is .Some(index) {
+        if rc.assistant_messages[index].value == message && rc.assistant_messages[index].inherited == inherited && !empty {
+            return ordered_source(rc.assistant_messages[index], .Assistant)
+        }
+        let _ = try rc.assistant_messages.remove(index)
+    }
+    let order = if inherited { next_inherited_order(rc) } else { record_order(mut rc, source.acceptance_order()) }
+    if empty { return .None }
+    let rev:Option<@codex-protocol@.ResponseItemId> = if message.message_id is .Some(_) {
+        if revision is .Some(r) { .Some(r.clone()) } else { .Some(@codex-protocol@.ResponseItemId.from_server(context_ids.next_item("retained")?)) }
+    } else {
+        .None
+    }
+    let entry = Ordered { revision:move rev, inherited, order, value:message.clone() }
+    let src = ordered_source(entry, .Assistant)
+    rc.assistant_messages.push(move entry)
+    bound_assistant_family(mut rc)
+    src
+}
+pub fn RetainedContext.record_assistant_message(
+    mut rc:RetainedContext,
+    message:RetainedUserMessage,
+    source:RetainedInputSource,
+    context_ids:@codex-thread-context-ids@.ThreadContextIds,
+) -> Option<RetainedSource> needs { std.sys.Clock, std.sys.Random } fails { std.os.Errno } {
+    let msg = message.clone()
+    bound_user_message(mut msg, assistant_record_bytes(rc))
+    record_assistant_message_with_revision(mut rc, msg, source, context_ids, .None)?
+}
+pub fn RetainedContext.record_and_capture(
+    mut rc:RetainedContext,
+    mut event:RetainedContextEvent,
+    context_ids:@codex-thread-context-ids@.ThreadContextIds,
+) -> bool needs { std.sys.Clock, std.sys.Random } fails { std.os.Errno } {
+    bound_event(mut event, assistant_record_bytes(rc))
+    match event {
+        .AcceptedFileAudio { evidence } => {
+            if !audio_fits_record_budget(evidence) || rc.accepted_file_audio == .Some(evidence.clone()) {
+                return false
+            }
+            rc.accepted_file_audio = .Some(evidence.clone())
+            true
+        },
+        .VerifiedAnswer { answer, acceptance_order } => {
+            let prev_idx:Option<u64> = .None
+            for i in 0..rc.verified_answers.len() {
+                if rc.verified_answers[i].value.turn_id == answer.turn_id && rc.verified_answers[i].value.call_id == answer.call_id {
+                    prev_idx = .Some(i)
+                    break
+                }
+            }
+            if prev_idx is .Some(index) {
+                if rc.verified_answers[index].value == answer { return false }
+                let _ = try rc.verified_answers.remove(index)
+            }
+            let order = record_order(mut rc, acceptance_order)
+            rc.verified_answers.push(Ordered { revision:.None, inherited:false, order, value:answer.clone() })
+            bound_family_with_limit(mut rc.verified_answers, mut rc.verified_answers_incomplete, MAX_FAMILY_RECORDS, MAX_FAMILY_BYTES)
+            true
+        },
+        .DeliveredAssistantMessage { message, acceptance_order, retained_source } => {
+            for entry in rc.assistant_messages {
+                if message.message_id is .Some(_) && entry.value == message && !entry.inherited {
+                    let existing_src = ordered_source(entry, .Assistant)
+                    event = .DeliveredAssistantMessage { message:message.clone(), acceptance_order, retained_source:move existing_src }
+                    return false
+                }
+            }
+            let rev:Option<@codex-protocol@.ResponseItemId> = if retained_source is .Some(s) { .Some(s.revision.clone()) } else { .None }
+            let next_src = record_assistant_message_with_revision(mut rc, message.clone(), .Local(.Some(acceptance_order)), context_ids, rev)?
+            event = .DeliveredAssistantMessage { message:message.clone(), acceptance_order, retained_source:move next_src }
+            true
+        },
+    }
+}
+pub fn RetainedContext.record(
+    mut rc:RetainedContext,
+    event:RetainedContextEvent,
+    context_ids:@codex-thread-context-ids@.ThreadContextIds,
+) -> bool needs { std.sys.Clock, std.sys.Random } fails { std.os.Errno } {
+    let copy = event.clone()
+    rc.record_and_capture(mut copy, context_ids)?
+}
+priv fn max_source_ordinal(rc:RetainedContext) -> Option<u64> {
+    let best:Option<u64> = .None
+    for entry in rc.user_messages {
+        if entry.revision is .Some(rev) {
+            if item_ordinal(rev) is .Some(ord) {
+                best = max_opt(best, .Some(ord))
+            }
+        }
+    }
+    for entry in rc.assistant_messages {
+        if entry.revision is .Some(rev) {
+            if item_ordinal(rev) is .Some(ord) {
+                best = max_opt(best, .Some(ord))
+            }
+        }
+    }
+    best
+}
+pub fn RetainedContext.restore(mut rc:RetainedContext, checkpoint:Option<RetainedContext>, surviving_items:[ResponseItemEnvelope]) {
+    let retention = rc.message_retention
+    if checkpoint is .Some(cp) {
+        rc = cp.clone()
+    } else {
+        rc = RetainedContext { user_messages_incomplete:true }
+    }
+    rc.message_retention = retention
+    let assist_bytes = assistant_record_bytes(rc)
+    if rc.accepted_file_audio is .Some(ev) && !audio_fits_record_budget(ev) {
+        rc.accepted_file_audio = .None
+    }
+    for i in 0..rc.verified_answers.len() {
+        let entry = rc.verified_answers[i].clone()
+        let ev:RetainedContextEvent = .VerifiedAnswer { answer:entry.value.clone(), acceptance_order:.Some(entry.order) }
+        bound_event(mut ev, assist_bytes)
+        if ev is .VerifiedAnswer { answer, .. } { entry.value = move answer }
+        let next = std.u64.saturating_add(entry.order, 1u64)
+        if next > rc.next_order { rc.next_order = next }
+        rc.verified_answers[i] = move entry
+    }
+    let u_bytes = user_record_bytes(rc)
+    for i in 0..rc.user_messages.len() {
+        let entry = rc.user_messages[i].clone()
+        bound_user_message(mut entry.value, u_bytes)
+        if entry.inherited {
+            rc.verified_answers_incomplete = true
+        } else {
+            let next = std.u64.saturating_add(entry.order, 1u64)
+            if next > rc.next_order { rc.next_order = next }
+        }
+        rc.user_messages[i] = move entry
+    }
+    for i in 0..rc.assistant_messages.len() {
+        let entry = rc.assistant_messages[i].clone()
+        bound_user_message(mut entry.value, assist_bytes)
+        if entry.inherited {
+            rc.verified_answers_incomplete = true
+        } else {
+            let next = std.u64.saturating_add(entry.order, 1u64)
+            if next > rc.next_order { rc.next_order = next }
+        }
+        rc.assistant_messages[i] = move entry
+    }
+    for i in 0..rc.sender_deliveries.len() {
+        let entry = rc.sender_deliveries[i].clone()
+        entry.value.bound()
+        let next = std.u64.saturating_add(entry.order, 1u64)
+        if next > rc.next_order { rc.next_order = next }
+        rc.sender_deliveries[i] = move entry
+    }
+    bound_sender_deliveries(mut rc)
+    for item in surviving_items {
+        if item.metadata is .Some(m) {
+            let _ = rc.record_sender_user_messages(m)
+            if !m.inherited_user_message {
+                if m.user_input_order is .Some(ord) {
+                    let next = std.u64.saturating_add(ord, 1u64)
+                    if next > rc.next_order { rc.next_order = next }
+                }
+            }
+        }
+    }
+    bound_family_with_limit(mut rc.verified_answers, mut rc.verified_answers_incomplete, MAX_FAMILY_RECORDS, MAX_FAMILY_BYTES)
+    bound_user_family(mut rc)
+    bound_assistant_family(mut rc)
+}
+priv fn contains_str(list:[str], target:str) -> bool {
+    for item in list { if item == target { return true } }
+    false
+}
+pub fn RetainedContext.rollback(
+    mut rc:RetainedContext,
+    turn_ids:[str],
+    first_removed_message_id:Option<str>,
+    source:RetainedInputSource,
+) {
+    if rc.accepted_file_audio is .Some(ev) && contains_str(turn_ids, ev.turn_id) {
+        rc.accepted_file_audio = .None
+    }
+    let boundary:Option<RetainedContextOrder> = if source.acceptance_order() is .Some(ord) {
+        .Some(.Local(ord))
+    } else if first_removed_message_id is .Some(id) {
+        let found:Option<RetainedContextOrder> = .None
+        for entry in rc.user_messages {
+            if entry.value.message_id == .Some(id.clone()) {
+                found = .Some(ordered_key(entry))
+                break
+            }
+        }
+        found
+    } else {
+        .None
+    }
+    if boundary is .Some(b) {
+        let next_deliveries = Vec.new<Ordered<SenderUserMessages>>()
+        for entry in rc.sender_deliveries { if RetainedContextOrder.lt(ordered_key(entry), b) { next_deliveries.push(entry.clone()) } }
+        rc.sender_deliveries = move next_deliveries
+        let next_answers = Vec.new<Ordered<VerifiedAnswer>>()
+        for entry in rc.verified_answers { if RetainedContextOrder.lt(ordered_key(entry), b) { next_answers.push(entry.clone()) } }
+        rc.verified_answers = move next_answers
+        let next_users = Vec.new<Ordered<RetainedUserMessage>>()
+        for entry in rc.user_messages { if RetainedContextOrder.lt(ordered_key(entry), b) { next_users.push(entry.clone()) } }
+        rc.user_messages = move next_users
+        let next_assistants = Vec.new<Ordered<RetainedUserMessage>>()
+        for entry in rc.assistant_messages { if RetainedContextOrder.lt(ordered_key(entry), b) { next_assistants.push(entry.clone()) } }
+        rc.assistant_messages = move next_assistants
+        return
+    }
+    if first_removed_message_id is .Some(_) {
+        rc.user_messages_incomplete = true
+    } else {
+        for entry in rc.user_messages {
+            if contains_str(turn_ids, entry.value.turn_id) {
+                rc.user_messages_incomplete = true
+                break
+            }
+        }
+    }
+    let keep_answers = Vec.new<Ordered<VerifiedAnswer>>()
+    for entry in rc.verified_answers {
+        if source != .Inherited && !contains_str(turn_ids, entry.value.turn_id) { keep_answers.push(entry.clone()) }
+    }
+    rc.verified_answers = move keep_answers
+    let keep_deliveries = Vec.new<Ordered<SenderUserMessages>>()
+    for entry in rc.sender_deliveries {
+        if source != .Inherited && !contains_str(turn_ids, entry.value.receiver_turn_id) { keep_deliveries.push(entry.clone()) }
+    }
+    rc.sender_deliveries = move keep_deliveries
+    let keep_assistants = Vec.new<Ordered<RetainedUserMessage>>()
+    for entry in rc.assistant_messages {
+        if (source != .Inherited || entry.inherited) && !contains_str(turn_ids, entry.value.turn_id) { keep_assistants.push(entry.clone()) }
+    }
+    rc.assistant_messages = move keep_assistants
+    let keep_users = Vec.new<Ordered<RetainedUserMessage>>()
+    for entry in rc.user_messages {
+        if (source != .Inherited || entry.inherited) && !contains_str(turn_ids, entry.value.turn_id) { keep_users.push(entry.clone()) }
+    }
+    rc.user_messages = move keep_users
+}

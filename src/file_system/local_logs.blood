@@ -1,0 +1,125 @@
+
+priv struct LocalLogsState {
+    owners:u64
+    lock_fd:i32
+}
+
+/// A diagnostic directory whose shared handles defer setup and a Unix cleanup lock.
+pub struct LocalLogsDir {
+    priv dir_path:str
+    priv state:std.sync.Shared<std.sync.Mutex<LocalLogsState>>
+}
+
+pub fn LocalLogsDir.new(path:str) -> LocalLogsDir {
+    let state = LocalLogsState { owners:1, lock_fd:-1 }
+    LocalLogsDir {
+        dir_path:path.clone(),
+        state:std.sync.Shared.new_mutex(move state),
+    }
+}
+
+pub fn LocalLogsDir.share(d:LocalLogsDir) -> LocalLogsDir {
+    d.state.with_mutex { mut s => s.owners += 1 }
+    LocalLogsDir { dir_path:d.dir_path.clone(), state:d.state.share() }
+}
+
+pub fn LocalLogsDir.close(move d:LocalLogsDir) needs { std.os.Libc } {
+    let to_close:i32 = -1
+    d.state.with_mutex { mut s =>
+        if s.owners > 0 { s.owners -= 1 }
+        if s.owners == 0 && s.lock_fd >= 0 {
+            to_close = s.lock_fd
+            s.lock_fd = -1
+        }
+    }
+    if to_close >= 0 {
+        std.os.close_quiet(std.os.from_raw(to_close))
+    }
+    std.sync.Shared.release_mutex(move d.state)
+}
+
+pub fn LocalLogsDir.path(d:LocalLogsDir) -> view str from { d } {
+    d.dir_path
+}
+
+priv fn parent_dir(path:str) -> Option<str> {
+    let trimmed = path.clone()
+    while trimmed.len() > 1 && trimmed.ends_with("/") {
+        trimmed = trimmed[0..trimmed.len() - 1].clone()
+    }
+    let idx = trimmed.rfind("/") catch { _ => return .None }
+    if idx == 0 {
+        if trimmed == "/" { return .None }
+        return .Some("/")
+    }
+    .Some(trimmed[0..idx].clone())
+}
+
+priv fn create_dir_all_mode(path:str, mode:u32) needs { std.sys.Fs } fails { std.sys.IoError } {
+    if path.is_empty() { return }
+    let existing = try std.sys.Fs.stat_follow_os(std.path.OsPath.from_str(path))
+    if existing is .Ok(info) {
+        if info.kind == .Dir { return }
+        fail std.sys.io(.Exists, path)
+    }
+    if parent_dir(path) is .Some(parent) {
+        if parent != path {
+            create_dir_all_mode(parent, mode)?
+        }
+    }
+    let created = try std.sys.Fs.create_dir_mode(path, mode)
+    if created is .Err(err) {
+        if err.kind == .Exists {
+            let info = std.sys.Fs.stat_follow_os(std.path.OsPath.from_str(path))?
+            if info.kind == .Dir { return }
+        }
+        fail err
+    }
+}
+
+/// Create the directory and acquire its shared cleanup lock once. Failed attempts remain retryable.
+pub fn LocalLogsDir.initialize(d:LocalLogsDir) needs { std.sys.Fs, std.os.Libc } fails { std.sys.IoError } {
+    let already = false
+    d.state.with_mutex { mut s =>
+        if s.lock_fd >= 0 { already = true }
+    }
+    if already { return }
+    create_dir_all_mode(d.dir_path, 448u32)?
+    let flags = std.os.O_RDONLY | std.os.O_CLOEXEC
+    let fd = std.os.open(d.dir_path, flags, 0u32) catch {
+        e => fail std.sys.io_of(e.code, d.dir_path)
+    }
+    let lock_res = try std.os.flock(fd, .SharedNonBlocking)
+    if lock_res is .Err(e) {
+        std.os.close_quiet(move fd)
+        fail std.sys.io_of(e.code, d.dir_path)
+    }
+    let locked_res = try std.sys.Fs.stat_fd(fd)
+    let .Ok(locked) = locked_res else {
+        let .Err(e) = locked_res else { std.os.close_quiet(move fd); fail std.sys.io(.Other { code: 0 }, d.dir_path) }
+        std.os.close_quiet(move fd)
+        fail e
+    }
+    let current_res = try std.sys.Fs.stat_follow_os(std.path.OsPath.from_str(d.dir_path))
+    let .Ok(current) = current_res else {
+        let .Err(e) = current_res else { std.os.close_quiet(move fd); fail std.sys.io(.Other { code: 0 }, d.dir_path) }
+        std.os.close_quiet(move fd)
+        fail e
+    }
+    if locked.kind != .Dir || current.dev != locked.dev || current.inode != locked.inode {
+        std.os.close_quiet(move fd)
+        fail std.sys.io(.NotFound, "log directory changed during initialization")
+    }
+    let raw = std.os.into_raw(move fd)
+    let duplicate = false
+    d.state.with_mutex { mut s =>
+        if s.lock_fd >= 0 {
+            duplicate = true
+        } else {
+            s.lock_fd = raw
+        }
+    }
+    if duplicate {
+        std.os.close_quiet(std.os.from_raw(raw))
+    }
+}

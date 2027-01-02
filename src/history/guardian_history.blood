@@ -1,0 +1,85 @@
+
+@derive(std.Eq, Copy, std.Json)
+pub struct GuardianRetainedOmissions {
+    pub user_instructions:bool = false
+    pub assistant_context:bool = false
+}
+impl std.Default for GuardianRetainedOmissions { fn default() -> Self { GuardianRetainedOmissions {} } }
+
+@derive(std.Eq)
+pub struct GuardianHistoryCheckpoint {
+    pub items:Vec<ResponseItemEnvelope> = []
+}
+
+@derive(std.Json)
+priv struct IncomingGuardianEntryMeta {
+    id_allocation:Option<@codex-protocol@.ResponseItemIdAllocation>
+    guardian_metadata:Option<CodexHarnessMetadata>
+}
+
+priv fn write_guardian_entry(entry:ResponseItemEnvelope, mut out:[u8], mut at:u64) {
+    std.json.put(mut out,mut at,"{")
+    let comma = false
+    merge_fields(entry.item,mut comma,mut out,mut at)
+    if entry.item.id() is .Some(wire_id) {
+        if wire_id.allocation() is .Some(alloc) {
+            write_field("id_allocation",alloc,mut comma,mut out,mut at)
+        }
+    }
+    if entry.metadata is .Some(meta) {
+        write_field("guardian_metadata",meta,mut comma,mut out,mut at)
+    }
+    std.json.put(mut out,mut at,"}")
+}
+
+priv fn read_guardian_entry(bytes:[u8], mut at:u64, depth:u64) -> ResponseItemEnvelope fails { std.json.Bad } {
+    let pos = at
+    let item = @codex-protocol@.ResponseItem.from_json_at(bytes,mut at,depth)?
+    let extra = IncomingGuardianEntryMeta.from_json_at(bytes,mut pos,depth)?
+    if extra.id_allocation is .Some(alloc) {
+        if item.id() is .Some(existing) {
+            let updated = existing.with_allocation(alloc)
+            item.set_id(.Some(move updated))
+        }
+    }
+    ResponseItemEnvelope { item:move item, metadata:move extra.guardian_metadata }
+}
+
+impl std.Json for GuardianHistoryCheckpoint {
+    fn to_json(x:Self, mut out:[u8], mut at:u64) {
+        std.json.put(mut out,mut at,"[")
+        for i in 0..x.items.len() {
+            if i > 0 { std.json.put(mut out,mut at,",") }
+            write_guardian_entry(x.items[i],mut out,mut at)
+        }
+        std.json.put(mut out,mut at,"]")
+    }
+    fn from_json(bytes:[u8], mut at:u64) -> Self fails { std.json.Bad } {
+        GuardianHistoryCheckpoint.from_json_at(bytes,mut at,0)?
+    }
+    fn from_json_at(bytes:[u8], mut at:u64, depth:u64) -> Self fails { std.json.Bad } {
+        let pos = std.json.skip_ws(bytes,at)
+        if pos >= bytes.len() || bytes[pos] != 91u8 { fail wire_error(pos,"GuardianHistoryCheckpoint") }
+        at = pos + 1
+        let out = Vec.new<ResponseItemEnvelope>()
+        let first = true
+        while true {
+            let next = std.json.skip_ws(bytes,at)
+            if next >= bytes.len() { fail wire_error(next,"]") }
+            if bytes[next] == 93u8 {
+                at = next + 1
+                break
+            }
+            if !first {
+                if bytes[next] != 44u8 { fail wire_error(next,",") }
+                at = next + 1
+            } else {
+                at = next
+            }
+            first = false
+            out.push(read_guardian_entry(bytes,mut at,depth + 1)?)
+        }
+        GuardianHistoryCheckpoint { items:move out }
+    }
+    fn absent() -> Self fails { std.json.Bad } { fail wire_error(0,"GuardianHistoryCheckpoint") }
+}

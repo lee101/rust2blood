@@ -1,0 +1,340 @@
+
+priv const AUDIO_PROCESSING_ERROR_PLACEHOLDER:str = "audio content omitted because it could not be processed"
+priv const AUDIO_TOO_LARGE_PLACEHOLDER:str = "audio content omitted because it exceeded the supported size limit; use a smaller audio file"
+priv const UNSUPPORTED_AUDIO_FORMAT_PLACEHOLDER:str = "audio content omitted because its format is not supported; use wav, mp3, m4a, webm, or ogg"
+
+priv const MAX_PROMPT_AUDIO_BASE64_BYTES:u64 = ((@codex-protocol@.MAX_PROMPT_AUDIO_INPUT_BYTES + 2) / 3) * 4
+priv const AUDIO_TOKENS_PER_SECOND:u64 = 10
+pub const MAX_AUDIO_SECONDS:u64 = 1200
+pub const RESPONSES_SAMPLE_RATE:u64 = 24000
+
+@derive(std.Eq)
+pub enum AudioPreparationError {
+    InvalidDataUrl { reason:str },
+    UnsupportedFormat,
+    AudioTooLarge { size:u64 },
+}
+
+impl std.Show for AudioPreparationError {
+    fn show(e:Self, mut out:str) {
+        match e {
+            .InvalidDataUrl { reason } => out.push("invalid audio data URL: $reason"),
+            .UnsupportedFormat => out.push("unsupported audio format"),
+            .AudioTooLarge { size } => out.push("audio input is too large ($size bytes; max ${@codex-protocol@.MAX_PROMPT_AUDIO_INPUT_BYTES} bytes)"),
+        }
+    }
+}
+
+pub fn AudioPreparationError.placeholder(e:AudioPreparationError) -> str {
+    match e {
+        .InvalidDataUrl { .. } => AUDIO_PROCESSING_ERROR_PLACEHOLDER.clone(),
+        .UnsupportedFormat => UNSUPPORTED_AUDIO_FORMAT_PLACEHOLDER.clone(),
+        .AudioTooLarge { .. } => AUDIO_TOO_LARGE_PLACEHOLDER.clone(),
+    }
+}
+
+priv fn eq_ignore_ascii_case(a:str, b:str) -> bool {
+    if a.len() != b.len() { return false }
+    for i in 0..a.len() {
+        let ca = a.byte(i)
+        let cb = b.byte(i)
+        let la = if ca >= 65u8 && ca <= 90u8 { ca + 32u8 } else { ca }
+        let lb = if cb >= 65u8 && cb <= 90u8 { cb + 32u8 } else { cb }
+        if la != lb { return false }
+    }
+    true
+}
+
+priv fn is_data_url(audio_url:str) -> bool {
+    if audio_url.len() < 5 { return false }
+    eq_ignore_ascii_case(audio_url[0..5].clone(), "data:")
+}
+
+priv fn canonical_audio_mime(mime:str) -> Option<str> {
+    if eq_ignore_ascii_case(mime, "audio/wav")
+        || eq_ignore_ascii_case(mime, "audio/x-wav")
+        || eq_ignore_ascii_case(mime, "audio/wave")
+        || eq_ignore_ascii_case(mime, "audio/vnd.wave")
+    {
+        return .Some("audio/wav")
+    }
+    if eq_ignore_ascii_case(mime, "audio/mpeg") || eq_ignore_ascii_case(mime, "audio/mp3") {
+        return .Some("audio/mpeg")
+    }
+    if eq_ignore_ascii_case(mime, "audio/mp4")
+        || eq_ignore_ascii_case(mime, "audio/m4a")
+        || eq_ignore_ascii_case(mime, "audio/x-m4a")
+    {
+        return .Some("audio/mp4")
+    }
+    if eq_ignore_ascii_case(mime, "audio/webm") { return .Some("audio/webm") }
+    if eq_ignore_ascii_case(mime, "audio/ogg") { return .Some("audio/ogg") }
+    .None
+}
+
+// Exact 128-bit ceiling division: ceil((a * b) / d), saturating to u64::MAX.
+priv fn mul_div_ceil_u64(a:u64, b:u64, d:u64) -> u64 {
+    if a == 0 || b == 0 { return 0 }
+    let a_lo = a & 4294967295u64
+    let a_hi = a >> 32
+    let b_lo = b & 4294967295u64
+    let b_hi = b >> 32
+    let p0 = a_lo * b_lo
+    let p1 = a_lo * b_hi
+    let p2 = a_hi * b_lo
+    let p3 = a_hi * b_hi
+    let mid = (p0 >> 32) + (p1 & 4294967295u64) + (p2 & 4294967295u64)
+    let lo = (p0 & 4294967295u64) | (mid << 32)
+    let hi = p3 + (p1 >> 32) + (p2 >> 32) + (mid >> 32)
+    // Add (d - 1) to (hi, lo) for ceiling division.
+    let add = d - 1
+    let carry:u64 = if lo > 18446744073709551615u64 - add { 1u64 } else { 0u64 }
+    let lo2 = std.u64.wrapping_add(lo, add)
+    if carry == 1u64 && hi == 18446744073709551615u64 { return 18446744073709551615u64 }
+    let hi2 = hi + carry
+    if hi2 >= d { return 18446744073709551615u64 }
+    // Long division of (hi2, lo2) by d using 64 bit steps.
+    let rem = hi2
+    let q:u64 = 0
+    for shift in 0..64 {
+        let bit = (lo2 >> (63u64 - shift)) & 1u64
+        let overflow = (rem >> 63) != 0u64
+        rem = (rem << 1) | bit
+        q = q << 1
+        if overflow || rem >= d {
+            rem = std.u64.wrapping_sub(rem, d)
+            q = q | 1u64
+        }
+    }
+    q
+}
+
+priv fn normalized_samples(ticks:u64, numerator:u32, denominator:u32) -> u64 {
+    if denominator == 0u32 { return 18446744073709551615u64 }
+    let scale = numerator.to_u64() * RESPONSES_SAMPLE_RATE
+    mul_div_ceil_u64(ticks, scale, denominator.to_u64())
+}
+
+pub fn estimate_file_audio_tokens(duration:Option<@codex-protocol@.Duration>) -> u64 {
+    let secs:u64 = MAX_AUDIO_SECONDS
+    let nanos:u32 = 0u32
+    if duration is .Some(d) {
+        if d.secs != 0 || d.nanos != 0u32 {
+            if d.secs < MAX_AUDIO_SECONDS {
+                secs = d.secs
+                nanos = d.nanos
+            } else {
+                secs = MAX_AUDIO_SECONDS
+                nanos = 0u32
+            }
+        }
+    }
+    let whole = secs * AUDIO_TOKENS_PER_SECOND
+    let frac = ((nanos.to_u64() * AUDIO_TOKENS_PER_SECOND) + 999999999u64) / 1000000000u64
+    whole + frac
+}
+
+priv fn tokens_for_samples(samples:u64) -> u64 {
+    let per_token = RESPONSES_SAMPLE_RATE / AUDIO_TOKENS_PER_SECOND
+    if samples == 0 { return 0 }
+    ((samples - 1) / per_token) + 1
+}
+
+priv fn token_count_from_samples(audio_url:str, samples:Option<u64>) -> u64 {
+    if samples is .Some(s) { return tokens_for_samples(s) }
+    @codex-utils-string@.approx_token_count(audio_url)
+}
+
+pub fn audio_sample_count(audio_url:str) -> Option<u64> {
+    let .Ok(pair) = try decode_audio(audio_url) else { return .None }
+    decoded_sample_count(pair.0, pair.1)
+}
+
+pub fn cached_audio_sample_count(audio_url:str) -> Option<u64> {
+    let _digest = @codex-utils-cache@.sha1_digest(std.bytes.of_str(audio_url))
+    audio_sample_count(audio_url)
+}
+
+pub fn estimate_inline_audio_context_tokens(audio_url:str) -> u64 {
+    let .Ok(pair) = try decode_audio(audio_url) else {
+        let cap = estimate_file_audio_tokens(.None)
+        let approx = @codex-utils-string@.approx_token_count(audio_url)
+        return if approx < cap { approx } else { cap }
+    }
+    if decoded_sample_count(pair.0, pair.1) is .Some(samples) {
+        return tokens_for_samples(samples)
+    }
+    if pair.0 == "audio/wav" {
+        if short_pcm16_riff_samples(pair.1) is .Some(samples) {
+            return tokens_for_samples(samples)
+        }
+    }
+    let cap = estimate_file_audio_tokens(.None)
+    let approx = @codex-utils-string@.approx_token_count(audio_url)
+    if approx < cap { approx } else { cap }
+}
+
+pub fn estimate_tool_audio_tokens_without_cache(audio:@codex-protocol@.AudioReference) -> u64 {
+    match audio {
+        .Inline { audio_url } => token_count_from_samples(audio_url, audio_sample_count(audio_url)),
+        .File { .. } => estimate_file_audio_tokens(.None),
+    }
+}
+
+pub fn estimate_tool_audio_tokens(audio:@codex-protocol@.AudioReference) -> u64 {
+    match audio {
+        .Inline { audio_url } => token_count_from_samples(audio_url, cached_audio_sample_count(audio_url)),
+        .File { .. } => estimate_file_audio_tokens(.None),
+    }
+}
+
+@derive(std.Eq)
+pub struct PreparedAudio {
+    pub mime:str
+    pub bytes:Vec<u8>
+}
+
+pub fn PreparedAudio.token_count(p:PreparedAudio, audio_url:str) -> u64 {
+    token_count_from_samples(audio_url, decoded_sample_count(p.mime, p.bytes))
+}
+
+pub fn audio_data_url(mime:str, data:[u8]) -> str {
+    let b64 = std.enc.base64_str(data, .Standard)
+    "data:$mime;base64,$b64"
+}
+
+pub fn decode_audio(audio_url:str) -> (str, Vec<u8>) fails { AudioPreparationError } {
+    if !is_data_url(audio_url) {
+        fail .InvalidDataUrl { reason:"audio input must be a data URL" }
+    }
+    let pair = std.text.split_once(audio_url, ",") catch {
+        _ => fail .InvalidDataUrl { reason:"missing payload separator" }
+    }
+    let metadata = pair.before[5..pair.before.len()].clone()
+    let payload = pair.after
+    let parts = std.text.split(metadata, ";")
+    if parts.is_empty() || parts[0].is_empty() {
+        fail .InvalidDataUrl { reason:"missing media type" }
+    }
+    let .Some(canonical_mime) = canonical_audio_mime(parts[0]) else {
+        fail .UnsupportedFormat
+    }
+    let has_base64 = false
+    for i in 1..parts.len() {
+        if eq_ignore_ascii_case(parts[i], "base64") { has_base64 = true; break }
+    }
+    if !has_base64 {
+        fail .InvalidDataUrl { reason:"audio payload is not base64 encoded" }
+    }
+    if payload.len() > MAX_PROMPT_AUDIO_BASE64_BYTES {
+        fail .AudioTooLarge { size:payload.len() }
+    }
+    let bytes = std.enc.base64_decode_vec(payload, .Standard) catch {
+        _ => fail .InvalidDataUrl { reason:"invalid base64 payload" }
+    }
+    if bytes.is_empty() {
+        fail .InvalidDataUrl { reason:"audio payload is empty" }
+    }
+    if bytes.len() > @codex-protocol@.MAX_PROMPT_AUDIO_INPUT_BYTES {
+        fail .AudioTooLarge { size:bytes.len() }
+    }
+    (move canonical_mime, move bytes)
+}
+
+pub fn prepare_inline_audio(mut audio_url:str) -> PreparedAudio fails { AudioPreparationError } {
+    let (mime, bytes) = decode_audio(audio_url)?
+    let canonical = "data:$mime;base64"
+    if (try std.text.split_once(audio_url, ",")) is .Ok(pair) {
+        if pair.before != canonical {
+            audio_url = "$canonical,${pair.after}"
+        }
+    }
+    PreparedAudio { mime:move mime, bytes:move bytes }
+}
+
+pub fn prepare_message_content(mut items:Vec<@codex-protocol@.ContentItem>) -> Vec<PreparedAudio> {
+    let retained = Vec.new<PreparedAudio>()
+    for i in 0..items.len() {
+        if items[i] is .InputAudio { audio:.Inline { audio_url } } {
+            let url = audio_url.clone()
+            match try prepare_inline_audio(mut url) {
+                .Ok(prepared) => {
+                    items[i] = .InputAudio { audio:.Inline { audio_url:move url } }
+                    retained.push(move prepared)
+                },
+                .Err(err) => {
+                    items[i] = .InputText { text:err.placeholder() }
+                },
+            }
+        }
+    }
+    retained
+}
+
+priv fn prepare_tool_output_content(mut items:Vec<@codex-protocol@.FunctionCallOutputContentItem>) {
+    for i in 0..items.len() {
+        if items[i] is .InputAudio { audio:.Inline { audio_url } } {
+            let url = audio_url.clone()
+            match try prepare_inline_audio(mut url) {
+                .Ok(_) => {
+                    items[i] = .InputAudio { audio:.Inline { audio_url:move url } }
+                },
+                .Err(err) => {
+                    items[i] = .InputText { text:err.placeholder() }
+                },
+            }
+        }
+    }
+}
+
+pub fn prepare_response_items(mut items:Vec<@codex-protocol@.ResponseItem>) {
+    for i in 0..items.len() {
+        match items[i] {
+            .Message { encrypted_content, status, id, role, content, phase, internal_chat_message_metadata_passthrough } => {
+                let c = content.clone()
+                let _ = prepare_message_content(mut c)
+                items[i] = .Message {
+                    encrypted_content:encrypted_content.clone(),
+                    status:status.clone(),
+                    id:id.clone(),
+                    role:role.clone(),
+                    content:move c,
+                    phase,
+                    internal_chat_message_metadata_passthrough:internal_chat_message_metadata_passthrough.clone(),
+                }
+            },
+            .FunctionCallOutput { id, call_id, name, ns, output, internal_chat_message_metadata_passthrough } => {
+                if output.body is .ContentItems(c) {
+                    let next_c = c.clone()
+                    prepare_tool_output_content(mut next_c)
+                    let next_out = output.clone()
+                    next_out.body = .ContentItems(move next_c)
+                    items[i] = .FunctionCallOutput {
+                        id:id.clone(),
+                        call_id:call_id.clone(),
+                        name:name.clone(),
+                        ns:ns.clone(),
+                        output:move next_out,
+                        internal_chat_message_metadata_passthrough:internal_chat_message_metadata_passthrough.clone(),
+                    }
+                }
+            },
+            .CustomToolCallOutput { id, call_id, name, output, internal_chat_message_metadata_passthrough } => {
+                if output.body is .ContentItems(c) {
+                    let next_c = c.clone()
+                    prepare_tool_output_content(mut next_c)
+                    let next_out = output.clone()
+                    next_out.body = .ContentItems(move next_c)
+                    items[i] = .CustomToolCallOutput {
+                        id:id.clone(),
+                        call_id:call_id.clone(),
+                        name:name.clone(),
+                        output:move next_out,
+                        internal_chat_message_metadata_passthrough:internal_chat_message_metadata_passthrough.clone(),
+                    }
+                }
+            },
+            _ => {},
+        }
+    }
+}

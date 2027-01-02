@@ -1,0 +1,158 @@
+
+@derive(std.Eq, Copy)
+pub struct ReadFileOptions {
+    pub follow_symlinks:bool = true
+}
+impl std.Default for ReadFileOptions { fn default() -> Self { ReadFileOptions { follow_symlinks:true } } }
+
+@derive(std.Eq, Copy)
+pub struct WriteFileOptions {
+    pub follow_symlinks:bool = true
+}
+impl std.Default for WriteFileOptions { fn default() -> Self { WriteFileOptions { follow_symlinks:true } } }
+
+@derive(std.Eq, Copy)
+pub struct GetMetadataOptions {
+    pub follow_symlinks:bool = true
+}
+impl std.Default for GetMetadataOptions { fn default() -> Self { GetMetadataOptions { follow_symlinks:true } } }
+
+@derive(std.Eq, Copy)
+pub struct CreateDirectoryOptions {
+    pub recursive:bool
+    pub follow_symlinks:bool
+}
+
+@derive(std.Eq, Copy)
+pub struct RemoveOptions {
+    pub recursive:bool
+    pub force:bool
+    pub follow_symlinks:bool
+}
+
+@derive(std.Eq, Copy)
+pub struct CopyOptions {
+    pub recursive:bool
+}
+
+@derive(std.Eq)
+pub struct FileMetadata {
+    pub is_directory:bool
+    pub is_file:bool
+    pub is_symlink:bool
+    pub size:u64
+    pub created_at_ms:i64
+    pub modified_at_ms:i64
+}
+@derive(std.Json)
+priv struct WireFileMetadata {
+    @std.Json(rename:"isDirectory") is_directory:bool
+    @std.Json(rename:"isFile") is_file:bool
+    @std.Json(rename:"isSymlink") is_symlink:bool
+    size:u64
+    @std.Json(rename:"createdAtMs") created_at_ms:i64
+    @std.Json(rename:"modifiedAtMs") modified_at_ms:i64
+}
+impl std.Json for FileMetadata {
+    fn to_json(x:Self, mut out:[u8], mut at:u64) {
+        WireFileMetadata {
+            is_directory:x.is_directory,
+            is_file:x.is_file,
+            is_symlink:x.is_symlink,
+            size:x.size,
+            created_at_ms:x.created_at_ms,
+            modified_at_ms:x.modified_at_ms,
+        }.to_json(mut out,mut at)
+    }
+    fn from_json(bytes:[u8], mut at:u64) -> Self fails { std.json.Bad } {
+        FileMetadata.from_json_at(bytes,mut at,0)?
+    }
+    fn from_json_at(bytes:[u8], mut at:u64, depth:u64) -> Self fails { std.json.Bad } {
+        let raw = WireFileMetadata.from_json_at(bytes,mut at,depth)?
+        FileMetadata {
+            is_directory:raw.is_directory,
+            is_file:raw.is_file,
+            is_symlink:raw.is_symlink,
+            size:raw.size,
+            created_at_ms:raw.created_at_ms,
+            modified_at_ms:raw.modified_at_ms,
+        }
+    }
+    fn absent() -> Self fails { std.json.Bad } { fail wire_error(0,"FileMetadata") }
+}
+
+@derive(std.Eq)
+pub struct ReadDirectoryEntry {
+    pub file_name:str
+    pub is_directory:bool
+    pub is_file:bool
+}
+
+@derive(std.Eq, Copy)
+pub struct WalkOptions {
+    pub max_depth:u64
+    pub max_directories:u64
+    pub max_entries:u64
+    pub follow_directory_symlinks:bool
+    pub prune_hidden_directories:bool = false
+}
+@derive(std.Json)
+priv struct IncomingWalkOptions {
+    @std.Json(rename:"maxDepth") max_depth:u64
+    @std.Json(rename:"maxDirectories") max_directories:u64
+    @std.Json(rename:"maxEntries") max_entries:u64
+    @std.Json(rename:"followDirectorySymlinks") follow_directory_symlinks:bool
+    @std.Json(rename:"pruneHiddenDirectories", default) prune_hidden_directories:bool
+}
+impl std.Json for WalkOptions {
+    fn to_json(x:Self, mut out:[u8], mut at:u64) {
+        std.json.put(mut out,mut at,"{")
+        let comma = false
+        write_field("maxDepth",x.max_depth,mut comma,mut out,mut at)
+        write_field("maxDirectories",x.max_directories,mut comma,mut out,mut at)
+        write_field("maxEntries",x.max_entries,mut comma,mut out,mut at)
+        write_field("followDirectorySymlinks",x.follow_directory_symlinks,mut comma,mut out,mut at)
+        if x.prune_hidden_directories { write_field("pruneHiddenDirectories",true,mut comma,mut out,mut at) }
+        std.json.put(mut out,mut at,"}")
+    }
+    fn from_json(bytes:[u8], mut at:u64) -> Self fails { std.json.Bad } {
+        WalkOptions.from_json_at(bytes,mut at,0)?
+    }
+    fn from_json_at(bytes:[u8], mut at:u64, depth:u64) -> Self fails { std.json.Bad } {
+        let raw = IncomingWalkOptions.from_json_at(bytes,mut at,depth)?
+        WalkOptions {
+            max_depth:raw.max_depth,
+            max_directories:raw.max_directories,
+            max_entries:raw.max_entries,
+            follow_directory_symlinks:raw.follow_directory_symlinks,
+            prune_hidden_directories:raw.prune_hidden_directories,
+        }
+    }
+    fn absent() -> Self fails { std.json.Bad } { fail wire_error(0,"WalkOptions") }
+}
+
+@derive(std.Eq, Copy, std.Json)
+pub enum WalkEntryKind {
+    @std.Json(rename:"directory") Directory,
+    @std.Json(rename:"file") File,
+}
+
+@derive(std.Eq, std.Json)
+pub struct WalkEntry {
+    pub path:@codex-utils-path-uri@.PathUri
+    pub kind:WalkEntryKind
+}
+
+@derive(std.Eq, std.Json)
+pub struct WalkError {
+    pub path:@codex-utils-path-uri@.PathUri
+    pub message:str
+}
+
+@derive(std.Eq, std.Json)
+pub struct WalkOutcome {
+    pub entries:Vec<WalkEntry> = []
+    pub errors:Vec<WalkError> = []
+    pub truncated:bool = false
+}
+impl std.Default for WalkOutcome { fn default() -> Self { WalkOutcome {} } }

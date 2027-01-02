@@ -1,0 +1,305 @@
+
+pub struct ResumedHistory {
+    pub conversation_id:@codex-protocol@.ThreadId
+    pub history:Vec<RolloutItem>
+    pub history_revision:Option<str> = .None
+    pub rollout_path:Option<str> = .None
+}
+@derive(std.Json)
+priv struct IncomingResumedHistory {
+    conversation_id:@codex-protocol@.ThreadId
+    history:Vec<RolloutItem>
+    rollout_path:Option<str>
+}
+impl std.Json for ResumedHistory {
+    fn to_json(x:Self, mut out:[u8], mut at:u64) {
+        std.json.put(mut out,mut at,"{")
+        let comma = false
+        write_field("conversation_id",x.conversation_id,mut comma,mut out,mut at)
+        write_field("history",x.history,mut comma,mut out,mut at)
+        write_field("rollout_path",x.rollout_path,mut comma,mut out,mut at)
+        std.json.put(mut out,mut at,"}")
+    }
+    fn from_json(bytes:[u8], mut at:u64) -> Self fails { std.json.Bad } { ResumedHistory.from_json_at(bytes,mut at,0)? }
+    fn from_json_at(bytes:[u8], mut at:u64, depth:u64) -> Self fails { std.json.Bad } {
+        let raw = IncomingResumedHistory.from_json_at(bytes,mut at,depth)?
+        ResumedHistory {
+            conversation_id:raw.conversation_id,
+            history:move raw.history,
+            history_revision:.None,
+            rollout_path:move raw.rollout_path,
+        }
+    }
+    fn absent() -> Self fails { std.json.Bad } { fail wire_error(0,"ResumedHistory") }
+}
+
+pub enum InitialHistory {
+    New,
+    Cleared,
+    Resumed(ResumedHistory),
+    Forked(Vec<RolloutItem>),
+}
+
+@derive(std.Eq, Copy, std.Json)
+pub enum HistoryInitialization {
+    @std.Json(rename:"new") New,
+    @std.Json(rename:"cleared") Cleared,
+    @std.Json(rename:"cold_resume") ColdResume,
+    @std.Json(rename:"warm_fork") WarmFork,
+    @std.Json(rename:"cold_fork") ColdFork,
+    @std.Json(rename:"supplied_history") SuppliedHistory,
+}
+
+pub fn HistoryInitialization.from_history(history:InitialHistory) -> HistoryInitialization {
+    match history {
+        .New => .New,
+        .Cleared => .Cleared,
+        .Resumed(_) => .ColdResume,
+        .Forked(_) => .SuppliedHistory,
+    }
+}
+
+pub struct InitialContextIds {
+    pub context_ids:@codex-thread-context-ids@.ThreadContextIds
+    pub initial_window_id:@codex-protocol@.ContextWindowId
+}
+
+pub fn context_ids_from_rollout(_records:[RolloutItem]) -> @codex-thread-context-ids@.ThreadContextIds {
+    @codex-thread-context-ids@.ThreadContextIds.for_thread()
+}
+
+pub fn InitialHistory.get_rollout_items(h:InitialHistory) -> Vec<RolloutItem> {
+    match h {
+        .New | .Cleared => [],
+        .Resumed(resumed) => resumed.history.clone(),
+        .Forked(items) => items.clone(),
+    }
+}
+
+pub fn InitialHistory.initialize_context_ids(h:InitialHistory) -> InitialContextIds needs { std.sys.Clock, std.sys.Random } fails { std.os.Errno } {
+    let resumed_window:Option<@codex-protocol@.ContextWindowId> = .None
+    if h is .Resumed(resumed) {
+        let i = resumed.history.len()
+        while i > 0 {
+            i -= 1
+            match resumed.history[i] {
+                .Compacted(cp) => {
+                    if cp.window_id is .Some(wid) {
+                        if wid.validated() is .Some(valid) { resumed_window = .Some(move valid); break }
+                    }
+                },
+                .SessionMeta(meta) => {
+                    if meta.meta.id == resumed.conversation_id {
+                        if meta.meta.context_window is .Some(cw) {
+                            if cw.window_id.validated() is .Some(valid) { resumed_window = .Some(move valid); break }
+                        }
+                    }
+                },
+                _ => {},
+            }
+        }
+    }
+    let context_ids = context_ids_from_rollout(h.get_rollout_items())
+    let initial_window_id = if resumed_window is .Some(w) {
+        move w
+    } else {
+        let generated = context_ids.next_window() catch {
+            e => {
+                @codex-thread-context-ids@.ThreadContextIds.close(move context_ids)
+                fail e
+            }
+        }
+        @codex-protocol@.ContextWindowId.Text(move generated)
+    }
+    InitialContextIds { context_ids:move context_ids, initial_window_id:move initial_window_id }
+}
+
+priv fn get_session_meta(h:InitialHistory) -> Option<@codex-protocol@.SessionMeta> {
+    for item in h.get_rollout_items() {
+        if item is .SessionMeta(line) { return .Some(line.meta.clone()) }
+    }
+    .None
+}
+
+priv fn get_resumed_session_meta(h:InitialHistory) -> Option<@codex-protocol@.SessionMeta> {
+    let .Resumed(resumed) = h else { return .None }
+    for item in resumed.history {
+        if item is .SessionMeta(line) { return .Some(line.meta.clone()) }
+    }
+    .None
+}
+
+pub fn InitialHistory.forked_from_id(h:InitialHistory) -> Option<@codex-protocol@.ThreadId> {
+    match h {
+        .New | .Cleared => .None,
+        .Resumed(resumed) => {
+            for item in resumed.history {
+                if item is .SessionMeta(line) && line.meta.forked_from_id is .Some(fid) { return .Some(fid) }
+            }
+            .None
+        },
+        .Forked(items) => {
+            for item in items {
+                if item is .SessionMeta(line) { return .Some(line.meta.id) }
+            }
+            .None
+        },
+    }
+}
+
+pub fn InitialHistory.session_cwd(h:InitialHistory) -> Option<str> {
+    if get_session_meta(h) is .Some(meta) { return .Some(meta.cwd) }
+    .None
+}
+
+pub fn InitialHistory.get_base_instructions(h:InitialHistory) -> Option<@codex-protocol@.BaseInstructions> {
+    for item in h.get_rollout_items() {
+        if item is .SessionMeta(line) && line.meta.base_instructions is .Some(bi) { return .Some(bi.clone()) }
+    }
+    .None
+}
+
+pub fn latest_dynamic_tools(items:[RolloutItem]) -> Option<Vec<@codex-protocol@.DynamicToolSpec>> {
+    let meta:Option<@codex-protocol@.SessionMeta> = .None
+    for item in items {
+        if item is .SessionMeta(line) { meta = .Some(line.meta.clone()); break }
+    }
+    let i = items.len()
+    while i > 0 {
+        i -= 1
+        match items[i] {
+            .DynamicToolsUpdated { thread_id, tools } => {
+                if meta is .None || (meta is .Some(m) && m.id == thread_id) {
+                    return .Some(tools.clone())
+                }
+            },
+            .Compacted(cp) => {
+                if cp.resume_metadata is .Some(rm) && rm.dynamic_tools is .Some(snap) {
+                    if meta is .None || (meta is .Some(m) && m.id == snap.thread_id) {
+                        return .Some(snap.tools.clone())
+                    }
+                }
+            },
+            _ => {},
+        }
+    }
+    if meta is .Some(m) { return m.dynamic_tools }
+    .None
+}
+
+pub fn InitialHistory.get_dynamic_tools(h:InitialHistory) -> Option<Vec<@codex-protocol@.DynamicToolSpec>> {
+    latest_dynamic_tools(h.get_rollout_items())
+}
+
+pub fn InitialHistory.get_selected_capability_roots(h:InitialHistory) -> Vec<@codex-protocol@.SelectedCapabilityRoot> {
+    if get_session_meta(h) is .Some(meta) { return meta.selected_capability_roots }
+    []
+}
+
+priv fn multi_agent_version_from_items(items:[RolloutItem], thread_id:Option<@codex-protocol@.ThreadId>) -> Option<@codex-protocol@.MultiAgentVersion> {
+    let i = items.len()
+    while i > 0 {
+        i -= 1
+        if items[i] is .SessionMeta(line) {
+            if thread_id is .None || thread_id == .Some(line.meta.id) {
+                if line.meta.multi_agent_version is .Some(v) { return .Some(v) }
+            }
+        }
+    }
+    let j = items.len()
+    while j > 0 {
+        j -= 1
+        if resume_multi_agent_version(items[j]) is .Some(v) { return .Some(v) }
+    }
+    .None
+}
+
+pub fn InitialHistory.get_multi_agent_version(h:InitialHistory) -> Option<@codex-protocol@.MultiAgentVersion> {
+    match h {
+        .New | .Cleared => .None,
+        .Resumed(resumed) => multi_agent_version_from_items(resumed.history, .Some(resumed.conversation_id)),
+        .Forked(items) => multi_agent_version_from_items(items, .None),
+    }
+}
+
+pub fn InitialHistory.get_history_mode(h:InitialHistory, default_mode:@codex-protocol@.ThreadHistoryMode) -> @codex-protocol@.ThreadHistoryMode {
+    if get_session_meta(h) is .Some(meta) { return meta.history_mode }
+    default_mode
+}
+
+pub fn InitialHistory.get_resumed_session_sources(h:InitialHistory) -> Option<(@codex-protocol@.SessionSource, Option<@codex-protocol@.ThreadSource>)> {
+    let .Some(meta) = get_resumed_session_meta(h) else { return .None }
+    .Some((meta.source, meta.thread_source))
+}
+
+pub fn InitialHistory.get_resumed_thread_source(h:InitialHistory) -> Option<@codex-protocol@.ThreadSource> {
+    let .Some(meta) = get_resumed_session_meta(h) else { return .None }
+    meta.thread_source
+}
+
+pub fn InitialHistory.get_session_originator(h:InitialHistory) -> Option<str> {
+    let .Some(meta) = get_session_meta(h) else { return .None }
+    if meta.originator.is_empty() { return .None }
+    .Some(meta.originator)
+}
+
+pub fn InitialHistory.get_resumed_parent_thread_id(h:InitialHistory) -> Option<@codex-protocol@.ThreadId> {
+    let .Some(meta) = get_resumed_session_meta(h) else { return .None }
+    meta.parent_thread_id
+}
+
+pub fn InitialHistory.resumed_thread_settings(h:InitialHistory) -> Option<@codex-protocol@.ThreadSettingsSnapshot> {
+    let .Resumed(resumed) = h else { return .None }
+    let i = resumed.history.len()
+    while i > 0 {
+        i -= 1
+        if resumed.history[i] is .EventMsg { event:.ThreadSettingsApplied(ev), .. } {
+            if ev.thread_id == .Some(resumed.conversation_id) { return .Some(ev.thread_settings.clone()) }
+        }
+    }
+    .None
+}
+
+pub fn InitialHistory.resumed_spawn_environment_ids(h:InitialHistory) -> Option<Vec<str>> {
+    let .Resumed(resumed) = h else { return .None }
+    let i = resumed.history.len()
+    while i > 0 {
+        i -= 1
+        match resumed.history[i] {
+            .EventMsg { event:.ThreadSettingsApplied(ev), .. } => {
+                if ev.thread_id == .Some(resumed.conversation_id) {
+                    return ev.thread_settings.spawn_environment_ids.clone()
+                }
+            },
+            .Compacted(cp) => {
+                if cp.resume_metadata is .Some(rm) && rm.spawn_environment_grant is .Some(grant) {
+                    if grant.thread_id == resumed.conversation_id {
+                        return .Some(grant.environment_ids.clone())
+                    }
+                }
+            },
+            _ => {},
+        }
+    }
+    .None
+}
+
+pub fn latest_disabled_plugin_ids(items:[RolloutItem], thread_id:@codex-protocol@.ThreadId) -> Option<Vec<str>> {
+    let i = items.len()
+    while i > 0 {
+        i -= 1
+        if items[i] is .EventMsg { event:.ThreadSettingsApplied(ev), .. } {
+            if ev.thread_id == .Some(thread_id) {
+                return .Some(ev.thread_settings.disabled_plugin_ids.clone())
+            }
+        }
+    }
+    let j = items.len()
+    while j > 0 {
+        j -= 1
+        if items[j] is .TurnContext(ctx) {
+            return ctx.disabled_plugin_ids.clone()
+        }
+    }
+    .None
+}

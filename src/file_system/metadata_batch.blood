@@ -1,0 +1,29 @@
+
+pub const MAX_METADATA_BATCH_PROBES:u64 = 1024
+pub const MAX_METADATA_BATCH_BYTES:u64 = 1048576
+
+/// Bound both the number of paths and encoded request bytes.
+pub fn metadata_batch_fits(paths:[@codex-utils-path-uri@.PathUri]) -> bool {
+    if paths.len() > MAX_METADATA_BATCH_PROBES { return false }
+    let total:u64 = 0
+    for path in paths {
+        let len = std.text.show(path).len()
+        if len > MAX_METADATA_BATCH_BYTES - total { return false }
+        total += len
+    }
+    true
+}
+
+/// Fall back to individual calls while preserving each result and request order.
+pub fn resolve_metadata_batch(
+    paths:[@codex-utils-path-uri@.PathUri],
+    options:GetMetadataOptions,
+    sandbox:Option<FileSystemSandboxContext>,
+) -> Vec<Result<FileMetadata, std.sys.IoError>> needs { ExecutorFileSystem } {
+    let out = Vec.new<Result<FileMetadata, std.sys.IoError>>()
+    for path in paths {
+        let res = try ExecutorFileSystem.get_metadata(path, options, sandbox.clone())
+        out.push(move res)
+    }
+    out
+}

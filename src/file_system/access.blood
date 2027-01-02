@@ -1,0 +1,105 @@
+
+/// Abstract filesystem access used by components that may operate locally or via
+/// a remote environment.
+pub shareable service ExecutorFileSystem {
+    fn watch_missing(missing:Vec<@codex-utils-path-uri@.PathUri>, present:Option<@codex-utils-path-uri@.PathUri>) -> bool fails { std.sys.IoError } { false }
+    fn canonicalize(path:@codex-utils-path-uri@.PathUri, sandbox:Option<FileSystemSandboxContext>) -> @codex-utils-path-uri@.PathUri fails { std.sys.IoError };
+    fn read_file(path:@codex-utils-path-uri@.PathUri, options:ReadFileOptions, sandbox:Option<FileSystemSandboxContext>) -> Vec<u8> fails { std.sys.IoError };
+    fn read_file_text(path:@codex-utils-path-uri@.PathUri, options:ReadFileOptions, sandbox:Option<FileSystemSandboxContext>) -> str fails { std.sys.IoError } {
+        let bytes = ExecutorFileSystem.read_file(path, options, sandbox)?
+        std.text.from_utf8_slice(bytes) catch { _ => fail std.sys.io(.Invalid, "invalid utf-8") }
+    }
+    fn write_file(path:@codex-utils-path-uri@.PathUri, contents:Vec<u8>, options:WriteFileOptions, sandbox:Option<FileSystemSandboxContext>) fails { std.sys.IoError };
+    fn create_directory(path:@codex-utils-path-uri@.PathUri, options:CreateDirectoryOptions, sandbox:Option<FileSystemSandboxContext>) fails { std.sys.IoError };
+    fn get_metadata(path:@codex-utils-path-uri@.PathUri, options:GetMetadataOptions, sandbox:Option<FileSystemSandboxContext>) -> FileMetadata fails { std.sys.IoError };
+    fn get_metadata_batch(paths:[@codex-utils-path-uri@.PathUri], options:GetMetadataOptions, sandbox:Option<FileSystemSandboxContext>) -> Vec<Result<FileMetadata, std.sys.IoError>> fails { std.sys.IoError } {
+        fail std.sys.io(.Other { code: 95 }, "get_metadata_batch unsupported")
+    }
+    fn read_directory(path:@codex-utils-path-uri@.PathUri, sandbox:Option<FileSystemSandboxContext>) -> Vec<ReadDirectoryEntry> fails { std.sys.IoError };
+    fn walk(path:@codex-utils-path-uri@.PathUri, options:WalkOptions, sandbox:Option<FileSystemSandboxContext>) -> WalkOutcome fails { std.sys.IoError };
+    fn remove(path:@codex-utils-path-uri@.PathUri, options:RemoveOptions, sandbox:Option<FileSystemSandboxContext>) fails { std.sys.IoError };
+    fn copy_path(source_path:@codex-utils-path-uri@.PathUri, destination_path:@codex-utils-path-uri@.PathUri, options:CopyOptions, sandbox:Option<FileSystemSandboxContext>) fails { std.sys.IoError };
+}
+
+/// Opaque identity for reusing data discovered with the same filesystem and permissions.
+@derive(std.Eq)
+pub struct EnvironmentAccessKey {
+    priv fs_id:u64
+    priv sandbox:Option<FileSystemSandboxContext>
+}
+
+pub fn EnvironmentAccessKey.same_file_system(key:EnvironmentAccessKey, other:EnvironmentAccessKey) -> bool {
+    key.fs_id == other.fs_id
+}
+
+/// Binds filesystem operations and cache identity to captured environment permissions.
+pub struct FileSystemEnvironmentAccessor {
+    priv key:EnvironmentAccessKey
+}
+
+pub fn FileSystemEnvironmentAccessor.new(fs_id:u64, sandbox:FileSystemSandboxContext) -> FileSystemEnvironmentAccessor {
+    FileSystemEnvironmentAccessor {
+        key:EnvironmentAccessKey { fs_id, sandbox:.Some(sandbox.clone()) }
+    }
+}
+
+pub fn FileSystemEnvironmentAccessor.unrestricted(fs_id:u64) -> FileSystemEnvironmentAccessor {
+    FileSystemEnvironmentAccessor {
+        key:EnvironmentAccessKey { fs_id, sandbox:.None }
+    }
+}
+
+pub fn FileSystemEnvironmentAccessor.cache_key(a:FileSystemEnvironmentAccessor) -> EnvironmentAccessKey {
+    a.key.clone()
+}
+
+pub fn FileSystemEnvironmentAccessor.watch_missing(a:FileSystemEnvironmentAccessor, missing:Vec<@codex-utils-path-uri@.PathUri>, present:Option<@codex-utils-path-uri@.PathUri>) -> bool needs { ExecutorFileSystem } fails { std.sys.IoError } {
+    if a.key.sandbox is .Some(sandbox) && sandbox.should_read_from_sandbox() {
+        return false
+    }
+    ExecutorFileSystem.watch_missing(missing, present)?
+}
+
+pub fn FileSystemEnvironmentAccessor.canonicalize(a:FileSystemEnvironmentAccessor, path:@codex-utils-path-uri@.PathUri) -> @codex-utils-path-uri@.PathUri needs { ExecutorFileSystem } fails { std.sys.IoError } {
+    ExecutorFileSystem.canonicalize(path, a.key.sandbox.clone())?
+}
+
+pub fn FileSystemEnvironmentAccessor.read_file(a:FileSystemEnvironmentAccessor, path:@codex-utils-path-uri@.PathUri, options:ReadFileOptions) -> Vec<u8> needs { ExecutorFileSystem } fails { std.sys.IoError } {
+    ExecutorFileSystem.read_file(path, options, a.key.sandbox.clone())?
+}
+
+pub fn FileSystemEnvironmentAccessor.read_file_text(a:FileSystemEnvironmentAccessor, path:@codex-utils-path-uri@.PathUri, options:ReadFileOptions) -> str needs { ExecutorFileSystem } fails { std.sys.IoError } {
+    ExecutorFileSystem.read_file_text(path, options, a.key.sandbox.clone())?
+}
+
+pub fn FileSystemEnvironmentAccessor.write_file(a:FileSystemEnvironmentAccessor, path:@codex-utils-path-uri@.PathUri, contents:Vec<u8>, options:WriteFileOptions) needs { ExecutorFileSystem } fails { std.sys.IoError } {
+    ExecutorFileSystem.write_file(path, contents, options, a.key.sandbox.clone())?
+}
+
+pub fn FileSystemEnvironmentAccessor.create_directory(a:FileSystemEnvironmentAccessor, path:@codex-utils-path-uri@.PathUri, options:CreateDirectoryOptions) needs { ExecutorFileSystem } fails { std.sys.IoError } {
+    ExecutorFileSystem.create_directory(path, options, a.key.sandbox.clone())?
+}
+
+pub fn FileSystemEnvironmentAccessor.get_metadata(a:FileSystemEnvironmentAccessor, path:@codex-utils-path-uri@.PathUri, options:GetMetadataOptions) -> FileMetadata needs { ExecutorFileSystem } fails { std.sys.IoError } {
+    ExecutorFileSystem.get_metadata(path, options, a.key.sandbox.clone())?
+}
+
+pub fn FileSystemEnvironmentAccessor.get_metadata_batch(a:FileSystemEnvironmentAccessor, paths:[@codex-utils-path-uri@.PathUri], options:GetMetadataOptions) -> Vec<Result<FileMetadata, std.sys.IoError>> needs { ExecutorFileSystem } fails { std.sys.IoError } {
+    ExecutorFileSystem.get_metadata_batch(paths, options, a.key.sandbox.clone())?
+}
+
+pub fn FileSystemEnvironmentAccessor.read_directory(a:FileSystemEnvironmentAccessor, path:@codex-utils-path-uri@.PathUri) -> Vec<ReadDirectoryEntry> needs { ExecutorFileSystem } fails { std.sys.IoError } {
+    ExecutorFileSystem.read_directory(path, a.key.sandbox.clone())?
+}
+
+pub fn FileSystemEnvironmentAccessor.walk(a:FileSystemEnvironmentAccessor, path:@codex-utils-path-uri@.PathUri, options:WalkOptions) -> WalkOutcome needs { ExecutorFileSystem } fails { std.sys.IoError } {
+    ExecutorFileSystem.walk(path, options, a.key.sandbox.clone())?
+}
+
+pub fn FileSystemEnvironmentAccessor.remove(a:FileSystemEnvironmentAccessor, path:@codex-utils-path-uri@.PathUri, options:RemoveOptions) needs { ExecutorFileSystem } fails { std.sys.IoError } {
+    ExecutorFileSystem.remove(path, options, a.key.sandbox.clone())?
+}
+
+pub fn FileSystemEnvironmentAccessor.copy_path(a:FileSystemEnvironmentAccessor, source_path:@codex-utils-path-uri@.PathUri, destination_path:@codex-utils-path-uri@.PathUri, options:CopyOptions) needs { ExecutorFileSystem } fails { std.sys.IoError } {
+    ExecutorFileSystem.copy_path(source_path, destination_path, options, a.key.sandbox.clone())?
+}

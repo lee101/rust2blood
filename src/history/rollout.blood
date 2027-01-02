@@ -1,0 +1,930 @@
+
+priv const CODE_MODE_DELIVERY_COMPLETE:str = "codex:code-mode-delivery:v1:complete"
+priv const CODE_MODE_DELIVERY_INCOMPLETE:str = "codex:code-mode-delivery:v1:incomplete:"
+priv const CODE_MODE_DELIVERY_UNAVAILABLE:str = "The content of a confirmed assistant message is unavailable. Do not infer what was asked or authorized."
+
+@derive(std.Eq)
+pub struct GuardianMcpHandoff {
+    pub recipient:Option<@codex-protocol@.AgentPath> = .None
+}
+@derive(std.Json)
+priv struct IncomingGuardianMcpHandoff { recipient:Option<@codex-protocol@.AgentPath> }
+impl std.Json for GuardianMcpHandoff {
+    fn to_json(x:Self, mut out:[u8], mut at:u64) {
+        std.json.put(mut out,mut at,"{")
+        let comma = false
+        if x.recipient is .Some(_) { write_field("recipient",x.recipient,mut comma,mut out,mut at) }
+        std.json.put(mut out,mut at,"}")
+    }
+    fn from_json(bytes:[u8], mut at:u64) -> Self fails { std.json.Bad } { GuardianMcpHandoff.from_json_at(bytes,mut at,0)? }
+    fn from_json_at(bytes:[u8], mut at:u64, depth:u64) -> Self fails { std.json.Bad } {
+        let raw = IncomingGuardianMcpHandoff.from_json_at(bytes,mut at,depth)?
+        GuardianMcpHandoff { recipient:move raw.recipient }
+    }
+    fn absent() -> Self fails { std.json.Bad } { fail wire_error(0,"GuardianMcpHandoff") }
+}
+
+@derive(std.Eq, std.Json)
+pub struct RealtimeHandoffMetadata {
+    pub event_id:str
+    pub realtime_session_id:str
+    pub observed_at_ms:i64
+    pub handoff_id:str
+    pub mode:@codex-protocol@.RealtimeHandoffMode
+    pub source_event_ids:Vec<str>
+}
+
+@derive(std.Eq, std.Json)
+pub struct RealtimeSessionInputMetadata {
+    pub event_id:str
+    pub realtime_session_id:str
+    pub observed_at_ms:i64
+    pub source_event_ids:Vec<str>
+}
+
+@derive(std.Eq, std.Json)
+pub struct ImageReplaySource {
+    pub prepared_url_digest:Vec<u8>
+    pub detail:Option<@codex-protocol@.ImageDetail>
+    pub original_data_url:str
+}
+
+@derive(std.Eq)
+pub struct CodexHarnessMetadata {
+    pub realtime_handoff:Option<RealtimeHandoffMetadata> = .None
+    pub realtime_session_input:Option<RealtimeSessionInputMetadata> = .None
+    pub realtime_session_end_input:bool = false
+    pub history_sequence:Option<u64> = .None
+    pub sampled_through_sequence:Option<u64> = .None
+    pub image_replay_sources:Vec<ImageReplaySource> = []
+    pub prepared_file_image_dimensions:Map<str,(u32,u32)> = Map.new<str,(u32,u32)>()
+    pub file_audio_transcripts:Map<str,str> = Map.new<str,str>()
+    pub inline_audio_transcripts:Vec<Option<str>> = []
+    pub omitted_tool_audio_transcripts:Set<str> = Set.new<str>()
+    pub guardian_sources:Vec<RetainedSource> = []
+    pub guardian_sender_source:Option<RetainedSource> = .None
+    pub guardian_review_ids:Vec<@codex-protocol@.ResponseItemId> = []
+    pub guardian_mcp_handoff:Option<GuardianMcpHandoff> = .None
+    pub guardian_source_order_guidance:bool = false
+    pub guardian_retained_omissions:Option<GuardianRetainedOmissions> = .None
+    pub retained_source:Option<RetainedSource> = .None
+    pub additional_context_tool_output:bool = false
+    pub client_authored:bool = false
+    pub retain_across_windows:Option<bool> = .None
+    pub retain_in_children:Option<bool> = .None
+    pub history_truncation_token_limit:Option<u64> = .None
+    pub producer_bounded_tool_audio:bool = false
+    pub tool_audio_budget_applied:bool = false
+    pub delivered_assistant_message:Option<str> = .None
+    pub delivered_assistant_message_incomplete:bool = false
+    pub harness_authored_configuration:bool = false
+    pub compaction_without_file_error_sources:bool = false
+    pub compaction_model_hash:Option<str> = .None
+    pub user_input_order:Option<u64> = .None
+    pub compaction_output:bool = false
+    pub inherited_user_message:bool = false
+    pub sender_user_messages:Option<SenderUserMessages> = .None
+    pub content_format:Option<@codex-protocol@.AgentMessageFormat> = .None
+}
+impl std.Default for CodexHarnessMetadata { fn default() -> Self { CodexHarnessMetadata {} } }
+
+@derive(std.Json)
+priv struct IncomingCodexHarnessMetadata {
+    realtime_handoff:Option<RealtimeHandoffMetadata>
+    realtime_session_input:Option<RealtimeSessionInputMetadata>
+    @std.Json(default) realtime_session_end_input:bool
+    history_sequence:Option<u64>
+    sampled_through_sequence:Option<u64>
+    @std.Json(default) image_replay_sources:Vec<ImageReplaySource>
+    @std.Json(default) file_audio_transcripts:Map<str,str>
+    @std.Json(default) inline_audio_transcripts:Vec<Option<str>>
+    @std.Json(default) omitted_tool_audio_transcripts:Vec<str>
+    @std.Json(default) guardian_sources:Vec<RetainedSource>
+    guardian_sender_source:Option<RetainedSource>
+    @std.Json(default) guardian_review_ids:Vec<@codex-protocol@.ResponseItemId>
+    guardian_mcp_handoff:Option<GuardianMcpHandoff>
+    @std.Json(default) guardian_source_order_guidance:bool
+    guardian_retained_omissions:Option<GuardianRetainedOmissions>
+    retained_source:Option<RetainedSource>
+    @std.Json(default) additional_context_tool_output:bool
+    @std.Json(default) client_authored:bool
+    retain_across_windows:Option<bool>
+    retain_in_children:Option<bool>
+    @std.Json(rename:"fallback_token_limit_override") history_truncation_token_limit:Option<u64>
+    @std.Json(default) tool_audio_budget_applied:bool
+    delivered_assistant_message:Option<str>
+    @std.Json(default) delivered_assistant_message_incomplete:bool
+    @std.Json(default) harness_authored_configuration:bool
+    @std.Json(default) compaction_without_file_error_sources:bool
+    compaction_model_hash:Option<str>
+    user_input_order:Option<u64>
+    @std.Json(default) compaction_output:bool
+    @std.Json(default) inherited_user_message:bool
+    sender_user_messages:Option<SenderUserMessages>
+}
+impl std.Json for CodexHarnessMetadata {
+    fn to_json(x:Self, mut out:[u8], mut at:u64) {
+        std.json.put(mut out,mut at,"{")
+        let comma = false
+        if x.realtime_handoff is .Some(_) { write_field("realtime_handoff",x.realtime_handoff,mut comma,mut out,mut at) }
+        if x.realtime_session_input is .Some(_) { write_field("realtime_session_input",x.realtime_session_input,mut comma,mut out,mut at) }
+        if x.realtime_session_end_input { write_field("realtime_session_end_input",true,mut comma,mut out,mut at) }
+        if x.history_sequence is .Some(_) { write_field("history_sequence",x.history_sequence,mut comma,mut out,mut at) }
+        if x.sampled_through_sequence is .Some(_) { write_field("sampled_through_sequence",x.sampled_through_sequence,mut comma,mut out,mut at) }
+        if !x.image_replay_sources.is_empty() { write_field("image_replay_sources",x.image_replay_sources,mut comma,mut out,mut at) }
+        if !x.file_audio_transcripts.is_empty() {
+            if comma { std.json.put(mut out,mut at,",") }
+            comma = true
+            std.json.put_str(mut out,mut at,"file_audio_transcripts")
+            std.json.put(mut out,mut at,":")
+            write_string_map(x.file_audio_transcripts,mut out,mut at)
+        }
+        if !x.inline_audio_transcripts.is_empty() { write_field("inline_audio_transcripts",x.inline_audio_transcripts,mut comma,mut out,mut at) }
+        if !x.omitted_tool_audio_transcripts.is_empty() {
+            write_field("omitted_tool_audio_transcripts",set_to_sorted_vec(x.omitted_tool_audio_transcripts),mut comma,mut out,mut at)
+        }
+        if !x.guardian_sources.is_empty() { write_field("guardian_sources",x.guardian_sources,mut comma,mut out,mut at) }
+        if x.guardian_sender_source is .Some(_) { write_field("guardian_sender_source",x.guardian_sender_source,mut comma,mut out,mut at) }
+        if !x.guardian_review_ids.is_empty() { write_field("guardian_review_ids",x.guardian_review_ids,mut comma,mut out,mut at) }
+        if x.guardian_mcp_handoff is .Some(_) { write_field("guardian_mcp_handoff",x.guardian_mcp_handoff,mut comma,mut out,mut at) }
+        if x.guardian_source_order_guidance { write_field("guardian_source_order_guidance",true,mut comma,mut out,mut at) }
+        if x.guardian_retained_omissions is .Some(_) { write_field("guardian_retained_omissions",x.guardian_retained_omissions,mut comma,mut out,mut at) }
+        if x.retained_source is .Some(_) { write_field("retained_source",x.retained_source,mut comma,mut out,mut at) }
+        if x.additional_context_tool_output { write_field("additional_context_tool_output",true,mut comma,mut out,mut at) }
+        write_field("client_authored",x.client_authored,mut comma,mut out,mut at)
+        if x.retain_across_windows is .Some(_) { write_field("retain_across_windows",x.retain_across_windows,mut comma,mut out,mut at) }
+        if x.retain_in_children is .Some(_) { write_field("retain_in_children",x.retain_in_children,mut comma,mut out,mut at) }
+        if x.history_truncation_token_limit is .Some(_) { write_field("fallback_token_limit_override",x.history_truncation_token_limit,mut comma,mut out,mut at) }
+        if x.tool_audio_budget_applied { write_field("tool_audio_budget_applied",true,mut comma,mut out,mut at) }
+        if x.delivered_assistant_message is .Some(_) { write_field("delivered_assistant_message",x.delivered_assistant_message,mut comma,mut out,mut at) }
+        if x.delivered_assistant_message_incomplete { write_field("delivered_assistant_message_incomplete",true,mut comma,mut out,mut at) }
+        if x.harness_authored_configuration { write_field("harness_authored_configuration",true,mut comma,mut out,mut at) }
+        if x.compaction_without_file_error_sources { write_field("compaction_without_file_error_sources",true,mut comma,mut out,mut at) }
+        if x.compaction_model_hash is .Some(_) { write_field("compaction_model_hash",x.compaction_model_hash,mut comma,mut out,mut at) }
+        if x.user_input_order is .Some(_) { write_field("user_input_order",x.user_input_order,mut comma,mut out,mut at) }
+        if x.compaction_output { write_field("compaction_output",true,mut comma,mut out,mut at) }
+        if x.inherited_user_message { write_field("inherited_user_message",true,mut comma,mut out,mut at) }
+        if x.sender_user_messages is .Some(_) { write_field("sender_user_messages",x.sender_user_messages,mut comma,mut out,mut at) }
+        std.json.put(mut out,mut at,"}")
+    }
+    fn from_json(bytes:[u8], mut at:u64) -> Self fails { std.json.Bad } { CodexHarnessMetadata.from_json_at(bytes,mut at,0)? }
+    fn from_json_at(bytes:[u8], mut at:u64, depth:u64) -> Self fails { std.json.Bad } {
+        let raw = IncomingCodexHarnessMetadata.from_json_at(bytes,mut at,depth)?
+        let omitted = Set.new<str>()
+        for id in raw.omitted_tool_audio_transcripts { omitted.insert(id.clone()) }
+        CodexHarnessMetadata {
+            realtime_handoff:move raw.realtime_handoff,
+            realtime_session_input:move raw.realtime_session_input,
+            realtime_session_end_input:raw.realtime_session_end_input,
+            history_sequence:raw.history_sequence,
+            sampled_through_sequence:raw.sampled_through_sequence,
+            image_replay_sources:move raw.image_replay_sources,
+            prepared_file_image_dimensions:Map.new<str,(u32,u32)>(),
+            file_audio_transcripts:move raw.file_audio_transcripts,
+            inline_audio_transcripts:move raw.inline_audio_transcripts,
+            omitted_tool_audio_transcripts:move omitted,
+            guardian_sources:move raw.guardian_sources,
+            guardian_sender_source:move raw.guardian_sender_source,
+            guardian_review_ids:move raw.guardian_review_ids,
+            guardian_mcp_handoff:move raw.guardian_mcp_handoff,
+            guardian_source_order_guidance:raw.guardian_source_order_guidance,
+            guardian_retained_omissions:raw.guardian_retained_omissions,
+            retained_source:move raw.retained_source,
+            additional_context_tool_output:raw.additional_context_tool_output,
+            client_authored:raw.client_authored,
+            retain_across_windows:raw.retain_across_windows,
+            retain_in_children:raw.retain_in_children,
+            history_truncation_token_limit:raw.history_truncation_token_limit,
+            producer_bounded_tool_audio:false,
+            tool_audio_budget_applied:raw.tool_audio_budget_applied,
+            delivered_assistant_message:move raw.delivered_assistant_message,
+            delivered_assistant_message_incomplete:raw.delivered_assistant_message_incomplete,
+            harness_authored_configuration:raw.harness_authored_configuration,
+            compaction_without_file_error_sources:raw.compaction_without_file_error_sources,
+            compaction_model_hash:move raw.compaction_model_hash,
+            user_input_order:raw.user_input_order,
+            compaction_output:raw.compaction_output,
+            inherited_user_message:raw.inherited_user_message,
+            sender_user_messages:move raw.sender_user_messages,
+            content_format:.None,
+        }
+    }
+    fn absent() -> Self fails { std.json.Bad } { fail wire_error(0,"CodexHarnessMetadata") }
+}
+
+pub fn CodexHarnessMetadata.confirmed_delivery(m:CodexHarnessMetadata) -> Option<(str, bool)> {
+    if m.delivered_assistant_message_incomplete { return .Some(("", true)) }
+    let .Some(text) = m.delivered_assistant_message else { return .None }
+    .Some((text.clone(), text.is_empty()))
+}
+
+pub fn CodexHarnessMetadata.guardian_delivery_sources(m:CodexHarnessMetadata) -> Vec<RetainedSource> {
+    let out = m.guardian_sources.clone()
+    if m.guardian_sender_source is .Some(s) { out.push(s.clone()) }
+    out
+}
+
+pub fn CodexHarnessMetadata.mark_retained_sources_incomplete(mut m:CodexHarnessMetadata) {
+    m.guardian_review_ids.clear()
+    m.guardian_sender_source = .None
+    m.guardian_source_order_guidance = false
+    m.guardian_retained_omissions = .None
+    if m.retained_source is .Some(s) {
+        let updated = s.clone()
+        updated.complete = false
+        m.retained_source = .Some(move updated)
+    }
+    for i in 0..m.guardian_sources.len() {
+        let updated = m.guardian_sources[i].clone()
+        updated.complete = false
+        m.guardian_sources[i] = move updated
+    }
+}
+
+@derive(std.Eq)
+pub struct ResponseItemEnvelope {
+    pub item:@codex-protocol@.ResponseItem
+    pub metadata:Option<CodexHarnessMetadata> = .None
+}
+
+pub fn ResponseItemEnvelope.new(item:@codex-protocol@.ResponseItem) -> ResponseItemEnvelope {
+    ResponseItemEnvelope { item:item.clone(), metadata:.None }
+}
+pub fn ResponseItemEnvelope.into_item(move e:ResponseItemEnvelope) -> @codex-protocol@.ResponseItem {
+    move e.item
+}
+pub fn ResponseItemEnvelope.from_injected(injected:@codex-protocol@.InjectedResponseItem) -> ResponseItemEnvelope {
+    let env = ResponseItemEnvelope.new(injected.item)
+    let pair:(bool, Option<bool>) = match injected.retention {
+        .Unspecified => return env,
+        .Default => (false, .None),
+        .Always => (true, .Some(true)),
+        .AlwaysInThread => (true, .Some(false)),
+        .AlwaysInChildren => (false, .Some(true)),
+    }
+    let meta = CodexHarnessMetadata.default()
+    meta.retain_across_windows = .Some(pair.0)
+    meta.retain_in_children = pair.1
+    env.metadata = .Some(move meta)
+    env
+}
+
+priv fn validated_realtime_handoff(e:ResponseItemEnvelope) -> Option<(RealtimeHandoffMetadata, str)> {
+    let .Some(m) = e.metadata else { return .None }
+    let .Some(handoff) = m.realtime_handoff else { return .None }
+    let .Message { id:.Some(_), role, content, .. } = e.item else { return .None }
+    if content.len() != 1 { return .None }
+    let .InputText { text } = content[0] else { return .None }
+    if role != "user" || e.item.turn_id() is .None { return .None }
+    .Some((handoff.clone(), text.clone()))
+}
+
+pub fn ResponseItemEnvelope.realtime_handoff_item(e:ResponseItemEnvelope) -> Option<@codex-protocol@.RealtimeItem> {
+    let .Some(pair) = validated_realtime_handoff(e) else { return .None }
+    let .Some(turn_id) = e.item.turn_id() else { return .None }
+    let .Some(item_id) = e.item.id() else { return .None }
+    let metadata = pair.0
+    .Some(@codex-protocol@.RealtimeItem {
+        id:metadata.event_id.clone(),
+        realtime_session_id:metadata.realtime_session_id.clone(),
+        observed_at_ms:.Some(metadata.observed_at_ms),
+        content:.TurnInputAccepted {
+            handoff_id:metadata.handoff_id.clone(),
+            turn_id:turn_id.to_owned(),
+            mode:metadata.mode,
+            source_event_ids:metadata.source_event_ids.clone(),
+            input_item_id:item_id.as_str().to_owned(),
+            input:pair.1,
+        },
+    })
+}
+
+pub fn ResponseItemEnvelope.realtime_session_input_item(e:ResponseItemEnvelope) -> Option<@codex-protocol@.RealtimeItem> {
+    let .Some(m) = e.metadata else { return .None }
+    let .Some(metadata) = m.realtime_session_input else { return .None }
+    let .Message { id:.Some(item_id), role, content, .. } = e.item else { return .None }
+    if content.len() != 1 { return .None }
+    let .InputText { text } = content[0] else { return .None }
+    if role != "user" { return .None }
+    .Some(@codex-protocol@.RealtimeItem {
+        id:metadata.event_id.clone(),
+        realtime_session_id:metadata.realtime_session_id.clone(),
+        observed_at_ms:.Some(metadata.observed_at_ms),
+        content:.SessionInputSaved {
+            reason:.Chunk,
+            source_event_ids:metadata.source_event_ids.clone(),
+            input_item_id:item_id.as_str().to_owned(),
+            input:text.clone(),
+        },
+    })
+}
+
+pub fn ResponseItemEnvelope.is_always_retained(e:ResponseItemEnvelope) -> bool {
+    if e.metadata is .Some(m) { return m.retain_across_windows == .Some(true) }
+    false
+}
+
+pub fn ResponseItemEnvelope.child_retention(e:ResponseItemEnvelope) -> Option<bool> {
+    let .Some(m) = e.metadata else { return .None }
+    if m.retain_in_children is .Some(v) { return .Some(v) }
+    if m.retain_across_windows == .Some(true) { return .Some(true) }
+    .None
+}
+
+pub fn ResponseItemEnvelope.has_explicit_retention_pin(e:ResponseItemEnvelope) -> bool {
+    let .Some(m) = e.metadata else { return false }
+    if m.retain_in_children is .Some(_) { return true }
+    if !e.is_always_retained() { return false }
+    match e.item {
+        .Message { role, .. } => role != "developer",
+        .FunctionCallOutput { name:.Some(_), call_id:.None, .. } => false,
+        _ => true,
+    }
+}
+
+@derive(std.Eq)
+pub struct RolloutEventMetadata {
+    pub persist_full_mcp_arguments:bool = false
+    pub rejected_audio_file_ids:Vec<str> = []
+}
+impl std.Default for RolloutEventMetadata { fn default() -> Self { RolloutEventMetadata {} } }
+
+@derive(std.Eq)
+pub struct CompactedItem {
+    pub message:str
+    pub replacement_history:Option<Vec<ResponseItemEnvelope>> = .None
+    pub guardian_history:Option<GuardianHistoryCheckpoint> = .None
+    pub retained_context:Option<RetainedContext> = .None
+    pub mcp_resource_origins:Option<@codex-protocol@.McpResourceOriginCheckpoint> = .None
+    pub window_number:Option<u64> = .None
+    pub first_window_id:Option<@codex-protocol@.ContextWindowId> = .None
+    pub previous_window_id:Option<@codex-protocol@.ContextWindowId> = .None
+    pub window_id:Option<@codex-protocol@.ContextWindowId> = .None
+    pub compaction_response_id:Option<str> = .None
+    pub latest_token_usage_record:Option<@codex-protocol@.TokenUsageRecord> = .None
+    pub resume_metadata:Option<CompactionResumeMetadata> = .None
+}
+
+pub fn CompactedItem.into_response_item(c:CompactedItem) -> @codex-protocol@.ResponseItem {
+    .Message {
+        status:.None,
+        encrypted_content:.None,
+        id:.None,
+        role:"assistant",
+        content:[.OutputText { annotations:.None, logprobs:.None, text:c.message.clone() }],
+        phase:.None,
+        internal_chat_message_metadata_passthrough:.None,
+    }
+}
+
+@derive(std.Json)
+priv struct IncomingItemAlloc {
+    id_allocation:Option<@codex-protocol@.ResponseItemIdAllocation>
+}
+
+priv fn write_response_item_payload(item:@codex-protocol@.ResponseItem, mut out:[u8], mut at:u64) {
+    std.json.put(mut out,mut at,"{")
+    let comma = false
+    merge_fields(item,mut comma,mut out,mut at)
+    if item.id() is .Some(wire_id) {
+        if wire_id.allocation() is .Some(alloc) {
+            write_field("id_allocation",alloc,mut comma,mut out,mut at)
+        }
+    }
+    std.json.put(mut out,mut at,"}")
+}
+
+priv fn read_response_item_payload(bytes:[u8], mut at:u64, depth:u64) -> @codex-protocol@.ResponseItem fails { std.json.Bad } {
+    let pos = at
+    let item = @codex-protocol@.ResponseItem.from_json_at(bytes,mut at,depth)?
+    let extra = IncomingItemAlloc.from_json_at(bytes,mut pos,depth)?
+    if extra.id_allocation is .Some(alloc) {
+        if item.id() is .Some(existing) {
+            let updated = existing.with_allocation(alloc)
+            item.set_id(.Some(move updated))
+        }
+    }
+    item
+}
+
+priv struct WireResponseItemPayload { item:@codex-protocol@.ResponseItem }
+impl std.Json for WireResponseItemPayload {
+    fn to_json(x:Self, mut out:[u8], mut at:u64) { write_response_item_payload(x.item,mut out,mut at) }
+    fn from_json(bytes:[u8], mut at:u64) -> Self fails { std.json.Bad } { WireResponseItemPayload.from_json_at(bytes,mut at,0)? }
+    fn from_json_at(bytes:[u8], mut at:u64, depth:u64) -> Self fails { std.json.Bad } {
+        WireResponseItemPayload { item:read_response_item_payload(bytes,mut at,depth)? }
+    }
+    fn absent() -> Self fails { std.json.Bad } { fail wire_error(0,"WireResponseItemPayload") }
+}
+
+priv enum WindowIdWire {
+    Id(@codex-protocol@.ContextWindowId),
+    LegacyWindowNumber(u64),
+}
+impl std.Json for WindowIdWire {
+    fn to_json(x:Self, mut out:[u8], mut at:u64) {
+        match x {
+            .Id(id) => id.to_json(mut out,mut at),
+            .LegacyWindowNumber(n) => n.to_json(mut out,mut at),
+        }
+    }
+    fn from_json(bytes:[u8], mut at:u64) -> Self fails { std.json.Bad } { WindowIdWire.from_json_at(bytes,mut at,0)? }
+    fn from_json_at(bytes:[u8], mut at:u64, depth:u64) -> Self fails { std.json.Bad } {
+        let pos = at
+        if (try @codex-protocol@.ContextWindowId.from_json_at(bytes,mut pos,depth)) is .Ok(id) {
+            at = pos
+            return .Id(move id)
+        }
+        let n = std.Json.from_json_at<u64>(bytes,mut at,depth)?
+        .LegacyWindowNumber(n)
+    }
+    fn absent() -> Self fails { std.json.Bad } { fail wire_error(0,"WindowIdWire") }
+}
+
+@derive(std.Json)
+priv struct IncomingCompactedItem {
+    message:str
+    replacement_history:Option<Vec<WireResponseItemPayload>>
+    replacement_history_metadata:Option<Vec<CodexHarnessMetadata>>
+    guardian_history:Option<GuardianHistoryCheckpoint>
+    retained_context:Option<RetainedContext>
+    mcp_resource_origins:Option<@codex-protocol@.McpResourceOriginCheckpoint>
+    window_number:Option<u64>
+    first_window_id:Option<@codex-protocol@.ContextWindowId>
+    previous_window_id:Option<@codex-protocol@.ContextWindowId>
+    window_id:Option<WindowIdWire>
+    compaction_response_id:Option<str>
+    latest_token_usage_record:Option<@codex-protocol@.TokenUsageRecord>
+    resume_metadata:Option<CompactionResumeMetadata>
+}
+impl std.Json for CompactedItem {
+    fn to_json(x:Self, mut out:[u8], mut at:u64) {
+        std.json.put(mut out,mut at,"{")
+        let comma = false
+        write_field("message",x.message,mut comma,mut out,mut at)
+        if x.replacement_history is .Some(items) {
+            let payloads = Vec.new<WireResponseItemPayload>()
+            let has_meta = false
+            for env in items {
+                payloads.push(WireResponseItemPayload { item:env.item.clone() })
+                if env.metadata is .Some(_) { has_meta = true }
+            }
+            write_field("replacement_history",payloads,mut comma,mut out,mut at)
+            if has_meta {
+                let metas = Vec.new<CodexHarnessMetadata>()
+                for env in items {
+                    metas.push(env.metadata.clone() ?? CodexHarnessMetadata.default())
+                }
+                write_field("replacement_history_metadata",metas,mut comma,mut out,mut at)
+            }
+        }
+        if x.guardian_history is .Some(_) { write_field("guardian_history",x.guardian_history,mut comma,mut out,mut at) }
+        if x.retained_context is .Some(_) { write_field("retained_context",x.retained_context,mut comma,mut out,mut at) }
+        if x.mcp_resource_origins is .Some(_) { write_field("mcp_resource_origins",x.mcp_resource_origins,mut comma,mut out,mut at) }
+        if x.window_number is .Some(_) { write_field("window_number",x.window_number,mut comma,mut out,mut at) }
+        if x.first_window_id is .Some(_) { write_field("first_window_id",x.first_window_id,mut comma,mut out,mut at) }
+        if x.previous_window_id is .Some(_) { write_field("previous_window_id",x.previous_window_id,mut comma,mut out,mut at) }
+        if x.window_id is .Some(wid) { write_field("window_id",WindowIdWire.Id(wid.clone()),mut comma,mut out,mut at) }
+        write_field("compaction_response_id",x.compaction_response_id,mut comma,mut out,mut at)
+        write_field("latest_token_usage_record",x.latest_token_usage_record,mut comma,mut out,mut at)
+        if x.resume_metadata is .Some(_) { write_field("resume_metadata",x.resume_metadata,mut comma,mut out,mut at) }
+        std.json.put(mut out,mut at,"}")
+    }
+    fn from_json(bytes:[u8], mut at:u64) -> Self fails { std.json.Bad } { CompactedItem.from_json_at(bytes,mut at,0)? }
+    fn from_json_at(bytes:[u8], mut at:u64, depth:u64) -> Self fails { std.json.Bad } {
+        let raw = IncomingCompactedItem.from_json_at(bytes,mut at,depth)?
+        let replacement_history:Option<Vec<ResponseItemEnvelope>> = match (raw.replacement_history, raw.replacement_history_metadata) {
+            (.Some(items), .Some(metas)) => {
+                if items.len() != metas.len() { fail wire_error(at,"replacement_history_metadata length mismatch") }
+                let envs = Vec.new<ResponseItemEnvelope>()
+                for i in 0..items.len() {
+                    envs.push(ResponseItemEnvelope { item:items[i].item.clone(), metadata:.Some(metas[i].clone()) })
+                }
+                .Some(move envs)
+            },
+            (.Some(items), .None) => {
+                let envs = Vec.new<ResponseItemEnvelope>()
+                for item in items { envs.push(ResponseItemEnvelope.new(item.item)) }
+                .Some(move envs)
+            },
+            (.None, .Some(_)) => fail wire_error(at,"replacement_history_metadata requires replacement_history"),
+            (.None, .None) => .None,
+        }
+        let win_num = raw.window_number
+        let win_id:Option<@codex-protocol@.ContextWindowId> = match raw.window_id {
+            .Some(.Id(id)) => .Some(move id),
+            .Some(.LegacyWindowNumber(legacy)) => {
+                if win_num is .None { win_num = .Some(legacy) }
+                .None
+            },
+            .None => .None,
+        }
+        CompactedItem {
+            message:move raw.message,
+            replacement_history:move replacement_history,
+            guardian_history:move raw.guardian_history,
+            retained_context:move raw.retained_context,
+            mcp_resource_origins:move raw.mcp_resource_origins,
+            window_number:win_num,
+            first_window_id:move raw.first_window_id,
+            previous_window_id:move raw.previous_window_id,
+            window_id:move win_id,
+            compaction_response_id:move raw.compaction_response_id,
+            latest_token_usage_record:move raw.latest_token_usage_record,
+            resume_metadata:move raw.resume_metadata,
+        }
+    }
+    fn absent() -> Self fails { std.json.Bad } { fail wire_error(0,"CompactedItem") }
+}
+
+pub enum RolloutItem {
+    SessionMeta(@codex-protocol@.SessionMetaLine),
+    DynamicToolsUpdated { thread_id:@codex-protocol@.ThreadId, tools:Vec<@codex-protocol@.DynamicToolSpec> },
+    ResponseItem(ResponseItemEnvelope),
+    InterAgentCommunication(@codex-protocol@.InterAgentCommunication),
+    InterAgentCommunicationMetadata { trigger_turn:bool },
+    Compacted(CompactedItem),
+    TurnContext(@codex-protocol@.TurnContextItem),
+    TokenUsageRecord(@codex-protocol@.TokenUsageRecord),
+    WorldState(@codex-protocol@.WorldStateItem),
+    SecurityRiskScore(@codex-protocol@.SecurityRiskScore),
+    RetainedContext(RetainedContextEvent),
+    EventMsg { event:@codex-protocol@.EventMsg, metadata:Option<RolloutEventMetadata> },
+    RealtimeItem(@codex-protocol@.RealtimeItem),
+}
+
+pub fn RolloutItem.event_msg(item:RolloutItem) -> Option<@codex-protocol@.EventMsg> {
+    if item is .EventMsg { event, .. } { return .Some(event.clone()) }
+    .None
+}
+
+pub fn RolloutItem.realtime_handoff_id(item:RolloutItem) -> Option<str> {
+    match item {
+        .RealtimeItem(rt) => {
+            if rt.content is .TurnInputAccepted { handoff_id, .. } { return .Some(handoff_id.clone()) }
+            .None
+        },
+        .ResponseItem(env) => {
+            if validated_realtime_handoff(env) is .Some(pair) { return .Some(pair.0.handoff_id) }
+            .None
+        },
+        _ => .None,
+    }
+}
+
+pub fn RolloutItem.realtime_observed_at_ms(item:RolloutItem) -> Option<i64> {
+    match item {
+        .RealtimeItem(rt) => rt.observed_at_ms,
+        .ResponseItem(env) => {
+            let .Some(m) = env.metadata else { return .None }
+            if m.realtime_handoff is .Some(h) { return .Some(h.observed_at_ms) }
+            if m.realtime_session_input is .Some(s) { return .Some(s.observed_at_ms) }
+            .None
+        },
+        _ => .None,
+    }
+}
+
+pub fn RolloutItem.realtime_item(item:RolloutItem) -> Option<@codex-protocol@.RealtimeItem> {
+    match item {
+        .RealtimeItem(rt) => .Some(rt.clone()),
+        .ResponseItem(env) => {
+            if env.realtime_handoff_item() is .Some(rt) { return .Some(rt) }
+            env.realtime_session_input_item()
+        },
+        _ => .None,
+    }
+}
+
+@derive(std.Json)
+priv struct DynamicToolsPayload {
+    thread_id:@codex-protocol@.ThreadId
+    tools:Vec<@codex-protocol@.DynamicToolSpec>
+}
+@derive(std.Json)
+priv struct InterAgentMetaPayload { trigger_turn:bool }
+@derive(std.Json)
+priv struct IncomingSessionMetaWrap { payload:@codex-protocol@.SessionMetaLine }
+@derive(std.Json)
+priv struct IncomingDynamicToolsWrap { payload:DynamicToolsPayload }
+@derive(std.Json)
+priv struct IncomingResponseItemWrap { payload:WireResponseItemPayload, metadata:Option<CodexHarnessMetadata> }
+@derive(std.Json)
+priv struct IncomingInterAgentWrap { payload:std.json.Value }
+@derive(std.Json)
+priv struct IncomingInterAgentMetaWrap { payload:InterAgentMetaPayload }
+@derive(std.Json)
+priv struct IncomingCompactedWrap { payload:CompactedItem }
+@derive(std.Json)
+priv struct IncomingTurnContextWrap { payload:@codex-protocol@.TurnContextItem }
+@derive(std.Json)
+priv struct IncomingTokenUsageWrap { payload:@codex-protocol@.TokenUsageRecord }
+@derive(std.Json)
+priv struct IncomingWorldStateWrap { payload:@codex-protocol@.WorldStateItem }
+@derive(std.Json)
+priv struct IncomingRetainedContextWrap { payload:RetainedContextEvent }
+@derive(std.Json)
+priv struct IncomingSecurityRiskWrap { payload:@codex-protocol@.SecurityRiskScore }
+@derive(std.Json)
+priv struct IncomingEventMsgWrap { payload:std.json.Value }
+@derive(std.Json)
+priv struct IncomingRealtimeWrap { payload:@codex-protocol@.RealtimeItem }
+
+priv fn write_inter_agent_payload(msg:@codex-protocol@.InterAgentCommunication, mut out:[u8], mut at:u64) {
+    std.json.put(mut out,mut at,"{")
+    let comma = false
+    merge_fields(msg,mut comma,mut out,mut at)
+    if msg.id is .Some(wire_id) {
+        if wire_id.allocation() is .Some(alloc) {
+            write_field("id_allocation",alloc,mut comma,mut out,mut at)
+        }
+    }
+    std.json.put(mut out,mut at,"}")
+}
+
+priv fn write_event_payload(event:@codex-protocol@.EventMsg, metadata:Option<RolloutEventMetadata>, mut out:[u8], mut at:u64) {
+    let rejected:Vec<str> = if metadata is .Some(m) { m.rejected_audio_file_ids.clone() } else { [] }
+    if rejected.is_empty() {
+        event.to_json(mut out,mut at)
+        return
+    }
+    let encoded = std.json.encode(event)
+    let .Ok(val) = try std.json.decode<std.json.Value>(encoded) else {
+        event.to_json(mut out,mut at)
+        return
+    }
+    if val is .Object { keys, values } {
+        let next_keys = std.buf.new<str>()
+        let next_vals = std.buf.new<std.json.Value>()
+        for i in 0..keys.len() {
+            if keys[i] == "error" && values[i] is .Object { keys:ek, values:ev } {
+                let err_k = std.buf.new<str>()
+                let err_v = std.buf.new<std.json.Value>()
+                for j in 0..ek.len() {
+                    err_k.push(ek[j].clone())
+                    err_v.push(ev[j].clone())
+                }
+                let rej_items = std.buf.new<std.json.Value>()
+                for id in rejected { rej_items.push(.Str { value:id.clone() }) }
+                err_k.push("rejected_audio_file_ids")
+                err_v.push(.List { items:move rej_items })
+                next_keys.push("error")
+                next_vals.push(.Object { keys:move err_k, values:move err_v })
+            } else {
+                next_keys.push(keys[i].clone())
+                next_vals.push(values[i].clone())
+            }
+        }
+        std.json.Value.Object { keys:move next_keys, values:move next_vals }.to_json(mut out,mut at)
+        return
+    }
+    event.to_json(mut out,mut at)
+}
+
+priv fn write_turn_context_payload(context:@codex-protocol@.TurnContextItem, mut out:[u8], mut at:u64) {
+    // Emit legacy compatibility fields alongside the TurnContextItem fields.
+    let pair = context.permission_profile.to_runtime_permissions()
+    let fs_policy = pair.0
+    let network = pair.1
+    let sandbox_policy:@codex-protocol@.SandboxPolicy = context.permission_profile.to_legacy_sandbox_policy_template() catch {
+        _ => .WorkspaceWrite {
+            writable_roots:[],
+            network_access:network.is_enabled(),
+            exclude_tmpdir_env_var:true,
+            exclude_slash_tmp:true,
+        }
+    }
+    let raw_fs:Option<@codex-protocol@.RawFileSystemSandboxPolicy> = (try fs_policy.to_raw()).ok()
+    std.json.put(mut out,mut at,"{")
+    let comma = false
+    merge_fields(context,mut comma,mut out,mut at)
+    write_field("sandbox_policy",sandbox_policy,mut comma,mut out,mut at)
+    if raw_fs is .Some(_) { write_field("file_system_sandbox_policy",raw_fs,mut comma,mut out,mut at) }
+    std.json.put(mut out,mut at,"}")
+}
+
+impl std.Json for RolloutItem {
+    fn to_json(x:Self, mut out:[u8], mut at:u64) {
+        match x {
+            .SessionMeta(payload) => {
+                std.json.put(mut out,mut at,"{\"type\":\"session_meta\",\"payload\":")
+                payload.to_json(mut out,mut at)
+                std.json.put(mut out,mut at,"}")
+            },
+            .DynamicToolsUpdated { thread_id, tools } => {
+                std.json.put(mut out,mut at,"{\"type\":\"dynamic_tools_updated\",\"payload\":")
+                DynamicToolsPayload { thread_id, tools:tools.clone() }.to_json(mut out,mut at)
+                std.json.put(mut out,mut at,"}")
+            },
+            .ResponseItem(env) => {
+                std.json.put(mut out,mut at,"{\"type\":\"response_item\",\"payload\":")
+                write_response_item_payload(env.item,mut out,mut at)
+                if env.metadata is .Some(m) {
+                    std.json.put(mut out,mut at,",\"metadata\":")
+                    m.to_json(mut out,mut at)
+                }
+                std.json.put(mut out,mut at,"}")
+            },
+            .InterAgentCommunication(payload) => {
+                std.json.put(mut out,mut at,"{\"type\":\"inter_agent_communication\",\"payload\":")
+                write_inter_agent_payload(payload,mut out,mut at)
+                std.json.put(mut out,mut at,"}")
+            },
+            .InterAgentCommunicationMetadata { trigger_turn } => {
+                std.json.put(mut out,mut at,"{\"type\":\"inter_agent_communication_metadata\",\"payload\":")
+                InterAgentMetaPayload { trigger_turn }.to_json(mut out,mut at)
+                std.json.put(mut out,mut at,"}")
+            },
+            .Compacted(payload) => {
+                std.json.put(mut out,mut at,"{\"type\":\"compacted\",\"payload\":")
+                payload.to_json(mut out,mut at)
+                std.json.put(mut out,mut at,"}")
+            },
+            .TurnContext(payload) => {
+                std.json.put(mut out,mut at,"{\"type\":\"turn_context\",\"payload\":")
+                write_turn_context_payload(payload,mut out,mut at)
+                std.json.put(mut out,mut at,"}")
+            },
+            .TokenUsageRecord(payload) => {
+                std.json.put(mut out,mut at,"{\"type\":\"token_usage_record\",\"payload\":")
+                payload.to_json(mut out,mut at)
+                std.json.put(mut out,mut at,"}")
+            },
+            .WorldState(payload) => {
+                std.json.put(mut out,mut at,"{\"type\":\"world_state\",\"payload\":")
+                payload.to_json(mut out,mut at)
+                std.json.put(mut out,mut at,"}")
+            },
+            .RetainedContext(.DeliveredAssistantMessage { message, acceptance_order, retained_source }) => {
+                let text = if message.complete { message.text.clone() } else { CODE_MODE_DELIVERY_UNAVAILABLE.clone() }
+                let marker = if message.complete { CODE_MODE_DELIVERY_COMPLETE.clone() } else { "$CODE_MODE_DELIVERY_INCOMPLETE${message.text}" }
+                let id:Option<@codex-protocol@.ResponseItemId> = if message.message_id is .Some(mid) {
+                    .Some(@codex-protocol@.ResponseItemId.from_server(mid))
+                } else {
+                    .None
+                }
+                let passthrough = @codex-protocol@.InternalChatMessageMetadataPassthrough { turn_id:.Some(message.turn_id.clone()) }
+                let msg_item:@codex-protocol@.ResponseItem = .Message {
+                    status:.None,
+                    encrypted_content:.None,
+                    id:move id,
+                    role:"assistant",
+                    content:[.OutputText { annotations:.None, logprobs:.None, text:move text }],
+                    phase:.None,
+                    internal_chat_message_metadata_passthrough:.Some(move passthrough),
+                }
+                let meta = CodexHarnessMetadata.default()
+                meta.retained_source = retained_source.clone()
+                meta.delivered_assistant_message = .Some(move marker)
+                meta.user_input_order = .Some(acceptance_order)
+                std.json.put(mut out,mut at,"{\"type\":\"response_item\",\"payload\":")
+                write_response_item_payload(msg_item,mut out,mut at)
+                std.json.put(mut out,mut at,",\"metadata\":")
+                meta.to_json(mut out,mut at)
+                std.json.put(mut out,mut at,"}")
+            },
+            .RetainedContext(payload) => {
+                std.json.put(mut out,mut at,"{\"type\":\"retained_context\",\"payload\":")
+                payload.to_json(mut out,mut at)
+                std.json.put(mut out,mut at,"}")
+            },
+            .SecurityRiskScore(payload) => {
+                std.json.put(mut out,mut at,"{\"type\":\"security_risk_score\",\"payload\":")
+                payload.to_json(mut out,mut at)
+                std.json.put(mut out,mut at,"}")
+            },
+            .EventMsg { event, metadata } => {
+                std.json.put(mut out,mut at,"{\"type\":\"event_msg\",\"payload\":")
+                write_event_payload(event,metadata,mut out,mut at)
+                std.json.put(mut out,mut at,"}")
+            },
+            .RealtimeItem(payload) => {
+                std.json.put(mut out,mut at,"{\"type\":\"realtime_item\",\"payload\":")
+                payload.to_json(mut out,mut at)
+                std.json.put(mut out,mut at,"}")
+            },
+        }
+    }
+    fn from_json(bytes:[u8], mut at:u64) -> Self fails { std.json.Bad } { RolloutItem.from_json_at(bytes,mut at,0)? }
+    fn from_json_at(bytes:[u8], mut at:u64, depth:u64) -> Self fails { std.json.Bad } {
+        let pos = at
+        let label = TypeTag.from_json_at(bytes,mut at,depth)?.label
+        match label {
+            "session_meta" => .SessionMeta(IncomingSessionMetaWrap.from_json_at(bytes,mut pos,depth)?.payload),
+            "dynamic_tools_updated" => {
+                let p = IncomingDynamicToolsWrap.from_json_at(bytes,mut pos,depth)?.payload
+                .DynamicToolsUpdated { thread_id:p.thread_id, tools:move p.tools }
+            },
+            "response_item" => {
+                let wrap = IncomingResponseItemWrap.from_json_at(bytes,mut pos,depth)?
+                let item = wrap.payload.item
+                let metadata = wrap.metadata
+                if item is .Message { id, role, content, internal_chat_message_metadata_passthrough:.Some(passthrough), .. } {
+                    if role == "assistant" && content.len() == 1 {
+                        if content[0] is .OutputText { text, .. } && passthrough.turn_id is .Some(turn_id) {
+                            if metadata is .Some(meta) {
+                                if meta.user_input_order is .Some(acceptance_order) && meta.delivered_assistant_message is .Some(marker) {
+                                    if marker == CODE_MODE_DELIVERY_COMPLETE {
+                                        let mid:Option<str> = if id is .Some(wid) { .Some(wid.as_str().to_owned()) } else { .None }
+                                        return .RetainedContext(.DeliveredAssistantMessage {
+                                            message:RetainedUserMessage {
+                                                origin:.User,
+                                                turn_id:turn_id.clone(),
+                                                message_id:move mid,
+                                                text:text.clone(),
+                                                complete:true,
+                                                phase:.None,
+                                            },
+                                            acceptance_order,
+                                            retained_source:meta.retained_source.clone(),
+                                        })
+                                    }
+                                    if marker.starts_with(CODE_MODE_DELIVERY_INCOMPLETE) {
+                                        let mid:Option<str> = if id is .Some(wid) { .Some(wid.as_str().to_owned()) } else { .None }
+                                        let suffix = marker[CODE_MODE_DELIVERY_INCOMPLETE.len()..marker.len()].clone()
+                                        return .RetainedContext(.DeliveredAssistantMessage {
+                                            message:RetainedUserMessage {
+                                                origin:.User,
+                                                turn_id:turn_id.clone(),
+                                                message_id:move mid,
+                                                text:move suffix,
+                                                complete:false,
+                                                phase:.None,
+                                            },
+                                            acceptance_order,
+                                            retained_source:meta.retained_source.clone(),
+                                        })
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+                .ResponseItem(ResponseItemEnvelope { item:move item, metadata:move metadata })
+            },
+            "inter_agent_communication" => {
+                let wrap = IncomingInterAgentWrap.from_json_at(bytes,mut pos,depth)?
+                let encoded = wrap.payload.encode()
+                let msg = std.json.decode<@codex-protocol@.InterAgentCommunication>(encoded)?
+                let extra = std.json.decode<IncomingItemAlloc>(encoded)?
+                if extra.id_allocation is .Some(alloc) {
+                    if msg.id is .Some(existing) {
+                        msg.id = .Some(existing.with_allocation(alloc))
+                    }
+                }
+                .InterAgentCommunication(move msg)
+            },
+            "inter_agent_communication_metadata" => {
+                let wrap = IncomingInterAgentMetaWrap.from_json_at(bytes,mut pos,depth)?
+                .InterAgentCommunicationMetadata { trigger_turn:wrap.payload.trigger_turn }
+            },
+            "compacted" => .Compacted(IncomingCompactedWrap.from_json_at(bytes,mut pos,depth)?.payload),
+            "turn_context" => .TurnContext(IncomingTurnContextWrap.from_json_at(bytes,mut pos,depth)?.payload),
+            "token_usage_record" => .TokenUsageRecord(IncomingTokenUsageWrap.from_json_at(bytes,mut pos,depth)?.payload),
+            "world_state" => .WorldState(IncomingWorldStateWrap.from_json_at(bytes,mut pos,depth)?.payload),
+            "retained_context" => .RetainedContext(IncomingRetainedContextWrap.from_json_at(bytes,mut pos,depth)?.payload),
+            "security_risk_score" => .SecurityRiskScore(IncomingSecurityRiskWrap.from_json_at(bytes,mut pos,depth)?.payload),
+            "event_msg" => {
+                let wrap = IncomingEventMsgWrap.from_json_at(bytes,mut pos,depth)?
+                let encoded = wrap.payload.encode()
+                let event = std.json.decode<@codex-protocol@.EventMsg>(encoded)?
+                let rejected = Vec.new<str>()
+                if event is .TurnComplete(_) {
+                    if wrap.payload.get_view("error") is .Some(err_val) {
+                        if err_val.get_view("rejected_audio_file_ids") is .Some(rej_val) {
+                            rejected = std.json.decode<Vec<str>>(rej_val.encode())?
+                        }
+                    }
+                }
+                let meta:Option<RolloutEventMetadata> = if rejected.is_empty() {
+                    .None
+                } else {
+                    .Some(RolloutEventMetadata { persist_full_mcp_arguments:false, rejected_audio_file_ids:move rejected })
+                }
+                .EventMsg { event:move event, metadata:move meta }
+            },
+            "realtime_item" => .RealtimeItem(IncomingRealtimeWrap.from_json_at(bytes,mut pos,depth)?.payload),
+            _ => fail wire_error(pos,"RolloutItem"),
+        }
+    }
+    fn absent() -> Self fails { std.json.Bad } { fail wire_error(0,"RolloutItem") }
+}
+
+pub struct RolloutLine {
+    pub timestamp:str
+    pub ordinal:Option<u64> = .None
+    pub item:RolloutItem
+}
+impl std.Json for RolloutLine {
+    fn to_json(x:Self, mut out:[u8], mut at:u64) {
+        std.json.put(mut out,mut at,"{")
+        let comma = false
+        write_field("timestamp",x.timestamp,mut comma,mut out,mut at)
+        if x.ordinal is .Some(_) { write_field("ordinal",x.ordinal,mut comma,mut out,mut at) }
+        merge_fields(x.item,mut comma,mut out,mut at)
+        std.json.put(mut out,mut at,"}")
+    }
+    fn from_json(_bytes:[u8], mut _at:u64) -> Self fails { std.json.Bad } { fail wire_error(0,"RolloutLine") }
+    fn from_json_at(_bytes:[u8], mut _at:u64, _depth:u64) -> Self fails { std.json.Bad } { fail wire_error(0,"RolloutLine") }
+    fn absent() -> Self fails { std.json.Bad } { fail wire_error(0,"RolloutLine") }
+}

@@ -6,14 +6,22 @@ use crate::target::Target;
 use serde_json::Value;
 use std::{collections::BTreeMap, path::Path};
 
+#[path = "aws_auth/mod.rs"]
+mod aws_auth;
 #[path = "features/mod.rs"]
 mod features;
+#[path = "file_system/mod.rs"]
+mod file_system;
+#[path = "history/mod.rs"]
+mod history;
 #[path = "model_provider_info/mod.rs"]
 mod model_provider_info;
 #[path = "protocol/mod.rs"]
 mod protocol;
 #[path = "source_pin.rs"]
 mod source_pin;
+#[path = "utils_audio/mod.rs"]
+mod utils_audio;
 
 enum Source {
     Modules(&'static [(&'static str, &'static str)]),
@@ -55,7 +63,11 @@ impl Platform {
 }
 
 const PORTS: &[Port] = &[
+    aws_auth::PORT,
     features::PORT,
+    file_system::PORT,
+    history::PORT,
+    utils_audio::PORT,
     model_provider_info::PORT,
     protocol::PORT,
     Port {

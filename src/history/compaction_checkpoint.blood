@@ -1,0 +1,41 @@
+
+@derive(std.Eq)
+pub struct CompactionCheckpoint {
+    pub item:@codex-protocol@.ResponseItem
+    pub model_hash:Option<str> = .None
+}
+
+pub fn CompactionCheckpoint.from_item(item:@codex-protocol@.ResponseItem, model_hash:Option<str>) -> Option<CompactionCheckpoint> {
+    match item {
+        .Compaction { .. } | .ContextCompaction { .. } => {
+            .Some(CompactionCheckpoint { item:item.clone(), model_hash:model_hash.clone() })
+        },
+        _ => .None,
+    }
+}
+
+pub fn CompactionCheckpoint.latest(items:[ResponseItemEnvelope]) -> Option<CompactionCheckpoint> {
+    let i = items.len()
+    while i > 0 {
+        i -= 1
+        let hash:Option<str> = if items[i].metadata is .Some(m) { m.compaction_model_hash.clone() } else { .None }
+        if CompactionCheckpoint.from_item(items[i].item, hash) is .Some(cp) {
+            return .Some(cp)
+        }
+    }
+    .None
+}
+
+pub fn CompactionCheckpoint.is_usable(cp:CompactionCheckpoint) -> bool {
+    match cp.item {
+        .Compaction { id:.Some(_), encrypted_content, .. } => !encrypted_content.is_empty(),
+        .ContextCompaction { id:.Some(_), encrypted_content:.Some(encrypted_content), .. } => !encrypted_content.is_empty(),
+        _ => false,
+    }
+}
+
+pub fn CompactionCheckpoint.is_compatible_with(cp:CompactionCheckpoint, reviewer_model_hash:Option<str>) -> bool {
+    let .Some(producer) = cp.model_hash else { return false }
+    let .Some(reviewer) = reviewer_model_hash else { return false }
+    !producer.is_empty() && producer == reviewer
+}

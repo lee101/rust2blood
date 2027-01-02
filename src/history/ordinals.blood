@@ -1,0 +1,104 @@
+
+priv fn max_opt(a:Option<u64>, b:Option<u64>) -> Option<u64> {
+    match (a, b) {
+        (.Some(x), .Some(y)) => .Some(if x > y { x } else { y }),
+        (.Some(x), .None) => .Some(x),
+        (.None, .Some(y)) => .Some(y),
+        (.None, .None) => .None,
+    }
+}
+
+priv fn item_ordinal(id:@codex-protocol@.ResponseItemId) -> Option<u64> {
+    let .Some(alloc) = id.allocation() else { return .None }
+    .Some(@codex-utils-model-facing-id@.ModelFacingId.ordinal(alloc.model_id))
+}
+
+priv fn envelope_ordinal(entry:ResponseItemEnvelope) -> Option<u64> {
+    let a:Option<u64> = if entry.item.id() is .Some(id) { item_ordinal(id) } else { .None }
+    let b:Option<u64> = if entry.metadata is .Some(m) {
+        if m.retained_source is .Some(src) { item_ordinal(src.revision) } else { .None }
+    } else {
+        .None
+    }
+    max_opt(a, b)
+}
+
+priv fn checked_sub_one(n:u64) -> Option<u64> {
+    if n == 0 { return .None }
+    .Some(n - 1)
+}
+
+priv fn next_after(last:Option<u64>) -> u64 {
+    let .Some(ord) = last else { return 0 }
+    if ord == 18446744073709551615u64 { return 0 }
+    ord + 1
+}
+
+/// Next item and window ordinals. Legacy strings have no allocation provenance.
+pub fn next_model_id_ordinals(records:[RolloutItem]) -> (u64, u64) {
+    let item:Option<u64> = .None
+    let window:Option<u64> = .None
+    for record in records {
+        match record {
+            .SessionMeta(meta) => {
+                if meta.meta.context_window is .Some(initial) {
+                    if initial.window_id.allocation() is .Some(mfid) {
+                        window = max_opt(window, .Some(@codex-utils-model-facing-id@.ModelFacingId.ordinal(mfid)))
+                    }
+                }
+            },
+            .Compacted(cp) => {
+                if cp.resume_metadata is .Some(m) && m.next_item_ordinal is .Some(next) {
+                    item = max_opt(item, checked_sub_one(next))
+                }
+                if cp.replacement_history is .Some(entries) {
+                    for entry in entries { item = max_opt(item, envelope_ordinal(entry)) }
+                }
+                if cp.guardian_history is .Some(gh) {
+                    for entry in gh.items { item = max_opt(item, envelope_ordinal(entry)) }
+                }
+                if cp.retained_context is .Some(ctx) {
+                    item = max_opt(item, max_source_ordinal(ctx))
+                }
+                if cp.window_id is .Some(id) {
+                    if id.allocation() is .Some(mfid) {
+                        window = max_opt(window, .Some(@codex-utils-model-facing-id@.ModelFacingId.ordinal(mfid)))
+                    }
+                }
+            },
+            .ResponseItem(env) => { item = max_opt(item, envelope_ordinal(env)) },
+            .InterAgentCommunication(msg) => {
+                if msg.id is .Some(id) { item = max_opt(item, item_ordinal(id)) }
+            },
+            .RetainedContext(.DeliveredAssistantMessage { retained_source:.Some(src), .. }) => {
+                item = max_opt(item, item_ordinal(src.revision))
+            },
+            _ => {},
+        }
+    }
+    (next_after(item), next_after(window))
+}
+
+/// Advances the durable cursor in append order, including allocations first seen in a checkpoint.
+pub fn stamp_item_ordinals(start:u64, mut items:Vec<RolloutItem>) -> u64 {
+    let next = start
+    for i in 0..items.len() {
+        let seen = next_model_id_ordinals([items[i].clone()]).0
+        if seen > next { next = seen }
+        if items[i] is .Compacted(cp) {
+            if cp.resume_metadata is .Some(rm) && next != 0 {
+                let updated_rm = rm.clone()
+                updated_rm.next_item_ordinal = .Some(next)
+                let updated_cp = cp.clone()
+                updated_cp.resume_metadata = .Some(move updated_rm)
+                items[i] = .Compacted(move updated_cp)
+            }
+        }
+    }
+    next
+}
+
+// Keep explicit dependency linkage to AbsolutePathBuf for TurnContextItem.cwd.
+priv fn turn_context_cwd(ctx:@codex-protocol@.TurnContextItem) -> @codex-utils-absolute-path@.AbsolutePathBuf {
+    ctx.cwd.clone()
+}

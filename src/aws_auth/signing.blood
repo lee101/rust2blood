@@ -1,0 +1,260 @@
+
+priv fn hex_lower(bytes:[u8]) -> str {
+    let digits = "0123456789abcdef"
+    let out = ""
+    for b in bytes {
+        let hi = (b >> 4).to_u64()
+        let lo = (b & 15u8).to_u64()
+        out.push_byte(digits.byte(hi))
+        out.push_byte(digits.byte(lo))
+    }
+    out
+}
+
+priv fn hex_upper_byte(b:u8) -> str {
+    let digits = "0123456789ABCDEF"
+    let out = "%"
+    out.push_byte(digits.byte((b >> 4).to_u64()))
+    out.push_byte(digits.byte((b & 15u8).to_u64()))
+    out
+}
+
+priv fn is_unreserved(b:u8) -> bool {
+    (b >= 65u8 && b <= 90u8)
+        || (b >= 97u8 && b <= 122u8)
+        || (b >= 48u8 && b <= 57u8)
+        || b == 45u8
+        || b == 46u8
+        || b == 95u8
+        || b == 126u8
+}
+
+priv fn percent_encode(s:str, encode_slash:bool) -> str {
+    let out = ""
+    for i in 0..s.len() {
+        let b = s.byte(i)
+        if is_unreserved(b) || (!encode_slash && b == 47u8) {
+            out.push_byte(b)
+        } else {
+            out.push(hex_upper_byte(b))
+        }
+    }
+    out
+}
+
+priv fn percent_decode_raw(s:str) -> Vec<u8> {
+    let out = Vec.new<u8>()
+    let i:u64 = 0
+    while i < s.len() {
+        if s.byte(i) == 37u8 && i + 2 < s.len() {
+            let h1 = hex_val(s.byte(i + 1))
+            let h2 = hex_val(s.byte(i + 2))
+            if h1 is .Some(a) && h2 is .Some(b) {
+                out.push(((a << 4) | b).to_u8())
+                i += 3
+                continue
+            }
+        }
+        out.push(s.byte(i))
+        i += 1
+    }
+    out
+}
+
+priv fn hex_val(b:u8) -> Option<u32> {
+    if b >= 48u8 && b <= 57u8 { return .Some((b - 48u8).to_u32()) }
+    if b >= 65u8 && b <= 70u8 { return .Some((b - 55u8).to_u32()) }
+    if b >= 97u8 && b <= 102u8 { return .Some((b - 87u8).to_u32()) }
+    .None
+}
+
+priv fn ascii_lower(s:str) -> str {
+    let out = ""
+    for i in 0..s.len() {
+        let b = s.byte(i)
+        if b >= 65u8 && b <= 90u8 { out.push_byte(b + 32u8) } else { out.push_byte(b) }
+    }
+    out
+}
+
+priv fn collapse_header_value(s:str) -> str {
+    let trimmed = s.trim()
+    let out = ""
+    let in_ws = false
+    for i in 0..trimmed.len() {
+        let b = trimmed.byte(i)
+        if b == 32u8 || b == 9u8 {
+            if !in_ws {
+                out.push_byte(32u8)
+                in_ws = true
+            }
+        } else {
+            out.push_byte(b)
+            in_ws = false
+        }
+    }
+    out
+}
+
+// Civil date from days since 1970-01-01 (Howard Hinnant's algorithm).
+priv fn format_amz_timestamps(unix_secs:i64) -> (str, str) {
+    let secs = if unix_secs < 0 { 0i64 } else { unix_secs }
+    let days = secs / 86400
+    let rem = secs % 86400
+    let hour = rem / 3600
+    let min = (rem % 3600) / 60
+    let sec = rem % 60
+    let z = days + 719468
+    let era = (if z >= 0 { z } else { z - 146096 }) / 146097
+    let doe = z - era * 146097
+    let yoe = (doe - doe / 1460 + doe / 36524 - doe / 146096) / 365
+    let y = yoe + era * 400
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100)
+    let mp = (5 * doy + 2) / 153
+    let d = doy - (153 * mp + 2) / 5 + 1
+    let m = mp + (if mp < 10 { 3 } else { -9 })
+    let year = y + (if m <= 2 { 1 } else { 0 })
+    let ys = pad_int(year, 4)
+    let ms = pad_int(m, 2)
+    let ds = pad_int(d, 2)
+    let hs = pad_int(hour, 2)
+    let mins = pad_int(min, 2)
+    let ss = pad_int(sec, 2)
+    let date_stamp = "$ys$ms$ds"
+    let amz_date = "${date_stamp}T${hs}${mins}${ss}Z"
+    (move date_stamp, move amz_date)
+}
+
+priv fn pad_int(n:i64, width:u64) -> str {
+    let s = "$n"
+    while s.len() < width { s = "0$s" }
+    s
+}
+
+priv fn canonical_query_string(raw_query:str) -> str {
+    if raw_query.is_empty() { return "" }
+    let pairs = Vec.new<(str, str)>()
+    for part in std.text.split(raw_query, "&") {
+        if part.is_empty() { continue }
+        let (k, v) = if (try std.text.split_once(part, "=")) is .Ok(p) {
+            (p.before, p.after)
+        } else {
+            (part.clone(), "")
+        }
+        let dk = percent_decode_raw(k)
+        let dv = percent_decode_raw(v)
+        let ek = percent_encode_bytes(dk)
+        let ev = percent_encode_bytes(dv)
+        pairs.push((move ek, move ev))
+    }
+    for i in 1..pairs.len() {
+        let j = i
+        while j > 0 && (pairs[j - 1].0 > pairs[j].0 || (pairs[j - 1].0 == pairs[j].0 && pairs[j - 1].1 > pairs[j].1)) {
+            pairs.swap(j - 1, j)
+            j -= 1
+        }
+    }
+    let out = ""
+    for i in 0..pairs.len() {
+        if i > 0 { out.push("&") }
+        out.push("${pairs[i].0}=${pairs[i].1}")
+    }
+    out
+}
+
+priv fn percent_encode_bytes(bytes:[u8]) -> str {
+    let out = ""
+    for b in bytes {
+        if is_unreserved(b) { out.push_byte(b) } else { out.push(hex_upper_byte(b)) }
+    }
+    out
+}
+
+priv fn hmac_bytes(key:[u8], msg:str) -> [u8; 32] {
+    std.crypto.hmac_sha256(key, std.bytes.of_str(msg))
+}
+
+/// Sign an HTTP request with AWS Signature Version 4 at a specific Unix timestamp.
+pub fn sign_request_at(
+    credentials:AwsAccessKeys,
+    aws_region:str,
+    service:str,
+    request:AwsRequestToSign,
+    unix_secs:i64,
+) -> AwsSignedRequest fails { AwsAuthError } {
+    if service.trim().is_empty() { fail .EmptyService }
+    let parsed = std.url.parse(request.url) catch {
+        _ => fail .InvalidUrl { message:request.url.clone() }
+    }
+    let host_hdr = parsed.host.clone()
+    if parsed.port is .Some(p) {
+        let default_port = (parsed.scheme == "https" && p == 443u16) || (parsed.scheme == "http" && p == 80u16)
+        if !default_port { host_hdr = "$host_hdr:$p" }
+    }
+    let (date_stamp, amz_date) = format_amz_timestamps(unix_secs)
+    let payload_hash = hex_lower(std.crypto.sha256(request.body))
+
+    let headers_map = Map.new<str, Vec<str>>()
+    let out_headers = request.headers.clone()
+    let has_host = false
+    let has_amz_date = false
+    let has_sec_tok = false
+    for pair in out_headers {
+        let lname = ascii_lower(pair.0)
+        if lname == "host" { has_host = true }
+        if lname == "x-amz-date" { has_amz_date = true }
+        if lname == "x-amz-security-token" { has_sec_tok = true }
+        let list = headers_map.get(lname) ?? Vec.new<str>()
+        list.push(collapse_header_value(pair.1))
+        headers_map.insert(move lname, move list)
+    }
+    if !has_host {
+        headers_map.insert("host", [host_hdr.clone()])
+    }
+    if !has_amz_date {
+        out_headers.push(("x-amz-date", amz_date.clone()))
+        headers_map.insert("x-amz-date", [amz_date.clone()])
+    }
+    if credentials.session_token is .Some(tok) && !has_sec_tok {
+        out_headers.push(("x-amz-security-token", tok.clone()))
+        headers_map.insert("x-amz-security-token", [collapse_header_value(tok)])
+    }
+
+    let sorted_names = Vec.new<str>()
+    for k in headers_map.keys_view() {
+        if k != "authorization" && k != "user-agent" && k != "x-amzn-trace-id" {
+            sorted_names.push(k.clone())
+        }
+    }
+    std.Vec.sort(mut sorted_names)
+
+    let canonical_headers = ""
+    let signed_headers = ""
+    for i in 0..sorted_names.len() {
+        let k = sorted_names[i]
+        if i > 0 { signed_headers.push(";") }
+        signed_headers.push(k)
+        let vals = headers_map.get(k) ?? []
+        let joined = std.text.join(vals, ",")
+        canonical_headers.push("$k:$joined\n")
+    }
+
+    let raw_path = if parsed.path.is_empty() { "/" } else { parsed.path.clone() }
+    let canonical_uri = percent_encode(raw_path, false)
+    let canonical_query = canonical_query_string(parsed.query ?? "")
+    let canonical_request = "${request.method}\n$canonical_uri\n$canonical_query\n$canonical_headers\n$signed_headers\n$payload_hash"
+    let canonical_hash = hex_lower(std.crypto.sha256(std.bytes.of_str(canonical_request)))
+    let scope = "$date_stamp/$aws_region/$service/aws4_request"
+    let string_to_sign = "AWS4-HMAC-SHA256\n$amz_date\n$scope\n$canonical_hash"
+
+    let k_secret = std.bytes.of_str("AWS4${credentials.secret_access_key}")
+    let k_date = hmac_bytes(k_secret, date_stamp)
+    let k_region = hmac_bytes(k_date, aws_region)
+    let k_service = hmac_bytes(k_region, service)
+    let k_signing = hmac_bytes(k_service, "aws4_request")
+    let signature = hex_lower(hmac_bytes(k_signing, string_to_sign))
+
+    let auth = "AWS4-HMAC-SHA256 Credential=${credentials.access_key_id}/$scope, SignedHeaders=$signed_headers, Signature=$signature"
+    out_headers.push(("authorization", move auth))
+    AwsSignedRequest { url:request.url.clone(), headers:move out_headers }
+}

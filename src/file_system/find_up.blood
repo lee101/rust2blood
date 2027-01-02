@@ -1,0 +1,68 @@
+
+/// Controls how an upward marker search handles metadata errors other than `NotFound`.
+@derive(std.Eq, Copy)
+pub enum FindUpErrorPolicy {
+    Propagate,
+    Ignore,
+}
+
+/// Finds the nearest ancestor containing one of the provided marker names.
+pub fn find_nearest_ancestor_with_markers(
+    start:@codex-utils-path-uri@.PathUri,
+    markers:[str],
+    error_policy:FindUpErrorPolicy,
+    sandbox:Option<FileSystemSandboxContext>,
+) -> Option<@codex-utils-path-uri@.PathUri> needs { ExecutorFileSystem } fails { std.sys.IoError } {
+    if markers.is_empty() { return .None }
+    let current = start.clone()
+    while true {
+        for marker in markers {
+            let probe = current.join(marker) catch {
+                err => fail std.sys.io(.Invalid, err.reason)
+            }
+            let res = try ExecutorFileSystem.get_metadata(probe, GetMetadataOptions.default(), sandbox.clone())
+            match res {
+                .Ok(_) => { return .Some(current) },
+                .Err(err) => {
+                    if err.kind != .NotFound && error_policy == .Propagate {
+                        fail err
+                    }
+                },
+            }
+        }
+        let .Some(parent) = current.parent() else { return .None }
+        current = parent
+    }
+    .None
+}
+
+/// Finds the nearest native ancestor containing one of the provided marker names.
+pub fn find_nearest_native_ancestor_with_markers(
+    start:@codex-utils-absolute-path@.AbsolutePathBuf,
+    markers:[str],
+    error_policy:FindUpErrorPolicy,
+    sandbox:Option<FileSystemSandboxContext>,
+) -> Option<@codex-utils-absolute-path@.AbsolutePathBuf> needs { ExecutorFileSystem, std.sys.Env } fails { std.sys.IoError } {
+    if markers.is_empty() { return .None }
+    let current = start.clone()
+    while true {
+        for marker in markers {
+            let joined = current.join(marker)
+            let probe = @codex-utils-path-uri@.PathUri.from_abs_path(joined) catch {
+                err => fail std.sys.io(.Invalid, err.reason)
+            }
+            let res = try ExecutorFileSystem.get_metadata(probe, GetMetadataOptions.default(), sandbox.clone())
+            match res {
+                .Ok(_) => { return .Some(current) },
+                .Err(err) => {
+                    if err.kind != .NotFound && error_policy == .Propagate {
+                        fail err
+                    }
+                },
+            }
+        }
+        let .Some(parent) = current.parent() else { return .None }
+        current = parent
+    }
+    .None
+}

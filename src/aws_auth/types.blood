@@ -1,0 +1,85 @@
+
+@derive(std.Eq, std.Json)
+pub struct AwsProfile {
+    pub name:str
+    @std.Json(rename:"region") pub r#region:Option<str> = .None
+}
+
+@derive(std.Eq)
+pub struct AwsAuthConfig {
+    pub profile:Option<str> = .None
+    pub r#region:Option<str> = .None
+    pub service:str
+}
+
+@derive(std.Eq)
+pub struct AwsAccessKeys {
+    pub access_key_id:str
+    pub secret_access_key:str
+    pub session_token:Option<str> = .None
+}
+
+impl std.Show for AwsAccessKeys {
+    fn show(x:Self, mut out:str) {
+        let tok = if x.session_token is .Some(_) { "Some(<redacted>)" } else { "None" }
+        out.push("AwsAccessKeys { access_key_id: <redacted>, secret_access_key: <redacted>, session_token: $tok }")
+    }
+}
+
+@derive(std.Eq)
+pub struct AwsRequestToSign {
+    pub method:str
+    pub url:str
+    pub headers:Vec<(str, str)> = []
+    pub body:Vec<u8> = []
+}
+
+@derive(std.Eq)
+pub struct AwsSignedRequest {
+    pub url:str
+    pub headers:Vec<(str, str)> = []
+}
+
+@derive(std.Eq)
+pub enum AwsAuthError {
+    Policy(@codex-http-client@.network_policy.NetworkPolicyDenied),
+    EmptyService,
+    MissingProfile,
+    MissingCredentialsProvider,
+    MissingRegion,
+    ProfileLoad { message:str },
+    Credentials { message:str, retryable:bool },
+    InvalidUrl { message:str },
+    InvalidUri { message:str },
+    BuildHttpRequest { message:str },
+    InvalidHeaderValue { message:str },
+    SigningRequest { message:str },
+    SigningParams { message:str },
+    SigningFailure { message:str },
+}
+
+pub fn AwsAuthError.is_retryable(e:AwsAuthError) -> bool {
+    if e is .Credentials { retryable, .. } { return retryable }
+    false
+}
+
+impl std.Show for AwsAuthError {
+    fn show(e:Self, mut out:str) {
+        match e {
+            .Policy(p) => std.Show.show(p, mut out),
+            .EmptyService => out.push("AWS service name must not be empty"),
+            .MissingProfile => out.push("AWS profile must be configured"),
+            .MissingCredentialsProvider => out.push("AWS SDK config did not resolve a credentials provider"),
+            .MissingRegion => out.push("AWS SDK config did not resolve a region"),
+            .ProfileLoad { message } => out.push("failed to load AWS profiles: $message"),
+            .Credentials { message, .. } => out.push("failed to load AWS credentials: $message"),
+            .InvalidUrl { message } => out.push("request URL is not a valid URL: $message"),
+            .InvalidUri { message } => out.push("request URL is not a valid URI: $message"),
+            .BuildHttpRequest { message } => out.push("failed to construct HTTP request for signing: $message"),
+            .InvalidHeaderValue { message } => out.push("request contains a non-UTF8 header value: $message"),
+            .SigningRequest { message } => out.push("failed to build signable request: $message"),
+            .SigningParams { message } => out.push("failed to build SigV4 signing params: $message"),
+            .SigningFailure { message } => out.push("SigV4 signing failed: $message"),
+        }
+    }
+}

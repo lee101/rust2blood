@@ -1,0 +1,105 @@
+
+pub const HEARTBEAT_CONTENT_KIND:str = "user.heartbeat"
+
+@derive(std.Eq, Copy, std.Json)
+pub enum UserInputOrigin {
+    @std.Json(rename:"user") User,
+    @std.Json(rename:"heartbeat") Heartbeat,
+}
+impl std.Default for UserInputOrigin { fn default() -> Self { .User } }
+
+pub fn UserInputOrigin.from_turn_trigger(trigger:Option<str>) -> UserInputOrigin {
+    if trigger == .Some("automation_heartbeat_scheduled") { return .Heartbeat }
+    .User
+}
+
+pub fn UserInputOrigin.from_message(item:@codex-protocol@.ResponseItem) -> UserInputOrigin {
+    if item is .Message { role, internal_chat_message_metadata_passthrough:.Some(metadata), .. } {
+        if role == "user" {
+            if metadata.content_item_kinds is .Some(kinds) {
+                if kinds.len() == 1 && kinds[0].value == HEARTBEAT_CONTENT_KIND {
+                    return .Heartbeat
+                }
+            }
+        }
+    }
+    .User
+}
+
+pub fn UserInputOrigin.is_user(origin:UserInputOrigin) -> bool {
+    origin == .User
+}
+
+@derive(std.Eq)
+pub struct Heartbeat {
+    pub automation_id:str
+    pub timestamp:str
+    pub instructions:str
+}
+
+priv fn is_heartbeat_id_byte(b:u8) -> bool {
+    (b >= 48u8 && b <= 57u8)
+        || (b >= 65u8 && b <= 90u8)
+        || (b >= 97u8 && b <= 122u8)
+        || b == 45u8
+        || b == 95u8
+}
+
+priv fn is_heartbeat_ts_byte(b:u8) -> bool {
+    (b >= 48u8 && b <= 57u8)
+        || b == 84u8
+        || b == 90u8
+        || b == 58u8
+        || b == 46u8
+        || b == 43u8
+        || b == 45u8
+}
+
+priv fn all_bytes_match_id(s:str) -> bool {
+    for i in 0..s.len() {
+        if !is_heartbeat_id_byte(s.byte(i)) { return false }
+    }
+    true
+}
+
+priv fn all_bytes_match_ts(s:str) -> bool {
+    for i in 0..s.len() {
+        if !is_heartbeat_ts_byte(s.byte(i)) { return false }
+    }
+    true
+}
+
+pub fn Heartbeat.parse(text:str) -> Option<Heartbeat> {
+    let lines = text.lines().len()
+    let budget = std.u64.saturating_add(
+        std.u64.saturating_add(text.len(), std.u64.saturating_mul(lines, 6u64)),
+        64u64,
+    )
+    if budget > 3600u64 { return .None }
+    let body = if text.ends_with("\n") { text[0..text.len() - 1].clone() } else { text.clone() }
+    let prefix = "<heartbeat>\n  <automation_id>"
+    if !body.starts_with(prefix) { return .None }
+    let rest = body[prefix.len()..body.len()].clone()
+    let .Ok(p1) = try std.text.split_once(rest, "</automation_id>\n  <current_time_iso>") else { return .None }
+    let automation_id = p1.before
+    let .Ok(p2) = try std.text.split_once(p1.after, "</current_time_iso>\n  <instructions>\n") else { return .None }
+    let timestamp = p2.before
+    let suffix = "\n  </instructions>\n</heartbeat>"
+    if !p2.after.ends_with(suffix) { return .None }
+    let instructions = p2.after[0..p2.after.len() - suffix.len()].clone()
+    if automation_id.is_empty() || automation_id.len() > 128u64 || !all_bytes_match_id(automation_id) {
+        return .None
+    }
+    if timestamp.is_empty() || timestamp.len() > 64u64 || !all_bytes_match_ts(timestamp) {
+        return .None
+    }
+    .Some(Heartbeat { automation_id, timestamp, instructions })
+}
+
+pub fn Heartbeat.from_message(item:@codex-protocol@.ResponseItem) -> Option<Heartbeat> {
+    if UserInputOrigin.from_message(item) != .Heartbeat { return .None }
+    let .Message { content, .. } = item else { return .None }
+    if content.len() != 1 { return .None }
+    let .InputText { text } = content[0] else { return .None }
+    Heartbeat.parse(text)
+}

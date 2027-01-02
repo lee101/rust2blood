@@ -1,0 +1,160 @@
+
+priv fn env_nonempty(key:str) -> Option<str> needs { std.sys.Env } {
+    let .Some(v) = std.sys.Env.var(key) else { return .None }
+    if v.is_empty() { return .None }
+    .Some(move v)
+}
+
+priv fn map_get_opt(m:view Map<str, str>, key:str) -> Option<str> {
+    if m.get_view(key) is .Some(v) { .Some(v.to_owned()) } else { .None }
+}
+
+priv fn aws_home_path(rel:str) -> Option<str> needs { std.sys.Env } {
+    let .Some(home) = env_nonempty("HOME") else { return .None }
+    .Some(std.path.join(home, rel))
+}
+
+priv fn config_file_path() -> Option<str> needs { std.sys.Env } {
+    if env_nonempty("AWS_CONFIG_FILE") is .Some(p) { return .Some(move p) }
+    aws_home_path(".aws/config")
+}
+
+priv fn credentials_file_path() -> Option<str> needs { std.sys.Env } {
+    if env_nonempty("AWS_SHARED_CREDENTIALS_FILE") is .Some(p) { return .Some(move p) }
+    aws_home_path(".aws/credentials")
+}
+
+priv fn parse_ini_sections(text:str, is_config:bool, mut out:Map<str, Map<str, str>>) {
+    let current:Option<str> = .None
+    for raw_line in text.lines() {
+        let line = raw_line.trim()
+        if line.is_empty() || line.starts_with("#") || line.starts_with(";") { continue }
+        if line.starts_with("[") && line.ends_with("]") && line.len() >= 2 {
+            let header = line[1..line.len() - 1].trim().clone()
+            if is_config {
+                if header == "default" {
+                    current = .Some("default")
+                } else if header.starts_with("profile ") {
+                    let pname = header[8..header.len()].trim().clone()
+                    if !pname.is_empty() { current = .Some(move pname) } else { current = .None }
+                } else {
+                    current = .None
+                }
+            } else {
+                if !header.is_empty() { current = .Some(move header) } else { current = .None }
+            }
+            if current is .Some(name) {
+                if out.get_view(name) is .None {
+                    out.insert(name.clone(), Map.new<str, str>())
+                }
+            }
+            continue
+        }
+        let .Some(sec_name) = current else { continue }
+        if (try std.text.split_once(line, "=")) is .Ok(pair) {
+            let k = pair.before.trim().clone()
+            let v = pair.after.trim().clone()
+            if !k.is_empty() {
+                let sec = out.get(sec_name) catch { _ => Map.new<str, str>() }
+                sec.insert(move k, move v)
+                out.insert(sec_name.clone(), move sec)
+            }
+        }
+    }
+}
+
+priv fn read_text_opt(path:str) -> Option<str> needs { std.sys.Fs } {
+    let text = std.sys.Fs.read_text(path) catch { _ => return .None }
+    .Some(move text)
+}
+
+priv fn load_profile_map() -> Map<str, Map<str, str>> needs { std.sys.Env, std.sys.Fs } {
+    let sections = Map.new<str, Map<str, str>>()
+    if config_file_path() is .Some(cfg) {
+        if read_text_opt(cfg) is .Some(text) {
+            parse_ini_sections(text, true, mut sections)
+        }
+    }
+    if credentials_file_path() is .Some(cred) {
+        if read_text_opt(cred) is .Some(text) {
+            parse_ini_sections(text, false, mut sections)
+        }
+    }
+    sections
+}
+
+priv fn selected_profile_name() -> str needs { std.sys.Env } {
+    if env_nonempty("AWS_PROFILE") is .Some(p) { return move p }
+    if env_nonempty("AWS_DEFAULT_PROFILE") is .Some(p) { return move p }
+    "default"
+}
+
+/// Discovers AWS profiles from shared config and credentials files.
+pub fn discover_aws_profiles() -> Vec<AwsProfile> needs { std.sys.Env, std.sys.Fs } fails { AwsAuthError } {
+    let sections = load_profile_map()
+    let selected = selected_profile_name()
+    let names = Vec.new<str>()
+    for name in sections.keys_view() { names.push(name.clone()) }
+    std.Vec.sort(mut names)
+    let out = Vec.new<AwsProfile>()
+    for name in names {
+        if name == selected {
+            let reg:Option<str> = if sections.get_view(name) is .Some(sec) { map_get_opt(sec, "region") } else { .None }
+            out.push(AwsProfile { name:name.clone(), r#region:move reg })
+        }
+    }
+    for name in names {
+        if name != selected {
+            let reg:Option<str> = if sections.get_view(name) is .Some(sec) { map_get_opt(sec, "region") } else { .None }
+            out.push(AwsProfile { name:name.clone(), r#region:move reg })
+        }
+    }
+    out
+}
+
+priv fn profile_keys(profile:str) -> AwsAccessKeys needs { std.sys.Env, std.sys.Fs } fails { AwsAuthError } {
+    let sections = load_profile_map()
+    let .Some(sec) = sections.get_view(profile) else {
+        fail .Credentials { message:"profile '$profile' not found", retryable:false }
+    }
+    let .Some(ak) = map_get_opt(sec, "aws_access_key_id") else {
+        fail .Credentials { message:"profile '$profile' missing aws_access_key_id", retryable:false }
+    }
+    let .Some(sk) = map_get_opt(sec, "aws_secret_access_key") else {
+        fail .Credentials { message:"profile '$profile' missing aws_secret_access_key", retryable:false }
+    }
+    if ak.is_empty() || sk.is_empty() {
+        fail .Credentials { message:"profile '$profile' has empty credentials", retryable:false }
+    }
+    AwsAccessKeys {
+        access_key_id:move ak,
+        secret_access_key:move sk,
+        session_token:map_get_opt(sec, "aws_session_token"),
+    }
+}
+
+priv fn env_keys() -> Option<AwsAccessKeys> needs { std.sys.Env } {
+    let .Some(ak) = env_nonempty("AWS_ACCESS_KEY_ID") else { return .None }
+    let .Some(sk) = env_nonempty("AWS_SECRET_ACCESS_KEY") else { return .None }
+    .Some(AwsAccessKeys {
+        access_key_id:move ak,
+        secret_access_key:move sk,
+        session_token:env_nonempty("AWS_SESSION_TOKEN"),
+    })
+}
+
+priv fn resolve_default_region(profile:Option<str>) -> Option<str> needs { std.sys.Env, std.sys.Fs } {
+    if env_nonempty("AWS_REGION") is .Some(r) { return .Some(move r) }
+    if env_nonempty("AWS_DEFAULT_REGION") is .Some(r) { return .Some(move r) }
+    let pname = profile ?? selected_profile_name()
+    let sections = load_profile_map()
+    if sections.get_view(pname) is .Some(sec) {
+        if map_get_opt(sec, "region") is .Some(r) && !r.is_empty() { return .Some(move r) }
+    }
+    .None
+}
+
+/// Validates that credentials can be loaded for the selected AWS profile.
+pub fn validate_aws_profile(profile:str, _aws_region:str, _factory:@codex-http-client@.factory.HttpClientFactory) needs { std.sys.Env, std.sys.Fs } fails { AwsAuthError } {
+    let _ = profile_keys(profile)?
+}

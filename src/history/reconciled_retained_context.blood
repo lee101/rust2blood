@@ -1,0 +1,132 @@
+
+priv fn same_user_message_source(retained:RetainedUserMessage, candidate:RetainedUserMessage) -> bool {
+    if retained.message_id is .Some(id) {
+        return candidate.message_id == .Some(id.clone())
+    }
+    candidate.turn_id == retained.turn_id && candidate.text == retained.text
+}
+
+pub struct ReconciledRetainedContext {
+    priv retained_context:Option<RetainedContext>
+    priv recovered:Vec<(RetainedContextOrder, RetainedUserMessage)>
+    pub latest_user_turn_id:Option<str>
+    pub missing_user_messages:bool
+}
+
+pub fn ReconciledRetainedContext.new(
+    retained_context:Option<RetainedContext>,
+    live_messages:[(Option<u64>, RetainedUserMessage)],
+) -> ReconciledRetainedContext {
+    let missing_user_messages = if retained_context is .Some(rc) { rc.has_missing_user_messages() } else { true }
+    let retained_entries = if retained_context is .Some(rc) { rc.ordered_entries() } else { [] }
+    let recovered = Vec.new<(RetainedContextOrder, RetainedUserMessage)>()
+    let latest_order:Option<RetainedContextOrder> = .None
+    let latest_turn:Option<str> = .None
+    let idx = retained_entries.len()
+    while idx > 0 {
+        idx -= 1
+        if retained_entries[idx].1 is .UserMessage(msg) {
+            latest_order = .Some(retained_entries[idx].0)
+            latest_turn = .Some(msg.turn_id.clone())
+            break
+        }
+    }
+    let recover = if retained_context is .Some(rc) { !rc.user_messages_complete() } else { true }
+    let matched_entries = Set.new<u64>()
+    let used_orders = Set.new<RetainedContextOrder>()
+    for pair in retained_entries { used_orders.insert(pair.0) }
+    for item in live_messages {
+        let ord_opt = item.0
+        let msg = item.1
+        if ord_opt is .Some(n) {
+            let local_ord:RetainedContextOrder = .Local(n)
+            let newer = if latest_order is .Some(prev) { RetainedContextOrder.gt(local_ord, prev) } else { true }
+            if newer {
+                latest_order = .Some(local_ord)
+                latest_turn = .Some(msg.turn_id.clone())
+            }
+        }
+        if !recover { continue }
+        let matched = false
+        for i in 0..retained_entries.len() {
+            if retained_entries[i].1 is .UserMessage(retained) {
+                if same_user_message_source(retained, msg) && !matched_entries.contains(i) {
+                    matched_entries.insert(i)
+                    matched = true
+                    break
+                }
+            }
+        }
+        if matched { continue }
+        let .Some(n) = ord_opt else {
+            missing_user_messages = true
+            continue
+        }
+        let local_ord:RetainedContextOrder = .Local(n)
+        if used_orders.contains(local_ord) {
+            missing_user_messages = true
+            continue
+        }
+        used_orders.insert(local_ord)
+        recovered.push((local_ord, msg.clone()))
+    }
+    ReconciledRetainedContext {
+        retained_context:retained_context.clone(),
+        recovered:move recovered,
+        latest_user_turn_id:move latest_turn,
+        missing_user_messages,
+    }
+}
+
+pub fn ReconciledRetainedContext.ordered_entries(r:ReconciledRetainedContext) -> Vec<(RetainedContextOrder, RetainedContextEntry)> {
+    let entries = if r.retained_context is .Some(rc) { rc.ordered_entries() } else { [] }
+    for pair in r.recovered {
+        entries.push((pair.0, .UserMessage(pair.1.clone())))
+    }
+    for i in 1..entries.len() {
+        let j = i
+        while j > 0 && RetainedContextOrder.gt(entries[j - 1].0, entries[j].0) {
+            entries.swap(j - 1, j)
+            j -= 1
+        }
+    }
+    let heartbeat_versions = Map.new<str,str>()
+    let previous_scope:Option<bool> = .None
+    let out = Vec.new<(RetainedContextOrder, RetainedContextEntry)>()
+    for pair in entries {
+        let inherited = pair.0 is .Inherited(_)
+        if previous_scope != .Some(inherited) {
+            heartbeat_versions.clear()
+            previous_scope = .Some(inherited)
+        }
+        if pair.1 is .UserMessage(msg) && msg.origin == .Heartbeat {
+            let .Some(hb) = Heartbeat.parse(msg.text) else {
+                heartbeat_versions.clear()
+                out.push(pair.clone())
+                continue
+            }
+            let same = heartbeat_versions.get_view(hb.automation_id) is .Some(prev) && prev == hb.instructions
+            heartbeat_versions.insert(hb.automation_id.clone(), hb.instructions.clone())
+            if !same { out.push(pair.clone()) }
+        } else {
+            out.push(pair.clone())
+        }
+    }
+    out
+}
+
+pub fn ReconciledRetainedContext.unmatched_user_messages(r:ReconciledRetainedContext, messages:[RetainedUserMessage]) -> Vec<RetainedUserMessage> {
+    let sources = Vec.new<RetainedUserMessage>()
+    for pair in r.ordered_entries() {
+        if pair.1 is .UserMessage(msg) { sources.push(msg.clone()) }
+    }
+    let out = Vec.new<RetainedUserMessage>()
+    for candidate in messages {
+        let found = false
+        for source in sources {
+            if same_user_message_source(source, candidate) { found = true; break }
+        }
+        if !found { out.push(candidate.clone()) }
+    }
+    out
+}
