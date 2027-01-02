@@ -1,0 +1,185 @@
+// Executor capability inventory; callers apply identity and enablement.
+
+pub const CAPABILITIES_DISCOVER_V2_METHOD: str = "capabilities/discoverV2"
+
+/// Discover installed capabilities for a thread, without client-supplied installation paths.
+@derive(std.Eq)
+pub struct DiscoverV2CapabilitiesRequest {
+    pub cwd: @codex-utils-path-uri@.PathUri,
+    pub sandbox: Option<@codex-file-system@.FileSystemSandboxContext> = .None,
+    /// Rescan the executor's files even if its watcher has not reported a change.
+    pub force_reload: bool = false,
+}
+
+@derive(std.Json)
+priv struct RawDiscoverV2CapabilitiesRequest {
+    cwd: @codex-utils-path-uri@.PathUri,
+    sandbox: Option<@codex-file-system@.FileSystemSandboxContext> = .None,
+    @std.Json(rename: "forceReload") force_reload: bool = false,
+}
+
+impl std.Json for DiscoverV2CapabilitiesRequest {
+    fn to_json(x: Self, mut out: [u8], mut at: u64) {
+        std.json.put(mut out, mut at, "{")
+        let comma = false
+        esp_write_field("cwd", x.cwd, mut comma, mut out, mut at)
+        esp_write_opt_field("sandbox", x.sandbox, mut comma, mut out, mut at)
+        esp_write_bool_skip_false("forceReload", x.force_reload, mut comma, mut out, mut at)
+        std.json.put(mut out, mut at, "}")
+    }
+
+    fn from_json(bytes: [u8], mut at: u64) -> Self fails { std.json.Bad } {
+        DiscoverV2CapabilitiesRequest.from_json_at(bytes, mut at, 0)?
+    }
+
+    fn from_json_at(bytes: [u8], mut at: u64, depth: u64) -> Self fails { std.json.Bad } {
+        let raw = RawDiscoverV2CapabilitiesRequest.from_json_at(bytes, mut at, depth)?
+        DiscoverV2CapabilitiesRequest {
+            cwd: move raw.cwd,
+            sandbox: move raw.sandbox,
+            force_reload: raw.force_reload,
+        }
+    }
+
+    fn absent() -> Self fails { std.json.Bad } {
+        fail esp_wire_error(0, "DiscoverV2CapabilitiesRequest")
+    }
+}
+
+/// Executor-owned search root for a standalone skill.
+@derive(std.Eq, std.Json)
+pub struct SkillDiscoveryRoot {
+    pub id: str,
+    pub path: @codex-utils-path-uri@.PathUri,
+}
+
+/// Skill metadata, excluding instructions and resources.
+@derive(std.Eq)
+pub struct ExecutorSkill {
+    /// Final skill name, qualified by the nearest enclosing plugin namespace when present.
+    pub name: str,
+    pub description: str,
+    pub short_description: Option<str> = .None,
+    /// Path to SKILL.md, not its containing directory.
+    pub path: @codex-utils-path-uri@.PathUri,
+    /// Absent for plugin skills and responses from older executors.
+    pub discovery_root: Option<SkillDiscoveryRoot> = .None,
+    pub dependencies: Option<@codex-skills@.SkillDependencies> = .None,
+    pub policy: Option<@codex-skills@.SkillPolicy> = .None,
+}
+
+pub fn ExecutorSkill.debug(s: ExecutorSkill) -> str {
+    // Omit potentially sensitive descriptions and file contents.
+    let path_str = std.json.encode(s.path)
+    "ExecutorSkill { name: \"${s.name}\", path: $path_str }"
+}
+
+@derive(std.Json)
+priv struct RawExecutorSkill {
+    name: str,
+    description: str,
+    @std.Json(rename: "shortDescription") short_description: Option<str> = .None,
+    path: @codex-utils-path-uri@.PathUri,
+    @std.Json(rename: "discoveryRoot") discovery_root: Option<SkillDiscoveryRoot> = .None,
+    dependencies: Option<@codex-skills@.SkillDependencies>,
+    policy: Option<@codex-skills@.SkillPolicy>,
+}
+
+impl std.Json for ExecutorSkill {
+    fn to_json(x: Self, mut out: [u8], mut at: u64) {
+        std.json.put(mut out, mut at, "{")
+        let comma = false
+        esp_write_field("name", x.name, mut comma, mut out, mut at)
+        esp_write_field("description", x.description, mut comma, mut out, mut at)
+        esp_write_opt_field("shortDescription", x.short_description, mut comma, mut out, mut at)
+        esp_write_field("path", x.path, mut comma, mut out, mut at)
+        esp_write_opt_skip_none("discoveryRoot", x.discovery_root, mut comma, mut out, mut at)
+        esp_write_opt_field("dependencies", x.dependencies, mut comma, mut out, mut at)
+        esp_write_opt_field("policy", x.policy, mut comma, mut out, mut at)
+        std.json.put(mut out, mut at, "}")
+    }
+
+    fn from_json(bytes: [u8], mut at: u64) -> Self fails { std.json.Bad } {
+        ExecutorSkill.from_json_at(bytes, mut at, 0)?
+    }
+
+    fn from_json_at(bytes: [u8], mut at: u64, depth: u64) -> Self fails { std.json.Bad } {
+        let raw = RawExecutorSkill.from_json_at(bytes, mut at, depth)?
+        ExecutorSkill {
+            name: move raw.name,
+            description: move raw.description,
+            short_description: move raw.short_description,
+            path: move raw.path,
+            discovery_root: move raw.discovery_root,
+            dependencies: move raw.dependencies,
+            policy: move raw.policy,
+        }
+    }
+
+    fn absent() -> Self fails { std.json.Bad } {
+        fail esp_wire_error(0, "ExecutorSkill")
+    }
+}
+
+@derive(std.Eq, std.Json)
+pub struct ExecutorPlugin {
+    /// Environment-local ID: <name>@<marketplace>.
+    pub id: str,
+    /// Manifest display name, falling back to its name or the installation directory.
+    @std.Json(rename: "displayName") pub display_name: str,
+    @std.Json(rename: "remotePluginId") pub remote_plugin_id: Option<str>,
+    pub version: str,
+    pub root: @codex-utils-path-uri@.PathUri,
+    pub files: DiscoveredPluginFiles,
+    pub skills: Vec<ExecutorSkill>,
+}
+
+pub fn ExecutorPlugin.debug(p: ExecutorPlugin) -> str {
+    let root_str = std.json.encode(p.root)
+    let manifest_path = std.json.encode(p.files.manifest.path)
+    "ExecutorPlugin { id: \"${p.id}\", version: \"${p.version}\", root: $root_str, manifest_path: $manifest_path }"
+}
+
+/// Discovered metadata before caller policy is applied.
+@derive(std.Eq, std.Json)
+pub struct DiscoverV2CapabilitiesResponse {
+    pub plugins: Vec<ExecutorPlugin> = [],
+    /// Skills outside installed packages.
+    pub skills: Vec<ExecutorSkill> = [],
+    pub warnings: Vec<str> = [],
+}
+
+impl std.Default for DiscoverV2CapabilitiesResponse {
+    fn default() -> Self {
+        DiscoverV2CapabilitiesResponse {}
+    }
+}
+
+/// Caller-bound discovery result shared by capability consumers within a model step.
+@derive(std.Eq)
+pub struct ExecutorCapabilityDiscoveryV2Snapshot {
+    pub environment_id: str,
+    pub result: Result<DiscoverV2CapabilitiesResponse, str>,
+    pub discovery_id: u64 = 0,
+}
+
+/// Compares discovery identity, not inventory contents; repeated errors compare by message.
+pub fn ExecutorCapabilityDiscoveryV2Snapshot.same_discovery(
+    a: ExecutorCapabilityDiscoveryV2Snapshot,
+    other: ExecutorCapabilityDiscoveryV2Snapshot,
+) -> bool {
+    if a.environment_id != other.environment_id {
+        return false
+    }
+    match (a.result, other.result) {
+        (.Ok(prev), .Ok(curr)) => {
+            if a.discovery_id != 0 || other.discovery_id != 0 {
+                a.discovery_id == other.discovery_id
+            } else {
+                prev == curr
+            }
+        },
+        (.Err(prev), .Err(curr)) => prev == curr,
+        _ => false,
+    }
+}

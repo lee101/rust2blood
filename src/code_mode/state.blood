@@ -1,0 +1,563 @@
+// Per-session execution, callback, notification, and cell-closure state machine.
+
+pub const MAX_RECENT_CALLBACK_IDS: u64 = 4096
+
+/// Validate and canonicalize a UUID string matching Rust `uuid::Uuid::parse_str`.
+/// Accepts standard hyphenated (36), simple hex (32), braced ({...}), and urn:uuid:... forms.
+/// Returns canonical lowercase hyphenated form on success.
+pub fn parse_uuid_canonical(raw: str) -> Option<str> {
+    let s = raw
+    if s.len() >= 9 && (s[0..9] == "urn:uuid:" || s[0..9] == "URN:UUID:") {
+        s = s[9..s.len()]
+    } else if s.len() >= 2 && s.byte(0) == 123 && s.byte(s.len() - 1) == 125 {
+        s = s[1..(s.len() - 1)]
+    }
+    let hex_digits = Vec.with_capacity<u8>(32)
+    if s.len() == 32 {
+        for i in 0..32u64 {
+            let b = s.byte(i)
+            let .Some(_) = std.enc.hex_nibble(b) else { return .None }
+            let lower = if b >= 65 && b <= 90 { b + 32 } else { b }
+            hex_digits.push(lower)
+        }
+    } else if s.len() == 36 {
+        for i in 0..36u64 {
+            let b = s.byte(i)
+            if i == 8 || i == 13 || i == 18 || i == 23 {
+                if b != 45 { return .None }
+            } else {
+                let .Some(_) = std.enc.hex_nibble(b) else { return .None }
+                let lower = if b >= 65 && b <= 90 { b + 32 } else { b }
+                hex_digits.push(lower)
+            }
+        }
+    } else {
+        return .None
+    }
+    let out = ""
+    for i in 0..32u64 {
+        if i == 8 || i == 12 || i == 16 || i == 20 {
+            out.push("-")
+        }
+        std.text.push_scalar(mut out, hex_digits[i].to_u32())
+    }
+    .Some(move out)
+}
+
+@derive(std.Eq)
+pub enum CallbackAdmission {
+    Active {
+        execution_id: str,
+        cell_id: @codex-code-mode-protocol@.CellId,
+        delegate_id: u64,
+        trace: Option<@codex-protocol@.W3cTraceContext>,
+    },
+    Cancelled,
+    Closed,
+    Rejected(str),
+}
+
+priv struct ActiveCallback {
+    execution_id: str
+    cancelled: bool
+}
+
+priv fn canonical_tool_key(t: @codex-protocol@.ToolName) -> str {
+    let norm = t.with_default_namespace()
+    let ns = norm.ns ?? "functions"
+    "${ns.len()}:${ns}:${norm.name}"
+}
+
+priv struct ExecutionRecord {
+    trace: Option<@codex-protocol@.W3cTraceContext>
+    delegate_id: u64
+    cell_id: Option<@codex-code-mode-protocol@.CellId>
+    tool_call_id: str
+    enabled_tools: Map<str, i32>
+    started: bool
+    ready: bool
+    closed: bool
+    notifications: u64
+    cancelled: bool
+}
+
+priv fn exec_record_accept_cell(mut rec: ExecutionRecord, cell_id: str) -> Result<(), str> {
+    if validate_identifier(cell_id, "cell ID") is .Err(e) {
+        return .Err(move e)
+    }
+    if rec.cell_id is .Some(current) {
+        if current.as_str() != cell_id {
+            return .Err("code-mode execution changed cell ID from ${current.as_str()} to ${cell_id}")
+        }
+    } else {
+        rec.cell_id = .Some(@codex-code-mode-protocol@.CellId.new(cell_id.clone()))
+    }
+    .Ok(())
+}
+
+priv struct RecentIds {
+    values: Map<str, bool>
+    order: Vec<str>
+    head: u64
+}
+
+priv fn recent_ids_new() -> RecentIds {
+    RecentIds {
+        values: Map.new<str, bool>(),
+        order: Vec.new<str>(),
+        head: 0,
+    }
+}
+
+priv fn recent_ids_remember(mut r: RecentIds, value: str) {
+    if r.values.contains(value) {
+        return
+    }
+    r.values.insert(value.clone(), true)
+    r.order.push(value.clone())
+    while (r.order.len() - r.head) > MAX_RECENT_CALLBACK_IDS {
+        let expired = r.order[r.head].clone()
+        r.head += 1
+        let _ = r.values.remove(expired)
+    }
+    if r.head >= MAX_RECENT_CALLBACK_IDS {
+        let compacted = Vec.with_capacity<str>(r.order.len() - r.head)
+        for i in r.head..r.order.len() {
+            compacted.push(r.order[i].clone())
+        }
+        r.order = move compacted
+        r.head = 0
+    }
+}
+
+priv fn recent_ids_remove(mut r: RecentIds, value: str) -> bool {
+    r.values.remove(value) is .Some(_)
+}
+
+priv fn recent_ids_contains(r: RecentIds, value: str) -> bool {
+    r.values.contains(value)
+}
+
+pub struct SessionState {
+    priv executions: Map<str, ExecutionRecord>
+    priv invocations: Map<str, ActiveCallback>
+    priv notifications: u64
+    priv seen_invocations: RecentIds
+    priv cancelled_invocations: RecentIds
+    priv failure: Option<str>
+    priv closed: bool
+}
+
+pub fn SessionState.default() -> SessionState {
+    SessionState {
+        executions: Map.new<str, ExecutionRecord>(),
+        invocations: Map.new<str, ActiveCallback>(),
+        notifications: 0,
+        seen_invocations: recent_ids_new(),
+        cancelled_invocations: recent_ids_new(),
+        failure: .None,
+        closed: false,
+    }
+}
+
+pub fn SessionState.is_closed(s: SessionState) -> bool {
+    s.closed
+}
+
+pub fn SessionState.closed_error(s: SessionState) -> str {
+    match s.failure {
+        .Some(f) => f.clone(),
+        .None => "code-mode gRPC session is closed",
+    }
+}
+
+pub fn SessionState.require_open(s: SessionState) -> Result<(), str> {
+    if s.closed {
+        return .Err(s.closed_error())
+    }
+    .Ok(())
+}
+
+priv fn check_cell_ownership(s: SessionState, execution_id: str, cell_id: str) -> Result<(), str> {
+    if !s.executions.contains(execution_id) {
+        return .Ok(())
+    }
+    for k in s.executions.keys_view() {
+        if k != execution_id {
+            if s.executions.lookup(k) is .Some(rec) {
+                if rec.cell_id is .Some(current) && current.as_str() == cell_id {
+                    return .Err("code-mode host reused active cell ID ${cell_id}")
+                }
+            }
+        }
+    }
+    .Ok(())
+}
+
+priv fn revoke_execution_callbacks(mut s: SessionState, execution_id: str) {
+    let to_remove = Vec.new<str>()
+    for k in s.invocations.keys_view() {
+        if s.invocations.lookup(k) is .Some(cb) {
+            if cb.execution_id == execution_id {
+                to_remove.push(k.clone())
+            }
+        }
+    }
+    for k in move to_remove {
+        let _ = s.invocations.remove(k)
+    }
+}
+
+priv fn close_execution_if_ready(mut s: SessionState, execution_id: str) -> Option<(@codex-code-mode-protocol@.CellId, u64)> {
+    let is_ready = match s.executions.lookup(execution_id) {
+        .Some(rec) => rec.started && rec.ready && rec.closed && rec.notifications == 0,
+        .None => false,
+    }
+    if is_ready {
+        s.remove_execution(execution_id)
+    } else {
+        .None
+    }
+}
+
+pub fn SessionState.begin_execution(
+    mut s: SessionState,
+    request: @codex-code-mode-protocol@.GrpcExecuteRequest,
+    delegate_id: u64,
+    trace: Option<@codex-protocol@.W3cTraceContext>,
+) -> Result<(), str> {
+    if s.require_open() is .Err(e) { return .Err(move e) }
+    if request.execution_id.is_empty() || s.executions.contains(request.execution_id) {
+        return .Err("code-mode execution ID was empty or reused")
+    }
+    if validate_identifier_with_limit(
+        request.tool_call_id,
+        "tool call ID",
+        @codex-code-mode-protocol@.MAX_TOOL_CALL_ID_BYTES,
+    ) is .Err(e) {
+        return .Err(move e)
+    }
+    let enabled = Map.new<str, i32>()
+    for def in request.enabled_tools {
+        let .Some(tn) = def.tool_name else {
+            return .Err("code-mode enabled tool omitted its tool name")
+        }
+        let tool_name = match tn.ns {
+            .Some(ns) => @codex-protocol@.ToolName.namespaced(ns, tn.name).with_default_namespace(),
+            .None => @codex-protocol@.ToolName.plain(tn.name).with_default_namespace(),
+        }
+        enabled.insert(canonical_tool_key(tool_name), def.kind)
+    }
+    s.executions.insert(request.execution_id.clone(), ExecutionRecord {
+        trace: trace.clone(),
+        delegate_id,
+        cell_id: .None,
+        tool_call_id: request.tool_call_id.clone(),
+        enabled_tools: move enabled,
+        started: false,
+        ready: false,
+        closed: false,
+        notifications: 0,
+        cancelled: false,
+    })
+    .Ok(())
+}
+
+pub fn SessionState.admit_execution(
+    mut s: SessionState,
+    execution_id: str,
+    cell_id: str,
+) -> Result<(), str> {
+    if s.require_open() is .Err(e) { return .Err(move e) }
+    if check_cell_ownership(s, execution_id, cell_id) is .Err(e) { return .Err(move e) }
+    let .Some(rec) = s.executions.remove(execution_id) else {
+        return .Err("unknown code-mode execution ${execution_id}")
+    }
+    if rec.started {
+        s.executions.insert(execution_id.clone(), move rec)
+        return .Err("code-mode execution ${execution_id} started twice")
+    }
+    if exec_record_accept_cell(mut rec, cell_id) is .Err(e) {
+        s.executions.insert(execution_id.clone(), move rec)
+        return .Err(move e)
+    }
+    rec.started = true
+    s.executions.insert(execution_id.clone(), move rec)
+    .Ok(())
+}
+
+pub fn SessionState.mark_execution_ready(
+    mut s: SessionState,
+    execution_id: str,
+) -> Result<Option<(@codex-code-mode-protocol@.CellId, u64)>, str> {
+    if s.require_open() is .Err(e) { return .Err(move e) }
+    let .Some(rec) = s.executions.remove(execution_id) else {
+        return .Err("unknown code-mode execution ${execution_id}")
+    }
+    if !rec.started || rec.ready {
+        s.executions.insert(execution_id.clone(), move rec)
+        return .Err("code-mode execution ${execution_id} was not ready to be claimed")
+    }
+    rec.ready = true
+    s.executions.insert(execution_id.clone(), move rec)
+    .Ok(close_execution_if_ready(mut s, execution_id))
+}
+
+pub fn SessionState.admit_invocation(
+    mut s: SessionState,
+    call: @codex-code-mode-protocol@.ToolCall,
+) -> Result<CallbackAdmission, str> {
+    if s.require_open() is .Err(e) { return .Err(move e) }
+    let .Some(canon_id) = parse_uuid_canonical(call.invocation_id) else {
+        return .Err("code-mode tool invocation ID must be a UUID")
+    }
+    if s.invocations.contains(call.invocation_id) || recent_ids_contains(s.seen_invocations, canon_id) {
+        return .Err("code-mode tool invocation ID was reused")
+    }
+    if check_cell_ownership(s, call.execution_id, call.cell_id) is .Err(e) {
+        return .Err(move e)
+    }
+    let .Some(rec) = s.executions.remove(call.execution_id) else {
+        recent_ids_remember(mut s.seen_invocations, canon_id)
+        let _ = recent_ids_remove(mut s.cancelled_invocations, canon_id)
+        return .Ok(.Closed)
+    }
+    if exec_record_accept_cell(mut rec, call.cell_id) is .Err(e) {
+        s.executions.insert(call.execution_id.clone(), move rec)
+        return .Err(move e)
+    }
+    let execution_closed = rec.closed
+    let delegate_id = rec.delegate_id
+    let trace = rec.trace.clone()
+    let enabled_match: Result<bool, str> = match call.tool_name {
+        .None => .Err("code-mode tool invocation omitted its tool name"),
+        .Some(tn) => {
+            let tool_name = match tn.ns {
+                .Some(ns) => @codex-protocol@.ToolName.namespaced(ns, tn.name).with_default_namespace(),
+                .None => @codex-protocol@.ToolName.plain(tn.name).with_default_namespace(),
+            }
+            match rec.enabled_tools.lookup(canonical_tool_key(tool_name)) {
+                .Some(kind) => if kind == call.tool_kind {
+                    .Ok(true)
+                } else {
+                    .Err("code-mode tool ${std.text.show(tool_name)} is not enabled for this execution")
+                },
+                .None => .Err("code-mode tool ${std.text.show(tool_name)} is not enabled for this execution"),
+            }
+        },
+    }
+    s.executions.insert(call.execution_id.clone(), move rec)
+    recent_ids_remember(mut s.seen_invocations, canon_id)
+
+    let invocation_cancelled = recent_ids_remove(mut s.cancelled_invocations, canon_id)
+    if execution_closed {
+        return .Ok(.Closed)
+    }
+    if invocation_cancelled {
+        return .Ok(.Cancelled)
+    }
+    if move enabled_match is .Err(msg) {
+        return .Ok(.Rejected(move msg))
+    }
+    if s.invocations.len() + s.notifications >= @codex-code-mode-protocol@.MAX_PENDING_DELEGATE_CALLS {
+        return .Ok(.Rejected("code-mode host exceeded its pending delegate callback limit"))
+    }
+    s.invocations.insert(call.invocation_id.clone(), ActiveCallback {
+        execution_id: call.execution_id.clone(),
+        cancelled: false,
+    })
+    .Ok(.Active {
+        execution_id: call.execution_id.clone(),
+        cell_id: @codex-code-mode-protocol@.CellId.new(call.cell_id.clone()),
+        delegate_id,
+        trace: move trace,
+    })
+}
+
+pub fn SessionState.admit_notification(
+    mut s: SessionState,
+    notification: @codex-code-mode-protocol@.Notification,
+) -> Result<CallbackAdmission, str> {
+    if s.require_open() is .Err(e) { return .Err(move e) }
+    if parse_uuid_canonical(notification.notification_id) is .None {
+        return .Err("code-mode notification ID must be a UUID")
+    }
+    if validate_identifier_with_limit(
+        notification.call_id,
+        "notification call ID",
+        @codex-code-mode-protocol@.MAX_TOOL_CALL_ID_BYTES,
+    ) is .Err(e) {
+        return .Err(move e)
+    }
+    if check_cell_ownership(s, notification.execution_id, notification.cell_id) is .Err(e) {
+        return .Err(move e)
+    }
+    let .Some(rec) = s.executions.remove(notification.execution_id) else {
+        return .Ok(.Closed)
+    }
+    if exec_record_accept_cell(mut rec, notification.cell_id) is .Err(e) {
+        s.executions.insert(notification.execution_id.clone(), move rec)
+        return .Err(move e)
+    }
+    if notification.call_id != rec.tool_call_id {
+        s.executions.insert(notification.execution_id.clone(), move rec)
+        return .Err("code-mode notification call ID does not match its execution")
+    }
+    if rec.closed {
+        s.executions.insert(notification.execution_id.clone(), move rec)
+        return .Ok(.Closed)
+    }
+    if s.invocations.len() + s.notifications >= @codex-code-mode-protocol@.MAX_PENDING_DELEGATE_CALLS {
+        s.executions.insert(notification.execution_id.clone(), move rec)
+        return .Ok(.Rejected("code-mode host exceeded its pending delegate callback limit"))
+    }
+    rec.notifications += 1
+    let delegate_id = rec.delegate_id
+    let trace = rec.trace.clone()
+    s.executions.insert(notification.execution_id.clone(), move rec)
+    s.notifications += 1
+    .Ok(.Active {
+        execution_id: notification.execution_id.clone(),
+        cell_id: @codex-code-mode-protocol@.CellId.new(notification.cell_id.clone()),
+        delegate_id,
+        trace: move trace,
+    })
+}
+
+pub fn SessionState.finish_notification(
+    mut s: SessionState,
+    execution_id: str,
+) -> Option<(@codex-code-mode-protocol@.CellId, u64)> {
+    let .Some(rec) = s.executions.remove(execution_id) else {
+        return .None
+    }
+    if rec.notifications == 0 {
+        s.executions.insert(execution_id.clone(), move rec)
+        return .None
+    }
+    rec.notifications -= 1
+    s.executions.insert(execution_id.clone(), move rec)
+    s.notifications -= 1
+    close_execution_if_ready(mut s, execution_id)
+}
+
+pub fn SessionState.cancel_notifications(
+    mut s: SessionState,
+    cell_id: @codex-code-mode-protocol@.CellId,
+) -> bool {
+    let target_exec: Option<str> = .None
+    for k in s.executions.keys_view() {
+        if s.executions.lookup(k) is .Some(rec) {
+            if rec.cell_id is .Some(cid) && cid == cell_id {
+                target_exec = .Some(k.clone())
+                break
+            }
+        }
+    }
+    if target_exec is .Some(eid) {
+        if s.executions.remove(eid) is .Some(rec) {
+            rec.cancelled = true
+            s.executions.insert(move eid, move rec)
+            return true
+        }
+    }
+    false
+}
+
+pub fn SessionState.is_execution_cancelled(s: SessionState, execution_id: str) -> bool {
+    match s.executions.lookup(execution_id) {
+        .Some(rec) => rec.cancelled,
+        .None => true,
+    }
+}
+
+pub fn SessionState.is_invocation_active(s: SessionState, invocation_id: str) -> bool {
+    s.invocations.contains(invocation_id)
+}
+
+pub fn SessionState.cancel_invocation(
+    mut s: SessionState,
+    invocation_id: str,
+) -> Result<(), str> {
+    let .Some(canon_id) = parse_uuid_canonical(invocation_id) else {
+        return .Err("code-mode tool invocation ID must be a UUID")
+    }
+    if s.invocations.remove(invocation_id) is .Some(_) {
+        return .Ok(())
+    }
+    if !recent_ids_contains(s.seen_invocations, canon_id) {
+        recent_ids_remember(mut s.cancelled_invocations, canon_id)
+    }
+    .Ok(())
+}
+
+pub fn SessionState.finish_invocation(mut s: SessionState, invocation_id: str) {
+    let _ = s.invocations.remove(invocation_id)
+}
+
+pub fn SessionState.close_cell(
+    mut s: SessionState,
+    closed: @codex-code-mode-protocol@.CellClosed,
+) -> Result<Option<(@codex-code-mode-protocol@.CellId, u64)>, str> {
+    if s.require_open() is .Err(e) { return .Err(move e) }
+    if check_cell_ownership(s, closed.execution_id, closed.cell_id) is .Err(e) {
+        return .Err(move e)
+    }
+    let .Some(rec) = s.executions.remove(closed.execution_id) else {
+        return .Ok(.None)
+    }
+    if exec_record_accept_cell(mut rec, closed.cell_id) is .Err(e) {
+        s.executions.insert(closed.execution_id.clone(), move rec)
+        return .Err(move e)
+    }
+    if rec.closed {
+        s.executions.insert(closed.execution_id.clone(), move rec)
+        return .Err("code-mode host returned an invalid closure for cell ${closed.cell_id}")
+    }
+    rec.closed = true
+    if rec.notifications == 0 {
+        rec.cancelled = true
+    }
+    s.executions.insert(closed.execution_id.clone(), move rec)
+    revoke_execution_callbacks(mut s, closed.execution_id)
+    .Ok(close_execution_if_ready(mut s, closed.execution_id))
+}
+
+pub fn SessionState.remove_execution(
+    mut s: SessionState,
+    execution_id: str,
+) -> Option<(@codex-code-mode-protocol@.CellId, u64)> {
+    let .Some(rec) = s.executions.remove(execution_id) else {
+        return .None
+    }
+    s.notifications -= rec.notifications
+    revoke_execution_callbacks(mut s, execution_id)
+    match move rec.cell_id {
+        .Some(cid) => .Some((move cid, rec.delegate_id)),
+        .None => .None,
+    }
+}
+
+pub fn SessionState.close(
+    mut s: SessionState,
+    move failure: Option<str>,
+) -> Vec<(@codex-code-mode-protocol@.CellId, u64)> {
+    if s.closed {
+        return Vec.new<(@codex-code-mode-protocol@.CellId, u64)>()
+    }
+    s.closed = true
+    s.failure = move failure
+    s.notifications = 0
+    s.invocations = Map.new<str, ActiveCallback>()
+    let out = Vec.new<(@codex-code-mode-protocol@.CellId, u64)>()
+    let old = std.mem.replace(mut s.executions, Map.new<str, ExecutionRecord>())
+    let keys = old.keys()
+    for k in move keys {
+        if old.remove(k) is .Some(rec) {
+            if move rec.cell_id is .Some(cid) {
+                out.push((move cid, rec.delegate_id))
+            }
+        }
+    }
+    move out
+}

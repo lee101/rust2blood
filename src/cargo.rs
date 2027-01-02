@@ -277,7 +277,7 @@ fn translate(
     if let Some(port) = native_ports::find(string(pkg, "name")?) {
         port.check_version(pkg)?;
         let source = inside(dir, string(lib, "src_path")?)?;
-        if program {
+        if program && own.is_some() {
             return port.binary(dir, &source, lib, own, namespace);
         }
         let code = port.translate(dir, &source, target, namespace, entries, libs)?;
@@ -1204,7 +1204,11 @@ impl Package<'_> {
             }
         }
         match selection {
-            Selection::Library => bins.clear(),
+            Selection::Library => {
+                if library.is_some() || native_ports::find(string(pkg, "name")?).is_none() {
+                    bins.clear();
+                }
+            }
             Selection::All => (),
             Selection::Executable(requested) => {
                 if let Some(name) = requested.or_else(|| pkg["default_run"].as_str()) {

@@ -1,0 +1,429 @@
+// PlaybackWriter, AudioSink, RTP packet codec, AudioTrack, Incoming/Ingress, and Playout.
+
+/// Bounded mono F32LE writer for one speaker epoch.
+pub struct PlaybackWriter {
+    pub rate: u32,
+    pub epoch: u64,
+}
+
+pub fn PlaybackWriter.new(rate: u32, epoch: u64) -> PlaybackWriter {
+    PlaybackWriter { rate, epoch }
+}
+
+pub fn PlaybackWriter.rate(w: PlaybackWriter) -> u32 {
+    w.rate
+}
+
+pub fn PlaybackWriter.fail_if_current(w: PlaybackWriter, mut buffers: Buffers) {
+    if buffers.speaker == w.epoch {
+        buffers.failed = true
+    }
+}
+
+pub fn playback_sample_limit(rate: u32, playback_capacity: u64, is_linux: bool) -> u32 {
+    let windows_per_second: u32 = if is_linux { 10 } else { 25 }
+    let budget: u32 = if is_linux && rate == 48_000 {
+        LINUX_48K_LIMIT
+    } else {
+        rate / windows_per_second
+    }
+    let max_cap = (BLOCK * playback_capacity).to_u32()
+    if budget < max_cap { budget } else { max_cap }
+}
+
+priv fn read_f32_le(bytes: [u8], offset: u64) -> f32 {
+    let b0 = bytes[offset].to_u32()
+    let b1 = bytes[offset + 1].to_u32()
+    let b2 = bytes[offset + 2].to_u32()
+    let b3 = bytes[offset + 3].to_u32()
+    let bits = b0 | (b1 << 8) | (b2 << 16) | (b3 << 24)
+    std.f32.from_bits(bits)
+}
+
+pub fn PlaybackWriter.write_bytes(
+    w: PlaybackWriter,
+    bytes: [u8],
+    now_ns: u64,
+    is_linux: bool,
+    mut buffers: Buffers,
+) -> u64 fails { VoiceHostError } {
+    if bytes.is_empty() || (bytes.len() % 4 != 0) {
+        fail vh_err("invalid speaker buffer")
+    }
+    let sample_count = bytes.len() / 4
+    let count = if sample_count < BLOCK { sample_count } else { BLOCK }
+    let frame = Frame.empty(now_ns, w.epoch)
+    frame.len = count
+    let i: u64 = 0
+    while i < count {
+        let sample = read_f32_le(bytes, i * 4)
+        if !vh_is_finite_f32(sample) {
+            fail vh_err("invalid speaker sample")
+        }
+        frame.samples[i] = sample
+        i += 1
+    }
+    if (w.epoch % 2 == 1) || buffers.speaker != w.epoch || buffers.failed {
+        fail vh_err("speaker writer cancelled")
+    }
+    let limit = playback_sample_limit(w.rate, buffers.playback.capacity(), is_linux)
+    if buffers.queued + count.to_u32() <= limit && !buffers.playback.is_full() {
+        match buffers.push_playback(move frame) {
+            .Ok(_) => return count * 4,
+            .Err(_) => fail vh_err("speaker queue failed"),
+        }
+    }
+    // Catch up with the device clock without breaking the current epoch.
+    count * 4
+}
+
+/// Format-validated audio sink feeding decoded mono F32LE PCM into PlaybackWriter.
+pub struct AudioSink {
+    pub writer: PlaybackWriter,
+    pub caps_configured: bool = false,
+}
+
+pub fn AudioSink.new(writer: PlaybackWriter) -> AudioSink {
+    AudioSink { writer: writer.clone(), caps_configured: false }
+}
+
+pub fn AudioSink.set_caps(
+    mut sink: AudioSink,
+    format: str,
+    layout: str,
+    channels: i32,
+    rate: u32,
+) fails { VoiceHostError } {
+    if rate != sink.writer.rate || channels != 1 || format != "F32LE" || layout != "interleaved" {
+        fail vh_err("unsupported speaker format")
+    }
+    sink.caps_configured = true
+}
+
+pub fn AudioSink.render(
+    sink: AudioSink,
+    bytes: [u8],
+    now_ns: u64,
+    is_linux: bool,
+    mut buffers: Buffers,
+) fails { VoiceHostError } {
+    let offset: u64 = 0
+    while offset < bytes.len() {
+        let written = sink.writer.write_bytes(bytes[offset..bytes.len()], now_ns, is_linux, mut buffers) catch { e => {
+            sink.writer.fail_if_current(mut buffers)
+            fail move e
+        } }
+        offset += written
+    }
+}
+
+pub fn AudioSink.unlock(sink: AudioSink, mut buffers: Buffers) {
+    sink.writer.fail_if_current(mut buffers)
+}
+
+// ============ RFC 3550 RTP Packet Codec ============
+
+@derive(std.Eq)
+pub struct RtpPacket {
+    pub version: u8 = 2,
+    pub padding: bool = false,
+    pub extension: bool = false,
+    pub marker: bool = false,
+    pub payload_type: u8 = OPUS_PAYLOAD_TYPE,
+    pub sequence_number: u16 = 0,
+    pub timestamp: u32 = 0,
+    pub ssrc: u32 = 0,
+    pub payload: Vec<u8> = [],
+}
+
+pub fn RtpPacket.marshal_size(p: RtpPacket) -> u64 {
+    12 + p.payload.len()
+}
+
+pub fn RtpPacket.marshal(p: RtpPacket) -> Vec<u8> {
+    let out = Vec.with_capacity<u8>(12 + p.payload.len())
+    let b0: u8 = ((p.version & 0x03u8) << 6)
+        | (if p.padding { 0x20u8 } else { 0u8 })
+        | (if p.extension { 0x10u8 } else { 0u8 })
+    let b1: u8 = (if p.marker { 0x80u8 } else { 0u8 }) | (p.payload_type & 0x7Fu8)
+    out.push(b0)
+    out.push(b1)
+    out.push(((p.sequence_number >> 8) & 0xFFu16).to_u8())
+    out.push((p.sequence_number & 0xFFu16).to_u8())
+    out.push(((p.timestamp >> 24) & 0xFFu32).to_u8())
+    out.push(((p.timestamp >> 16) & 0xFFu32).to_u8())
+    out.push(((p.timestamp >> 8) & 0xFFu32).to_u8())
+    out.push((p.timestamp & 0xFFu32).to_u8())
+    out.push(((p.ssrc >> 24) & 0xFFu32).to_u8())
+    out.push(((p.ssrc >> 16) & 0xFFu32).to_u8())
+    out.push(((p.ssrc >> 8) & 0xFFu32).to_u8())
+    out.push((p.ssrc & 0xFFu32).to_u8())
+    let i: u64 = 0
+    while i < p.payload.len() {
+        out.push(p.payload[i])
+        i += 1
+    }
+    move out
+}
+
+pub fn RtpPacket.unmarshal(bytes: [u8]) -> RtpPacket fails { VoiceHostError } {
+    if bytes.len() < 12 {
+        fail vh_err("invalid RTP packet: too short")
+    }
+    let version = (bytes[0] >> 6) & 0x03u8
+    let padding = (bytes[0] & 0x20u8) != 0
+    let extension = (bytes[0] & 0x10u8) != 0
+    let csrc_count = (bytes[0] & 0x0Fu8).to_u64()
+    let marker = (bytes[1] & 0x80u8) != 0
+    let payload_type = bytes[1] & 0x7Fu8
+    let seq = (bytes[2].to_u16() << 8) | bytes[3].to_u16()
+    let ts = (bytes[4].to_u32() << 24)
+        | (bytes[5].to_u32() << 16)
+        | (bytes[6].to_u32() << 8)
+        | bytes[7].to_u32()
+    let ssrc = (bytes[8].to_u32() << 24)
+        | (bytes[9].to_u32() << 16)
+        | (bytes[10].to_u32() << 8)
+        | bytes[11].to_u32()
+    let header_len: u64 = 12 + csrc_count * 4
+    if bytes.len() < header_len {
+        fail vh_err("invalid RTP packet: truncated CSRC list")
+    }
+    let payload = Vec.with_capacity<u8>(bytes.len() - header_len)
+    let i = header_len
+    while i < bytes.len() {
+        payload.push(bytes[i])
+        i += 1
+    }
+    RtpPacket {
+        version,
+        padding,
+        extension,
+        marker,
+        payload_type,
+        sequence_number: seq,
+        timestamp: ts,
+        ssrc,
+        payload: move payload,
+    }
+}
+
+// ============ AudioTrack (20 ms Opus RTP Grid) ============
+
+@derive(std.Eq)
+pub struct EncodedAudio {
+    pub data: Vec<u8>,
+    pub at_ns: u64,
+}
+
+/// Standard 20 ms Opus DTX/silence packet payload (TOC 0xF8 = 48 kHz mono 20 ms CELT, silent frame).
+pub fn opus_silence_packet() -> Vec<u8> {
+    [0xF8u8, 0xFFu8, 0xFEu8]
+}
+
+pub struct AudioTrack {
+    pub ssrc: u32,
+    pub end_ns: Option<u64> = .None,
+    pub rtp_timestamp: u32 = 0,
+    pub sequence_number: u16 = 0,
+    pub sent_packets: Vec<RtpPacket> = [],
+    pub clock_advances: u64 = 0,
+    pub stalled: bool = false,
+}
+
+pub fn AudioTrack.new(ssrc: u32) -> AudioTrack {
+    AudioTrack { ssrc }
+}
+
+/// Send only synthetic silence while muted, paced by the same 20 ms RTP clock as live capture.
+pub fn AudioTrack.send_muted_silence(mut track: AudioTrack, at_ns: u64) fails { VoiceHostError } {
+    if track.end_ns is .Some(end) {
+        if at_ns < end {
+            return
+        }
+    }
+    track.send(EncodedAudio {
+        data: opus_silence_packet(),
+        at_ns,
+    })?
+}
+
+/// Advance RTP clock in whole 20 ms packets so capture jitter and mute transitions
+/// preserve the receiver's 20 ms source grid without inventing packet loss.
+pub fn AudioTrack.send(mut track: AudioTrack, frame: EncodedAudio) fails { VoiceHostError } {
+    if track.stalled {
+        fail vh_err("voice audio sender stalled")
+    }
+    let duration_ms: u64 = 20
+    let duration_ns: u64 = 20_000_000
+    let elapsed_ns: u64 = match track.end_ns {
+        .Some(end) => vh_sat_sub_u64(frame.at_ns, end),
+        .None => 0,
+    }
+    let elapsed_ms = elapsed_ns / 1_000_000
+    let skipped_packets = elapsed_ms / duration_ms
+    let skipped_ms = skipped_packets * duration_ms
+    let skipped_ns = skipped_ms * 1_000_000
+    if skipped_packets > 0 {
+        track.clock_advances += skipped_packets
+        let advance_ticks = (skipped_packets * OPUS_FRAME_SAMPLES).to_u32()
+        track.rtp_timestamp += advance_ticks
+    }
+    let pkt = RtpPacket {
+        version: 2,
+        payload_type: OPUS_PAYLOAD_TYPE,
+        sequence_number: track.sequence_number,
+        timestamp: track.rtp_timestamp,
+        ssrc: track.ssrc,
+        payload: frame.data.clone(),
+    }
+    track.sent_packets.push(move pkt)
+    track.sequence_number += 1
+    track.rtp_timestamp += OPUS_FRAME_SAMPLES.to_u32()
+    let base_end = match track.end_ns {
+        .Some(e) => e,
+        .None => frame.at_ns,
+    }
+    track.end_ns = .Some(base_end + skipped_ns + duration_ns)
+}
+
+// ============ Incoming / Ingress (Permit-Bounded RTP Queue) ============
+
+@derive(std.Eq)
+pub struct ReceivedRtp {
+    pub data: Vec<u8>,
+    pub at_ns: u64,
+    pub epoch: u64,
+}
+
+pub struct IncomingQueue {
+    pub epoch: u64 = 1,
+    pub failed: bool = false,
+    pub stream_ssrc: Option<u32> = .None,
+    pub packets_in_flight: u64 = 0,
+    pub bytes_in_flight: u64 = 0,
+    priv queue: Vec<ReceivedRtp> = [],
+    priv head: u64 = 0,
+}
+
+pub fn IncomingQueue.new() -> IncomingQueue {
+    IncomingQueue {}
+}
+
+pub fn IncomingQueue.set_suppressed(mut inc: IncomingQueue, suppressed: bool) fails { VoiceHostError } {
+    inc.epoch = advance_epoch(inc.epoch, suppressed)?
+}
+
+pub fn IncomingQueue.receive(mut inc: IncomingQueue, packet: RtpPacket, at_ns: u64, now_ns: u64) {
+    if (inc.epoch % 2 == 1) || inc.failed {
+        return
+    }
+    let size = packet.marshal_size()
+    if size > INCOMING_MAX_PACKET_BYTES || packet.payload_type != OPUS_PAYLOAD_TYPE {
+        inc.failed = true
+        return
+    }
+    if inc.stream_ssrc is .Some(ssrc) {
+        if ssrc != packet.ssrc {
+            inc.failed = true
+            return
+        }
+    }
+    inc.stream_ssrc = .Some(packet.ssrc)
+    if vh_sat_sub_u64(now_ns, at_ns) > MAX_CAPTURE_AGE_NS {
+        return
+    }
+    if inc.packets_in_flight >= INCOMING_MAX_PACKETS {
+        return
+    }
+    if inc.bytes_in_flight + size > INCOMING_MAX_BYTES {
+        return
+    }
+    let data = packet.marshal()
+    inc.packets_in_flight += 1
+    inc.bytes_in_flight += size
+    inc.queue.push(ReceivedRtp { data: move data, at_ns, epoch: inc.epoch })
+}
+
+pub fn IncomingQueue.take(mut inc: IncomingQueue, now_ns: u64) -> Option<ReceivedRtp> fails { VoiceHostError } {
+    if inc.failed {
+        fail vh_err("incoming audio failed")
+    }
+    let epoch = inc.epoch
+    let steps: u64 = 0
+    while steps < INCOMING_MAX_PACKETS {
+        if inc.head >= inc.queue.len() {
+            inc.queue.clear()
+            inc.head = 0
+            return .None
+        }
+        let pkt = inc.queue[inc.head].clone()
+        inc.head += 1
+        if inc.head >= inc.queue.len() {
+            inc.queue.clear()
+            inc.head = 0
+        }
+        if inc.packets_in_flight > 0 {
+            inc.packets_in_flight -= 1
+        }
+        let sz = pkt.data.len()
+        inc.bytes_in_flight = if inc.bytes_in_flight >= sz { inc.bytes_in_flight - sz } else { 0 }
+        if (epoch % 2 == 0) && pkt.epoch == epoch {
+            if vh_sat_sub_u64(now_ns, pkt.at_ns) > MAX_CAPTURE_AGE_NS {
+                steps += 1
+                continue
+            }
+            return .Some(move pkt)
+        }
+        steps += 1
+    }
+    .None
+}
+
+// ============ Playout Pipeline ============
+
+pub struct Playout {
+    pub sink: AudioSink,
+    pub anchor_wall_ns: u64,
+    pub anchor_clock_ns: u64,
+    pub failed: bool = false,
+    pub latency_dirty: bool = true,
+    pub latency_recalculations: u64 = 0,
+    pub pushed_packets: u64 = 0,
+    pub last_pts_ns: u64 = 0,
+}
+
+pub fn Playout.new(writer: PlaybackWriter, now_ns: u64) -> Playout fails { VoiceHostError } {
+    let sink = AudioSink.new(writer)
+    sink.set_caps("F32LE", "interleaved", 1, writer.rate)?
+    Playout {
+        sink: move sink,
+        anchor_wall_ns: now_ns,
+        anchor_clock_ns: 0,
+    }
+}
+
+pub fn Playout.check(mut pl: Playout) fails { VoiceHostError } {
+    if pl.failed {
+        fail vh_err("audio playback failed")
+    }
+    if pl.latency_dirty {
+        pl.latency_dirty = false
+        pl.latency_recalculations += 1
+    }
+}
+
+pub fn Playout.push(mut pl: Playout, packet: ReceivedRtp) fails { VoiceHostError } {
+    if packet.at_ns < pl.anchor_wall_ns {
+        return
+    }
+    let elapsed = packet.at_ns - pl.anchor_wall_ns
+    let max_u64: u64 = 18_446_744_073_709_551_615
+    if max_u64 - pl.anchor_clock_ns < elapsed {
+        fail vh_err("audio timestamp overflow")
+    }
+    let _parsed = RtpPacket.unmarshal(packet.data)?
+    pl.last_pts_ns = pl.anchor_clock_ns + elapsed
+    pl.pushed_packets += 1
+    pl.check()?
+}

@@ -1,0 +1,527 @@
+// Fetches and caches authenticated Plugin Service signing keys.
+// The bounded cache shares keys and in-flight fetches only within the same
+// endpoint and credential scope. Each lookup fetches at most once.
+
+pub const MARKETPLACE_ARCHIVE_PURPOSE: str = "PLUGIN_RELEASE_ARCHIVE_SIGNING"
+pub const EVAL_ARCHIVE_PURPOSE: str = "EVAL_PLUGIN_RELEASE_ARCHIVE_SIGNING"
+pub const MAX_CACHED_SCOPES: u64 = 8
+pub const MAX_SIGNING_KEYS: u64 = 64
+pub const MAX_SIGNING_KEYS_RESPONSE_BYTES: u64 = 131072
+pub const MAX_PUBLIC_KEY_BASE64_BYTES: u64 = 16384
+
+@derive(std.Eq, std.Json)
+pub struct SigningKey {
+    pub key_id: str
+    pub purpose: str
+    pub algorithm: str
+    pub public_key_spki_der_base64: str
+}
+
+pub fn SigningKey.archive_kind(k: SigningKey) -> str {
+    if k.purpose == MARKETPLACE_ARCHIVE_PURPOSE {
+        "release"
+    } else if k.purpose == EVAL_ARCHIVE_PURPOSE {
+        "eval"
+    } else {
+        "unknown"
+    }
+}
+
+impl std.Show for SigningKey {
+    fn show(_k: Self, mut out: str) {
+        out.push("SigningKey { material: redacted }")
+    }
+}
+
+@derive(std.Json)
+priv struct RawSigningKeysResponse {
+    keys: Vec<SigningKey>
+    @std.Json(default) eval_keys: Vec<SigningKey>
+    cache_ttl_seconds: u64
+}
+
+pub struct SigningKeyFetchResponse {
+    pub status: u64
+    pub final_url: str
+    pub content_length: Option<u64> = .None
+    pub body: Vec<u8>
+}
+
+pub struct ParsedSigningKeys {
+    pub keys: Map<str, Result<SigningKey, ArchiveVerificationFailure>>
+    pub cache_ttl_seconds: u64
+}
+
+// Parse and validate a Plugin Service signing-keys JSON payload.
+pub fn parse_signing_keys_response(body: [u8]) -> Result<ParsedSigningKeys, ArchiveVerificationFailure> {
+    if body.len > MAX_SIGNING_KEYS_RESPONSE_BYTES {
+        return .Err(.InvalidSigningKeysResponse)
+    }
+    let decoded = try std.json.decode_bytes<RawSigningKeysResponse>(body)
+    let .Ok(resp) = move decoded else {
+        return .Err(.InvalidSigningKeysResponse)
+    }
+    let key_count = resp.keys.len() + resp.eval_keys.len()
+    if key_count == 0 || key_count > MAX_SIGNING_KEYS {
+        return .Err(.InvalidSigningKeysResponse)
+    }
+    let keys = Map.new<str, Result<SigningKey, ArchiveVerificationFailure>>()
+    // Older servers published eval keys to all callers in `keys`. Only `eval_keys` is scoped.
+    for key in move resp.keys {
+        if key.key_id.is_empty()
+            || key.public_key_spki_der_base64.len() > MAX_PUBLIC_KEY_BASE64_BYTES
+            || keys.contains(key.key_id)
+        {
+            return .Err(.InvalidSigningKeysResponse)
+        }
+        let kid = key.key_id.clone()
+        if key.purpose == MARKETPLACE_ARCHIVE_PURPOSE {
+            keys.insert(move kid, .Ok(move key))
+        } else {
+            keys.insert(move kid, .Err(.UnsupportedKeyPurpose))
+        }
+    }
+    for key in move resp.eval_keys {
+        if key.key_id.is_empty()
+            || key.public_key_spki_der_base64.len() > MAX_PUBLIC_KEY_BASE64_BYTES
+            || keys.contains(key.key_id)
+        {
+            return .Err(.InvalidSigningKeysResponse)
+        }
+        let kid = key.key_id.clone()
+        if key.purpose == EVAL_ARCHIVE_PURPOSE {
+            keys.insert(move kid, .Ok(move key))
+        } else {
+            keys.insert(move kid, .Err(.UnsupportedKeyPurpose))
+        }
+    }
+    .Ok(ParsedSigningKeys {
+        keys: move keys,
+        cache_ttl_seconds: resp.cache_ttl_seconds,
+    })
+}
+
+priv struct CachedSigningKeys {
+    keys: Map<str, Result<SigningKey, ArchiveVerificationFailure>>
+    expires_at_ns: u64
+}
+
+priv fn cached_keys_lookup(
+    cached: CachedSigningKeys,
+    key_id: str,
+) -> Result<SigningKey, ArchiveVerificationFailure> {
+    match cached.keys.get_cloned(key_id) {
+        .Some(res) => move res,
+        .None => .Err(.UnknownSigningKey),
+    }
+}
+
+priv struct ScopedSigningKeyState {
+    completed_fetches: u64
+    last_fetch: Option<Result<CachedSigningKeys, ArchiveVerificationFailure>>
+}
+
+priv struct ScopedSigningKeyCache {
+    state: std.sync.Shared<std.sync.Mutex<ScopedSigningKeyState>>
+    refresh_lock: std.sync.Shared<std.sync.Mutex<u64>>
+}
+
+priv fn scoped_cache_new() -> ScopedSigningKeyCache {
+    ScopedSigningKeyCache {
+        state: std.sync.Shared.new_mutex(ScopedSigningKeyState {
+            completed_fetches: 0,
+            last_fetch: .None,
+        }),
+        refresh_lock: std.sync.Shared.new_mutex(0u64),
+    }
+}
+
+priv fn scoped_cache_share(s: ScopedSigningKeyCache) -> ScopedSigningKeyCache {
+    ScopedSigningKeyCache {
+        state: s.state.share(),
+        refresh_lock: s.refresh_lock.share(),
+    }
+}
+
+priv fn scoped_cache_close(move s: ScopedSigningKeyCache) {
+    std.sync.Shared.release_mutex(move s.state)
+    std.sync.Shared.release_mutex(move s.refresh_lock)
+}
+
+priv struct ScopeEntry {
+    endpoint: str
+    fingerprint: [u8; 32]
+    cache: ScopedSigningKeyCache
+}
+
+/// Reuses Plugin Service signing keys within one owner and credential scope.
+pub struct SigningKeyCache {
+    priv scopes: std.sync.Shared<std.sync.Mutex<Vec<ScopeEntry>>>
+}
+
+pub fn SigningKeyCache.default() -> SigningKeyCache {
+    SigningKeyCache {
+        scopes: std.sync.Shared.new_mutex(Vec.new<ScopeEntry>()),
+    }
+}
+
+pub fn SigningKeyCache.share(c: SigningKeyCache) -> SigningKeyCache {
+    SigningKeyCache { scopes: c.scopes.share() }
+}
+
+pub fn SigningKeyCache.close(move c: SigningKeyCache) {
+    std.sync.Shared.release_mutex_with(move c.scopes) { move entries =>
+        for e in move entries {
+            scoped_cache_close(move e.cache)
+        }
+    }
+}
+
+impl std.Show for SigningKeyCache {
+    fn show(_c: Self, mut out: str) {
+        out.push("SigningKeyCache { .. }")
+    }
+}
+
+priv fn trim_trailing_slashes(s: str) -> str {
+    let end = s.len()
+    while end > 0 && s.byte(end - 1) == 47u8 {
+        end -= 1
+    }
+    s[0..end].clone()
+}
+
+priv fn ascii_lower_str(s: str) -> str {
+    let out = ""
+    for i in 0..s.len() {
+        let b = s.byte(i)
+        if b >= 65 && b <= 90 {
+            std.text.push_scalar(mut out, (b + 32).to_u32())
+        } else {
+            std.text.push_scalar(mut out, b.to_u32())
+        }
+    }
+    move out
+}
+
+// Compute credential-scope fingerprint over sorted (lowercase header name, value) pairs.
+// Returns .None if `authorization` header is missing or empty.
+pub fn signing_key_scope_fingerprint(headers: [(str, str)]) -> Option<[u8; 32]> {
+    let has_auth = false
+    let normalized = Vec.with_capacity<(str, str)>(headers.len)
+    for pair in headers {
+        let lname = ascii_lower_str(pair.0)
+        if lname == "authorization" && !pair.1.is_empty() {
+            has_auth = true
+        }
+        normalized.push((move lname, pair.1.clone()))
+    }
+    if !has_auth {
+        return .None
+    }
+    // Stable sort by header name only (matching Rust `fields.sort_by_key(|(name, _)| name.as_str())`)
+    normalized.sort_by { a, b => a.0.cmp(b.0) }
+    let hasher = std.crypto.Sha256.new()
+    for pair in normalized {
+        hasher.update(std.bytes.of_str(pair.0).view_of())
+        hasher.update(b":")
+        hasher.update(std.bytes.of_str(pair.1).view_of())
+        hasher.update(b"\n")
+    }
+    .Some(hasher.finish())
+}
+
+fn bytes32_eq(a: [u8; 32], b: [u8; 32]) -> bool {
+    for i in 0..32u64 {
+        if a[i] != b[i] { return false }
+    }
+    true
+}
+
+priv fn signing_key_cache_scope(
+    cache: SigningKeyCache,
+    endpoint: str,
+    headers: [(str, str)],
+) -> ScopedSigningKeyCache {
+    let .Some(fp) = signing_key_scope_fingerprint(headers) else {
+        // External providers can authenticate with custom headers. Always fetch in that case.
+        return scoped_cache_new()
+    }
+    cache.scopes.with_mutex { mut entries =>
+        let found_idx: Option<u64> = .None
+        for i in 0..entries.len() {
+            if entries[i].endpoint == endpoint && bytes32_eq(entries[i].fingerprint, fp) {
+                found_idx = .Some(i)
+                break
+            }
+        }
+        let chosen = if found_idx is .Some(target_idx) {
+            let shared = scoped_cache_share(entries[target_idx].cache)
+            let old = std.mem.replace(mut entries, Vec.with_capacity<ScopeEntry>(MAX_CACHED_SCOPES))
+            let rest = Vec.with_capacity<ScopeEntry>(old.len())
+            let idx: u64 = 0
+            for e in move old {
+                if idx == target_idx {
+                    entries.push(move e)
+                } else {
+                    rest.push(move e)
+                }
+                idx += 1
+            }
+            for e in move rest {
+                entries.push(move e)
+            }
+            move shared
+        } else {
+            let old = std.mem.replace(mut entries, Vec.with_capacity<ScopeEntry>(MAX_CACHED_SCOPES))
+            let fresh = scoped_cache_new()
+            let shared = scoped_cache_share(fresh)
+            entries.push(ScopeEntry {
+                endpoint: endpoint.clone(),
+                fingerprint: fp,
+                cache: move fresh,
+            })
+            for e in move old {
+                if entries.len() < MAX_CACHED_SCOPES {
+                    entries.push(move e)
+                } else {
+                    scoped_cache_close(move e.cache)
+                }
+            }
+            move shared
+        }
+        move chosen
+    }
+}
+
+fn close_opt_metrics(move metrics: Option<@codex-otel@.MetricsClient>) {
+    if move metrics is .Some(m) {
+        @codex-otel@.MetricsClient.close(move m)
+    }
+}
+
+priv fn record_fetch_metrics(
+    metrics: Option<@codex-otel@.MetricsClient>,
+    outcome: str,
+    elapsed_ns: u64,
+) {
+    if metrics is .Some(m) {
+        let tags: [(str, str); 1] = [("outcome", outcome.clone())]
+        let _ = try m.counter("codex.plugins.archive_signing_keys.fetch", 1i64, tags)
+        let _ = try m.record_duration(
+            "codex.plugins.archive_signing_keys.fetch.duration_ms",
+            std.time.Duration { ns: elapsed_ns.to_i64() },
+            tags,
+        )
+    }
+}
+
+priv fn validate_and_cache_response(
+    resp: SigningKeyFetchResponse,
+    expected_url: str,
+    now_ns: u64,
+) -> Result<CachedSigningKeys, ArchiveVerificationFailure> {
+    if resp.status < 200 || resp.status >= 300 || resp.final_url != expected_url {
+        return .Err(.SigningKeysUnavailable)
+    }
+    if resp.content_length is .Some(cl) && cl > MAX_SIGNING_KEYS_RESPONSE_BYTES {
+        return .Err(.InvalidSigningKeysResponse)
+    }
+    let parsed = match parse_signing_keys_response(resp.body.view_of()) {
+        .Ok(p) => move p,
+        .Err(e) => return .Err(e),
+    }
+    let ttl_ns = if parsed.cache_ttl_seconds > 18_000_000_000u64 {
+        0u64
+    } else {
+        parsed.cache_ttl_seconds * 1_000_000_000u64
+    }
+    let expires_at_ns = if ttl_ns <= std.u64.MAX - now_ns {
+        now_ns + ttl_ns
+    } else {
+        now_ns
+    }
+    .Ok(CachedSigningKeys {
+        keys: move parsed.keys,
+        expires_at_ns,
+    })
+}
+
+priv fn scoped_cache_key_with_fetcher(
+    scope: ScopedSigningKeyCache,
+    key_url: str,
+    key_id: str,
+    metrics: Option<@codex-otel@.MetricsClient>,
+    fetcher: |str| -> Result<SigningKeyFetchResponse, ArchiveVerificationFailure> from {},
+) -> Result<SigningKey, ArchiveVerificationFailure> needs { std.sys.Clock } {
+    let now_ns = std.sys.Clock.now()
+    let (hit, observed_fetches) = scope.state.with_mutex { st =>
+        let found: Option<Result<SigningKey, ArchiveVerificationFailure>> = .None
+        if st.last_fetch is .Some(.Ok(cached)) {
+            if cached.expires_at_ns > now_ns {
+                if cached.keys.get_cloned(key_id) is .Some(res) {
+                    found = .Some(move res)
+                }
+            }
+        }
+        (move found, st.completed_fetches)
+    }
+    if move hit is .Some(res) {
+        return move res
+    }
+
+    // Serialize refreshes per credential scope without holding the data lock across I/O.
+    scope.refresh_lock.with_mutex { _permit =>
+        let overlapped: Option<Result<SigningKey, ArchiveVerificationFailure>> = scope.state.with_mutex { mut st =>
+            if st.completed_fetches != observed_fetches {
+                if st.last_fetch is .Some(last) {
+                    let res: Result<SigningKey, ArchiveVerificationFailure> = match last {
+                        .Ok(cached) => cached_keys_lookup(cached, key_id),
+                        .Err(e) => .Err(e),
+                    }
+                    return .Some(move res)
+                }
+            }
+            // A failed refresh can mean that this caller has lost access to the published keys.
+            st.last_fetch = .None
+            .None
+        }
+        if move overlapped is .Some(res) {
+            return move res
+        }
+
+        let started_ns = std.sys.Clock.now()
+        let fetched = fetcher(key_url)
+        let fetch_result: Result<CachedSigningKeys, ArchiveVerificationFailure> = match move fetched {
+            .Ok(resp) => validate_and_cache_response(resp, key_url, std.sys.Clock.now()),
+            .Err(e) => .Err(e),
+        }
+        let elapsed_ns = std.sys.Clock.now() - started_ns
+        let outcome = match fetch_result {
+            .Ok(_) => "success",
+            .Err(f) => f.as_str(),
+        }
+        record_fetch_metrics(metrics, outcome, elapsed_ns)
+
+        let key_result: Result<SigningKey, ArchiveVerificationFailure> = match fetch_result {
+            .Ok(cached) => cached_keys_lookup(cached, key_id),
+            .Err(e) => .Err(e),
+        }
+        scope.state.with_mutex { mut st =>
+            st.last_fetch = .Some(move fetch_result)
+            st.completed_fetches = st.completed_fetches + 1u64
+        }
+        move key_result
+    }
+}
+
+pub fn signing_key_cache_key_with_fetcher(
+    cache: SigningKeyCache,
+    service_base_url: str,
+    key_id: str,
+    headers: [(str, str)],
+    move metrics: Option<@codex-otel@.MetricsClient>,
+    fetcher: |str| -> Result<SigningKeyFetchResponse, ArchiveVerificationFailure> from {},
+) -> Result<SigningKey, ArchiveVerificationFailure> needs { std.sys.Clock } {
+    defer close_opt_metrics(move metrics)
+    let endpoint = trim_trailing_slashes(service_base_url)
+    let key_url = "${endpoint}/ps/plugins/signing-keys"
+    let scope = signing_key_cache_scope(cache, endpoint, headers)
+    defer scoped_cache_close(move scope)
+    scoped_cache_key_with_fetcher(scope, key_url, key_id, metrics, fetcher)
+}
+
+pub fn signing_key_cache_key_http(
+    cache: SigningKeyCache,
+    service_base_url: str,
+    key_id: str,
+    headers: [(str, str)],
+    metrics: Option<@codex-otel@.MetricsClient>,
+) -> Result<SigningKey, ArchiveVerificationFailure>
+    needs { @codex-http-client@.transport.HttpTransport, std.sys.Clock }
+{
+    let endpoint = trim_trailing_slashes(service_base_url)
+    let key_url = "${endpoint}/ps/plugins/signing-keys"
+    let scope = signing_key_cache_scope(cache, endpoint, headers)
+    defer scoped_cache_close(move scope)
+
+    let now_ns = std.sys.Clock.now()
+    let (hit, observed_fetches) = scope.state.with_mutex { st =>
+        let found: Option<Result<SigningKey, ArchiveVerificationFailure>> = .None
+        if st.last_fetch is .Some(.Ok(cached)) {
+            if cached.expires_at_ns > now_ns {
+                if cached.keys.get_cloned(key_id) is .Some(res) {
+                    found = .Some(move res)
+                }
+            }
+        }
+        (move found, st.completed_fetches)
+    }
+    if move hit is .Some(res) {
+        return move res
+    }
+
+    scope.refresh_lock.with_mutex { _permit =>
+        let overlapped: Option<Result<SigningKey, ArchiveVerificationFailure>> = scope.state.with_mutex { mut st =>
+            if st.completed_fetches != observed_fetches {
+                if st.last_fetch is .Some(last) {
+                    let res: Result<SigningKey, ArchiveVerificationFailure> = match last {
+                        .Ok(cached) => cached_keys_lookup(cached, key_id),
+                        .Err(e) => .Err(e),
+                    }
+                    return .Some(move res)
+                }
+            }
+            st.last_fetch = .None
+            .None
+        }
+        if move overlapped is .Some(res) {
+            return move res
+        }
+
+        let started_ns = std.sys.Clock.now()
+        let req = @codex-http-client@.transport.Request.new("GET", key_url)
+        req.response_body_limit_bytes = .Some(MAX_SIGNING_KEYS_RESPONSE_BYTES)
+        for h in headers {
+            req.headers.push(@codex-http-client@.request_body.Header {
+                name: h.0.clone(),
+                value: std.bytes.of_str(h.1),
+                sensitive: ascii_lower_str(h.0) == "authorization",
+            })
+        }
+        let resp_res = try @codex-http-client@.transport.HttpTransport.execute(move req)
+        let fetch_result: Result<CachedSigningKeys, ArchiveVerificationFailure> = match move resp_res {
+            .Ok(resp) => {
+                // Reject redirects indicated by Location header or non-2xx status
+                let body_vec = std.bytes.Bytes.into_vec(move resp.body)
+                let fetch_resp = SigningKeyFetchResponse {
+                    status: resp.status,
+                    final_url: key_url.clone(),
+                    content_length: .None,
+                    body: move body_vec,
+                }
+                validate_and_cache_response(fetch_resp, key_url, std.sys.Clock.now())
+            },
+            .Err(err) => match err {
+                .ResponseTooLarge { .. } => .Err(.InvalidSigningKeysResponse),
+                _ => .Err(.SigningKeysUnavailable),
+            },
+        }
+        let elapsed_ns = std.sys.Clock.now() - started_ns
+        let outcome = match fetch_result {
+            .Ok(_) => "success",
+            .Err(f) => f.as_str(),
+        }
+        record_fetch_metrics(metrics, outcome, elapsed_ns)
+
+        let key_result: Result<SigningKey, ArchiveVerificationFailure> = match fetch_result {
+            .Ok(cached) => cached_keys_lookup(cached, key_id),
+            .Err(e) => .Err(e),
+        }
+        scope.state.with_mutex { mut st =>
+            st.last_fetch = .Some(move fetch_result)
+            st.completed_fetches = st.completed_fetches + 1u64
+        }
+        move key_result
+    }
+}

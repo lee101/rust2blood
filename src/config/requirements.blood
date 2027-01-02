@@ -1,0 +1,3795 @@
+// Requirements TOML types, managed auth/application/browser/computer-use/gateway/execpolicy/
+// network/filesystem/otel/guardian requirements, ConfigRequirements, and multi-layer
+// requirements composition.
+
+// ============ Application Requirements ============
+
+@derive(std.Eq)
+pub struct ApplicationNetworkRequirementsToml {
+    pub enabled: bool = true
+    pub domains: Map<str, NetworkDomainPermissionToml> = Map.new<str, NetworkDomainPermissionToml>()
+}
+impl std.Default for ApplicationNetworkRequirementsToml { fn default() -> Self { ApplicationNetworkRequirementsToml {} } }
+
+@derive(std.Json)
+@std.Json(deny_unknown_fields)
+priv struct WireApplicationNetworkRequirementsToml {
+    enabled: Option<bool> = .None
+    domains: Map<str, NetworkDomainPermissionToml> = Map.new<str, NetworkDomainPermissionToml>()
+}
+
+priv fn is_valid_exact_ascii_domain(domain: str) -> bool {
+    if domain.is_empty() || domain.len() > 253 { return false }
+    let start: u64 = 0
+    let n = domain.len()
+    let i: u64 = 0
+    while i <= n {
+        if i == n || domain.byte(i) == 46 {
+            let len = i - start
+            if len == 0 || len > 63 { return false }
+            let first = domain.byte(start)
+            let last = domain.byte(i - 1)
+            if !is_ascii_alnum(first) || !is_ascii_alnum(last) { return false }
+            for j in start..i {
+                let b = domain.byte(j)
+                if !is_ascii_alnum(b) && b != 45 { return false }
+            }
+            start = i + 1
+        }
+        i += 1
+    }
+    true
+}
+
+priv fn is_ascii_alnum(b: u8) -> bool {
+    (b >= 48 && b <= 57) || (b >= 65 && b <= 90) || (b >= 97 && b <= 122)
+}
+
+impl std.Json for ApplicationNetworkRequirementsToml {
+    fn to_json(x: Self, mut out: [u8], mut at: u64) {
+        let w = WireApplicationNetworkRequirementsToml { enabled: .Some(x.enabled), domains: x.domains.clone() }
+        w.to_json(mut out, mut at)
+    }
+    fn from_json(bytes: [u8], mut at: u64) -> Self fails { std.json.Bad } {
+        ApplicationNetworkRequirementsToml.from_json_at(bytes, mut at, 0)?
+    }
+    fn from_json_at(bytes: [u8], mut at: u64, depth: u64) -> Self fails { std.json.Bad } {
+        let raw = WireApplicationNetworkRequirementsToml.from_json_at(bytes, mut at, depth)?
+        let domains = Map.new<str, NetworkDomainPermissionToml>()
+        let keys = raw.domains.keys()
+        keys.sort()
+        for domain in keys {
+            let .Some(perm) = raw.domains.lookup(domain) else { continue }
+            let stripped = if domain.ends_with(".") { "${domain[0..(domain.len() - 1)]}" } else { domain.clone() }
+            let norm = std.text.ascii_lower_str(stripped)
+            if !is_valid_exact_ascii_domain(norm) {
+                fail std.json.Bad {
+                    at,
+                    expected: "application.network.domains requires exact ASCII domain names without URLs, ports, or wildcards",
+                    found: .Str,
+                }
+            }
+            if domains.contains(norm) {
+                fail std.json.Bad {
+                    at,
+                    expected: "duplicate application.network domain after normalization: \"$domain\"",
+                    found: .Str,
+                }
+            }
+            domains.insert(move norm, perm)
+        }
+        ApplicationNetworkRequirementsToml {
+            enabled: match raw.enabled { .Some(v) => v, .None => true },
+            domains: move domains,
+        }
+    }
+    fn absent() -> Self fails { std.json.Bad } { ApplicationNetworkRequirementsToml.default() }
+}
+
+@derive(std.Eq)
+pub struct ApplicationStorageRequirementsToml {
+    pub default_project_parent: Option<@codex-utils-absolute-path@.AbsolutePathBuf> = .None
+    pub projectless_workspace_root: Option<@codex-utils-absolute-path@.AbsolutePathBuf> = .None
+}
+impl std.Default for ApplicationStorageRequirementsToml { fn default() -> Self { ApplicationStorageRequirementsToml {} } }
+
+pub fn ApplicationStorageRequirementsToml.is_empty(s: ApplicationStorageRequirementsToml) -> bool {
+    s.default_project_parent is .None && s.projectless_workspace_root is .None
+}
+
+pub fn ApplicationStorageRequirementsToml.apply_to_config(s: ApplicationStorageRequirementsToml, mut config: ConfigToml) {
+    if s.default_project_parent is .Some(p) {
+        let d = match config.desktop { .Some(m) => m.clone(), .None => Map.new<str, std.json.Value>() }
+        d.insert("defaultProjectParent", .Str { value: "${p.as_path()}" })
+        config.desktop = .Some(move d)
+    }
+    if s.projectless_workspace_root is .Some(p) {
+        let d = match config.desktop { .Some(m) => m.clone(), .None => Map.new<str, std.json.Value>() }
+        d.insert("projectlessWorkspaceRoot", .Str { value: "${p.as_path()}" })
+        config.desktop = .Some(move d)
+    }
+}
+
+pub fn ApplicationStorageRequirementsToml.exact_requirement_for_config_path(
+    s: ApplicationStorageRequirementsToml,
+    segments: [str],
+) -> Option<str> {
+    if s.default_project_parent is .Some(_) && config_paths_overlap(segments, ["desktop", "defaultProjectParent"]) {
+        return .Some("desktop.defaultProjectParent")
+    }
+    if s.projectless_workspace_root is .Some(_) && config_paths_overlap(segments, ["desktop", "projectlessWorkspaceRoot"]) {
+        return .Some("desktop.projectlessWorkspaceRoot")
+    }
+    .None
+}
+
+@derive(std.Json)
+@std.Json(deny_unknown_fields)
+priv struct WireApplicationStorageRequirementsToml {
+    default_project_parent: Option<str> = .None
+    projectless_workspace_root: Option<str> = .None
+}
+
+priv fn parse_abs_checked_no_rel(raw: str, at: u64) -> @codex-utils-absolute-path@.AbsolutePathBuf fails { std.json.Bad } {
+    if !std.path.is_abs(raw) {
+        fail std.json.Bad { at, expected: "absolute path", found: .Str }
+    }
+    let norm = std.path.normalize(raw)
+    // Construct via JSON decode of normalized absolute path string.
+    std.json.decode<@codex-utils-absolute-path@.AbsolutePathBuf>(std.json.encode(norm))?
+}
+
+impl std.Json for ApplicationStorageRequirementsToml {
+    fn to_json(x: Self, mut out: [u8], mut at: u64) {
+        let w = WireApplicationStorageRequirementsToml {
+            default_project_parent: match x.default_project_parent { .Some(p) => .Some("${p.as_path()}"), .None => .None },
+            projectless_workspace_root: match x.projectless_workspace_root { .Some(p) => .Some("${p.as_path()}"), .None => .None },
+        }
+        w.to_json(mut out, mut at)
+    }
+    fn from_json(bytes: [u8], mut at: u64) -> Self fails { std.json.Bad } {
+        ApplicationStorageRequirementsToml.from_json_at(bytes, mut at, 0)?
+    }
+    fn from_json_at(bytes: [u8], mut at: u64, depth: u64) -> Self fails { std.json.Bad } {
+        let w = WireApplicationStorageRequirementsToml.from_json_at(bytes, mut at, depth)?
+        let dpp: Option<@codex-utils-absolute-path@.AbsolutePathBuf> = match w.default_project_parent {
+            .Some(raw) => .Some(parse_abs_checked_no_rel(raw, at)?),
+            .None => .None,
+        }
+        let pwr: Option<@codex-utils-absolute-path@.AbsolutePathBuf> = match w.projectless_workspace_root {
+            .Some(raw) => .Some(parse_abs_checked_no_rel(raw, at)?),
+            .None => .None,
+        }
+        ApplicationStorageRequirementsToml {
+            default_project_parent: move dpp,
+            projectless_workspace_root: move pwr,
+        }
+    }
+    fn absent() -> Self fails { std.json.Bad } { ApplicationStorageRequirementsToml.default() }
+}
+
+@derive(std.Eq, std.Json)
+@std.Json(deny_unknown_fields)
+pub struct ApplicationRequirementsToml {
+    pub network: Option<ApplicationNetworkRequirementsToml> = .None
+    pub storage: Option<ApplicationStorageRequirementsToml> = .None
+}
+impl std.Default for ApplicationRequirementsToml { fn default() -> Self { ApplicationRequirementsToml {} } }
+
+// ============ ManagedAuthPolicy ============
+
+@derive(std.Eq)
+pub struct ManagedAuthPolicy {
+    pub allowed_login_methods: Option<Vec<@codex-protocol@.ForcedLoginMethod>> = .None
+    pub allowed_chatgpt_workspaces: Option<Vec<str>> = .None
+}
+impl std.Default for ManagedAuthPolicy { fn default() -> Self { ManagedAuthPolicy {} } }
+
+pub fn ManagedAuthPolicy.effective_chatgpt_workspaces(
+    p: ManagedAuthPolicy,
+    forced_workspaces: Option<Vec<str>>,
+) -> Option<Vec<str>> {
+    match (forced_workspaces, p.allowed_chatgpt_workspaces) {
+        (.Some(forced), .Some(allowed)) => {
+            let out = Vec.new<str>()
+            for fw in forced {
+                let found = false
+                for aw in allowed { if aw == fw { found = true; break } }
+                if found { out.push(fw.clone()) }
+            }
+            .Some(move out)
+        },
+        (.Some(forced), .None) => .Some(forced.clone()),
+        (.None, .Some(allowed)) => .Some(allowed.clone()),
+        (.None, .None) => .None,
+    }
+}
+
+pub fn ManagedAuthPolicy.allows_login_method(
+    p: ManagedAuthPolicy,
+    method: @codex-protocol@.ForcedLoginMethod,
+    forced_login_method: Option<@codex-protocol@.ForcedLoginMethod>,
+    forced_workspaces: Option<Vec<str>>,
+) -> bool {
+    if forced_login_method is .Some(f) {
+        if f != method { return false }
+    }
+    if p.allowed_login_methods is .Some(allowed) {
+        let ok = false
+        for m in allowed { if m == method { ok = true; break } }
+        if !ok { return false }
+    }
+    if method == .Chatgpt {
+        if p.effective_chatgpt_workspaces(forced_workspaces) is .Some(ws) {
+            if ws.is_empty() { return false }
+        }
+    }
+    true
+}
+
+pub fn ManagedAuthPolicy.allowed_login_methods(
+    p: ManagedAuthPolicy,
+    forced_login_method: Option<@codex-protocol@.ForcedLoginMethod>,
+    forced_workspaces: Option<Vec<str>>,
+) -> Vec<@codex-protocol@.ForcedLoginMethod> {
+    let out = Vec.new<@codex-protocol@.ForcedLoginMethod>()
+    for m in [@codex-protocol@.ForcedLoginMethod.Api, @codex-protocol@.ForcedLoginMethod.Chatgpt] {
+        if p.allows_login_method(m, forced_login_method, forced_workspaces.clone()) {
+            out.push(m)
+        }
+    }
+    move out
+}
+
+// ============ Browser / Computer Use / In-App Browser Requirements ============
+
+@derive(Copy, std.Eq, std.Json)
+pub enum BrowserUseAccessApprovalLifetimeToml {
+    @std.Json(rename: "turn") Turn,
+    @std.Json(rename: "thread") Thread,
+}
+
+@derive(std.Eq, std.Json)
+pub struct BrowserUseOriginPolicyToml {
+    pub access: Option<AllowDenyRequirementToml> = .None
+    pub downloads: Option<AllowDenyRequirementToml> = .None
+    pub uploads: Option<AllowDenyRequirementToml> = .None
+    pub full_cdp_access: Option<AllowDenyRequirementToml> = .None
+    pub auto_review: Option<AllowDenyRequirementToml> = .None
+    pub persistent_approval: Option<bool> = .None
+    pub access_approval_lifetime: Option<BrowserUseAccessApprovalLifetimeToml> = .None
+}
+impl std.Default for BrowserUseOriginPolicyToml { fn default() -> Self { BrowserUseOriginPolicyToml {} } }
+
+pub fn BrowserUseOriginPolicyToml.is_empty(p: BrowserUseOriginPolicyToml) -> bool {
+    p.access is .None && p.downloads is .None && p.uploads is .None
+        && p.full_cdp_access is .None && p.auto_review is .None
+        && p.persistent_approval is .None && p.access_approval_lifetime is .None
+}
+
+@derive(std.Eq, std.Json)
+@std.Json(deny_unknown_fields)
+pub struct RequestHeaderToml {
+    pub name: str
+    pub value: str
+}
+
+@derive(std.Eq, std.Json)
+pub struct BrowserUseExtensionRequirementsToml {
+    pub request_headers: Option<Vec<RequestHeaderToml>> = .None
+}
+impl std.Default for BrowserUseExtensionRequirementsToml { fn default() -> Self { BrowserUseExtensionRequirementsToml {} } }
+
+@derive(std.Eq, std.Json)
+pub struct BrowserUseRequirementsToml {
+    pub extension: Option<BrowserUseExtensionRequirementsToml> = .None
+    pub allow_webmcp: Option<bool> = .None
+    pub bypass_network_sandbox_policy: Option<bool> = .None
+    pub allow_history_access: Option<bool> = .None
+    pub disable_auto_review: Option<bool> = .None
+    pub allow_global_persistent_approval: Option<bool> = .None
+    pub default_origin_policy: Option<BrowserUseOriginPolicyToml> = .None
+    pub origins: Option<Map<str, BrowserUseOriginPolicyToml>> = .None
+}
+impl std.Default for BrowserUseRequirementsToml { fn default() -> Self { BrowserUseRequirementsToml {} } }
+
+pub fn BrowserUseRequirementsToml.is_empty(b: BrowserUseRequirementsToml) -> bool {
+    if b.extension is .Some(ext) {
+        if ext.request_headers is .Some(_) { return false }
+    }
+    if b.allow_webmcp is .Some(_) || b.bypass_network_sandbox_policy is .Some(_)
+        || b.allow_history_access is .Some(_) || b.disable_auto_review is .Some(_)
+        || b.allow_global_persistent_approval is .Some(_) {
+        return false
+    }
+    if b.default_origin_policy is .Some(pol) {
+        if !pol.is_empty() { return false }
+    }
+    if b.origins is .Some(orig) {
+        for k in orig.keys() {
+            if orig.lookup(k) is .Some(p) {
+                if !p.is_empty() { return false }
+            }
+        }
+    }
+    true
+}
+
+@derive(std.Eq, std.Json)
+pub struct ComputerUseMacosRequirementsToml {
+    pub bundle_ids: Option<Map<str, AllowDenyRequirementToml>> = .None
+}
+impl std.Default for ComputerUseMacosRequirementsToml { fn default() -> Self { ComputerUseMacosRequirementsToml {} } }
+
+@derive(std.Eq, std.Json)
+pub struct ComputerUseWindowsExeRequirementToml {
+    pub publisher_name: str
+    pub product_name: str
+    pub binary_name: Option<str> = .None
+    pub access: AllowDenyRequirementToml
+}
+
+@derive(std.Eq, std.Json)
+pub struct ComputerUseWindowsRequirementsToml {
+    pub aumids: Option<Map<str, AllowDenyRequirementToml>> = .None
+    pub exes: Option<Vec<ComputerUseWindowsExeRequirementToml>> = .None
+}
+impl std.Default for ComputerUseWindowsRequirementsToml { fn default() -> Self { ComputerUseWindowsRequirementsToml {} } }
+
+@derive(std.Eq, std.Json)
+pub struct ComputerUseRequirementsToml {
+    pub allow_locked_computer_use: Option<bool> = .None
+    pub allow_persistent_approval: Option<bool> = .None
+    pub default_app_access: Option<AllowDenyRequirementToml> = .None
+    pub macos: Option<ComputerUseMacosRequirementsToml> = .None
+    pub windows: Option<ComputerUseWindowsRequirementsToml> = .None
+}
+impl std.Default for ComputerUseRequirementsToml { fn default() -> Self { ComputerUseRequirementsToml {} } }
+
+pub fn ComputerUseRequirementsToml.is_empty(c: ComputerUseRequirementsToml) -> bool {
+    if c.allow_locked_computer_use is .Some(_) || c.allow_persistent_approval is .Some(_) || c.default_app_access is .Some(_) {
+        return false
+    }
+    if c.macos is .Some(m) {
+        if m.bundle_ids is .Some(bids) {
+            if !bids.is_empty() { return false }
+        }
+    }
+    if c.windows is .Some(w) {
+        if w.aumids is .Some(a) { if !a.is_empty() { return false } }
+        if w.exes is .Some(e) { if !e.is_empty() { return false } }
+    }
+    true
+}
+
+@derive(std.Eq, std.Json)
+pub struct InAppBrowserRequirementsToml {
+    pub allow_external_browser_settings_import: Option<bool> = .None
+}
+impl std.Default for InAppBrowserRequirementsToml { fn default() -> Self { InAppBrowserRequirementsToml {} } }
+
+// ============ ConfigServer & Gateway ============
+
+@derive(std.Eq, std.Json)
+@std.Json(deny_unknown_fields)
+pub struct OAuthDiscoveryOverrides {
+    pub client_id: Option<str> = .None
+    pub scopes: Option<Vec<str>> = .None
+    pub resource: Option<str> = .None
+    pub redirect_port: Option<u16> = .None
+    pub device_authorization_url: Option<str> = .None
+}
+impl std.Default for OAuthDiscoveryOverrides { fn default() -> Self { OAuthDiscoveryOverrides {} } }
+
+@derive(std.Eq)
+pub enum ConfigServerOAuth {
+    Explicit(@codex-model-provider-info@.OAuthSessionConfig),
+    Discover(OAuthDiscoveryOverrides),
+}
+
+impl std.Json for ConfigServerOAuth {
+    fn to_json(x: Self, mut out: [u8], mut at: u64) {
+        match x {
+            .Explicit(o) => o.to_json(mut out, mut at),
+            .Discover(d) => d.to_json(mut out, mut at),
+        }
+    }
+    fn from_json(bytes: [u8], mut at: u64) -> Self fails { std.json.Bad } {
+        ConfigServerOAuth.from_json_at(bytes, mut at, 0)?
+    }
+    fn from_json_at(bytes: [u8], mut at: u64, depth: u64) -> Self fails { std.json.Bad } {
+        let saved = at
+        if (try @codex-model-provider-info@.OAuthSessionConfig.from_json_at(bytes, mut saved, depth)) is .Ok(exp) {
+            at = saved
+            return .Explicit(move exp)
+        }
+        let d = OAuthDiscoveryOverrides.from_json_at(bytes, mut at, depth)?
+        .Discover(move d)
+    }
+    fn absent() -> Self fails { std.json.Bad } {
+        fail std.json.Bad { at: 0, expected: "ConfigServerOAuth", found: .Missing }
+    }
+}
+
+@derive(std.Eq)
+pub struct ConfigServer {
+    pub base_url: str
+    pub oauth: Option<ConfigServerOAuth> = .None
+}
+
+@derive(std.Json)
+@std.Json(deny_unknown_fields)
+priv struct WireConfigServer {
+    base_url: str
+    oauth: Option<ConfigServerOAuth> = .None
+}
+
+priv fn validate_https_endpoint(value: str) fails { TomlError } {
+    match @codex-http-client@.validate_endpoint_url(value, "config_server") {
+        .Ok(url) => {
+            if url.scheme != "https" {
+                fail TomlError.new("config_server URLs must use HTTPS without userinfo or fragments")
+            }
+        },
+        .Err(_) => fail TomlError.new("config_server URLs must use HTTPS without userinfo or fragments"),
+    }
+}
+
+pub fn ConfigServer.explicit_oauth(s: ConfigServer) -> Option<@codex-model-provider-info@.OAuthSessionConfig> {
+    if s.oauth is .Some(.Explicit(o)) { return .Some(o.clone()) }
+    .None
+}
+
+pub fn ConfigServer.validated_base_url(s: ConfigServer) -> str fails { TomlError } {
+    let endpoint = match @codex-http-client@.validate_endpoint_url(s.base_url, "config_server") {
+        .Ok(u) => u,
+        .Err(msg) => fail TomlError.new(msg),
+    }
+    if endpoint.query is .Some(_) {
+        fail TomlError.new("config_server.base_url must not contain a query")
+    }
+    if s.oauth is .Some(oauth) {
+        let client_id: Option<str> = .None
+        let port: Option<u16> = .None
+        let device_url: Option<str> = .None
+        match oauth {
+            .Explicit(o) => {
+                validate_https_endpoint(o.authorization_url)?
+                validate_https_endpoint(o.token_url)?
+                client_id = .Some(o.client_id.clone())
+                port = o.redirect_port
+                device_url = o.device_authorization_url.clone()
+            },
+            .Discover(d) => {
+                client_id = d.client_id.clone()
+                port = d.redirect_port
+                device_url = d.device_authorization_url.clone()
+            },
+        }
+        if device_url is .Some(du) { validate_https_endpoint(du)? }
+        let bad_cid = match client_id { .Some(id) => id.trim().is_empty(), .None => false }
+        if bad_cid || port == .Some(0) {
+            fail TomlError.new("config_server OAuth requires a client ID and a nonzero redirect port when specified")
+        }
+    }
+    endpoint.text.clone()
+}
+
+impl std.Json for ConfigServer {
+    fn to_json(x: Self, mut out: [u8], mut at: u64) {
+        let w = WireConfigServer { base_url: x.base_url.clone(), oauth: x.oauth.clone() }
+        w.to_json(mut out, mut at)
+    }
+    fn from_json(bytes: [u8], mut at: u64) -> Self fails { std.json.Bad } {
+        ConfigServer.from_json_at(bytes, mut at, 0)?
+    }
+    fn from_json_at(bytes: [u8], mut at: u64, depth: u64) -> Self fails { std.json.Bad } {
+        let w = WireConfigServer.from_json_at(bytes, mut at, depth)?
+        let srv = ConfigServer { base_url: move w.base_url, oauth: move w.oauth }
+        let _ = srv.validated_base_url() catch {
+            err => fail std.json.Bad { at, expected: err.message, found: .Other }
+        }
+        move srv
+    }
+    fn absent() -> Self fails { std.json.Bad } {
+        fail std.json.Bad { at: 0, expected: "ConfigServer", found: .Missing }
+    }
+}
+
+@derive(std.Eq)
+pub struct ConfigServerResolution {
+    pub outbound_proxy_policy: @codex-http-client@.factory.OutboundProxyPolicy
+    pub system_proxy_fallback: bool
+    pub configured: ConfigServer
+    pub resolved: ConfigServer
+}
+
+@derive(std.Eq)
+pub struct GatewayAuthToml {
+    pub delivery: @codex-model-provider-info@.GatewayOAuthDelivery = .Header { name: "Authorization", scheme: "Bearer" }
+    pub oauth: ConfigServerOAuth
+}
+
+@derive(std.Eq)
+pub struct GatewayRequirementsToml {
+    pub name: Option<str> = .None
+    pub base_url: @codex-utils-redacted-string@.RedactedString
+    pub requires_openai_auth: bool = false
+    pub auth: Option<GatewayAuthToml> = .None
+}
+
+impl std.Json for GatewayRequirementsToml {
+    fn to_json(x: Self, mut out: [u8], mut at: u64) {
+        std.json.put(mut out, mut at, "{")
+        let comma = false
+        if x.name is .Some(n) {
+            std.json.put(mut out, mut at, "\"name\":"); n.to_json(mut out, mut at); comma = true
+        }
+        if comma { std.json.put(mut out, mut at, ",") }; comma = true
+        std.json.put(mut out, mut at, "\"base_url\":"); x.base_url.to_json(mut out, mut at)
+        if x.requires_openai_auth {
+            std.json.put(mut out, mut at, ",\"requires_openai_auth\":true")
+        }
+        if x.auth is .Some(a) {
+            std.json.put(mut out, mut at, ",\"auth\":")
+            let raw_o = std.json.encode(a.oauth)
+            let raw_d = std.json.encode(a.delivery)
+            if raw_o.len() >= 2 && raw_o.byte(raw_o.len() - 1) == 125 {
+                std.json.put(mut out, mut at, raw_o[0..(raw_o.len() - 1)])
+                if raw_o.len() > 2 { std.json.put(mut out, mut at, ",") }
+                std.json.put(mut out, mut at, "\"delivery\":")
+                std.json.put(mut out, mut at, raw_d)
+                std.json.put(mut out, mut at, "}")
+            } else {
+                std.json.put(mut out, mut at, "{}")
+            }
+        }
+        std.json.put(mut out, mut at, "}")
+    }
+    fn from_json(bytes: [u8], mut at: u64) -> Self fails { std.json.Bad } {
+        GatewayRequirementsToml.from_json_at(bytes, mut at, 0)?
+    }
+    fn from_json_at(bytes: [u8], mut at: u64, depth: u64) -> Self fails { std.json.Bad } {
+        let jv = std.Json.from_json_at<std.json.Value>(bytes, mut at, depth)?
+        let .Object { keys, values } = jv else {
+            fail std.json.Bad { at, expected: "GatewayRequirementsToml", found: .Other }
+        }
+        let name: Option<str> = .None
+        let base_url: Option<@codex-utils-redacted-string@.RedactedString> = .None
+        let requires_openai_auth = false
+        let auth: Option<GatewayAuthToml> = .None
+        for i in 0u64..keys.len() {
+            let k = keys[i]
+            let raw = std.json.encode(values[i])
+            if k == "name" { name = std.json.decode<Option<str>>(raw)? }
+            else if k == "base_url" { base_url = .Some(std.json.decode<@codex-utils-redacted-string@.RedactedString>(raw)?) }
+            else if k == "requires_openai_auth" { requires_openai_auth = std.json.decode<bool>(raw)? }
+            else if k == "auth" {
+                let .Object { keys: akeys, values: avals } = values[i] else {
+                    fail std.json.Bad { at, expected: "gateway.auth object", found: .Other }
+                }
+                let delivery: @codex-model-provider-info@.GatewayOAuthDelivery = .Header { name: "Authorization", scheme: "Bearer" }
+                let rest_keys = std.buf.new<str>()
+                let rest_vals = std.buf.new<std.json.Value>()
+                for j in 0u64..akeys.len() {
+                    if akeys[j] == "delivery" {
+                        delivery = std.json.decode<@codex-model-provider-info@.GatewayOAuthDelivery>(std.json.encode(avals[j]))?
+                    } else {
+                        std.buf.push(mut rest_keys, akeys[j].clone())
+                        std.buf.push(mut rest_vals, avals[j].clone())
+                    }
+                }
+                let oauth_json = std.json.encode(std.json.Value.Object { keys: move rest_keys, values: move rest_vals })
+                let oauth = std.json.decode<ConfigServerOAuth>(oauth_json)?
+                auth = .Some(GatewayAuthToml { delivery: move delivery, oauth: move oauth })
+            } else {
+                fail std.json.Bad { at, expected: "known gateway field", found: .Other }
+            }
+        }
+        let .Some(bu) = base_url else {
+            fail std.json.Bad { at, expected: "gateway.base_url", found: .Missing }
+        }
+        GatewayRequirementsToml { name: move name, base_url: move bu, requires_openai_auth, auth: move auth }
+    }
+    fn absent() -> Self fails { std.json.Bad } {
+        fail std.json.Bad { at: 0, expected: "GatewayRequirementsToml", found: .Missing }
+    }
+}
+
+// ============ Workspace Announcements ============
+
+@derive(std.Eq, std.Json)
+pub struct WorkspaceAnnouncementToml {
+    pub id: str
+    pub message: str
+    pub title: Option<str> = .None
+    pub button_label: Option<str> = .None
+}
+
+priv fn utf8_char_count(s: str) -> u64 {
+    let count: u64 = 0
+    for i in 0u64..s.len() {
+        if (s.byte(i) & 0xC0) != 0x80 { count += 1 }
+    }
+    count
+}
+
+pub fn validate_workspace_announcements(list: [WorkspaceAnnouncementToml]) fails { TomlError } {
+    let ids = Map.new<str, bool>()
+    for i in 0u64..list.len {
+        let a = list[i]
+        if a.id.trim().is_empty() || ids.contains(a.id) {
+            fail TomlError.new("workspace_announcements[$i].id must be nonblank and unique")
+        }
+        ids.insert(a.id.clone(), true)
+        if a.message.trim().is_empty() || utf8_char_count(a.message) > 500 {
+            fail TomlError.new("workspace_announcements[$i].message must be nonblank and at most 500 characters")
+        }
+        if a.title is .Some(t) {
+            if t.trim().is_empty() || utf8_char_count(t) > 100 {
+                fail TomlError.new("workspace_announcements[$i].title must be nonblank and at most 100 characters")
+            }
+        }
+        if a.button_label is .Some(bl) {
+            if bl.trim().is_empty() || utf8_char_count(bl) > 100 {
+                fail TomlError.new("workspace_announcements[$i].button_label must be nonblank and at most 100 characters")
+            }
+        }
+    }
+}
+
+// ============ Requirements ExecPolicy ============
+
+@derive(Copy, std.Eq, std.Json)
+pub enum RequirementsExecPolicyDecisionToml {
+    @std.Json(rename: "allow") Allow,
+    @std.Json(rename: "prompt") Prompt,
+    @std.Json(rename: "prompt-user") PromptUser,
+    @std.Json(rename: "forbidden") Forbidden,
+}
+
+@derive(std.Eq, std.Json)
+pub struct RequirementsExecPolicyPatternTokenToml {
+    pub token: Option<str> = .None
+    pub any_of: Option<Vec<str>> = .None
+}
+
+@derive(std.Eq, std.Json)
+pub struct RequirementsExecPolicyPrefixRuleToml {
+    pub canonical_matching: bool = false
+    pub pattern: Vec<RequirementsExecPolicyPatternTokenToml>
+    pub decision: Option<RequirementsExecPolicyDecisionToml> = .None
+    pub justification: Option<str> = .None
+}
+
+@derive(std.Eq, std.Json)
+pub struct RequirementsExecPolicyToml {
+    pub prefix_rules: Vec<RequirementsExecPolicyPrefixRuleToml>
+}
+
+@derive(std.Eq)
+pub enum RequirementsExecPolicyParseError {
+    EmptyPrefixRules,
+    EmptyPattern { rule_index: u64 },
+    InvalidPatternToken { rule_index: u64, token_index: u64, reason: str },
+    EmptyJustification { rule_index: u64 },
+    MissingDecision { rule_index: u64 },
+    AllowDecisionNotAllowed { rule_index: u64 },
+}
+
+pub fn exec_policy_parse_error_to_string(e: RequirementsExecPolicyParseError) -> str {
+    match e {
+        .EmptyPrefixRules => "rules prefix_rules cannot be empty",
+        .EmptyPattern { rule_index } => "rules prefix_rule at index $rule_index has an empty pattern",
+        .InvalidPatternToken { rule_index, token_index, reason } => "rules prefix_rule at index $rule_index has an invalid pattern token at index $token_index: $reason",
+        .EmptyJustification { rule_index } => "rules prefix_rule at index $rule_index has an empty justification",
+        .MissingDecision { rule_index } => "rules prefix_rule at index $rule_index is missing a decision",
+        .AllowDecisionNotAllowed { rule_index } => "rules prefix_rule at index $rule_index has decision 'allow', which is not permitted in requirements.toml: Codex merges these rules with other config and uses the most restrictive result (use 'prompt', 'prompt-user', or 'forbidden')",
+    }
+}
+
+impl std.Show for RequirementsExecPolicyParseError {
+    fn show(e: Self, mut out: str) { out.push(exec_policy_parse_error_to_string(e)) }
+}
+
+priv fn parse_exec_pattern_token(
+    tok: RequirementsExecPolicyPatternTokenToml,
+    rule_index: u64,
+    token_index: u64,
+) -> @codex-execpolicy-rules@.PatternToken fails { RequirementsExecPolicyParseError } {
+    match (tok.token, tok.any_of) {
+        (.Some(single), .None) => {
+            if single.trim().is_empty() {
+                fail .InvalidPatternToken { rule_index, token_index, reason: "token cannot be empty" }
+            }
+            .Single(single.clone())
+        },
+        (.None, .Some(alts)) => {
+            if alts.is_empty() {
+                fail .InvalidPatternToken { rule_index, token_index, reason: "any_of cannot be empty" }
+            }
+            for alt in alts {
+                if alt.trim().is_empty() {
+                    fail .InvalidPatternToken { rule_index, token_index, reason: "any_of cannot include empty tokens" }
+                }
+            }
+            .Alts(alts.clone())
+        },
+        (.Some(_), .Some(_)) => fail .InvalidPatternToken { rule_index, token_index, reason: "set either token or any_of, not both" },
+        (.None, .None) => fail .InvalidPatternToken { rule_index, token_index, reason: "set either token or any_of" },
+    }
+}
+
+pub fn RequirementsExecPolicyToml.to_policy(r: RequirementsExecPolicyToml) -> @codex-execpolicy-rules@.Policy fails { RequirementsExecPolicyParseError } {
+    if r.prefix_rules.is_empty() { fail .EmptyPrefixRules }
+    let by_prog = Map.new<str, Vec<@codex-execpolicy-rules@.PrefixRule>>()
+    for rule_index in 0u64..r.prefix_rules.len() {
+        let rule = r.prefix_rules[rule_index]
+        if rule.justification is .Some(j) {
+            if j.trim().is_empty() { fail .EmptyJustification { rule_index } }
+        }
+        if rule.pattern.is_empty() { fail .EmptyPattern { rule_index } }
+        let tokens = Vec.with_capacity<@codex-execpolicy-rules@.PatternToken>(rule.pattern.len())
+        for ti in 0u64..rule.pattern.len() {
+            tokens.push(parse_exec_pattern_token(rule.pattern[ti], rule_index, ti)?)
+        }
+        let decision: @codex-execpolicy-rules@.Decision = match rule.decision {
+            .Some(.Allow) => fail .AllowDecisionNotAllowed { rule_index },
+            .Some(.Prompt) => .Prompt,
+            .Some(.PromptUser) => .PromptUser,
+            .Some(.Forbidden) => .Forbidden,
+            .None => fail .MissingDecision { rule_index },
+        }
+        let first_alts = tokens[0].alternatives()
+        let rest = Vec.with_capacity<@codex-execpolicy-rules@.PatternToken>(tokens.len() - 1)
+        for ti in 1u64..tokens.len() { rest.push(tokens[ti].clone()) }
+        for head in first_alts {
+            let pr = @codex-execpolicy-rules@.PrefixRule {
+                pattern: @codex-execpolicy-rules@.PrefixPattern {
+                    canonical_matching: rule.canonical_matching,
+                    first: head.clone(),
+                    rest: rest.clone(),
+                },
+                decision,
+                justification: rule.justification.clone(),
+            }
+            let list = match by_prog.lookup(head) {
+                .Some(existing) => existing.clone(),
+                .None => Vec.new<@codex-execpolicy-rules@.PrefixRule>(),
+            }
+            list.push(move pr)
+            by_prog.insert(head.clone(), move list)
+        }
+    }
+    @codex-execpolicy-rules@.Policy.new(move by_prog)
+}
+
+pub fn RequirementsExecPolicyToml.to_requirements_policy(r: RequirementsExecPolicyToml) -> @codex-execpolicy-rules@.RequirementsExecPolicy fails { RequirementsExecPolicyParseError } {
+    @codex-execpolicy-rules@.RequirementsExecPolicy.new(r.to_policy()?)
+}
+
+// ============ Marketplace, Network, Filesystem, Permissions Requirements ============
+
+@derive(Copy, std.Eq, std.Json)
+pub enum MarketplaceAllowedSourceKind {
+    @std.Json(rename: "git") Git,
+    @std.Json(rename: "host_pattern") HostPattern,
+    @std.Json(rename: "local") Local,
+}
+
+@derive(std.Eq, std.Json)
+@std.Json(deny_unknown_fields)
+pub struct MarketplaceAllowedSourceToml {
+    pub source: Option<MarketplaceAllowedSourceKind> = .None
+    pub url: Option<str> = .None
+    @std.Json(rename: "ref") pub ref_name: Option<str> = .None
+    pub host_pattern: Option<str> = .None
+    pub path: Option<str> = .None
+}
+
+@derive(std.Eq, std.Json)
+@std.Json(deny_unknown_fields)
+pub struct MarketplaceRequirementsToml {
+    pub restrict_to_allowed_sources: Option<bool> = .None
+    pub allowed_sources: Map<str, MarketplaceAllowedSourceToml> = Map.new<str, MarketplaceAllowedSourceToml>()
+}
+impl std.Default for MarketplaceRequirementsToml { fn default() -> Self { MarketplaceRequirementsToml {} } }
+pub fn MarketplaceRequirementsToml.is_empty(m: MarketplaceRequirementsToml) -> bool {
+    m.restrict_to_allowed_sources is .None && m.allowed_sources.is_empty()
+}
+
+@derive(std.Eq, std.Json)
+pub struct NetworkHeaderInjectionToml {
+    pub host: str
+    pub methods: Vec<str>
+    pub path_prefixes: Vec<str>
+    pub headers: Map<str, str>
+}
+
+@derive(std.Eq)
+pub struct NetworkRequirementsToml {
+    pub enabled: Option<bool> = .None
+    pub http_port: Option<u16> = .None
+    pub socks_port: Option<u16> = .None
+    pub allow_upstream_proxy: Option<bool> = .None
+    pub transparent_tcp: Option<bool> = .None
+    pub dangerously_allow_non_loopback_proxy: Option<bool> = .None
+    pub dangerously_allow_all_unix_sockets: Option<bool> = .None
+    pub domains: Option<NetworkDomainPermissionsToml> = .None
+    pub review_domains: Option<Vec<str>> = .None
+    pub managed_allowed_domains_only: Option<bool> = .None
+    pub unix_sockets: Option<NetworkUnixSocketPermissionsToml> = .None
+    pub allow_local_binding: Option<bool> = .None
+    pub header_injections: Option<Vec<NetworkHeaderInjectionToml>> = .None
+}
+impl std.Default for NetworkRequirementsToml { fn default() -> Self { NetworkRequirementsToml {} } }
+
+@derive(std.Json)
+priv struct RawNetworkRequirementsToml {
+    enabled: Option<bool> = .None
+    http_port: Option<u16> = .None
+    socks_port: Option<u16> = .None
+    allow_upstream_proxy: Option<bool> = .None
+    transparent_tcp: Option<bool> = .None
+    dangerously_allow_non_loopback_proxy: Option<bool> = .None
+    dangerously_allow_all_unix_sockets: Option<bool> = .None
+    domains: Option<NetworkDomainPermissionsToml> = .None
+    review_domains: Option<Vec<str>> = .None
+    allowed_domains: Option<Vec<str>> = .None
+    managed_allowed_domains_only: Option<bool> = .None
+    denied_domains: Option<Vec<str>> = .None
+    unix_sockets: Option<NetworkUnixSocketPermissionsToml> = .None
+    allow_unix_sockets: Option<Vec<str>> = .None
+    allow_local_binding: Option<bool> = .None
+    header_injections: Option<Vec<NetworkHeaderInjectionToml>> = .None
+}
+
+priv fn legacy_domain_permissions_from_lists(
+    allowed_domains: Option<Vec<str>>,
+    denied_domains: Option<Vec<str>>,
+) -> Option<NetworkDomainPermissionsToml> {
+    let entries = Map.new<str, NetworkDomainPermissionToml>()
+    if allowed_domains is .Some(a) {
+        for p in a { entries.insert(p.clone(), .Allow) }
+    }
+    if denied_domains is .Some(d) {
+        for p in d { entries.insert(p.clone(), .Deny) }
+    }
+    if entries.is_empty() { return .None }
+    .Some(NetworkDomainPermissionsToml { entries: move entries })
+}
+
+priv fn legacy_unix_socket_permissions_from_list(
+    allow_unix_sockets: Option<Vec<str>>,
+) -> Option<NetworkUnixSocketPermissionsToml> {
+    let entries = Map.new<str, NetworkUnixSocketPermissionToml>()
+    if allow_unix_sockets is .Some(list) {
+        for path in list { entries.insert(path.clone(), .Allow) }
+    }
+    if entries.is_empty() { return .None }
+    .Some(NetworkUnixSocketPermissionsToml { entries: move entries })
+}
+
+impl std.Json for NetworkRequirementsToml {
+    fn to_json(x: Self, mut out: [u8], mut at: u64) {
+        let raw = RawNetworkRequirementsToml {
+            enabled: x.enabled, http_port: x.http_port, socks_port: x.socks_port,
+            allow_upstream_proxy: x.allow_upstream_proxy, transparent_tcp: x.transparent_tcp,
+            dangerously_allow_non_loopback_proxy: x.dangerously_allow_non_loopback_proxy,
+            dangerously_allow_all_unix_sockets: x.dangerously_allow_all_unix_sockets,
+            domains: x.domains.clone(), review_domains: x.review_domains.clone(),
+            managed_allowed_domains_only: x.managed_allowed_domains_only,
+            unix_sockets: x.unix_sockets.clone(), allow_local_binding: x.allow_local_binding,
+            header_injections: x.header_injections.clone(),
+        }
+        raw.to_json(mut out, mut at)
+    }
+    fn from_json(bytes: [u8], mut at: u64) -> Self fails { std.json.Bad } {
+        NetworkRequirementsToml.from_json_at(bytes, mut at, 0)?
+    }
+    fn from_json_at(bytes: [u8], mut at: u64, depth: u64) -> Self fails { std.json.Bad } {
+        let raw = RawNetworkRequirementsToml.from_json_at(bytes, mut at, depth)?
+        if raw.domains is .Some(_) && (raw.allowed_domains is .Some(_) || raw.denied_domains is .Some(_)) {
+            fail std.json.Bad {
+                at,
+                expected: "`domains` cannot be combined with legacy `allowed_domains` or `denied_domains` in managed network requirements",
+                found: .Other,
+            }
+        }
+        if raw.unix_sockets is .Some(_) && raw.allow_unix_sockets is .Some(_) {
+            fail std.json.Bad {
+                at,
+                expected: "`unix_sockets` cannot be combined with legacy `allow_unix_sockets` in managed network requirements",
+                found: .Other,
+            }
+        }
+        let domains: Option<NetworkDomainPermissionsToml> = match raw.domains {
+            .Some(d) => .Some(move d),
+            .None => legacy_domain_permissions_from_lists(raw.allowed_domains, raw.denied_domains),
+        }
+        let unix_sockets: Option<NetworkUnixSocketPermissionsToml> = match raw.unix_sockets {
+            .Some(u) => .Some(move u),
+            .None => legacy_unix_socket_permissions_from_list(raw.allow_unix_sockets),
+        }
+        NetworkRequirementsToml {
+            enabled: raw.enabled, http_port: raw.http_port, socks_port: raw.socks_port,
+            allow_upstream_proxy: raw.allow_upstream_proxy, transparent_tcp: raw.transparent_tcp,
+            dangerously_allow_non_loopback_proxy: raw.dangerously_allow_non_loopback_proxy,
+            dangerously_allow_all_unix_sockets: raw.dangerously_allow_all_unix_sockets,
+            domains: move domains, review_domains: move raw.review_domains,
+            managed_allowed_domains_only: raw.managed_allowed_domains_only,
+            unix_sockets: move unix_sockets, allow_local_binding: raw.allow_local_binding,
+            header_injections: move raw.header_injections,
+        }
+    }
+    fn absent() -> Self fails { std.json.Bad } { NetworkRequirementsToml.default() }
+}
+
+pub fn NetworkRequirementsToml.validate_domain_patterns(n: NetworkRequirementsToml) fails { TomlError } {
+    if n.domains is .Some(d) {
+        for pat in d.entries.keys() {
+            if d.entries.lookup(pat) is .Some(rule) {
+                let _ = rule.canonical_pattern(pat)?
+            }
+        }
+    }
+    if n.review_domains is .Some(rd) {
+        for pat in rd {
+            let _ = @codex-network-proxy@.canonical_review_pattern(pat) catch {
+                err => fail TomlError.new(err.message())
+            }
+        }
+    }
+}
+
+priv fn domain_rule_identities(domains: Option<NetworkDomainPermissionsToml>) -> Option<Vec<str>> {
+    let .Some(d) = domains else { return .None }
+    let out = Vec.new<str>()
+    for pat in d.entries.keys() {
+        if d.entries.lookup(pat) is .Some(rule) {
+            let prefix = if rule == .Allow { "A:" } else { "D:" }
+            let id = match rule.pattern_identity(pat) {
+                .Ok(c) => "ok:$c",
+                .Err(raw) => "err:$raw",
+            }
+            let entry = "$prefix$id"
+            let dup = false
+            for e in out { if e == entry { dup = true; break } }
+            if !dup { out.push(move entry) }
+        }
+    }
+    out.sort()
+    .Some(move out)
+}
+
+priv fn review_pattern_identities(review: Option<Vec<str>>) -> Option<Vec<str>> {
+    let .Some(list) = review else { return .None }
+    let out = Vec.new<str>()
+    for pat in list {
+        let id = match (try @codex-network-proxy@.canonical_review_pattern(pat)) {
+            .Ok(c) => "ok:$c",
+            .Err(_) => "err:$pat",
+        }
+        let dup = false
+        for e in out { if e == id { dup = true; break } }
+        if !dup { out.push(move id) }
+    }
+    out.sort()
+    .Some(move out)
+}
+
+pub fn NetworkRequirementsToml.describes_same_policy(a: NetworkRequirementsToml, b: NetworkRequirementsToml) -> bool {
+    if a == b { return true }
+    if domain_rule_identities(a.domains) != domain_rule_identities(b.domains) { return false }
+    if review_pattern_identities(a.review_domains) != review_pattern_identities(b.review_domains) { return false }
+    let cmp = b.clone()
+    cmp.domains = a.domains.clone()
+    cmp.review_domains = a.review_domains.clone()
+    a == cmp
+}
+
+@derive(std.Eq, std.Json)
+pub struct NetworkConstraints {
+    pub enabled: Option<bool> = .None
+    pub http_port: Option<u16> = .None
+    pub socks_port: Option<u16> = .None
+    pub allow_upstream_proxy: Option<bool> = .None
+    pub transparent_tcp: Option<bool> = .None
+    pub dangerously_allow_non_loopback_proxy: Option<bool> = .None
+    pub dangerously_allow_all_unix_sockets: Option<bool> = .None
+    pub domains: Option<NetworkDomainPermissionsToml> = .None
+    pub review_domains: Option<Vec<str>> = .None
+    pub managed_allowed_domains_only: Option<bool> = .None
+    pub unix_sockets: Option<NetworkUnixSocketPermissionsToml> = .None
+    pub allow_local_binding: Option<bool> = .None
+    pub header_injections: Option<Vec<NetworkHeaderInjectionToml>> = .None
+}
+impl std.Default for NetworkConstraints { fn default() -> Self { NetworkConstraints {} } }
+
+pub fn NetworkConstraints.from_requirements(r: NetworkRequirementsToml) -> NetworkConstraints {
+    NetworkConstraints {
+        enabled: r.enabled, http_port: r.http_port, socks_port: r.socks_port,
+        allow_upstream_proxy: r.allow_upstream_proxy, transparent_tcp: r.transparent_tcp,
+        dangerously_allow_non_loopback_proxy: r.dangerously_allow_non_loopback_proxy,
+        dangerously_allow_all_unix_sockets: r.dangerously_allow_all_unix_sockets,
+        domains: r.domains.clone(), review_domains: r.review_domains.clone(),
+        managed_allowed_domains_only: r.managed_allowed_domains_only,
+        unix_sockets: r.unix_sockets.clone(), allow_local_binding: r.allow_local_binding,
+        header_injections: r.header_injections.clone(),
+    }
+}
+
+// ============ FilesystemDenyReadPattern & FilesystemConstraints ============
+
+@derive(std.Eq, std.Hash)
+pub struct FilesystemDenyReadPattern {
+    pub value: str
+}
+
+pub fn FilesystemDenyReadPattern.as_str(p: FilesystemDenyReadPattern) -> view str from { p } { p.value }
+
+priv fn is_glob_meta_byte(b: u8) -> bool { b == 42 || b == 63 || b == 91 }
+
+pub fn FilesystemDenyReadPattern.contains_glob(p: FilesystemDenyReadPattern) -> bool {
+    for i in 0u64..p.value.len() {
+        if is_glob_meta_byte(p.value.byte(i)) { return true }
+    }
+    false
+}
+
+priv fn split_glob_pattern_for_conv(input: str, conv: @codex-utils-path-uri@.PathConvention) -> (str, str) {
+    let first_glob: Option<u64> = .None
+    for i in 0u64..input.len() {
+        if is_glob_meta_byte(input.byte(i)) { first_glob = .Some(i); break }
+    }
+    let .Some(fg) = first_glob else { return ("", input.clone()) }
+    let sep_idx: Option<u64> = .None
+    let j = fg
+    while j > 0 {
+        j -= 1
+        let b = input.byte(j)
+        let is_sep = if conv == .Windows { b == 47 || b == 92 } else { b == 47 }
+        if is_sep { sep_idx = .Some(j); break }
+    }
+    match sep_idx {
+        .Some(0) => ("/", input[1..input.len()].clone()),
+        .Some(idx) => {
+            if conv == .Windows && idx == 2 && input.len() > 2 && input.byte(1) == 58 {
+                return (input[0..(idx + 1)].clone(), input[(idx + 1)..input.len()].clone())
+            }
+            (input[0..idx].clone(), input[(idx + 1)..input.len()].clone())
+        },
+        .None => ("", input.clone()),
+    }
+}
+
+pub fn FilesystemDenyReadPattern.from_input_with_context(
+    input: str,
+    ctx: ConfigPathContext,
+) -> FilesystemDenyReadPattern fails { TomlError } {
+    @codex-utils-path-uri@.PathUri.validate_config_path_text(input, ctx.convention) catch {
+        err => fail TomlError.new("invalid deny_read path: $input (${err.reason})")
+    }
+    let has_glob = false
+    for i in 0u64..input.len() { if is_glob_meta_byte(input.byte(i)) { has_glob = true; break } }
+    if !has_glob {
+        let resolved = ctx.resolve_to_string(input) catch {
+            err => fail TomlError.new("invalid deny_read path: $input (${err.reason})")
+        }
+        let uri = @codex-utils-path-uri@.LegacyAppPathString.from_string(resolved).to_path_uri(ctx.convention) catch {
+            err => fail TomlError.new("invalid deny_read path: $resolved (${err.reason})")
+        }
+        uri.validate_glob_directory(ctx.convention) catch {
+            err => fail TomlError.new("invalid deny_read path: $resolved (${err.reason})")
+        }
+        return FilesystemDenyReadPattern { value: move resolved }
+    }
+    let (dir_prefix, suffix) = split_glob_pattern_for_conv(input, ctx.convention)
+    if ctx.convention == .Windows && input.len() >= 2
+        && (input.byte(0) == 47 || input.byte(0) == 92)
+        && (input.byte(1) == 47 || input.byte(1) == 92)
+        && !(dir_prefix.len() >= 2 && (dir_prefix.byte(0) == 47 || dir_prefix.byte(0) == 92) && (dir_prefix.byte(1) == 47 || dir_prefix.byte(1) == 92)) {
+        fail TomlError.new("filesystem denial glob requires a literal UNC server and share")
+    }
+    let prefix_in = if dir_prefix.is_empty() { "." } else { dir_prefix }
+    let norm_prefix = ctx.resolve_to_string(prefix_in) catch {
+        err => fail TomlError.new("invalid deny_read prefix: $prefix_in (${err.reason})")
+    }
+    let puri = @codex-utils-path-uri@.LegacyAppPathString.from_string(norm_prefix).to_path_uri(ctx.convention) catch {
+        err => fail TomlError.new("invalid deny_read prefix: $norm_prefix (${err.reason})")
+    }
+    puri.validate_glob_directory(ctx.convention) catch {
+        err => fail TomlError.new("invalid deny_read prefix: $norm_prefix (${err.reason})")
+    }
+    let normalized = if suffix.is_empty() { norm_prefix }
+        else if norm_prefix == "/" { "/$suffix" }
+        else { "$norm_prefix/$suffix" }
+    @codex-utils-path-uri@.PathUri.validate_config_path_text(normalized, ctx.convention) catch {
+        err => fail TomlError.new("invalid deny_read glob: $normalized (${err.reason})")
+    }
+    FilesystemDenyReadPattern { value: move normalized }
+}
+
+pub fn FilesystemDenyReadPattern.from_abs(p: @codex-utils-absolute-path@.AbsolutePathBuf) -> FilesystemDenyReadPattern {
+    FilesystemDenyReadPattern { value: "${p.as_path()}" }
+}
+
+impl std.Json for FilesystemDenyReadPattern {
+    fn to_json(x: Self, mut out: [u8], mut at: u64) { std.json.put_str(mut out, mut at, x.value) }
+    fn from_json(bytes: [u8], mut at: u64) -> Self fails { std.json.Bad } {
+        FilesystemDenyReadPattern.from_json_at(bytes, mut at, 0)?
+    }
+    fn from_json_at(bytes: [u8], mut at: u64, depth: u64) -> Self fails { std.json.Bad } {
+        let s = std.Json.from_json_at<str>(bytes, mut at, depth)?
+        let ctx = ConfigPathContext.new(.Posix, .None, .None)
+        FilesystemDenyReadPattern.from_input_with_context(s, ctx) catch {
+            err => fail std.json.Bad { at, expected: err.message, found: .Str }
+        }
+    }
+    fn absent() -> Self fails { std.json.Bad } {
+        fail std.json.Bad { at: 0, expected: "FilesystemDenyReadPattern", found: .Missing }
+    }
+}
+
+@derive(std.Eq)
+pub struct FilesystemRequirementsToml {
+    pub deny_read: Option<Vec<FilesystemDenyReadPattern>> = .None
+}
+impl std.Default for FilesystemRequirementsToml { fn default() -> Self { FilesystemRequirementsToml {} } }
+
+impl std.Json for FilesystemRequirementsToml {
+    fn to_json(x: Self, mut out: [u8], mut at: u64) {
+        std.json.put(mut out, mut at, "{")
+        if x.deny_read is .Some(dr) {
+            std.json.put(mut out, mut at, "\"deny_read\":")
+            dr.to_json(mut out, mut at)
+        }
+        std.json.put(mut out, mut at, "}")
+    }
+    fn from_json(bytes: [u8], mut at: u64) -> Self fails { std.json.Bad } {
+        FilesystemRequirementsToml.from_json_at(bytes, mut at, 0)?
+    }
+    fn from_json_at(bytes: [u8], mut at: u64, depth: u64) -> Self fails { std.json.Bad } {
+        let jv = std.Json.from_json_at<std.json.Value>(bytes, mut at, depth)?
+        let .Object { keys, values } = jv else {
+            fail std.json.Bad { at, expected: "FilesystemRequirementsToml", found: .Other }
+        }
+        let deny_read: Option<Vec<FilesystemDenyReadPattern>> = .None
+        for i in 0u64..keys.len() {
+            let k = keys[i]
+            if k == "description" || k == "extends" || k == "workspace_roots"
+                || k == "filesystem" || k == "network" || k == "credentials" {
+                fail std.json.Bad {
+                    at,
+                    expected: "`permissions.filesystem` is reserved for requirements-level filesystem constraints and cannot define a profile",
+                    found: .Other,
+                }
+            }
+            if k == "deny_read" {
+                deny_read = std.json.decode<Option<Vec<FilesystemDenyReadPattern>>>(std.json.encode(values[i]))?
+            }
+        }
+        FilesystemRequirementsToml { deny_read: move deny_read }
+    }
+    fn absent() -> Self fails { std.json.Bad } { FilesystemRequirementsToml.default() }
+}
+
+@derive(std.Eq, std.Json)
+pub struct FilesystemConstraints {
+    pub deny_read: Vec<FilesystemDenyReadPattern> = []
+}
+impl std.Default for FilesystemConstraints { fn default() -> Self { FilesystemConstraints {} } }
+
+pub fn FilesystemConstraints.apply_to_policy(
+    fc: FilesystemConstraints,
+    mut policy: @codex-protocol@.FileSystemSandboxPolicy,
+    convention: @codex-utils-path-uri@.PathConvention,
+) fails { std.sys.IoError } {
+    let entries = Vec.with_capacity<@codex-protocol@.FileSystemSandboxEntry>(fc.deny_read.len())
+    for dr in fc.deny_read {
+        @codex-utils-path-uri@.PathUri.validate_config_path_text(dr.value, convention) catch {
+            err => fail std.sys.io(.Invalid, "invalid permissions.filesystem.deny_read path: ${err.reason}")
+        }
+        let fs_path: @codex-protocol@.FileSystemPath = if dr.contains_glob() {
+            .GlobPattern { pattern: dr.value.clone() }
+        } else {
+            let uri = @codex-utils-path-uri@.LegacyAppPathString.from_string(dr.value).to_path_uri(convention) catch {
+                err => fail std.sys.io(.Invalid, "invalid permissions.filesystem.deny_read path: ${err.reason}")
+            }
+            uri.validate_config_path(convention) catch {
+                err => fail std.sys.io(.Invalid, "invalid permissions.filesystem.deny_read path: ${err.reason}")
+            }
+            .Path { path: move uri }
+        }
+        entries.push(@codex-protocol@.FileSystemSandboxEntry { path: move fs_path, access: .Deny })
+    }
+    for entry in entries {
+        let exists = false
+        for existing in policy.entries {
+            if existing == entry { exists = true; break }
+        }
+        if !exists { policy.entries.push(entry.clone()) }
+    }
+}
+
+@derive(std.Eq)
+pub struct PermissionsRequirementsToml {
+    pub filesystem: Option<FilesystemRequirementsToml> = .None
+    pub network: Option<NetworkRequirementsToml> = .None
+    pub credentials: Option<CredentialPermissionsToml> = .None
+    pub profiles: Map<str, PermissionProfileToml> = Map.new<str, PermissionProfileToml>()
+}
+impl std.Default for PermissionsRequirementsToml { fn default() -> Self { PermissionsRequirementsToml {} } }
+
+priv fn is_profile_reserved_key(k: str) -> bool {
+    k == "description" || k == "extends" || k == "workspace_roots"
+        || k == "filesystem" || k == "network" || k == "credentials"
+}
+
+impl std.Json for PermissionsRequirementsToml {
+    fn to_json(x: Self, mut out: [u8], mut at: u64) {
+        std.json.put(mut out, mut at, "{")
+        let comma = false
+        if x.filesystem is .Some(f) {
+            std.json.put(mut out, mut at, "\"filesystem\":"); f.to_json(mut out, mut at); comma = true
+        }
+        if x.network is .Some(n) {
+            if comma { std.json.put(mut out, mut at, ",") }; comma = true
+            std.json.put(mut out, mut at, "\"network\":"); n.to_json(mut out, mut at)
+        }
+        if x.credentials is .Some(c) {
+            if comma { std.json.put(mut out, mut at, ",") }; comma = true
+            std.json.put(mut out, mut at, "\"credentials\":"); c.to_json(mut out, mut at)
+        }
+        let keys = x.profiles.keys()
+        keys.sort()
+        for k in keys {
+            if x.profiles.lookup(k) is .Some(p) {
+                if comma { std.json.put(mut out, mut at, ",") }; comma = true
+                std.json.put_str(mut out, mut at, k)
+                std.json.put(mut out, mut at, ":")
+                p.to_json(mut out, mut at)
+            }
+        }
+        std.json.put(mut out, mut at, "}")
+    }
+    fn from_json(bytes: [u8], mut at: u64) -> Self fails { std.json.Bad } {
+        PermissionsRequirementsToml.from_json_at(bytes, mut at, 0)?
+    }
+    fn from_json_at(bytes: [u8], mut at: u64, depth: u64) -> Self fails { std.json.Bad } {
+        let jv = std.Json.from_json_at<std.json.Value>(bytes, mut at, depth)?
+        let .Object { keys, values } = jv else {
+            fail std.json.Bad { at, expected: "PermissionsRequirementsToml", found: .Other }
+        }
+        let out = PermissionsRequirementsToml.default()
+        for i in 0u64..keys.len() {
+            let k = keys[i]
+            let raw = std.json.encode(values[i])
+            if k == "filesystem" {
+                out.filesystem = .Some(std.json.decode<FilesystemRequirementsToml>(raw)?)
+            } else if k == "network" {
+                let .Object { keys: nk, .. } = values[i] else {
+                    fail std.json.Bad { at, expected: "permissions.network object", found: .Other }
+                }
+                if nk.len() == 0 {
+                    fail std.json.Bad { at, expected: "`permissions.network` in requirements.toml is reserved for shared network constraints", found: .Other }
+                }
+                for idx in 0u64..nk.len() {
+                    if is_profile_reserved_key(nk[idx]) {
+                        fail std.json.Bad { at, expected: "`permissions.network` in requirements.toml is reserved for shared network constraints", found: .Other }
+                    }
+                }
+                out.network = .Some(std.json.decode<NetworkRequirementsToml>(raw)?)
+            } else if k == "credentials" {
+                let .Object { keys: ck, .. } = values[i] else {
+                    fail std.json.Bad { at, expected: "permissions.credentials object", found: .Other }
+                }
+                if ck.len() == 0 {
+                    fail std.json.Bad { at, expected: "`permissions.credentials` in requirements.toml is reserved for shared credential policy", found: .Other }
+                }
+                for idx in 0u64..ck.len() {
+                    if is_profile_reserved_key(ck[idx]) {
+                        fail std.json.Bad { at, expected: "`permissions.credentials` in requirements.toml is reserved for shared credential policy", found: .Other }
+                    }
+                }
+                out.credentials = .Some(std.json.decode<CredentialPermissionsToml>(raw)?)
+            } else {
+                out.profiles.insert(k.clone(), std.json.decode<PermissionProfileToml>(raw)?)
+            }
+        }
+        move out
+    }
+    fn absent() -> Self fails { std.json.Bad } { PermissionsRequirementsToml.default() }
+}
+
+pub fn PermissionsRequirementsToml.constrain_credentials(
+    mut p: PermissionsRequirementsToml,
+    other: PermissionsRequirementsToml,
+) {
+    if other.credentials is .Some(inc) {
+        let cur = match p.credentials { .Some(c) => c.clone(), .None => CredentialPermissionsToml.default() }
+        cur.constrain_with(inc)
+        p.credentials = .Some(move cur)
+    }
+    for name in other.profiles.keys() {
+        if other.profiles.lookup(name) is .Some(oprof) {
+            if oprof.credentials is .Some(inc) {
+                let prof = match p.profiles.lookup(name) {
+                    .Some(existing) => existing.clone(),
+                    .None => PermissionProfileToml.default(),
+                }
+                let cur = match prof.credentials { .Some(c) => c.clone(), .None => CredentialPermissionsToml.default() }
+                cur.constrain_with(inc)
+                prof.credentials = .Some(move cur)
+                p.profiles.insert(name.clone(), move prof)
+            }
+        }
+    }
+}
+
+pub fn take_permissions_network(mut table: Option<PermissionsRequirementsToml>) -> Option<NetworkRequirementsToml> {
+    let .Some(p_ref) = table else { return .None }
+    let .Some(net_ref) = p_ref.network else { return .None }
+    let net = net_ref.clone()
+    let np = p_ref.clone()
+    np.network = .None
+    if np.filesystem is .None && np.credentials is .None && np.profiles.is_empty() {
+        table = .None
+    } else {
+        table = .Some(move np)
+    }
+    .Some(move net)
+}
+
+// ============ WebSearch, Windows, Feature, App, OTEL, Models, RemoteSandbox Requirements ============
+
+@derive(Copy, std.Eq, std.Json)
+pub enum WebSearchModeRequirement {
+    @std.Json(rename: "disabled") Disabled,
+    @std.Json(rename: "cached") Cached,
+    @std.Json(rename: "indexed") Indexed,
+    @std.Json(rename: "live") Live,
+}
+impl std.Show for WebSearchModeRequirement {
+    fn show(m: Self, mut out: str) {
+        out.push(match m { .Disabled => "disabled", .Cached => "cached", .Indexed => "indexed", .Live => "live" })
+    }
+}
+pub fn web_search_mode_to_req(m: @codex-protocol@.WebSearchMode) -> WebSearchModeRequirement {
+    match m { .Disabled => .Disabled, .Cached => .Cached, .Indexed => .Indexed, .Live => .Live }
+}
+pub fn web_search_req_to_mode(m: WebSearchModeRequirement) -> @codex-protocol@.WebSearchMode {
+    match m { .Disabled => .Disabled, .Cached => .Cached, .Indexed => .Indexed, .Live => .Live }
+}
+
+@derive(Copy, std.Eq, std.Json)
+pub enum WindowsSandboxImplementationToml {
+    @std.Json(rename: "elevated") Elevated,
+    @std.Json(rename: "unelevated") Unelevated,
+}
+
+@derive(std.Eq, std.Json)
+pub struct WindowsRequirementsToml {
+    pub allowed_sandbox_implementations: Option<Vec<WindowsSandboxImplementationToml>> = .None
+    pub allow_mxc: Option<bool> = .None
+    pub require_mxc: Option<bool> = .None
+}
+impl std.Default for WindowsRequirementsToml { fn default() -> Self { WindowsRequirementsToml {} } }
+pub fn WindowsRequirementsToml.is_empty(w: WindowsRequirementsToml) -> bool {
+    w.allowed_sandbox_implementations is .None && w.allow_mxc is .None && w.require_mxc is .None
+}
+
+@derive(std.Eq)
+pub struct FeatureRequirementsToml {
+    pub entries: Map<str, bool> = Map.new<str, bool>()
+    pub runtime_auth_mode: Option<@codex-features@.RuntimeAuthMode> = .None
+}
+impl std.Default for FeatureRequirementsToml { fn default() -> Self { FeatureRequirementsToml {} } }
+pub fn FeatureRequirementsToml.is_empty(f: FeatureRequirementsToml) -> bool {
+    f.entries.is_empty() && f.runtime_auth_mode is .None
+}
+
+impl std.Json for FeatureRequirementsToml {
+    fn to_json(x: Self, mut out: [u8], mut at: u64) {
+        std.json.put(mut out, mut at, "{")
+        let comma = false
+        let keys = x.entries.keys()
+        keys.sort()
+        for k in keys {
+            if k == "runtime_agent_instances" && x.runtime_auth_mode is .Some(_) { continue }
+            if x.entries.lookup(k) is .Some(v) {
+                if comma { std.json.put(mut out, mut at, ",") }; comma = true
+                std.json.put_str(mut out, mut at, k)
+                std.json.put(mut out, mut at, ":")
+                v.to_json(mut out, mut at)
+            }
+        }
+        if x.runtime_auth_mode is .Some(mode) {
+            if comma { std.json.put(mut out, mut at, ",") }
+            std.json.put(mut out, mut at, "\"runtime_agent_instances\":{\"mode\":")
+            mode.to_json(mut out, mut at)
+            if x.entries.lookup("runtime_agent_instances") is .Some(en) {
+                std.json.put(mut out, mut at, ",\"enabled\":")
+                en.to_json(mut out, mut at)
+            }
+            std.json.put(mut out, mut at, "}")
+        }
+        std.json.put(mut out, mut at, "}")
+    }
+    fn from_json(bytes: [u8], mut at: u64) -> Self fails { std.json.Bad } {
+        FeatureRequirementsToml.from_json_at(bytes, mut at, 0)?
+    }
+    fn from_json_at(bytes: [u8], mut at: u64, depth: u64) -> Self fails { std.json.Bad } {
+        let jv = std.Json.from_json_at<std.json.Value>(bytes, mut at, depth)?
+        let .Object { keys, values } = jv else {
+            fail std.json.Bad { at, expected: "FeatureRequirementsToml", found: .Other }
+        }
+        let out = FeatureRequirementsToml.default()
+        for i in 0u64..keys.len() {
+            let k = keys[i]
+            let raw = std.json.encode(values[i])
+            if k == "runtime_agent_instances" {
+                let ft = std.json.decode<@codex-features@.FeatureToml<@codex-features@.RuntimeAgentInstancesConfigToml>>(raw)?
+                match ft {
+                    .Enabled(b) => { out.entries.insert("runtime_agent_instances", b) },
+                    .Config(cfg) => {
+                        if cfg.enabled is .Some(b) { out.entries.insert("runtime_agent_instances", b) }
+                        out.runtime_auth_mode = cfg.mode
+                    },
+                }
+            } else {
+                let b = std.json.decode<bool>(raw)?
+                out.entries.insert(k.clone(), b)
+            }
+        }
+        move out
+    }
+    fn absent() -> Self fails { std.json.Bad } { FeatureRequirementsToml.default() }
+}
+
+@derive(std.Eq)
+pub enum AppToolResultSourceFormat {
+    DetailedMessageSearchV1,
+    Unknown(str),
+}
+impl std.Json for AppToolResultSourceFormat {
+    fn to_json(x: Self, mut out: [u8], mut at: u64) {
+        match x {
+            .DetailedMessageSearchV1 => std.json.put_str(mut out, mut at, "detailed_message_search_v1"),
+            .Unknown(s) => std.json.put_str(mut out, mut at, s),
+        }
+    }
+    fn from_json(bytes: [u8], mut at: u64) -> Self fails { std.json.Bad } {
+        AppToolResultSourceFormat.from_json_at(bytes, mut at, 0)?
+    }
+    fn from_json_at(bytes: [u8], mut at: u64, depth: u64) -> Self fails { std.json.Bad } {
+        let s = std.Json.from_json_at<str>(bytes, mut at, depth)?
+        if s == "detailed_message_search_v1" { return .DetailedMessageSearchV1 }
+        .Unknown(move s)
+    }
+    fn absent() -> Self fails { std.json.Bad } {
+        fail std.json.Bad { at: 0, expected: "AppToolResultSourceFormat", found: .Missing }
+    }
+}
+
+@derive(std.Eq, std.Json)
+@std.Json(deny_unknown_fields)
+pub struct AppToolResultSourceRequirementToml {
+    pub format: AppToolResultSourceFormat
+    @std.Json(rename: "type") pub source_type: str
+}
+
+@derive(std.Eq, std.Json)
+pub struct AppToolRequirementToml {
+    pub approval_mode: Option<AppToolApproval> = .None
+    pub analytics_result_source: Option<AppToolResultSourceRequirementToml> = .None
+}
+impl std.Default for AppToolRequirementToml { fn default() -> Self { AppToolRequirementToml {} } }
+pub fn AppToolRequirementToml.is_empty(t: AppToolRequirementToml) -> bool {
+    t.approval_mode is .None && t.analytics_result_source is .None
+}
+
+@derive(std.Eq)
+pub struct AppToolsRequirementsToml {
+    pub tools: Map<str, AppToolRequirementToml> = Map.new<str, AppToolRequirementToml>()
+}
+impl std.Default for AppToolsRequirementsToml { fn default() -> Self { AppToolsRequirementsToml {} } }
+pub fn AppToolsRequirementsToml.is_empty(t: AppToolsRequirementsToml) -> bool {
+    for k in t.tools.keys() {
+        if t.tools.lookup(k) is .Some(v) { if !v.is_empty() { return false } }
+    }
+    true
+}
+impl std.Json for AppToolsRequirementsToml {
+    fn to_json(x: Self, mut out: [u8], mut at: u64) { x.tools.to_json(mut out, mut at) }
+    fn from_json(bytes: [u8], mut at: u64) -> Self fails { std.json.Bad } {
+        AppToolsRequirementsToml { tools: std.Json.from_json<Map<str, AppToolRequirementToml>>(bytes, mut at)? }
+    }
+    fn from_json_at(bytes: [u8], mut at: u64, depth: u64) -> Self fails { std.json.Bad } {
+        AppToolsRequirementsToml { tools: std.Json.from_json_at<Map<str, AppToolRequirementToml>>(bytes, mut at, depth)? }
+    }
+    fn absent() -> Self fails { std.json.Bad } { AppToolsRequirementsToml.default() }
+}
+
+@derive(std.Eq, std.Json)
+pub struct AppRequirementToml {
+    pub enabled: Option<bool> = .None
+    pub tools: Option<AppToolsRequirementsToml> = .None
+}
+impl std.Default for AppRequirementToml { fn default() -> Self { AppRequirementToml {} } }
+pub fn AppRequirementToml.is_empty(a: AppRequirementToml) -> bool {
+    if a.enabled is .Some(_) { return false }
+    if a.tools is .Some(t) { return t.is_empty() }
+    true
+}
+
+@derive(std.Eq)
+pub struct AppsRequirementsToml {
+    pub apps: Map<str, AppRequirementToml> = Map.new<str, AppRequirementToml>()
+}
+impl std.Default for AppsRequirementsToml { fn default() -> Self { AppsRequirementsToml {} } }
+pub fn AppsRequirementsToml.is_empty(a: AppsRequirementsToml) -> bool {
+    for k in a.apps.keys() {
+        if a.apps.lookup(k) is .Some(v) { if !v.is_empty() { return false } }
+    }
+    true
+}
+impl std.Json for AppsRequirementsToml {
+    fn to_json(x: Self, mut out: [u8], mut at: u64) { x.apps.to_json(mut out, mut at) }
+    fn from_json(bytes: [u8], mut at: u64) -> Self fails { std.json.Bad } {
+        AppsRequirementsToml { apps: std.Json.from_json<Map<str, AppRequirementToml>>(bytes, mut at)? }
+    }
+    fn from_json_at(bytes: [u8], mut at: u64, depth: u64) -> Self fails { std.json.Bad } {
+        AppsRequirementsToml { apps: std.Json.from_json_at<Map<str, AppRequirementToml>>(bytes, mut at, depth)? }
+    }
+    fn absent() -> Self fails { std.json.Bad } { AppsRequirementsToml.default() }
+}
+
+pub fn merge_app_requirements_descending(mut base: AppsRequirementsToml, incoming: AppsRequirementsToml) {
+    for app_id in incoming.apps.keys() {
+        let .Some(inc) = incoming.apps.lookup(app_id) else { continue }
+        let b = match base.apps.lookup(app_id) {
+            .Some(existing) => existing.clone(),
+            .None => AppRequirementToml.default(),
+        }
+        let hi = b.enabled
+        let lo = inc.enabled
+        b.enabled = if hi == .Some(false) || lo == .Some(false) {
+            .Some(false)
+        } else {
+            match hi { .Some(v) => .Some(v), .None => lo }
+        }
+        if inc.tools is .Some(inc_tools) {
+            let bt = match b.tools { .Some(existing) => existing.clone(), .None => AppToolsRequirementsToml.default() }
+            for tname in inc_tools.tools.keys() {
+                let .Some(itool) = inc_tools.tools.lookup(tname) else { continue }
+                let cur = match bt.tools.lookup(tname) {
+                    .Some(existing) => existing.clone(),
+                    .None => AppToolRequirementToml.default(),
+                }
+                if cur.approval_mode is .None { cur.approval_mode = itool.approval_mode }
+                if cur.analytics_result_source is .None { cur.analytics_result_source = itool.analytics_result_source.clone() }
+                bt.tools.insert(tname.clone(), move cur)
+            }
+            b.tools = .Some(move bt)
+        }
+        base.apps.insert(app_id.clone(), move b)
+    }
+}
+
+// ============ OTEL Requirements ============
+
+@derive(Copy, std.Eq)
+pub struct OtelHeadersHelperTargets {
+    pub logs: bool = false
+    pub traces: bool = false
+    pub metrics: bool = false
+}
+impl std.Default for OtelHeadersHelperTargets { fn default() -> Self { OtelHeadersHelperTargets {} } }
+
+priv fn is_nonempty_otlp_http(exp: Option<OtelExporterKind>) -> bool {
+    if exp is .Some(.OtlpHttp { endpoint, .. }) { return !endpoint.is_empty() }
+    false
+}
+
+pub fn OtelHeadersHelperTargets.merge_layer(mut t: OtelHeadersHelperTargets, layer: OtelRequirementsToml) {
+    let has_helper = layer.headers_helper is .Some(_)
+    if has_helper || layer.exporter is .Some(_) {
+        t.logs = has_helper && is_nonempty_otlp_http(layer.exporter)
+    }
+    if has_helper || layer.trace_exporter is .Some(_) {
+        t.traces = has_helper && is_nonempty_otlp_http(layer.trace_exporter)
+    }
+    if has_helper || layer.metrics_exporter is .Some(_) {
+        t.metrics = has_helper && is_nonempty_otlp_http(layer.metrics_exporter)
+    }
+}
+
+@derive(std.Eq)
+pub struct OtelRequirementsToml {
+    pub headers_helper: Option<str> = .None
+    pub headers_helper_refresh_interval_ms: Option<u64> = .None
+    pub managed_helper_targets: OtelHeadersHelperTargets = OtelHeadersHelperTargets {}
+    pub tool_result: Option<@codex-protocol@.ToolResultLogConfig> = .None
+    pub log_sse_deltas: Option<bool> = .None
+    pub log_user_prompt: Option<bool> = .None
+    pub log_agent_responses: Option<bool> = .None
+    pub log_guardian_assessments: Option<bool> = .None
+    pub environment: Option<str> = .None
+    pub exporter: Option<OtelExporterKind> = .None
+    pub trace_exporter: Option<OtelExporterKind> = .None
+    pub metrics_exporter: Option<OtelExporterKind> = .None
+    pub span_attributes: Option<Map<str, str>> = .None
+    pub resource_attributes: Option<Map<str, str>> = .None
+    pub tracestate: Option<Map<str, Map<str, str>>> = .None
+}
+impl std.Default for OtelRequirementsToml { fn default() -> Self { OtelRequirementsToml {} } }
+
+@derive(std.Json)
+@std.Json(deny_unknown_fields)
+priv struct WireOtelRequirementsToml {
+    headers_helper: Option<str> = .None
+    headers_helper_refresh_interval_ms: Option<u64> = .None
+    tool_result: Option<@codex-protocol@.ToolResultLogConfig> = .None
+    log_sse_deltas: Option<bool> = .None
+    log_user_prompt: Option<bool> = .None
+    log_agent_responses: Option<bool> = .None
+    log_guardian_assessments: Option<bool> = .None
+    environment: Option<str> = .None
+    exporter: Option<OtelExporterKind> = .None
+    trace_exporter: Option<OtelExporterKind> = .None
+    metrics_exporter: Option<OtelExporterKind> = .None
+    span_attributes: Option<Map<str, str>> = .None
+    resource_attributes: Option<Map<str, str>> = .None
+    tracestate: Option<Map<str, Map<str, str>>> = .None
+}
+
+impl std.Json for OtelRequirementsToml {
+    fn to_json(x: Self, mut out: [u8], mut at: u64) {
+        let w = WireOtelRequirementsToml {
+            headers_helper: x.headers_helper.clone(),
+            headers_helper_refresh_interval_ms: x.headers_helper_refresh_interval_ms,
+            tool_result: x.tool_result.clone(), log_sse_deltas: x.log_sse_deltas,
+            log_user_prompt: x.log_user_prompt, log_agent_responses: x.log_agent_responses,
+            log_guardian_assessments: x.log_guardian_assessments, environment: x.environment.clone(),
+            exporter: x.exporter.clone(), trace_exporter: x.trace_exporter.clone(), metrics_exporter: x.metrics_exporter.clone(),
+            span_attributes: x.span_attributes.clone(), resource_attributes: x.resource_attributes.clone(), tracestate: x.tracestate.clone(),
+        }
+        w.to_json(mut out, mut at)
+    }
+    fn from_json(bytes: [u8], mut at: u64) -> Self fails { std.json.Bad } {
+        OtelRequirementsToml.from_json_at(bytes, mut at, 0)?
+    }
+    fn from_json_at(bytes: [u8], mut at: u64, depth: u64) -> Self fails { std.json.Bad } {
+        let w = WireOtelRequirementsToml.from_json_at(bytes, mut at, depth)?
+        if w.headers_helper_refresh_interval_ms == .Some(0) {
+            fail std.json.Bad { at, expected: "nonzero headers_helper_refresh_interval_ms", found: .Other }
+        }
+        OtelRequirementsToml {
+            headers_helper: move w.headers_helper,
+            headers_helper_refresh_interval_ms: w.headers_helper_refresh_interval_ms,
+            managed_helper_targets: OtelHeadersHelperTargets {},
+            tool_result: w.tool_result, log_sse_deltas: w.log_sse_deltas,
+            log_user_prompt: w.log_user_prompt, log_agent_responses: w.log_agent_responses,
+            log_guardian_assessments: w.log_guardian_assessments, environment: move w.environment,
+            exporter: move w.exporter, trace_exporter: move w.trace_exporter, metrics_exporter: move w.metrics_exporter,
+            span_attributes: move w.span_attributes, resource_attributes: move w.resource_attributes,
+            tracestate: move w.tracestate,
+        }
+    }
+    fn absent() -> Self fails { std.json.Bad } { OtelRequirementsToml.default() }
+}
+
+pub fn OtelRequirementsToml.headers_helper_targets(o: OtelRequirementsToml) -> OtelHeadersHelperTargets {
+    if o.headers_helper is .Some(_) { return o.managed_helper_targets }
+    OtelHeadersHelperTargets {
+        logs: o.exporter is .None,
+        traces: o.trace_exporter is .None,
+        metrics: o.metrics_exporter is .None,
+    }
+}
+
+pub fn OtelRequirementsToml.has_metadata(o: OtelRequirementsToml) -> bool {
+    if o.resource_attributes is .Some(m) { if !m.is_empty() { return true } }
+    if o.span_attributes is .Some(m) { if !m.is_empty() { return true } }
+    if o.tracestate is .Some(ts) {
+        for k in ts.keys() {
+            if ts.lookup(k) is .Some(fields) { if !fields.is_empty() { return true } }
+        }
+    }
+    false
+}
+
+pub fn OtelRequirementsToml.is_empty(o: OtelRequirementsToml) -> bool {
+    o.headers_helper is .None && o.headers_helper_refresh_interval_ms is .None
+        && o.tool_result is .None && o.log_sse_deltas is .None
+        && o.log_user_prompt is .None && o.log_agent_responses is .None
+        && o.log_guardian_assessments is .None && o.environment is .None
+        && o.exporter is .None && o.trace_exporter is .None
+        && o.metrics_exporter is .None && !o.has_metadata()
+}
+
+priv fn merge_str_map_opt(mut target: Option<Map<str, str>>, managed: Option<Map<str, str>>) -> bool {
+    let conflict = false
+    let .Some(attrs) = managed else { return false }
+    if attrs.is_empty() { return false }
+    let cur = match target { .Some(m) => m.clone(), .None => Map.new<str, str>() }
+    for k in attrs.keys() {
+        let .Some(v) = attrs.lookup(k) else { continue }
+        if cur.lookup(k) is .Some(prev) {
+            if prev != v { conflict = true }
+        }
+        cur.insert(k.clone(), v.clone())
+    }
+    target = .Some(move cur)
+    conflict
+}
+
+priv fn merge_tracestate_opt(
+    mut target: Option<Map<str, Map<str, str>>>,
+    managed: Option<Map<str, Map<str, str>>>,
+) -> bool {
+    let conflict = false
+    let .Some(members) = managed else { return false }
+    for member in members.keys() {
+        let .Some(fields) = members.lookup(member) else { continue }
+        if fields.is_empty() { continue }
+        let cur = match target { .Some(m) => m.clone(), .None => Map.new<str, Map<str, str>>() }
+        let mfields = match cur.lookup(member) { .Some(existing) => existing.clone(), .None => Map.new<str, str>() }
+        for k in fields.keys() {
+            let .Some(v) = fields.lookup(k) else { continue }
+            if mfields.lookup(k) is .Some(prev) {
+                if prev != v { conflict = true }
+            }
+            mfields.insert(k.clone(), v.clone())
+        }
+        cur.insert(member.clone(), move mfields)
+        target = .Some(move cur)
+    }
+    conflict
+}
+
+pub fn apply_otel_requirements(mut config: OtelConfigToml, req: OtelRequirementsToml) -> bool {
+    let conflict = false
+    if req.headers_helper is .Some(v) { if config.headers_helper is .Some(c) { if c != v { conflict = true } }; config.headers_helper = .Some(v.clone()) }
+    if req.headers_helper_refresh_interval_ms is .Some(v) { if config.headers_helper_refresh_interval_ms is .Some(c) { if c != v { conflict = true } }; config.headers_helper_refresh_interval_ms = .Some(v) }
+    if req.tool_result is .Some(v) { if config.tool_result is .Some(c) { if c != v { conflict = true } }; config.tool_result = .Some(v) }
+    if req.log_sse_deltas is .Some(v) { if config.log_sse_deltas is .Some(c) { if c != v { conflict = true } }; config.log_sse_deltas = .Some(v) }
+    if req.log_user_prompt is .Some(v) { if config.log_user_prompt is .Some(c) { if c != v { conflict = true } }; config.log_user_prompt = .Some(v) }
+    if req.log_agent_responses is .Some(v) { if config.log_agent_responses is .Some(c) { if c != v { conflict = true } }; config.log_agent_responses = .Some(v) }
+    if req.log_guardian_assessments is .Some(v) { if config.log_guardian_assessments is .Some(c) { if c != v { conflict = true } }; config.log_guardian_assessments = .Some(v) }
+    if req.environment is .Some(v) { if config.environment is .Some(c) { if c != v { conflict = true } }; config.environment = .Some(v.clone()) }
+    if req.exporter is .Some(v) { if config.exporter is .Some(c) { if c != v { conflict = true } }; config.exporter = .Some(v.clone()) }
+    if req.trace_exporter is .Some(v) { if config.trace_exporter is .Some(c) { if c != v { conflict = true } }; config.trace_exporter = .Some(v.clone()) }
+    if req.metrics_exporter is .Some(v) { if config.metrics_exporter is .Some(c) { if c != v { conflict = true } }; config.metrics_exporter = .Some(v.clone()) }
+    if merge_str_map_opt(mut config.span_attributes, req.span_attributes) { conflict = true }
+    if merge_str_map_opt(mut config.resource_attributes, req.resource_attributes) { conflict = true }
+    if merge_tracestate_opt(mut config.tracestate, req.tracestate) { conflict = true }
+    conflict
+}
+
+pub fn merge_otel_requirements(mut target: Option<OtelRequirementsToml>, higher: OtelRequirementsToml) -> bool {
+    let contributed = false
+    let cur = match target { .Some(t) => t.clone(), .None => OtelRequirementsToml.default() }
+    if higher.headers_helper is .Some(v) { cur.headers_helper = .Some(v.clone()); contributed = true }
+    if higher.headers_helper_refresh_interval_ms is .Some(v) { cur.headers_helper_refresh_interval_ms = .Some(v); contributed = true }
+    if higher.tool_result is .Some(v) { cur.tool_result = .Some(v); contributed = true }
+    if higher.log_sse_deltas is .Some(v) { cur.log_sse_deltas = .Some(v); contributed = true }
+    if higher.log_user_prompt is .Some(v) { cur.log_user_prompt = .Some(v); contributed = true }
+    if higher.log_agent_responses is .Some(v) { cur.log_agent_responses = .Some(v); contributed = true }
+    if higher.log_guardian_assessments is .Some(v) { cur.log_guardian_assessments = .Some(v); contributed = true }
+    if higher.environment is .Some(v) { cur.environment = .Some(v.clone()); contributed = true }
+    if higher.exporter is .Some(v) { cur.exporter = .Some(v.clone()); contributed = true }
+    if higher.trace_exporter is .Some(v) { cur.trace_exporter = .Some(v.clone()); contributed = true }
+    if higher.metrics_exporter is .Some(v) { cur.metrics_exporter = .Some(v.clone()); contributed = true }
+    if higher.has_metadata() {
+        let _ = merge_str_map_opt(mut cur.span_attributes, higher.span_attributes)
+        let _ = merge_str_map_opt(mut cur.resource_attributes, higher.resource_attributes)
+        let _ = merge_tracestate_opt(mut cur.tracestate, higher.tracestate)
+        contributed = true
+    }
+    if contributed || target is .Some(_) {
+        cur.managed_helper_targets.merge_layer(higher)
+        target = .Some(move cur)
+    }
+    contributed
+}
+
+// ============ AutoReview, Models, RemoteSandbox, SandboxModeRequirement ============
+
+@derive(std.Eq, std.Json)
+pub struct AutoReviewRequirementsToml {
+    pub required_on_models: Option<Vec<str>> = .None
+    pub ignore_rules: Option<Vec<str>> = .None
+}
+impl std.Default for AutoReviewRequirementsToml { fn default() -> Self { AutoReviewRequirementsToml {} } }
+
+@derive(std.Eq, std.Json)
+pub struct NewThreadModelDefaultsToml {
+    pub model: Option<str> = .None
+    pub model_reasoning_effort: Option<@codex-protocol@.ReasoningEffort> = .None
+    pub service_tier: Option<str> = .None
+}
+impl std.Default for NewThreadModelDefaultsToml { fn default() -> Self { NewThreadModelDefaultsToml {} } }
+pub fn NewThreadModelDefaultsToml.is_empty(n: NewThreadModelDefaultsToml) -> bool {
+    n.model is .None && n.model_reasoning_effort is .None && n.service_tier is .None
+}
+
+@derive(std.Eq, std.Json)
+pub struct ModelsRequirementsToml {
+    pub new_thread: Option<NewThreadModelDefaultsToml> = .None
+}
+impl std.Default for ModelsRequirementsToml { fn default() -> Self { ModelsRequirementsToml {} } }
+pub fn ModelsRequirementsToml.is_empty(m: ModelsRequirementsToml) -> bool {
+    match m.new_thread { .Some(nt) => nt.is_empty(), .None => true }
+}
+
+@derive(Copy, std.Eq, std.Json)
+pub enum SandboxModeRequirement {
+    @std.Json(rename: "read-only") ReadOnly,
+    @std.Json(rename: "workspace-write") WorkspaceWrite,
+    @std.Json(rename: "danger-full-access") DangerFullAccess,
+    @std.Json(rename: "external-sandbox") ExternalSandbox,
+}
+
+pub fn sandbox_mode_to_requirement(m: @codex-protocol@.SandboxMode) -> SandboxModeRequirement {
+    match m {
+        .ReadOnly => .ReadOnly,
+        .WorkspaceWrite => .WorkspaceWrite,
+        .DangerFullAccess => .DangerFullAccess,
+    }
+}
+
+pub fn sandbox_mode_requirement_for_permission_profile(
+    profile: @codex-protocol@.PermissionProfile,
+) -> SandboxModeRequirement {
+    match profile {
+        .Disabled => .DangerFullAccess,
+        .External { .. } => .ExternalSandbox,
+        .Managed { .. } => {
+            let fs = profile.file_system_sandbox_policy()
+            if fs.has_full_disk_write_access() { return .DangerFullAccess }
+            for entry in fs.entries {
+                if entry.access.can_write() { return .WorkspaceWrite }
+            }
+            .ReadOnly
+        },
+    }
+}
+
+pub fn SandboxModeRequirement.for_allowlist(profile: @codex-protocol@.PermissionProfile) -> SandboxModeRequirement {
+    if profile is .Managed { file_system: .Restricted { entries, .. }, .. } {
+        if @codex-protocol@.grants_root_write(entries) { return .DangerFullAccess }
+    }
+    sandbox_mode_requirement_for_permission_profile(profile)
+}
+
+@derive(std.Eq, std.Json)
+pub struct RemoteSandboxConfigToml {
+    pub hostname_patterns: Vec<str>
+    pub allowed_sandbox_modes: Vec<SandboxModeRequirement>
+}
+
+// ============ ConfigRequirementsToml ============
+
+@derive(std.Eq)
+pub struct ConfigRequirementsToml {
+    pub gateway: Option<GatewayRequirementsToml> = .None
+    pub config_server: Option<ConfigServer> = .None
+    pub allowed_login_methods: Option<Vec<@codex-protocol@.ForcedLoginMethod>> = .None
+    pub allowed_chatgpt_workspaces: Option<Vec<str>> = .None
+    pub cli_auth_credentials_store: Option<AuthCredentialsStoreMode> = .None
+    pub chatgpt_base_url: Option<str> = .None
+    pub sqlite_home: Option<@codex-utils-absolute-path@.AbsolutePathBuf> = .None
+    pub unsafe_enforce_sqlite_journal_mode: Option<bool> = .None
+    pub log_dir: Option<@codex-utils-absolute-path@.AbsolutePathBuf> = .None
+    pub model_catalog_json: Option<@codex-utils-absolute-path@.AbsolutePathBuf> = .None
+    pub model_provider: Option<str> = .None
+    pub allowed_model_providers: Option<Vec<str>> = .None
+    pub model_providers: Option<Map<str, @codex-model-provider-info@.ModelProviderInfo>> = .None
+    pub check_for_update_on_startup: Option<bool> = .None
+    pub allow_login_shell: Option<bool> = .None
+    pub feedback: Option<FeedbackConfigToml> = .None
+    pub allowed_approval_policies: Option<Vec<@codex-protocol@.AskForApproval>> = .None
+    pub allowed_approvals_reviewers: Option<Vec<@codex-protocol@.ApprovalsReviewer>> = .None
+    pub allowed_sandbox_modes: Option<Vec<SandboxModeRequirement>> = .None
+    pub allowed_permission_profiles: Option<Map<str, bool>> = .None
+    pub default_permissions: Option<str> = .None
+    pub remote_sandbox_config: Option<Vec<RemoteSandboxConfigToml>> = .None
+    pub allowed_web_search_modes: Option<Vec<WebSearchModeRequirement>> = .None
+    pub allow_managed_hooks_only: Option<bool> = .None
+    pub allow_browser_and_computer_use: Option<bool> = .None
+    pub allow_appshots: Option<bool> = .None
+    pub allow_local: Option<bool> = .None
+    pub allow_remote_control: Option<bool> = .None
+    pub computer_use: Option<ComputerUseRequirementsToml> = .None
+    pub browser_use: Option<BrowserUseRequirementsToml> = .None
+    pub in_app_browser: Option<InAppBrowserRequirementsToml> = .None
+    pub windows: Option<WindowsRequirementsToml> = .None
+    pub feature_requirements: Option<FeatureRequirementsToml> = .None
+    pub hooks: Option<ManagedHooksRequirementsToml> = .None
+    pub mcp_servers: Option<Map<str, @codex-protocol@.McpServerRequirement>> = .None
+    pub plugins: Option<Map<str, @codex-protocol@.PluginMcpRequirements>> = .None
+    pub workspace_announcements: Option<Vec<WorkspaceAnnouncementToml>> = .None
+    pub marketplaces: Option<MarketplaceRequirementsToml> = .None
+    pub otel: Option<OtelRequirementsToml> = .None
+    pub apps: Option<AppsRequirementsToml> = .None
+    pub rules: Option<RequirementsExecPolicyToml> = .None
+    pub enforce_residency: Option<@codex-model-provider-info@.ResidencyRequirement> = .None
+    pub network: Option<NetworkRequirementsToml> = .None
+    pub application: Option<ApplicationRequirementsToml> = .None
+    pub workload_grants: Option<std.json.Value> = .None
+    pub permissions: Option<PermissionsRequirementsToml> = .None
+    pub auto_review: Option<AutoReviewRequirementsToml> = .None
+    pub models: Option<ModelsRequirementsToml> = .None
+    pub additional_developer_instructions: Option<str> = .None
+    pub guardian_policy_config: Option<str> = .None
+    pub guardian_extra_policy: Option<str> = .None
+}
+impl std.Default for ConfigRequirementsToml { fn default() -> Self { ConfigRequirementsToml {} } }
+
+impl std.Json for ConfigRequirementsToml {
+    fn to_json(x: Self, mut out: [u8], mut at: u64) {
+        std.json.put(mut out, mut at, "{")
+        let comma = false
+        if x.gateway is .Some(v) { std.json.put(mut out, mut at, "\"gateway\":"); v.to_json(mut out, mut at); comma = true }
+        if x.config_server is .Some(v) { if comma { std.json.put(mut out, mut at, ",") }; comma = true; std.json.put(mut out, mut at, "\"config_server\":"); v.to_json(mut out, mut at) }
+        if x.allowed_login_methods is .Some(v) { if comma { std.json.put(mut out, mut at, ",") }; comma = true; std.json.put(mut out, mut at, "\"allowed_login_methods\":"); v.to_json(mut out, mut at) }
+        if x.allowed_chatgpt_workspaces is .Some(v) { if comma { std.json.put(mut out, mut at, ",") }; comma = true; std.json.put(mut out, mut at, "\"allowed_chatgpt_workspaces\":"); v.to_json(mut out, mut at) }
+        if x.cli_auth_credentials_store is .Some(v) { if comma { std.json.put(mut out, mut at, ",") }; comma = true; std.json.put(mut out, mut at, "\"cli_auth_credentials_store\":"); v.to_json(mut out, mut at) }
+        if x.chatgpt_base_url is .Some(v) { if comma { std.json.put(mut out, mut at, ",") }; comma = true; std.json.put(mut out, mut at, "\"chatgpt_base_url\":"); v.to_json(mut out, mut at) }
+        if x.sqlite_home is .Some(v) { if comma { std.json.put(mut out, mut at, ",") }; comma = true; std.json.put(mut out, mut at, "\"sqlite_home\":"); v.to_json(mut out, mut at) }
+        if x.unsafe_enforce_sqlite_journal_mode is .Some(v) { if comma { std.json.put(mut out, mut at, ",") }; comma = true; std.json.put(mut out, mut at, "\"unsafe_enforce_sqlite_journal_mode\":"); v.to_json(mut out, mut at) }
+        if x.log_dir is .Some(v) { if comma { std.json.put(mut out, mut at, ",") }; comma = true; std.json.put(mut out, mut at, "\"log_dir\":"); v.to_json(mut out, mut at) }
+        if x.model_catalog_json is .Some(v) { if comma { std.json.put(mut out, mut at, ",") }; comma = true; std.json.put(mut out, mut at, "\"model_catalog_json\":"); v.to_json(mut out, mut at) }
+        if x.model_provider is .Some(v) { if comma { std.json.put(mut out, mut at, ",") }; comma = true; std.json.put(mut out, mut at, "\"model_provider\":"); v.to_json(mut out, mut at) }
+        if x.allowed_model_providers is .Some(v) { if comma { std.json.put(mut out, mut at, ",") }; comma = true; std.json.put(mut out, mut at, "\"allowed_model_providers\":"); v.to_json(mut out, mut at) }
+        if x.model_providers is .Some(v) { if comma { std.json.put(mut out, mut at, ",") }; comma = true; std.json.put(mut out, mut at, "\"model_providers\":"); v.to_json(mut out, mut at) }
+        if x.check_for_update_on_startup is .Some(v) { if comma { std.json.put(mut out, mut at, ",") }; comma = true; std.json.put(mut out, mut at, "\"check_for_update_on_startup\":"); v.to_json(mut out, mut at) }
+        if x.allow_login_shell is .Some(v) { if comma { std.json.put(mut out, mut at, ",") }; comma = true; std.json.put(mut out, mut at, "\"allow_login_shell\":"); v.to_json(mut out, mut at) }
+        if x.feedback is .Some(v) { if comma { std.json.put(mut out, mut at, ",") }; comma = true; std.json.put(mut out, mut at, "\"feedback\":"); v.to_json(mut out, mut at) }
+        if x.allowed_approval_policies is .Some(v) { if comma { std.json.put(mut out, mut at, ",") }; comma = true; std.json.put(mut out, mut at, "\"allowed_approval_policies\":"); v.to_json(mut out, mut at) }
+        if x.allowed_approvals_reviewers is .Some(v) { if comma { std.json.put(mut out, mut at, ",") }; comma = true; std.json.put(mut out, mut at, "\"allowed_approvals_reviewers\":"); v.to_json(mut out, mut at) }
+        if x.allowed_sandbox_modes is .Some(v) { if comma { std.json.put(mut out, mut at, ",") }; comma = true; std.json.put(mut out, mut at, "\"allowed_sandbox_modes\":"); v.to_json(mut out, mut at) }
+        if x.allowed_permission_profiles is .Some(v) { if comma { std.json.put(mut out, mut at, ",") }; comma = true; std.json.put(mut out, mut at, "\"allowed_permission_profiles\":"); v.to_json(mut out, mut at) }
+        if x.default_permissions is .Some(v) { if comma { std.json.put(mut out, mut at, ",") }; comma = true; std.json.put(mut out, mut at, "\"default_permissions\":"); v.to_json(mut out, mut at) }
+        if x.remote_sandbox_config is .Some(v) { if comma { std.json.put(mut out, mut at, ",") }; comma = true; std.json.put(mut out, mut at, "\"remote_sandbox_config\":"); v.to_json(mut out, mut at) }
+        if x.allowed_web_search_modes is .Some(v) { if comma { std.json.put(mut out, mut at, ",") }; comma = true; std.json.put(mut out, mut at, "\"allowed_web_search_modes\":"); v.to_json(mut out, mut at) }
+        if x.allow_managed_hooks_only is .Some(v) { if comma { std.json.put(mut out, mut at, ",") }; comma = true; std.json.put(mut out, mut at, "\"allow_managed_hooks_only\":"); v.to_json(mut out, mut at) }
+        if x.allow_browser_and_computer_use is .Some(v) { if comma { std.json.put(mut out, mut at, ",") }; comma = true; std.json.put(mut out, mut at, "\"allow_browser_and_computer_use\":"); v.to_json(mut out, mut at) }
+        if x.allow_appshots is .Some(v) { if comma { std.json.put(mut out, mut at, ",") }; comma = true; std.json.put(mut out, mut at, "\"allow_appshots\":"); v.to_json(mut out, mut at) }
+        if x.allow_local is .Some(v) { if comma { std.json.put(mut out, mut at, ",") }; comma = true; std.json.put(mut out, mut at, "\"allow_local\":"); v.to_json(mut out, mut at) }
+        if x.allow_remote_control is .Some(v) { if comma { std.json.put(mut out, mut at, ",") }; comma = true; std.json.put(mut out, mut at, "\"allow_remote_control\":"); v.to_json(mut out, mut at) }
+        if x.computer_use is .Some(v) { if comma { std.json.put(mut out, mut at, ",") }; comma = true; std.json.put(mut out, mut at, "\"computer_use\":"); v.to_json(mut out, mut at) }
+        if x.browser_use is .Some(v) { if comma { std.json.put(mut out, mut at, ",") }; comma = true; std.json.put(mut out, mut at, "\"browser_use\":"); v.to_json(mut out, mut at) }
+        if x.in_app_browser is .Some(v) { if comma { std.json.put(mut out, mut at, ",") }; comma = true; std.json.put(mut out, mut at, "\"in_app_browser\":"); v.to_json(mut out, mut at) }
+        if x.windows is .Some(v) { if comma { std.json.put(mut out, mut at, ",") }; comma = true; std.json.put(mut out, mut at, "\"windows\":"); v.to_json(mut out, mut at) }
+        if x.feature_requirements is .Some(v) { if comma { std.json.put(mut out, mut at, ",") }; comma = true; std.json.put(mut out, mut at, "\"features\":"); v.to_json(mut out, mut at) }
+        if x.hooks is .Some(v) { if comma { std.json.put(mut out, mut at, ",") }; comma = true; std.json.put(mut out, mut at, "\"hooks\":"); v.to_json(mut out, mut at) }
+        if x.mcp_servers is .Some(v) { if comma { std.json.put(mut out, mut at, ",") }; comma = true; std.json.put(mut out, mut at, "\"mcp_servers\":"); v.to_json(mut out, mut at) }
+        if x.plugins is .Some(v) { if comma { std.json.put(mut out, mut at, ",") }; comma = true; std.json.put(mut out, mut at, "\"plugins\":"); v.to_json(mut out, mut at) }
+        if x.workspace_announcements is .Some(v) { if comma { std.json.put(mut out, mut at, ",") }; comma = true; std.json.put(mut out, mut at, "\"workspace_announcements\":"); v.to_json(mut out, mut at) }
+        if x.marketplaces is .Some(v) { if comma { std.json.put(mut out, mut at, ",") }; comma = true; std.json.put(mut out, mut at, "\"marketplaces\":"); v.to_json(mut out, mut at) }
+        if x.otel is .Some(v) { if comma { std.json.put(mut out, mut at, ",") }; comma = true; std.json.put(mut out, mut at, "\"otel\":"); v.to_json(mut out, mut at) }
+        if x.apps is .Some(v) { if comma { std.json.put(mut out, mut at, ",") }; comma = true; std.json.put(mut out, mut at, "\"apps\":"); v.to_json(mut out, mut at) }
+        if x.rules is .Some(v) { if comma { std.json.put(mut out, mut at, ",") }; comma = true; std.json.put(mut out, mut at, "\"rules\":"); v.to_json(mut out, mut at) }
+        if x.enforce_residency is .Some(v) { if comma { std.json.put(mut out, mut at, ",") }; comma = true; std.json.put(mut out, mut at, "\"enforce_residency\":"); v.to_json(mut out, mut at) }
+        if x.network is .Some(v) { if comma { std.json.put(mut out, mut at, ",") }; comma = true; std.json.put(mut out, mut at, "\"network_proxy\":"); v.to_json(mut out, mut at) }
+        if x.application is .Some(v) { if comma { std.json.put(mut out, mut at, ",") }; comma = true; std.json.put(mut out, mut at, "\"application\":"); v.to_json(mut out, mut at) }
+        if x.workload_grants is .Some(v) { if comma { std.json.put(mut out, mut at, ",") }; comma = true; std.json.put(mut out, mut at, "\"workload_grants\":"); v.to_json(mut out, mut at) }
+        if x.permissions is .Some(v) { if comma { std.json.put(mut out, mut at, ",") }; comma = true; std.json.put(mut out, mut at, "\"permissions\":"); v.to_json(mut out, mut at) }
+        if x.auto_review is .Some(v) { if comma { std.json.put(mut out, mut at, ",") }; comma = true; std.json.put(mut out, mut at, "\"auto_review\":"); v.to_json(mut out, mut at) }
+        if x.models is .Some(v) { if comma { std.json.put(mut out, mut at, ",") }; comma = true; std.json.put(mut out, mut at, "\"models\":"); v.to_json(mut out, mut at) }
+        if x.additional_developer_instructions is .Some(v) { if comma { std.json.put(mut out, mut at, ",") }; comma = true; std.json.put(mut out, mut at, "\"additional_developer_instructions\":"); v.to_json(mut out, mut at) }
+        if x.guardian_policy_config is .Some(v) { if comma { std.json.put(mut out, mut at, ",") }; comma = true; std.json.put(mut out, mut at, "\"guardian_policy_config\":"); v.to_json(mut out, mut at) }
+        if x.guardian_extra_policy is .Some(v) { if comma { std.json.put(mut out, mut at, ",") }; std.json.put(mut out, mut at, "\"guardian_extra_policy\":"); v.to_json(mut out, mut at) }
+        std.json.put(mut out, mut at, "}")
+    }
+    fn from_json(bytes: [u8], mut at: u64) -> Self fails { std.json.Bad } {
+        ConfigRequirementsToml.from_json_at(bytes, mut at, 0)?
+    }
+    fn from_json_at(bytes: [u8], mut at: u64, depth: u64) -> Self fails { std.json.Bad } {
+        let jv = std.Json.from_json_at<std.json.Value>(bytes, mut at, depth)?
+        let .Object { keys, values } = jv else {
+            fail std.json.Bad { at, expected: "ConfigRequirementsToml", found: .Other }
+        }
+        let r = ConfigRequirementsToml.default()
+        let saw_features = false
+        let saw_network = false
+        for i in 0u64..keys.len() {
+            let k = keys[i]
+            let raw = std.json.encode(values[i])
+            if k == "gateway" { r.gateway = .Some(std.json.decode<GatewayRequirementsToml>(raw)?) }
+            else if k == "config_server" { r.config_server = .Some(std.json.decode<ConfigServer>(raw)?) }
+            else if k == "allowed_login_methods" { r.allowed_login_methods = std.json.decode<Option<Vec<@codex-protocol@.ForcedLoginMethod>>>(raw)? }
+            else if k == "allowed_chatgpt_workspaces" { r.allowed_chatgpt_workspaces = std.json.decode<Option<Vec<str>>>(raw)? }
+            else if k == "cli_auth_credentials_store" { r.cli_auth_credentials_store = std.json.decode<Option<AuthCredentialsStoreMode>>(raw)? }
+            else if k == "chatgpt_base_url" { r.chatgpt_base_url = std.json.decode<Option<str>>(raw)? }
+            else if k == "sqlite_home" { r.sqlite_home = std.json.decode<Option<@codex-utils-absolute-path@.AbsolutePathBuf>>(raw)? }
+            else if k == "unsafe_enforce_sqlite_journal_mode" { r.unsafe_enforce_sqlite_journal_mode = std.json.decode<Option<bool>>(raw)? }
+            else if k == "log_dir" { r.log_dir = std.json.decode<Option<@codex-utils-absolute-path@.AbsolutePathBuf>>(raw)? }
+            else if k == "model_catalog_json" { r.model_catalog_json = std.json.decode<Option<@codex-utils-absolute-path@.AbsolutePathBuf>>(raw)? }
+            else if k == "model_provider" { r.model_provider = std.json.decode<Option<str>>(raw)? }
+            else if k == "allowed_model_providers" { r.allowed_model_providers = std.json.decode<Option<Vec<str>>>(raw)? }
+            else if k == "model_providers" { r.model_providers = std.json.decode<Option<Map<str, @codex-model-provider-info@.ModelProviderInfo>>>(raw)? }
+            else if k == "check_for_update_on_startup" { r.check_for_update_on_startup = std.json.decode<Option<bool>>(raw)? }
+            else if k == "allow_login_shell" { r.allow_login_shell = std.json.decode<Option<bool>>(raw)? }
+            else if k == "feedback" { r.feedback = std.json.decode<Option<FeedbackConfigToml>>(raw)? }
+            else if k == "allowed_approval_policies" { r.allowed_approval_policies = std.json.decode<Option<Vec<@codex-protocol@.AskForApproval>>>(raw)? }
+            else if k == "allowed_approvals_reviewers" { r.allowed_approvals_reviewers = std.json.decode<Option<Vec<@codex-protocol@.ApprovalsReviewer>>>(raw)? }
+            else if k == "allowed_sandbox_modes" { r.allowed_sandbox_modes = std.json.decode<Option<Vec<SandboxModeRequirement>>>(raw)? }
+            else if k == "allowed_permission_profiles" { r.allowed_permission_profiles = std.json.decode<Option<Map<str, bool>>>(raw)? }
+            else if k == "default_permissions" { r.default_permissions = std.json.decode<Option<str>>(raw)? }
+            else if k == "remote_sandbox_config" { r.remote_sandbox_config = std.json.decode<Option<Vec<RemoteSandboxConfigToml>>>(raw)? }
+            else if k == "allowed_web_search_modes" { r.allowed_web_search_modes = std.json.decode<Option<Vec<WebSearchModeRequirement>>>(raw)? }
+            else if k == "allow_managed_hooks_only" { r.allow_managed_hooks_only = std.json.decode<Option<bool>>(raw)? }
+            else if k == "allow_browser_and_computer_use" { r.allow_browser_and_computer_use = std.json.decode<Option<bool>>(raw)? }
+            else if k == "allow_appshots" { r.allow_appshots = std.json.decode<Option<bool>>(raw)? }
+            else if k == "allow_local" { r.allow_local = std.json.decode<Option<bool>>(raw)? }
+            else if k == "allow_remote_control" { r.allow_remote_control = std.json.decode<Option<bool>>(raw)? }
+            else if k == "computer_use" { r.computer_use = std.json.decode<Option<ComputerUseRequirementsToml>>(raw)? }
+            else if k == "browser_use" { r.browser_use = std.json.decode<Option<BrowserUseRequirementsToml>>(raw)? }
+            else if k == "in_app_browser" { r.in_app_browser = std.json.decode<Option<InAppBrowserRequirementsToml>>(raw)? }
+            else if k == "windows" { r.windows = std.json.decode<Option<WindowsRequirementsToml>>(raw)? }
+            else if k == "features" || k == "feature_requirements" {
+                if saw_features { fail std.json.Bad { at, expected: "duplicate field `features`", found: .Other } }
+                saw_features = true
+                r.feature_requirements = std.json.decode<Option<FeatureRequirementsToml>>(raw)?
+            }
+            else if k == "hooks" { r.hooks = std.json.decode<Option<ManagedHooksRequirementsToml>>(raw)? }
+            else if k == "mcp_servers" { r.mcp_servers = std.json.decode<Option<Map<str, @codex-protocol@.McpServerRequirement>>>(raw)? }
+            else if k == "plugins" { r.plugins = std.json.decode<Option<Map<str, @codex-protocol@.PluginMcpRequirements>>>(raw)? }
+            else if k == "workspace_announcements" {
+                let list = std.json.decode<Vec<WorkspaceAnnouncementToml>>(raw)?
+                validate_workspace_announcements(list) catch {
+                    err => fail std.json.Bad { at, expected: err.message, found: .Other }
+                }
+                r.workspace_announcements = .Some(move list)
+            }
+            else if k == "marketplaces" { r.marketplaces = std.json.decode<Option<MarketplaceRequirementsToml>>(raw)? }
+            else if k == "otel" { r.otel = std.json.decode<Option<OtelRequirementsToml>>(raw)? }
+            else if k == "apps" { r.apps = std.json.decode<Option<AppsRequirementsToml>>(raw)? }
+            else if k == "rules" { r.rules = std.json.decode<Option<RequirementsExecPolicyToml>>(raw)? }
+            else if k == "enforce_residency" { r.enforce_residency = std.json.decode<Option<@codex-model-provider-info@.ResidencyRequirement>>(raw)? }
+            else if k == "network_proxy" || k == "experimental_network" {
+                if saw_network { fail std.json.Bad { at, expected: "duplicate field `network_proxy`", found: .Other } }
+                saw_network = true
+                r.network = std.json.decode<Option<NetworkRequirementsToml>>(raw)?
+            }
+            else if k == "application" { r.application = std.json.decode<Option<ApplicationRequirementsToml>>(raw)? }
+            else if k == "workload_grants" { r.workload_grants = .Some(values[i].clone()) }
+            else if k == "permissions" { r.permissions = std.json.decode<Option<PermissionsRequirementsToml>>(raw)? }
+            else if k == "auto_review" { r.auto_review = std.json.decode<Option<AutoReviewRequirementsToml>>(raw)? }
+            else if k == "models" { r.models = std.json.decode<Option<ModelsRequirementsToml>>(raw)? }
+            else if k == "additional_developer_instructions" { r.additional_developer_instructions = std.json.decode<Option<str>>(raw)? }
+            else if k == "guardian_policy_config" { r.guardian_policy_config = std.json.decode<Option<str>>(raw)? }
+            else if k == "guardian_extra_policy" { r.guardian_extra_policy = std.json.decode<Option<str>>(raw)? }
+        }
+        move r
+    }
+    fn absent() -> Self fails { std.json.Bad } { ConfigRequirementsToml.default() }
+}
+
+pub fn ConfigRequirementsToml.default_allowed_model_provider(r: ConfigRequirementsToml) -> Option<str> {
+    let .Some(ids) = r.allowed_model_providers else { return .None }
+    if r.model_provider is .Some(mp) { return .Some(mp.clone()) }
+    if !ids.is_empty() { return .Some(ids[0].clone()) }
+    .None
+}
+
+pub fn ConfigRequirementsToml.manages_chatgpt_route(r: ConfigRequirementsToml) -> bool {
+    let .Some(ids) = r.allowed_model_providers else { return false }
+    for id in ids {
+        if id == @codex-model-provider-info@.OPENAI_PROVIDER_ID { return true }
+        if r.model_providers is .Some(provs) {
+            if provs.lookup(id) is .Some(p) {
+                if p.supports_codex_backend_routes() { return true }
+            }
+        }
+    }
+    false
+}
+
+pub fn ConfigRequirementsToml.check_model_provider(r: ConfigRequirementsToml, id: str) fails { std.sys.IoError } {
+    let .Some(ids) = r.allowed_model_providers else { return }
+    if ids.is_empty() {
+        fail std.sys.io(.Denied, "No inference provider is permitted because allowed_model_providers is empty in requirements.toml.")
+    }
+    let allowed = false
+    for a in ids { if a == id { allowed = true; break } }
+    let pin_mismatch = match r.model_provider { .Some(pin) => pin != id, .None => false }
+    if pin_mismatch || !allowed {
+        fail std.sys.io(.Denied, "Model provider '$id' is not permitted by requirements.toml.")
+    }
+    if id != @codex-model-provider-info@.OPENAI_PROVIDER_ID {
+        let has_def = match r.model_providers { .Some(provs) => provs.contains(id), .None => false }
+        if !has_def {
+            let key = toml_format_key(id)
+            fail std.sys.io(.Denied, "Model provider '$id' is allowed but missing a managed definition. Add [model_providers.$key] to requirements.toml.")
+        }
+    }
+}
+
+pub fn ConfigRequirementsToml.allows_model_provider(r: ConfigRequirementsToml, id: str) -> bool {
+    (try r.check_model_provider(id)) is .Ok(_)
+}
+
+pub fn ConfigRequirementsToml.clear_network(mut r: ConfigRequirementsToml) {
+    r.network = .None
+    let _ = take_permissions_network(mut r.permissions)
+}
+
+pub fn ConfigRequirementsToml.local_allowed(r: ConfigRequirementsToml) -> bool {
+    match r.allow_local { .Some(v) => v, .None => true }
+}
+
+pub fn ConfigRequirementsToml.requires_remote_config(r: ConfigRequirementsToml) -> bool {
+    r.config_server is .Some(_) || r.gateway is .Some(_)
+}
+
+pub fn ConfigRequirementsToml.apply_remote_sandbox_config(mut r: ConfigRequirementsToml, hostname: Option<str>) {
+    let .Some(configs) = r.remote_sandbox_config else { return }
+    let .Some(raw_h) = hostname else { return }
+    let .Some(norm_h) = normalize_host_name(raw_h) else { return }
+    for cfg in configs {
+        let matched = false
+        for pat in cfg.hostname_patterns {
+            if normalize_host_name(pat) is .Some(np) {
+                if wildmatch_ci(np, norm_h) { matched = true; break }
+            }
+        }
+        if matched {
+            r.allowed_sandbox_modes = .Some(cfg.allowed_sandbox_modes.clone())
+            return
+        }
+    }
+}
+
+pub fn ConfigRequirementsToml.is_empty(r: ConfigRequirementsToml) -> bool {
+    if r.gateway is .Some(_) || r.config_server is .Some(_) || r.allowed_login_methods is .Some(_)
+        || r.allowed_chatgpt_workspaces is .Some(_) || r.cli_auth_credentials_store is .Some(_)
+        || r.chatgpt_base_url is .Some(_) || r.sqlite_home is .Some(_)
+        || r.unsafe_enforce_sqlite_journal_mode is .Some(_) || r.log_dir is .Some(_)
+        || r.model_catalog_json is .Some(_) || r.model_provider is .Some(_)
+        || r.allowed_model_providers is .Some(_) || r.check_for_update_on_startup is .Some(_)
+        || r.allow_login_shell is .Some(_) || r.allowed_approval_policies is .Some(_)
+        || r.allowed_approvals_reviewers is .Some(_) || r.allowed_sandbox_modes is .Some(_)
+        || r.allowed_permission_profiles is .Some(_) || r.default_permissions is .Some(_)
+        || r.remote_sandbox_config is .Some(_) || r.allowed_web_search_modes is .Some(_)
+        || r.allow_managed_hooks_only is .Some(_) || r.allow_browser_and_computer_use is .Some(_)
+        || r.allow_appshots is .Some(_) || r.allow_local is .Some(_) || r.allow_remote_control is .Some(_)
+        || r.mcp_servers is .Some(_) || r.workspace_announcements is .Some(_)
+        || r.rules is .Some(_) || r.enforce_residency is .Some(_) || r.network is .Some(_)
+        || r.workload_grants is .Some(_) || r.permissions is .Some(_)
+        || r.additional_developer_instructions is .Some(_) {
+        return false
+    }
+    if r.model_providers is .Some(m) { if !m.is_empty() { return false } }
+    if r.feedback is .Some(f) { if f != FeedbackConfigToml.default() { return false } }
+    if r.computer_use is .Some(cu) { if !cu.is_empty() { return false } }
+    if r.browser_use is .Some(bu) { if !bu.is_empty() { return false } }
+    if r.in_app_browser is .Some(ib) { if ib != InAppBrowserRequirementsToml.default() { return false } }
+    if r.windows is .Some(w) { if !w.is_empty() { return false } }
+    if r.feature_requirements is .Some(fr) { if !fr.is_empty() { return false } }
+    if r.hooks is .Some(h) { if !h.is_empty() { return false } }
+    if r.plugins is .Some(ps) {
+        for k in ps.keys() {
+            if ps.lookup(k) is .Some(p) {
+                if p.mcp_servers is .Some(ms) { if !ms.is_empty() { return false } }
+            }
+        }
+    }
+    if r.marketplaces is .Some(m) { if !m.is_empty() { return false } }
+    if r.otel is .Some(o) { if !o.is_empty() { return false } }
+    if r.apps is .Some(a) { if !a.is_empty() { return false } }
+    if r.application is .Some(app) {
+        if app.network is .Some(_) { return false }
+        if app.storage is .Some(st) { if !st.is_empty() { return false } }
+    }
+    if r.auto_review is .Some(ar) {
+        if ar.ignore_rules is .Some(ir) { if !ir.is_empty() { return false } }
+        if ar.required_on_models is .Some(rm) { if !rm.is_empty() { return false } }
+    }
+    if r.models is .Some(m) { if !m.is_empty() { return false } }
+    if r.guardian_policy_config is .Some(g) { if !g.trim().is_empty() { return false } }
+    if r.guardian_extra_policy is .Some(g) { if !g.trim().is_empty() { return false } }
+    true
+}
+
+pub fn ConfigRequirementsToml.apply_exact_to_config(r: ConfigRequirementsToml, mut config: ConfigToml) {
+    if r.cli_auth_credentials_store is .Some(v) { config.cli_auth_credentials_store = .Some(v) }
+    if r.chatgpt_base_url is .Some(v) { config.chatgpt_base_url = .Some(v.clone()) }
+    if r.sqlite_home is .Some(v) { config.sqlite_home = .Some(v.clone()) }
+    if r.log_dir is .Some(v) { config.log_dir = .Some(v.clone()) }
+    if r.application is .Some(app) {
+        if app.storage is .Some(st) { st.apply_to_config(mut config) }
+    }
+    if r.model_catalog_json is .Some(v) { config.model_catalog_json = .Some(v.clone()) }
+    if r.model_provider is .Some(v) { config.model_provider = .Some(v.clone()) }
+    if r.check_for_update_on_startup is .Some(v) { config.check_for_update_on_startup = .Some(v) }
+    if r.allow_login_shell is .Some(v) { config.allow_login_shell = .Some(v) }
+    if r.allowed_approvals_reviewers is .Some(revs) {
+        let has_user = false
+        for rev in revs { if rev == .User { has_user = true; break } }
+        if !has_user {
+            let feats = match config.features { .Some(f) => f.clone(), .None => @codex-features@.FeaturesToml.default() }
+            feats.guardianv2 = .Some(.Enabled(false))
+            config.features = .Some(move feats)
+        }
+    }
+    if r.feedback is .Some(fb) {
+        if fb.enabled is .Some(en) {
+            let cur = match config.feedback { .Some(f) => f.clone(), .None => FeedbackConfigToml.default() }
+            cur.enabled = .Some(en)
+            config.feedback = .Some(move cur)
+        }
+    }
+    if r.otel is .Some(oreq) {
+        if !oreq.is_empty() {
+            let cur = match config.otel { .Some(o) => o.clone(), .None => OtelConfigToml.default() }
+            let _ = apply_otel_requirements(mut cur, oreq)
+            config.otel = .Some(move cur)
+        }
+    }
+}
+
+pub fn config_paths_overlap(segments: [str], managed_path: [str]) -> bool {
+    let n = if segments.len < managed_path.len { segments.len } else { managed_path.len }
+    for i in 0u64..n {
+        if segments[i] != managed_path[i] { return false }
+    }
+    true
+}
+
+pub fn ConfigRequirementsToml.exact_requirement_for_config_path(
+    r: ConfigRequirementsToml,
+    segments: [str],
+) -> Option<str> {
+    if r.application is .Some(app) {
+        if app.storage is .Some(st) {
+            if st.exact_requirement_for_config_path(segments) is .Some(f) { return .Some(f) }
+        }
+    }
+    if r.allowed_model_providers is .Some(_) {
+        if config_paths_overlap(segments, ["model_providers"])
+            || config_paths_overlap(segments, ["openai_base_url"])
+            || (r.manages_chatgpt_route() && config_paths_overlap(segments, ["chatgpt_base_url"])) {
+            return .Some("allowed_model_providers")
+        }
+    }
+    if r.model_providers is .Some(provs) {
+        for id in provs.keys() {
+            if config_paths_overlap(segments, ["model_providers", id.clone()]) {
+                return .Some("model_providers")
+            }
+        }
+    }
+    if r.model_provider is .Some(_) && config_paths_overlap(segments, ["model_provider"]) { return .Some("model_provider") }
+    if r.sqlite_home is .Some(_) && config_paths_overlap(segments, ["sqlite_home"]) { return .Some("sqlite_home") }
+    if r.log_dir is .Some(_) && config_paths_overlap(segments, ["log_dir"]) { return .Some("log_dir") }
+    if r.model_catalog_json is .Some(_) && config_paths_overlap(segments, ["model_catalog_json"]) { return .Some("model_catalog_json") }
+    if r.check_for_update_on_startup is .Some(_) && config_paths_overlap(segments, ["check_for_update_on_startup"]) { return .Some("check_for_update_on_startup") }
+    if r.allow_login_shell is .Some(_) && config_paths_overlap(segments, ["allow_login_shell"]) { return .Some("allow_login_shell") }
+    if r.feedback is .Some(fb) {
+        if fb.enabled is .Some(_) && config_paths_overlap(segments, ["feedback", "enabled"]) { return .Some("feedback.enabled") }
+    }
+    if r.cli_auth_credentials_store is .Some(_) && config_paths_overlap(segments, ["cli_auth_credentials_store"]) { return .Some("cli_auth_credentials_store") }
+    if r.chatgpt_base_url is .Some(_) && config_paths_overlap(segments, ["chatgpt_base_url"]) { return .Some("chatgpt_base_url") }
+    if r.otel is .Some(o) {
+        if o.tool_result is .Some(_) && config_paths_overlap(segments, ["otel", "tool_result"]) { return .Some("otel.tool_result") }
+        if o.headers_helper is .Some(_) && config_paths_overlap(segments, ["otel", "headers_helper"]) { return .Some("otel.headers_helper") }
+        if o.headers_helper_refresh_interval_ms is .Some(_) && config_paths_overlap(segments, ["otel", "headers_helper_refresh_interval_ms"]) { return .Some("otel.headers_helper_refresh_interval_ms") }
+        if o.log_user_prompt is .Some(_) && config_paths_overlap(segments, ["otel", "log_user_prompt"]) { return .Some("otel.log_user_prompt") }
+        if o.log_sse_deltas is .Some(_) && config_paths_overlap(segments, ["otel", "log_sse_deltas"]) { return .Some("otel.log_sse_deltas") }
+        if o.log_agent_responses is .Some(_) && config_paths_overlap(segments, ["otel", "log_agent_responses"]) { return .Some("otel.log_agent_responses") }
+        if o.log_guardian_assessments is .Some(_) && config_paths_overlap(segments, ["otel", "log_guardian_assessments"]) { return .Some("otel.log_guardian_assessments") }
+        if o.environment is .Some(_) && config_paths_overlap(segments, ["otel", "environment"]) { return .Some("otel.environment") }
+        if o.exporter is .Some(_) && config_paths_overlap(segments, ["otel", "exporter"]) { return .Some("otel.exporter") }
+        if o.trace_exporter is .Some(_) && config_paths_overlap(segments, ["otel", "trace_exporter"]) { return .Some("otel.trace_exporter") }
+        if o.metrics_exporter is .Some(_) && config_paths_overlap(segments, ["otel", "metrics_exporter"]) { return .Some("otel.metrics_exporter") }
+        if o.resource_attributes is .Some(m) {
+            for k in m.keys() {
+                if config_paths_overlap(segments, ["otel", "resource_attributes", k.clone()]) { return .Some("otel.resource_attributes") }
+            }
+        }
+        if o.span_attributes is .Some(m) {
+            for k in m.keys() {
+                if config_paths_overlap(segments, ["otel", "span_attributes", k.clone()]) { return .Some("otel.span_attributes") }
+            }
+        }
+        if o.tracestate is .Some(ts) {
+            for mem in ts.keys() {
+                if ts.lookup(mem) is .Some(fields) {
+                    for f in fields.keys() {
+                        if config_paths_overlap(segments, ["otel", "tracestate", mem.clone(), f.clone()]) { return .Some("otel.tracestate") }
+                    }
+                }
+            }
+        }
+    }
+    .None
+}
+
+// ============ Model Provider Requirements Helpers ============
+
+pub fn model_provider_requirements_to_config(req: ConfigRequirementsToml) -> TomlValue fails { std.sys.IoError } {
+    let tbl = TomlTable.new()
+    if req.model_providers is .Some(provs) {
+        validate_model_providers(provs) catch {
+            err => fail std.sys.io(.Invalid, err.message)
+        }
+        let pv = toml_serialize<Map<str, @codex-model-provider-info@.ModelProviderInfo>>(provs) catch {
+            err => fail std.sys.io(.Invalid, err.message)
+        }
+        let _ = tbl.insert("model_providers", pv)
+    }
+    .Table(move tbl)
+}
+
+pub fn apply_model_provider_requirements(
+    mut config: TomlValue,
+    req: ConfigRequirementsToml,
+    definitions: TomlValue,
+) {
+    let .Table(tbl) = config else { return }
+    let nt = tbl.clone()
+    if req.allowed_model_providers is .Some(_) {
+        if req.default_allowed_model_provider() is .Some(id) {
+            if !nt.contains_key("model_provider") {
+                let _ = nt.insert("model_provider", .String(id))
+            }
+        }
+        let _ = nt.remove("model_providers")
+        let _ = nt.remove("openai_base_url")
+        if req.manages_chatgpt_route() {
+            let _ = nt.remove("chatgpt_base_url")
+        }
+    }
+    if definitions.get("model_providers") is .Some(.Table(req_provs)) {
+        let existing = match nt.get("model_providers") {
+            .Some(.Table(t)) => t.clone(),
+            _ => TomlTable.new(),
+        }
+        for i in 0u64..req_provs.entries.len() {
+            let pair = req_provs.entries[i]
+            let _ = existing.insert(pair.0.clone(), pair.1.clone())
+        }
+        let _ = nt.insert("model_providers", .Table(move existing))
+    }
+    config = .Table(move nt)
+}
+
+// ============ ConfigRequirementsWithSources & ConfigRequirements ============
+
+@derive(std.Eq)
+pub struct ConfigRequirementsWithSources {
+    pub gateway_enrolled: bool = false
+    pub config_server: Option<Sourced<ConfigServer>> = .None
+    pub allowed_login_methods: Option<Sourced<Vec<@codex-protocol@.ForcedLoginMethod>>> = .None
+    pub allowed_chatgpt_workspaces: Option<Sourced<Vec<str>>> = .None
+    pub cli_auth_credentials_store: Option<Sourced<AuthCredentialsStoreMode>> = .None
+    pub chatgpt_base_url: Option<Sourced<str>> = .None
+    pub sqlite_home: Option<Sourced<@codex-utils-absolute-path@.AbsolutePathBuf>> = .None
+    pub unsafe_enforce_sqlite_journal_mode: Option<Sourced<bool>> = .None
+    pub log_dir: Option<Sourced<@codex-utils-absolute-path@.AbsolutePathBuf>> = .None
+    pub model_catalog_json: Option<Sourced<@codex-utils-absolute-path@.AbsolutePathBuf>> = .None
+    pub model_provider: Option<Sourced<str>> = .None
+    pub allowed_model_providers: Option<Sourced<Vec<str>>> = .None
+    pub model_providers: Option<Sourced<Map<str, @codex-model-provider-info@.ModelProviderInfo>>> = .None
+    pub check_for_update_on_startup: Option<Sourced<bool>> = .None
+    pub allow_login_shell: Option<Sourced<bool>> = .None
+    pub feedback: Option<Sourced<FeedbackConfigToml>> = .None
+    pub allowed_approval_policies: Option<Sourced<Vec<@codex-protocol@.AskForApproval>>> = .None
+    pub allowed_approvals_reviewers: Option<Sourced<Vec<@codex-protocol@.ApprovalsReviewer>>> = .None
+    pub allowed_sandbox_modes: Option<Sourced<Vec<SandboxModeRequirement>>> = .None
+    pub allowed_permission_profiles: Option<Sourced<Map<str, bool>>> = .None
+    pub default_permissions: Option<Sourced<str>> = .None
+    pub allowed_web_search_modes: Option<Sourced<Vec<WebSearchModeRequirement>>> = .None
+    pub allow_managed_hooks_only: Option<Sourced<bool>> = .None
+    pub allow_browser_and_computer_use: Option<Sourced<bool>> = .None
+    pub allow_appshots: Option<Sourced<bool>> = .None
+    pub allow_local: Option<Sourced<bool>> = .None
+    pub allow_remote_control: Option<Sourced<bool>> = .None
+    pub computer_use: Option<Sourced<ComputerUseRequirementsToml>> = .None
+    pub browser_use: Option<Sourced<BrowserUseRequirementsToml>> = .None
+    pub in_app_browser: Option<Sourced<InAppBrowserRequirementsToml>> = .None
+    pub windows: Option<Sourced<WindowsRequirementsToml>> = .None
+    pub feature_requirements: Option<Sourced<FeatureRequirementsToml>> = .None
+    pub hooks: Option<Sourced<ManagedHooksRequirementsToml>> = .None
+    pub mcp_servers: Option<Sourced<Map<str, @codex-protocol@.McpServerRequirement>>> = .None
+    pub plugins: Option<Sourced<Map<str, @codex-protocol@.PluginMcpRequirements>>> = .None
+    pub workspace_announcements: Option<Sourced<Vec<WorkspaceAnnouncementToml>>> = .None
+    pub marketplaces: Option<Sourced<MarketplaceRequirementsToml>> = .None
+    pub otel: Option<Sourced<OtelRequirementsToml>> = .None
+    pub apps: Option<Sourced<AppsRequirementsToml>> = .None
+    pub rules: Option<Sourced<RequirementsExecPolicyToml>> = .None
+    pub enforce_residency: Option<Sourced<@codex-model-provider-info@.ResidencyRequirement>> = .None
+    pub network: Option<Sourced<NetworkRequirementsToml>> = .None
+    pub application: Option<Sourced<ApplicationRequirementsToml>> = .None
+    pub workload_grants: Option<Sourced<std.json.Value>> = .None
+    pub permissions: Option<Sourced<PermissionsRequirementsToml>> = .None
+    pub permissions_network: Option<Sourced<NetworkRequirementsToml>> = .None
+    pub auto_review: Option<Sourced<AutoReviewRequirementsToml>> = .None
+    pub models: Option<Sourced<ModelsRequirementsToml>> = .None
+    pub additional_developer_instructions: Option<Sourced<str>> = .None
+    pub guardian_policy_config: Option<Sourced<str>> = .None
+    pub guardian_extra_policy: Option<Sourced<str>> = .None
+}
+impl std.Default for ConfigRequirementsWithSources { fn default() -> Self { ConfigRequirementsWithSources {} } }
+
+pub fn ConfigRequirementsWithSources.validate_network_spelling(s: ConfigRequirementsWithSources) fails { ConstraintError } {
+    if s.permissions_network is .Some(nested) && s.network is .Some(top_level) {
+        if !nested.value.describes_same_policy(top_level.value) {
+            fail .InvalidValue {
+                field_name: "permissions.network",
+                candidate: "configured together with top-level network requirements from ${requirement_source_to_string(top_level.source)}",
+                allowed: "legacy and permissions.network requirements must describe the same network policy",
+                requirement_source: nested.source.clone(),
+            }
+        }
+    }
+}
+
+pub fn ConfigRequirementsWithSources.into_toml(s: ConfigRequirementsWithSources) -> ConfigRequirementsToml {
+    let perms: Option<PermissionsRequirementsToml> = match s.permissions { .Some(p) => .Some(p.value.clone()), .None => .None }
+    if s.permissions_network is .Some(pn) {
+        let p = match perms { .Some(existing) => existing.clone(), .None => PermissionsRequirementsToml.default() }
+        p.network = .Some(pn.value.clone())
+        perms = .Some(move p)
+    }
+    let network: Option<NetworkRequirementsToml> = match s.network {
+        .Some(n) => .Some(n.value.clone()),
+        .None => match perms { .Some(p) => p.network.clone(), .None => .None },
+    }
+    ConfigRequirementsToml {
+        gateway: .None,
+        config_server: match s.config_server { .Some(v) => .Some(v.value.clone()), .None => .None },
+        allowed_login_methods: match s.allowed_login_methods { .Some(v) => .Some(v.value.clone()), .None => .None },
+        allowed_chatgpt_workspaces: match s.allowed_chatgpt_workspaces { .Some(v) => .Some(v.value.clone()), .None => .None },
+        cli_auth_credentials_store: match s.cli_auth_credentials_store { .Some(v) => .Some(v.value), .None => .None },
+        chatgpt_base_url: match s.chatgpt_base_url { .Some(v) => .Some(v.value.clone()), .None => .None },
+        sqlite_home: match s.sqlite_home { .Some(v) => .Some(v.value.clone()), .None => .None },
+        unsafe_enforce_sqlite_journal_mode: match s.unsafe_enforce_sqlite_journal_mode { .Some(v) => .Some(v.value), .None => .None },
+        log_dir: match s.log_dir { .Some(v) => .Some(v.value.clone()), .None => .None },
+        model_catalog_json: match s.model_catalog_json { .Some(v) => .Some(v.value.clone()), .None => .None },
+        model_provider: match s.model_provider { .Some(v) => .Some(v.value.clone()), .None => .None },
+        allowed_model_providers: match s.allowed_model_providers { .Some(v) => .Some(v.value.clone()), .None => .None },
+        model_providers: match s.model_providers { .Some(v) => .Some(v.value.clone()), .None => .None },
+        check_for_update_on_startup: match s.check_for_update_on_startup { .Some(v) => .Some(v.value), .None => .None },
+        allow_login_shell: match s.allow_login_shell { .Some(v) => .Some(v.value), .None => .None },
+        feedback: match s.feedback { .Some(v) => .Some(v.value.clone()), .None => .None },
+        allowed_approval_policies: match s.allowed_approval_policies { .Some(v) => .Some(v.value.clone()), .None => .None },
+        allowed_approvals_reviewers: match s.allowed_approvals_reviewers { .Some(v) => .Some(v.value.clone()), .None => .None },
+        allowed_sandbox_modes: match s.allowed_sandbox_modes { .Some(v) => .Some(v.value.clone()), .None => .None },
+        allowed_permission_profiles: match s.allowed_permission_profiles { .Some(v) => .Some(v.value.clone()), .None => .None },
+        default_permissions: match s.default_permissions { .Some(v) => .Some(v.value.clone()), .None => .None },
+        remote_sandbox_config: .None,
+        allowed_web_search_modes: match s.allowed_web_search_modes { .Some(v) => .Some(v.value.clone()), .None => .None },
+        allow_managed_hooks_only: match s.allow_managed_hooks_only { .Some(v) => .Some(v.value), .None => .None },
+        allow_browser_and_computer_use: match s.allow_browser_and_computer_use { .Some(v) => .Some(v.value), .None => .None },
+        allow_appshots: match s.allow_appshots { .Some(v) => .Some(v.value), .None => .None },
+        allow_local: match s.allow_local { .Some(v) => .Some(v.value), .None => .None },
+        allow_remote_control: match s.allow_remote_control { .Some(v) => .Some(v.value), .None => .None },
+        computer_use: match s.computer_use { .Some(v) => .Some(v.value.clone()), .None => .None },
+        browser_use: match s.browser_use { .Some(v) => .Some(v.value.clone()), .None => .None },
+        in_app_browser: match s.in_app_browser { .Some(v) => .Some(v.value.clone()), .None => .None },
+        windows: match s.windows { .Some(v) => .Some(v.value.clone()), .None => .None },
+        feature_requirements: match s.feature_requirements { .Some(v) => .Some(v.value.clone()), .None => .None },
+        hooks: match s.hooks { .Some(v) => .Some(v.value.clone()), .None => .None },
+        mcp_servers: match s.mcp_servers { .Some(v) => .Some(v.value.clone()), .None => .None },
+        plugins: match s.plugins { .Some(v) => .Some(v.value.clone()), .None => .None },
+        workspace_announcements: match s.workspace_announcements { .Some(v) => .Some(v.value.clone()), .None => .None },
+        marketplaces: match s.marketplaces { .Some(v) => .Some(v.value.clone()), .None => .None },
+        otel: match s.otel { .Some(v) => .Some(v.value.clone()), .None => .None },
+        apps: match s.apps { .Some(v) => .Some(v.value.clone()), .None => .None },
+        rules: match s.rules { .Some(v) => .Some(v.value.clone()), .None => .None },
+        enforce_residency: match s.enforce_residency { .Some(v) => .Some(v.value), .None => .None },
+        network: move network,
+        application: match s.application { .Some(v) => .Some(v.value.clone()), .None => .None },
+        workload_grants: match s.workload_grants { .Some(v) => .Some(v.value.clone()), .None => .None },
+        permissions: move perms,
+        auto_review: match s.auto_review { .Some(v) => .Some(v.value.clone()), .None => .None },
+        models: match s.models { .Some(v) => .Some(v.value.clone()), .None => .None },
+        additional_developer_instructions: match s.additional_developer_instructions { .Some(v) => .Some(v.value.clone()), .None => .None },
+        guardian_policy_config: match s.guardian_policy_config { .Some(v) => .Some(v.value.clone()), .None => .None },
+        guardian_extra_policy: match s.guardian_extra_policy { .Some(v) => .Some(v.value.clone()), .None => .None },
+    }
+}
+
+pub struct ConfigRequirements {
+    pub gateway_enrolled: bool = false
+    pub allowed_login_methods: Option<Sourced<Vec<@codex-protocol@.ForcedLoginMethod>>> = .None
+    pub allowed_chatgpt_workspaces: Option<Sourced<Vec<str>>> = .None
+    pub cli_auth_credentials_store: Option<Sourced<AuthCredentialsStoreMode>> = .None
+    pub chatgpt_base_url: Option<Sourced<str>> = .None
+    pub sqlite_home: Option<Sourced<@codex-utils-absolute-path@.AbsolutePathBuf>> = .None
+    pub unsafe_enforce_sqlite_journal_mode: Option<Sourced<bool>> = .None
+    pub log_dir: Option<Sourced<@codex-utils-absolute-path@.AbsolutePathBuf>> = .None
+    pub model_catalog_json: Option<Sourced<@codex-utils-absolute-path@.AbsolutePathBuf>> = .None
+    pub model_provider: Option<Sourced<str>> = .None
+    pub allowed_model_providers: Option<Sourced<Vec<str>>> = .None
+    pub model_providers: Option<Sourced<Map<str, @codex-model-provider-info@.ModelProviderInfo>>> = .None
+    pub check_for_update_on_startup: Option<Sourced<bool>> = .None
+    pub allow_login_shell: Option<Sourced<bool>> = .None
+    pub feedback: Option<Sourced<FeedbackConfigToml>> = .None
+    pub approval_policy: ConstrainedWithSource<@codex-protocol@.AskForApproval> = ConstrainedWithSource.new(Constrained.allow_any(.OnRequest), .None)
+    pub approvals_reviewer: ConstrainedWithSource<@codex-protocol@.ApprovalsReviewer> = ConstrainedWithSource.new(Constrained.allow_any(.User), .None)
+    pub auto_review_required_models: Option<Sourced<Vec<str>>> = .None
+    pub permission_profile: ConstrainedWithSource<@codex-protocol@.PermissionProfile> = ConstrainedWithSource.new(Constrained.allow_any(@codex-protocol@.PermissionProfile.read_only()), .None)
+    pub allowed_sandbox_modes_for_profile: Option<Sourced<Vec<SandboxModeRequirement>>> = .None
+    pub windows_sandbox_mode: ConstrainedWithSource<Option<WindowsSandboxModeToml>> = ConstrainedWithSource.new(Constrained.allow_any(.None), .None)
+    pub web_search_mode: ConstrainedWithSource<@codex-protocol@.WebSearchMode> = ConstrainedWithSource.new(Constrained.allow_any(.Cached), .None)
+    pub allow_managed_hooks_only: Option<Sourced<bool>> = .None
+    pub allow_appshots: Option<Sourced<bool>> = .None
+    pub allow_local: Option<Sourced<bool>> = .None
+    pub allow_remote_control: Option<Sourced<bool>> = .None
+    pub computer_use: Option<Sourced<ComputerUseRequirementsToml>> = .None
+    pub feature_requirements: Option<Sourced<FeatureRequirementsToml>> = .None
+    pub managed_hooks: Option<ConstrainedWithSource<ManagedHooksRequirementsToml>> = .None
+    pub mcp_servers: Option<Sourced<Map<str, @codex-protocol@.McpServerRequirement>>> = .None
+    pub plugins: Option<Sourced<Map<str, @codex-protocol@.PluginMcpRequirements>>> = .None
+    pub marketplaces: Option<Sourced<MarketplaceRequirementsToml>> = .None
+    pub otel: Option<Sourced<OtelRequirementsToml>> = .None
+    pub exec_policy: Option<Sourced<@codex-execpolicy-rules@.RequirementsExecPolicy>> = .None
+    pub enforce_residency: ConstrainedWithSource<Option<@codex-model-provider-info@.ResidencyRequirement>> = ConstrainedWithSource.new(Constrained.allow_any(.None), .None)
+    pub network: Option<Sourced<NetworkConstraints>> = .None
+    pub application: Option<Sourced<ApplicationRequirementsToml>> = .None
+    pub workload_grants: Option<Sourced<std.json.Value>> = .None
+    pub filesystem: Option<Sourced<FilesystemConstraints>> = .None
+    pub additional_developer_instructions: Option<Sourced<str>> = .None
+    pub guardian_policy_config_source: Option<RequirementSource> = .None
+    pub guardian_extra_policy_source: Option<RequirementSource> = .None
+}
+impl std.Default for ConfigRequirements { fn default() -> Self { ConfigRequirements {} } }
+
+impl std.Eq for ConfigRequirements {
+    fn eq(a: Self, b: Self) -> bool {
+        a.gateway_enrolled == b.gateway_enrolled
+            && a.allowed_login_methods == b.allowed_login_methods
+            && a.allowed_chatgpt_workspaces == b.allowed_chatgpt_workspaces
+            && a.cli_auth_credentials_store == b.cli_auth_credentials_store
+            && a.chatgpt_base_url == b.chatgpt_base_url
+            && a.sqlite_home == b.sqlite_home
+            && a.unsafe_enforce_sqlite_journal_mode == b.unsafe_enforce_sqlite_journal_mode
+            && a.log_dir == b.log_dir
+            && a.model_catalog_json == b.model_catalog_json
+            && a.model_provider == b.model_provider
+            && a.allowed_model_providers == b.allowed_model_providers
+            && a.model_providers == b.model_providers
+            && a.check_for_update_on_startup == b.check_for_update_on_startup
+            && a.allow_login_shell == b.allow_login_shell
+            && a.feedback == b.feedback
+            && a.approval_policy == b.approval_policy
+            && a.approvals_reviewer == b.approvals_reviewer
+            && a.auto_review_required_models == b.auto_review_required_models
+            && a.permission_profile == b.permission_profile
+            && a.windows_sandbox_mode == b.windows_sandbox_mode
+            && a.web_search_mode == b.web_search_mode
+            && a.allow_managed_hooks_only == b.allow_managed_hooks_only
+            && a.allow_appshots == b.allow_appshots
+            && a.allow_local == b.allow_local
+            && a.allow_remote_control == b.allow_remote_control
+            && a.computer_use == b.computer_use
+            && a.feature_requirements == b.feature_requirements
+            && a.managed_hooks == b.managed_hooks
+            && a.mcp_servers == b.mcp_servers
+            && a.plugins == b.plugins
+            && a.marketplaces == b.marketplaces
+            && a.otel == b.otel
+            && a.exec_policy == b.exec_policy
+            && a.enforce_residency == b.enforce_residency
+            && a.network == b.network
+            && a.application == b.application
+            && a.filesystem == b.filesystem
+            && a.additional_developer_instructions == b.additional_developer_instructions
+            && a.guardian_policy_config_source == b.guardian_policy_config_source
+            && a.guardian_extra_policy_source == b.guardian_extra_policy_source
+    }
+}
+
+pub fn ConfigRequirements.local_allowed(r: ConfigRequirements) -> bool {
+    match r.allow_local { .Some(p) => p.value, .None => true }
+}
+
+pub fn ConfigRequirements.auto_review_required_for_model(r: ConfigRequirements, model: str) -> bool {
+    let .Some(protected) = r.auto_review_required_models else { return false }
+    let lookup = model.clone()
+    if (try std.text.split_once(model, "/")) is .Ok(parts) {
+        if parts.before.is_empty() { return false }
+        if (try std.text.find(parts.after, "/")) is .Ok(_) { return false }
+        for i in 0u64..parts.before.len() {
+            let b = parts.before.byte(i)
+            if !is_ascii_alnum(b) && b != 95 && b != 45 { return false }
+        }
+        lookup = parts.after.clone()
+    }
+    for slug in protected.value {
+        if slug == lookup { return true }
+    }
+    false
+}
+
+pub fn ConfigRequirements.managed_auth_policy(r: ConfigRequirements) -> ManagedAuthPolicy {
+    let ws: Option<Vec<str>> = match r.allowed_chatgpt_workspaces {
+        .Some(s) => {
+            let list = Vec.new<str>()
+            for w in s.value {
+                let t = w.trim()
+                if !t.is_empty() { list.push("$t") }
+            }
+            .Some(move list)
+        },
+        .None => .None,
+    }
+    ManagedAuthPolicy {
+        allowed_login_methods: match r.allowed_login_methods { .Some(s) => .Some(s.value.clone()), .None => .None },
+        allowed_chatgpt_workspaces: move ws,
+    }
+}
+
+pub fn ConfigRequirements.exec_policy_source(r: ConfigRequirements) -> Option<RequirementSource> {
+    match r.exec_policy { .Some(p) => .Some(p.source.clone()), .None => .None }
+}
+
+pub fn ConfigRequirements.can_set_permission_profile(
+    r: ConfigRequirements,
+    candidate: @codex-protocol@.PermissionProfile,
+) fails { ConstraintError } {
+    let .Some(allowed) = r.allowed_sandbox_modes_for_profile else { return }
+    let mode = SandboxModeRequirement.for_allowlist(candidate)
+    for m in allowed.value {
+        if m == mode { return }
+    }
+    fail .InvalidValue {
+        field_name: "sandbox_mode",
+        candidate: std.json.encode(mode),
+        allowed: std.json.encode(allowed.value),
+        requirement_source: allowed.source.clone(),
+    }
+}
+
+pub fn ConfigRequirements.disables_all_guardian_scoring(r: ConfigRequirements) -> bool {
+    if (try r.approvals_reviewer.value.can_set(.User, "User")) is .Err(_) { return true }
+    if (try r.approvals_reviewer.value.can_set(.AutoReview, "AutoReview")) is .Err(_) { return true }
+    false
+}
+
+pub fn ConfigRequirements.constrain_guardian_policy(
+    r: ConfigRequirements,
+    mut policy: @codex-protocol@.GuardianModelPolicy,
+    model: Option<str>,
+) {
+    if r.disables_all_guardian_scoring() {
+        policy.disable_scoring()
+    } else if model is .Some(m) {
+        if r.auto_review_required_for_model(m) {
+            let cu = policy.computer_use
+            let init = policy.allows_initial_cua_call()
+            policy.disable_scoring()
+            if init { policy.computer_use = cu }
+        }
+    }
+}
+
+pub fn ConfigRequirements.from_with_sources(s: ConfigRequirementsWithSources) -> ConfigRequirements fails { ConstraintError } {
+    s.validate_network_spelling()?
+    let auto_review_required_models: Option<Sourced<Vec<str>>> = match s.auto_review {
+        .Some(ar) => match ar.value.required_on_models {
+            .Some(slugs) => {
+                if slugs.is_empty() {
+                    .None
+                } else {
+                    let unique = Vec.new<str>()
+                    for slug in slugs {
+                        if slug.trim().is_empty() || slug.trim() != slug || (try std.text.find(slug, "/")) is .Ok(_) {
+                            fail .InvalidValue {
+                                field_name: "auto_review.required_on_models",
+                                candidate: "\"$slug\"",
+                                allowed: "non-empty model slugs without surrounding whitespace or provider namespaces",
+                                requirement_source: ar.source.clone(),
+                            }
+                        }
+                        let dup = false
+                        for u in unique { if u == slug { dup = true; break } }
+                        if !dup { unique.push(slug.clone()) }
+                    }
+                    unique.sort()
+                    .Some(Sourced.new(move unique, ar.source.clone()))
+                }
+            },
+            .None => .None,
+        },
+        .None => .None,
+    }
+
+    if s.mcp_servers is .Some(ms) {
+        for srv_name in ms.value.keys() {
+            if ms.value.lookup(srv_name) is .Some(req) {
+                validate_mcp_server_requirement(req) catch {
+                    err => fail .McpServerRequirementParse {
+                        server_name: srv_name.clone(),
+                        requirement_source: ms.source.clone(),
+                        reason: err.message,
+                    }
+                }
+            }
+        }
+    }
+    if s.plugins is .Some(ps) {
+        for pname in ps.value.keys() {
+            if ps.value.lookup(pname) is .Some(p) {
+                if p.mcp_servers is .Some(ms) {
+                    for srv_name in ms.keys() {
+                        if ms.lookup(srv_name) is .Some(req) {
+                            validate_mcp_server_requirement(req) catch {
+                                err => fail .McpServerRequirementParse {
+                                    server_name: "$pname/$srv_name",
+                                    requirement_source: ps.source.clone(),
+                                    reason: err.message,
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    let approval_policy = match s.allowed_approval_policies {
+        .Some(pol) => {
+            if pol.value.is_empty() { fail ConstraintError.empty_field("allowed_approval_policies") }
+            let init = pol.value[0].clone()
+            let disp = std.json.encode(pol.value)
+            let c = Constrained.with_allowed_set(move init, pol.value.clone(), "approval_policy", disp, pol.source.clone())?
+            ConstrainedWithSource.new(move c, .Some(pol.source.clone()))
+        },
+        .None => ConstrainedWithSource.new(Constrained.allow_any(@codex-protocol@.AskForApproval.OnRequest), .None),
+    }
+
+    let approvals_reviewer = match s.allowed_approvals_reviewers {
+        .Some(rev) => {
+            if rev.value.is_empty() { fail ConstraintError.empty_field("allowed_approvals_reviewers") }
+            let init = rev.value[0]
+            let disp = std.json.encode(rev.value)
+            let c = Constrained.with_allowed_set(init, rev.value.clone(), "approvals_reviewer", disp, rev.source.clone())?
+            ConstrainedWithSource.new(move c, .Some(rev.source.clone()))
+        },
+        .None => ConstrainedWithSource.new(Constrained.allow_any(@codex-protocol@.ApprovalsReviewer.User), .None),
+    }
+
+    let allowed_sandbox_modes_for_profile: Option<Sourced<Vec<SandboxModeRequirement>>> = .None
+    let permission_profile = match s.allowed_sandbox_modes {
+        .Some(modes) => {
+            let has_ro = false
+            for m in modes.value { if m == .ReadOnly { has_ro = true; break } }
+            if !has_ro {
+                fail .InvalidValue {
+                    field_name: "allowed_sandbox_modes",
+                    candidate: std.json.encode(modes.value),
+                    allowed: "must include 'read-only' to allow any PermissionProfile",
+                    requirement_source: modes.source.clone(),
+                }
+            }
+            allowed_sandbox_modes_for_profile = .Some(modes.clone())
+            ConstrainedWithSource.new(Constrained.allow_any(@codex-protocol@.PermissionProfile.read_only()), .Some(modes.source.clone()))
+        },
+        .None => ConstrainedWithSource.new(Constrained.allow_any(@codex-protocol@.PermissionProfile.read_only()), .None),
+    }
+
+    let mxc_denied_source: Option<RequirementSource> = match s.windows {
+        .Some(w) => if w.value.allow_mxc == .Some(false) { .Some(w.source.clone()) } else { .None },
+        .None => .None,
+    }
+    let windows_sandbox_mode: ConstrainedWithSource<Option<WindowsSandboxModeToml>> = match s.windows {
+        .Some(w) => match w.value.allowed_sandbox_implementations {
+            .Some(impls) => {
+                if impls.is_empty() { fail ConstraintError.empty_field("windows.allowed_sandbox_implementations") }
+                let has_elev = false
+                let has_unelev = false
+                for imp in impls {
+                    if imp == .Elevated { has_elev = true }
+                    if imp == .Unelevated { has_unelev = true }
+                }
+                let init: WindowsSandboxModeToml = if has_elev { .Elevated } else { .Unelevated }
+                let allowed_opts = Vec.new<Option<WindowsSandboxModeToml>>()
+                allowed_opts.push(.Some(.Mxc))
+                if has_elev { allowed_opts.push(.Some(.Elevated)) }
+                if has_unelev { allowed_opts.push(.Some(.Unelevated)) }
+                let init_opt: Option<WindowsSandboxModeToml> = .Some(init)
+                let c = Constrained.with_allowed_set(init_opt, move allowed_opts, "windows.sandbox", std.json.encode(impls), w.source.clone())?
+                ConstrainedWithSource.new(move c, .Some(w.source.clone()))
+            },
+            .None => ConstrainedWithSource.new(Constrained.allow_any(.None), .None),
+        },
+        .None => ConstrainedWithSource.new(Constrained.allow_any(.None), .None),
+    }
+    if mxc_denied_source is .Some(msrc) {
+        windows_sandbox_mode.value.add_deny_rule(.Some(.Mxc), "windows.sandbox", "windows.allow_mxc = false", move msrc, "None")?
+    }
+
+    let exec_policy: Option<Sourced<@codex-execpolicy-rules@.RequirementsExecPolicy>> = match s.rules {
+        .Some(r) => {
+            let pol = r.value.to_requirements_policy() catch {
+                err => fail .ExecPolicyParse {
+                    requirement_source: r.source.clone(),
+                    reason: exec_policy_parse_error_to_string(err),
+                }
+            }
+            .Some(Sourced.new(move pol, r.source.clone()))
+        },
+        .None => .None,
+    }
+
+    let web_search_mode = match s.allowed_web_search_modes {
+        .Some(wsm) => {
+            let has_cached = false
+            let has_indexed = false
+            let has_live = false
+            let allowed_modes = Vec.new<@codex-protocol@.WebSearchMode>()
+            allowed_modes.push(.Disabled)
+            for m in wsm.value {
+                if m == .Cached { has_cached = true }
+                else if m == .Indexed { has_indexed = true }
+                else if m == .Live { has_live = true }
+            }
+            if has_cached { allowed_modes.push(.Cached) }
+            if has_indexed { allowed_modes.push(.Indexed) }
+            if has_live { allowed_modes.push(.Live) }
+            let init: @codex-protocol@.WebSearchMode = if has_cached { .Cached }
+                else if has_indexed { .Indexed }
+                else if has_live { .Live }
+                else { .Disabled }
+            let c = Constrained.with_allowed_set(init, move allowed_modes, "web_search_mode", std.json.encode(wsm.value), wsm.source.clone())?
+            ConstrainedWithSource.new(move c, .Some(wsm.source.clone()))
+        },
+        .None => ConstrainedWithSource.new(Constrained.allow_any(@codex-protocol@.WebSearchMode.Cached), .None),
+    }
+
+    let feature_requirements: Option<Sourced<FeatureRequirementsToml>> = match s.feature_requirements {
+        .Some(fr) => if fr.value.is_empty() { .None } else { .Some(fr.clone()) },
+        .None => .None,
+    }
+
+    let managed_hooks: Option<ConstrainedWithSource<ManagedHooksRequirementsToml>> = match s.hooks {
+        .Some(h) => if h.value.handler_count() > 0 {
+            let c = Constrained.allow_only(h.value.clone(), "hooks")
+            .Some(ConstrainedWithSource.new(move c, .Some(h.source.clone())))
+        } else {
+            .None
+        },
+        .None => .None,
+    }
+
+    let enforce_residency: ConstrainedWithSource<Option<@codex-model-provider-info@.ResidencyRequirement>> = match s.enforce_residency {
+        .Some(er) => {
+            let req: Option<@codex-model-provider-info@.ResidencyRequirement> = .Some(er.value)
+            let c = Constrained.with_allowed_set(req, [req], "enforce_residency", std.json.encode(req), er.source.clone())?
+            ConstrainedWithSource.new(move c, .Some(er.source.clone()))
+        },
+        .None => ConstrainedWithSource.new(Constrained.allow_any(.None), .None),
+    }
+
+    let network: Option<Sourced<NetworkConstraints>> = match (s.permissions_network, s.network) {
+        (.Some(nested), .Some(legacy)) => {
+            if nested.source == legacy.source {
+                .Some(Sourced.new(NetworkConstraints.from_requirements(legacy.value), legacy.source.clone()))
+            } else {
+                .Some(Sourced.new(NetworkConstraints.from_requirements(nested.value), nested.source.clone()))
+            }
+        },
+        (.Some(nested), .None) => .Some(Sourced.new(NetworkConstraints.from_requirements(nested.value), nested.source.clone())),
+        (.None, .Some(legacy)) => .Some(Sourced.new(NetworkConstraints.from_requirements(legacy.value), legacy.source.clone())),
+        (.None, .None) => .None,
+    }
+
+    let filesystem: Option<Sourced<FilesystemConstraints>> = match s.permissions {
+        .Some(p) => match p.value.filesystem {
+            .Some(fs) => .Some(Sourced.new(FilesystemConstraints { deny_read: match fs.deny_read { .Some(v) => v.clone(), .None => [] } }, p.source.clone())),
+            .None => .None,
+        },
+        .None => .None,
+    }
+
+    ConfigRequirements {
+        gateway_enrolled: s.gateway_enrolled,
+        allowed_login_methods: s.allowed_login_methods.clone(),
+        allowed_chatgpt_workspaces: s.allowed_chatgpt_workspaces.clone(),
+        cli_auth_credentials_store: s.cli_auth_credentials_store.clone(),
+        chatgpt_base_url: s.chatgpt_base_url.clone(),
+        sqlite_home: s.sqlite_home.clone(),
+        unsafe_enforce_sqlite_journal_mode: s.unsafe_enforce_sqlite_journal_mode.clone(),
+        log_dir: s.log_dir.clone(),
+        model_catalog_json: s.model_catalog_json.clone(),
+        model_provider: s.model_provider.clone(),
+        allowed_model_providers: s.allowed_model_providers.clone(),
+        model_providers: s.model_providers.clone(),
+        check_for_update_on_startup: s.check_for_update_on_startup.clone(),
+        allow_login_shell: s.allow_login_shell.clone(),
+        feedback: s.feedback.clone(),
+        approval_policy: move approval_policy,
+        approvals_reviewer: move approvals_reviewer,
+        auto_review_required_models: move auto_review_required_models,
+        permission_profile: move permission_profile,
+        allowed_sandbox_modes_for_profile: move allowed_sandbox_modes_for_profile,
+        windows_sandbox_mode: move windows_sandbox_mode,
+        web_search_mode: move web_search_mode,
+        allow_managed_hooks_only: s.allow_managed_hooks_only.clone(),
+        allow_appshots: s.allow_appshots.clone(),
+        allow_local: s.allow_local.clone(),
+        allow_remote_control: s.allow_remote_control.clone(),
+        computer_use: s.computer_use.clone(),
+        feature_requirements: move feature_requirements,
+        managed_hooks: move managed_hooks,
+        mcp_servers: s.mcp_servers.clone(),
+        plugins: s.plugins.clone(),
+        marketplaces: s.marketplaces.clone(),
+        otel: s.otel.clone(),
+        exec_policy: move exec_policy,
+        enforce_residency: move enforce_residency,
+        network: move network,
+        application: s.application.clone(),
+        workload_grants: s.workload_grants.clone(),
+        filesystem: move filesystem,
+        additional_developer_instructions: s.additional_developer_instructions.clone(),
+        guardian_policy_config_source: match s.guardian_policy_config { .Some(g) => .Some(g.source.clone()), .None => .None },
+        guardian_extra_policy_source: match s.guardian_extra_policy { .Some(g) => .Some(g.source.clone()), .None => .None },
+    }
+}
+
+// ============ GuardianPolicyLoader & GuardianPolicySnapshot ============
+
+@derive(std.Eq)
+pub struct GuardianPolicyLoader {
+    pub default_policy: @codex-protocol@.GuardianModelPolicy
+    pub scoring_disabled: bool
+}
+
+pub fn GuardianPolicyLoader.new(
+    legacy: Option<@codex-features@.FeatureToml<@codex-features@.GuardianV2ConfigToml>>,
+) -> GuardianPolicyLoader {
+    let scope: Option<@codex-features@.GuardianV2ReviewScopeConfigToml> = match legacy {
+        .Some(.Config(cfg)) => cfg.review_scope.clone(),
+        _ => .None,
+    }
+    let computer_use_only = match scope {
+        .Some(sc) => match sc.computer_use_only { .Some(v) => v, .None => true },
+        .None => true,
+    }
+    let other: @codex-protocol@.GuardianReviewMode = if computer_use_only { .Synchronous } else { .Adaptive }
+    let sandboxed_exec = !computer_use_only && match scope {
+        .Some(sc) => match sc.sandboxed_exec_commands { .Some(v) => v, .None => false },
+        .None => false,
+    }
+    let default_policy = @codex-protocol@.GuardianModelPolicy {
+        computer_use: .Some(.Adaptive),
+        shell: .Some(other),
+        file_changes: .Some(other),
+        mcp: .Some(other),
+        network: .Some(other),
+        permissions: .Some(other),
+        other_tools: other,
+        unscored_action: if computer_use_only { .Ignore } else { .AgeScore },
+        initial_cua_call: .Some(computer_use_only),
+        sandboxed_exec_commands: .Some(sandboxed_exec),
+    }
+    let enabled = match legacy {
+        .Some(l) => match l.enabled() { .Some(v) => v, .None => false },
+        .None => false,
+    }
+    GuardianPolicyLoader {
+        default_policy: move default_policy,
+        scoring_disabled: !enabled,
+    }
+}
+
+pub fn GuardianPolicyLoader.resolve(
+    loader: GuardianPolicyLoader,
+    model: Option<@codex-protocol@.ModelInfo>,
+    requirements: ConfigRequirements,
+) -> @codex-protocol@.GuardianModelPolicy {
+    let catalog: Option<@codex-protocol@.GuardianModelPolicy> = match model { .Some(m) => m.guardian.clone(), .None => .None }
+    let policy = match catalog { .Some(c) => c.clone(), .None => loader.default_policy.clone() }
+    if catalog is .None && policy.allows_initial_cua_call() {
+        if model is .Some(m) {
+            if !m.node_repl_auto_review_required {
+                policy.computer_use = .Some(.Synchronous)
+                policy.initial_cua_call = .Some(false)
+                policy.unscored_action = .InvalidateScore
+            }
+        }
+    }
+    if loader.scoring_disabled && catalog is .None {
+        policy.disable_scoring()
+    }
+    let slug: Option<str> = match model { .Some(m) => .Some(m.slug.clone()), .None => .None }
+    requirements.constrain_guardian_policy(mut policy, slug)
+    move policy
+}
+
+@derive(std.Eq)
+pub struct GuardianFallbackLayer {
+    pub source: ConfigLayerSource
+    pub value: TomlValue
+}
+
+pub fn GuardianFallbackLayer.new(source: ConfigLayerSource, value: TomlValue) -> GuardianFallbackLayer {
+    let filtered = match value {
+        .Table(tbl) => {
+            let nt = TomlTable.new()
+            if tbl.get("policy") is .Some(pv) { let _ = nt.insert("policy", pv) }
+            TomlValue.Table(move nt)
+        },
+        other => other.clone(),
+    }
+    GuardianFallbackLayer { source: source.clone(), value: move filtered }
+}
+
+pub struct GuardianPolicySnapshot {
+    pub revision: u64
+    pub requirements: ConfigRequirements
+    pub requirements_toml: ConfigRequirementsToml
+    pub managed_config: Vec<GuardianFallbackLayer>
+}
+
+pub fn copy_guardian_requirements(
+    mut parsed: ConfigRequirements,
+    mut raw: ConfigRequirementsToml,
+    source: ConfigRequirements,
+    source_raw: ConfigRequirementsToml,
+) {
+    parsed.approvals_reviewer = source.approvals_reviewer.clone()
+    parsed.auto_review_required_models = source.auto_review_required_models.clone()
+    parsed.guardian_policy_config_source = source.guardian_policy_config_source.clone()
+    parsed.guardian_extra_policy_source = source.guardian_extra_policy_source.clone()
+    raw.allowed_approvals_reviewers = source_raw.allowed_approvals_reviewers.clone()
+    raw.auto_review = source_raw.auto_review.clone()
+    raw.guardian_policy_config = source_raw.guardian_policy_config.clone()
+    raw.guardian_extra_policy = source_raw.guardian_extra_policy.clone()
+}
+
+// ============ Requirements Layer Composition ============
+
+@derive(std.Eq)
+pub enum RequirementsLayerToml {
+    String(str),
+    Value(TomlValue),
+}
+
+@derive(std.Eq)
+pub struct RequirementsLayerEntry {
+    pub source: RequirementSource
+    pub toml: RequirementsLayerToml
+    pub base_dir: Option<@codex-utils-absolute-path@.AbsolutePathBuf> = .None
+    pub path_context: Option<ConfigPathContext> = .None
+}
+
+pub fn RequirementsLayerEntry.is_enterprise_managed(e: RequirementsLayerEntry) -> bool {
+    e.source is .EnterpriseManaged { .. }
+}
+pub fn RequirementsLayerEntry.from_toml(source: RequirementSource, contents: str) -> RequirementsLayerEntry {
+    RequirementsLayerEntry { source: source.clone(), toml: .String(contents.clone()), base_dir: .None, path_context: .None }
+}
+pub fn RequirementsLayerEntry.from_toml_value(source: RequirementSource, value: TomlValue) -> RequirementsLayerEntry {
+    RequirementsLayerEntry { source: source.clone(), toml: .Value(value.clone()), base_dir: .None, path_context: .None }
+}
+pub fn RequirementsLayerEntry.with_base_dir(move e: RequirementsLayerEntry, base_dir: @codex-utils-absolute-path@.AbsolutePathBuf) -> RequirementsLayerEntry {
+    e.base_dir = .Some(base_dir.clone())
+    move e
+}
+pub fn RequirementsLayerEntry.with_path_context(move e: RequirementsLayerEntry, ctx: ConfigPathContext) -> RequirementsLayerEntry {
+    e.path_context = .Some(ctx.clone())
+    move e
+}
+
+@derive(std.Eq)
+pub enum RequirementsCompositionError {
+    Parse { layer_source: RequirementSource, message: str },
+    ComposedParse { message: str },
+    Conflict { field: str, existing_source: RequirementSource, incoming_source: RequirementSource, message: str },
+}
+
+pub fn requirements_composition_error_to_string(e: RequirementsCompositionError) -> str {
+    match e {
+        .Parse { layer_source, message } => "failed to parse requirements layer ${requirement_source_to_string(layer_source)}: $message",
+        .ComposedParse { message } => "failed to parse merged requirements: $message",
+        .Conflict { field, existing_source, incoming_source, message } => "failed to compose requirements field `$field` between ${requirement_source_to_string(existing_source)} and ${requirement_source_to_string(incoming_source)}: $message",
+    }
+}
+
+impl std.Show for RequirementsCompositionError {
+    fn show(e: Self, mut out: str) { out.push(requirements_composition_error_to_string(e)) }
+}
+
+pub fn strip_cloud_auth_requirements(source: RequirementSource, mut value: TomlValue) {
+    if !(source is .EnterpriseManaged { .. }) { return }
+    let .Table(tbl) = value else { return }
+    let nt = tbl.clone()
+    let _ = nt.remove("allowed_login_methods")
+    let _ = nt.remove("allowed_chatgpt_workspaces")
+    let _ = nt.remove("cli_auth_credentials_store")
+    let _ = nt.remove("chatgpt_base_url")
+    value = .Table(move nt)
+}
+
+priv fn remove_top_field(mut value: TomlValue, key: str) -> Option<TomlValue> {
+    let .Table(tbl) = value else { return .None }
+    let nt = tbl.clone()
+    let removed = nt.remove(key)
+    value = .Table(move nt)
+    move removed
+}
+
+priv fn remove_nested_and_prune(mut value: TomlValue, path: [str]) -> Option<TomlValue> {
+    if path.len == 0 { return .None }
+    let .Table(tbl) = value else { return .None }
+    let nt = tbl.clone()
+    if path.len == 1 {
+        let removed = nt.remove(path[0])
+        value = .Table(move nt)
+        return move removed
+    }
+    let key = path[0]
+    let .Some(child) = nt.get(key) else { return .None }
+    let rest = Vec.with_capacity<str>(path.len - 1)
+    for i in 1u64..path.len { rest.push(path[i].clone()) }
+    let removed = remove_nested_and_prune(mut child, rest)
+    if child is .Table(ct) {
+        if ct.is_empty() { let _ = nt.remove(key) }
+        else { let _ = nt.insert(key.clone(), .Table(ct.clone())) }
+    } else {
+        let _ = nt.insert(key.clone(), child)
+    }
+    value = .Table(move nt)
+    move removed
+}
+
+priv struct ComposableLayer {
+    source: RequirementSource
+    regular_toml: TomlValue
+    gateway: Option<GatewayRequirementsToml>
+    allowed_model_providers: Option<Vec<str>>
+    rules: Option<RequirementsExecPolicyToml>
+    hooks: Option<ManagedHooksRequirementsToml>
+    permissions: Option<PermissionsRequirementsToml>
+    auto_review: Option<AutoReviewRequirementsToml>
+    otel: Option<OtelRequirementsToml>
+}
+
+pub fn RequirementsLayerEntry.into_raw_parts(
+    e: RequirementsLayerEntry,
+) -> (RequirementSource, TomlValue, Option<@codex-utils-absolute-path@.AbsolutePathBuf>) fails { RequirementsCompositionError } {
+    let val = match e.toml {
+        .String(s) => parse_toml_str(s) catch {
+            err => fail .Parse { layer_source: e.source.clone(), message: err.message }
+        },
+        .Value(v) => v.clone(),
+    }
+    (e.source.clone(), move val, e.base_dir.clone())
+}
+
+priv fn is_local_managed_req_source(src: RequirementSource) -> bool {
+    src is .SystemRequirementsToml { .. } || src is .MdmManagedPreferences { .. }
+}
+
+priv fn build_composable_layer(
+    entry: RequirementsLayerEntry,
+    hostname: Option<str>,
+) -> ComposableLayer fails { RequirementsCompositionError } {
+    let (source, regular_toml, base_dir) = entry.into_raw_parts()?
+    if regular_toml.get("gateway") is .Some(_) && !is_local_managed_req_source(source) {
+        fail .Parse { layer_source: source, message: "gateway may only be configured in local managed requirements" }
+    }
+    if source is .EnterpriseManaged { .. } && regular_toml.get("config_server") is .Some(_) {
+        fail .Parse { layer_source: source, message: "config_server may only be configured in local managed requirements" }
+    }
+    if source is .EnterpriseManaged { .. } {
+        for fk in ["features", "feature_requirements"] {
+            if regular_toml.get(fk) is .Some(ft) {
+                if ft.get("daemon_updates") is .Some(_) {
+                    fail .Parse { layer_source: source, message: "features.daemon_updates may only be configured in local managed requirements" }
+                }
+            }
+        }
+    }
+    if regular_toml.get("otel") is .Some(otel_v) {
+        if (otel_v.get("headers_helper") is .Some(_) || otel_v.get("headers_helper_refresh_interval_ms") is .Some(_))
+            && !is_local_managed_req_source(source) {
+            fail .Parse { layer_source: source, message: "OTel headers helpers may only be configured in local managed requirements" }
+        }
+        if otel_v.get("headers_helper") is .Some(.String(cmd)) {
+            let conv: @codex-utils-path-uri@.PathConvention = match entry.path_context { .Some(ctx) => ctx.convention, .None => .Posix }
+            if (try @codex-utils-path-uri@.PathUri.resolve_config_path_uri(cmd, conv, .None, .None)) is .Err(_) {
+                fail .Parse { layer_source: source, message: "otel.headers_helper must be an absolute executable path in managed requirements" }
+            }
+        }
+    }
+    strip_cloud_auth_requirements(source, mut regular_toml)
+
+    // Parse layer requirements (excluding model_providers which can be partial fragments).
+    let layer_req_toml = regular_toml.clone()
+    let _ = remove_top_field(mut layer_req_toml, "model_providers")
+    let req = toml_deserialize<ConfigRequirementsToml>(layer_req_toml) catch {
+        err => fail .Parse { layer_source: source.clone(), message: err.message }
+    }
+
+    // Normalize feature_requirements alias -> features.
+    if remove_top_field(mut regular_toml, "feature_requirements") is .Some(fv) {
+        if regular_toml is .Table(tbl) {
+            let nt = tbl.clone()
+            let _ = nt.insert("features", fv)
+            regular_toml = .Table(move nt)
+        }
+    }
+
+    // Validate legacy + permissions.network agreement within the same layer.
+    if req.network is .Some(legacy_net) {
+        if req.permissions is .Some(p) {
+            if p.network is .Some(nested_net) {
+                if !legacy_net.describes_same_policy(nested_net) {
+                    fail .Parse {
+                        layer_source: source.clone(),
+                        message: "legacy and permissions.network requirements must describe the same network policy",
+                    }
+                }
+            }
+        }
+    }
+
+    // Evaluate remote_sandbox_config per layer before merging.
+    req.apply_remote_sandbox_config(hostname)
+    let _ = remove_top_field(mut regular_toml, "remote_sandbox_config")
+    if req.allowed_sandbox_modes is .Some(modes) {
+        let mv = toml_serialize<Vec<SandboxModeRequirement>>(modes) catch {
+            err => fail .ComposedParse { message: err.message }
+        }
+        if regular_toml is .Table(tbl) {
+            let nt = tbl.clone()
+            let _ = nt.insert("allowed_sandbox_modes", mv)
+            regular_toml = .Table(move nt)
+        }
+    }
+
+    // Strip special domain-merged fields from regular TOML.
+    let _ = remove_top_field(mut regular_toml, "gateway")
+    let _ = remove_top_field(mut regular_toml, "rules")
+    let _ = remove_top_field(mut regular_toml, "hooks")
+    let _ = remove_top_field(mut regular_toml, "otel")
+    let _ = remove_nested_and_prune(mut regular_toml, ["permissions", "filesystem", "deny_read"])
+    let _ = remove_nested_and_prune(mut regular_toml, ["auto_review", "required_on_models"])
+    let _ = base_dir
+
+    ComposableLayer {
+        source: move source,
+        regular_toml: move regular_toml,
+        gateway: move req.gateway,
+        allowed_model_providers: move req.allowed_model_providers,
+        rules: move req.rules,
+        hooks: move req.hooks,
+        permissions: move req.permissions,
+        auto_review: move req.auto_review,
+        otel: move req.otel,
+    }
+}
+
+priv fn source_for_keys(layers: [ComposableLayer], keys: [str]) -> RequirementSource {
+    let matches = Vec.new<(RequirementSource, TomlValue)>()
+    for i in 0u64..layers.len {
+        let layer = layers[i]
+        for k in keys {
+            if layer.regular_toml.get(k) is .Some(v) {
+                matches.push((layer.source.clone(), move v))
+                break
+            }
+        }
+    }
+    if matches.is_empty() { return .Unknown }
+    let last = matches[matches.len() - 1]
+    let is_cs = keys.len == 1 && keys[0] == "config_server"
+    if is_cs || !last.1.is_table() { return last.0.clone() }
+    let srcs = Vec.new<RequirementSource>()
+    let idx = matches.len()
+    while idx > 0 {
+        idx -= 1
+        if matches[idx].1.is_table() { srcs.push(matches[idx].0.clone()) }
+    }
+    RequirementSource.composite(srcs)
+}
+
+priv fn merge_src(mut existing: RequirementSource, incoming: RequirementSource) {
+    if existing != incoming {
+        existing = RequirementSource.composite([existing.clone(), incoming.clone()])
+    }
+}
+
+priv fn append_hook_events_into(
+    mut existing: @codex-protocol@.HookEventsToml,
+    incoming: @codex-protocol@.HookEventsToml,
+) -> bool {
+    let changed = false
+    for x in incoming.pre_model_request { existing.pre_model_request.push(x.clone()); changed = true }
+    for x in incoming.post_model_request { existing.post_model_request.push(x.clone()); changed = true }
+    for x in incoming.pre_tool_use { existing.pre_tool_use.push(x.clone()); changed = true }
+    for x in incoming.permission_request { existing.permission_request.push(x.clone()); changed = true }
+    for x in incoming.post_tool_use { existing.post_tool_use.push(x.clone()); changed = true }
+    for x in incoming.pre_compact { existing.pre_compact.push(x.clone()); changed = true }
+    for x in incoming.post_compact { existing.post_compact.push(x.clone()); changed = true }
+    for x in incoming.session_start { existing.session_start.push(x.clone()); changed = true }
+    for x in incoming.session_end { existing.session_end.push(x.clone()); changed = true }
+    for x in incoming.user_prompt_submit { existing.user_prompt_submit.push(x.clone()); changed = true }
+    for x in incoming.subagent_start { existing.subagent_start.push(x.clone()); changed = true }
+    for x in incoming.subagent_stop { existing.subagent_stop.push(x.clone()); changed = true }
+    for x in incoming.stop { existing.stop.push(x.clone()); changed = true }
+    for x in incoming.interrupt { existing.interrupt.push(x.clone()); changed = true }
+    changed
+}
+
+priv fn compose_network_layers(mut layers: Vec<ComposableLayer>) -> Option<Sourced<NetworkRequirementsToml>> fails { RequirementsCompositionError } {
+    let merged = TomlValue.empty_table()
+    let sources = Vec.new<RequirementSource>()
+    let has_legacy = false
+    let has_nested = false
+    let has_socket_paths = false
+    for i in 0u64..layers.len() {
+        let layer_source = layers[i].source.clone()
+        let raw = layers[i].regular_toml.clone()
+        let legacy: Option<TomlValue> = match remove_top_field(mut raw, "network_proxy") {
+            .Some(v) => .Some(move v),
+            .None => remove_top_field(mut raw, "experimental_network"),
+        }
+        let nested = remove_nested_and_prune(mut raw, ["permissions", "network"])
+        layers[i].regular_toml = move raw
+        if legacy is .Some(_) { has_legacy = true }
+        if nested is .Some(_) { has_nested = true }
+        let chosen: Option<TomlTable> = match (legacy, nested) {
+            (.Some(.Table(t)), .Some(.Table(_))) => .Some(move t),
+            (.Some(.Table(t)), .None) => .Some(move t),
+            (.None, .Some(.Table(t))) => .Some(move t),
+            (.None, .None) => .None,
+            _ => fail .Parse { layer_source: layer_source.clone(), message: "network requirements must be tables" },
+        }
+        let .Some(tbl) = chosen else { continue }
+        if tbl.contains_key("unix_sockets") || tbl.contains_key("allow_unix_sockets") {
+            has_socket_paths = true
+        }
+        sources.push(move layer_source)
+        merge_toml_values(mut merged, .Table(move tbl))
+    }
+    if sources.is_empty() { return .None }
+    let rev_sources = Vec.with_capacity<RequirementSource>(sources.len())
+    let si = sources.len()
+    while si > 0 {
+        si -= 1
+        rev_sources.push(sources[si].clone())
+    }
+    let source = RequirementSource.composite(rev_sources)
+    if sources.len() > 1 && has_legacy && has_nested && has_socket_paths {
+        fail .Parse {
+            layer_source: source,
+            message: "Unix socket path rules across sources require a single network table spelling",
+        }
+    }
+    let val = toml_deserialize<NetworkRequirementsToml>(merged) catch {
+        err => fail .Parse { layer_source: source.clone(), message: err.message }
+    }
+    if sources.len() > 1 && has_legacy && has_nested {
+        val.validate_domain_patterns() catch {
+            err => fail .Parse { layer_source: source.clone(), message: err.message }
+        }
+    }
+    .Some(Sourced.new(move val, move source))
+}
+
+pub fn compose_requirements_for_hostname(
+    entries: [RequirementsLayerEntry],
+    hostname: Option<str>,
+) -> Option<ConfigRequirementsWithSources> fails { RequirementsCompositionError } {
+    compose_requirements_internal(entries, hostname, .None, false)?
+}
+
+pub fn compose_requirements(
+    entries: [RequirementsLayerEntry],
+) -> Option<ConfigRequirementsWithSources> needs { std.sys.Fs, std.sys.Env } fails { RequirementsCompositionError } {
+    compose_requirements_internal(entries, host_name(), .None, false)?
+}
+
+pub fn compose_requirements_internal(
+    entries: [RequirementsLayerEntry],
+    hostname: Option<str>,
+    resolution: Option<ConfigServerResolution>,
+    bootstrap: bool,
+) -> Option<ConfigRequirementsWithSources> fails { RequirementsCompositionError } {
+    let layers = Vec.with_capacity<ComposableLayer>(entries.len)
+    for i in 0u64..entries.len {
+        layers.push(build_composable_layer(entries[i].clone(), hostname.clone())?)
+    }
+    // Expand gateway if present (last/highest-priority gateway wins).
+    let gw_source: Option<RequirementSource> = .None
+    let gw_idx: Option<u64> = .None
+    let gw_table: Option<TomlTable> = .None
+    for i in 0u64..layers.len() {
+        if layers[i].gateway is .Some(gw) {
+            let expanded = expand_gateway_requirements(gw, resolution.clone()) catch {
+                err => fail .Parse { layer_source: layers[i].source.clone(), message: err.message }
+            }
+            gw_source = .Some(layers[i].source.clone())
+            gw_idx = .Some(i)
+            gw_table = .Some(move expanded)
+        }
+    }
+    if gw_idx is .Some(gidx) && gw_source is .Some(gsrc) && gw_table is .Some(gtbl) {
+        for pos in 0u64..layers.len() {
+            if pos < gidx && !(layers[pos].source is .EnterpriseManaged { .. }) {
+                let _ = remove_top_field(mut layers[pos].regular_toml, "allowed_model_providers")
+                let _ = remove_top_field(mut layers[pos].regular_toml, "model_provider")
+                let _ = remove_top_field(mut layers[pos].regular_toml, "model_providers")
+            }
+            if layers[pos].regular_toml.get("config_server") is .Some(_) {
+                fail .Conflict {
+                    field: "config_server",
+                    existing_source: gsrc.clone(),
+                    incoming_source: layers[pos].source.clone(),
+                    message: "[gateway] supplies config_server; remove the separate requirement",
+                }
+            }
+            if layers[pos].regular_toml.get_path(["model_providers", "gateway"]) is .Some(_) {
+                fail .Conflict {
+                    field: "model_providers.gateway",
+                    existing_source: gsrc.clone(),
+                    incoming_source: layers[pos].source.clone(),
+                    message: "[gateway] supplies model_providers.gateway; remove the separate requirement",
+                }
+            }
+        }
+        merge_toml_values(mut layers[gidx].regular_toml, .Table(move gtbl))
+    }
+
+    let network = compose_network_layers(mut layers)?
+
+    // Fold regular TOML fields low-to-high.
+    let merged_toml = TomlValue.empty_table()
+    for i in 0u64..layers.len() {
+        if layers[i].regular_toml.get("config_server") is .Some(_) {
+            let _ = remove_top_field(mut merged_toml, "config_server")
+        }
+        merge_toml_values(mut merged_toml, layers[i].regular_toml)
+    }
+    let req = toml_deserialize<ConfigRequirementsToml>(merged_toml) catch {
+        err => fail .ComposedParse { message: err.message }
+    }
+
+    let out = ConfigRequirementsWithSources.default()
+    if req.config_server is .Some(v) { out.config_server = .Some(Sourced.new(move v, source_for_keys(layers, ["config_server"]))) }
+    if req.allowed_login_methods is .Some(v) { out.allowed_login_methods = .Some(Sourced.new(move v, source_for_keys(layers, ["allowed_login_methods"]))) }
+    if req.allowed_chatgpt_workspaces is .Some(v) { out.allowed_chatgpt_workspaces = .Some(Sourced.new(move v, source_for_keys(layers, ["allowed_chatgpt_workspaces"]))) }
+    if req.cli_auth_credentials_store is .Some(v) { out.cli_auth_credentials_store = .Some(Sourced.new(v, source_for_keys(layers, ["cli_auth_credentials_store"]))) }
+    if req.chatgpt_base_url is .Some(v) { out.chatgpt_base_url = .Some(Sourced.new(move v, source_for_keys(layers, ["chatgpt_base_url"]))) }
+    if req.sqlite_home is .Some(v) { out.sqlite_home = .Some(Sourced.new(move v, source_for_keys(layers, ["sqlite_home"]))) }
+    if req.unsafe_enforce_sqlite_journal_mode is .Some(v) { out.unsafe_enforce_sqlite_journal_mode = .Some(Sourced.new(v, source_for_keys(layers, ["unsafe_enforce_sqlite_journal_mode"]))) }
+    if req.log_dir is .Some(v) { out.log_dir = .Some(Sourced.new(move v, source_for_keys(layers, ["log_dir"]))) }
+    if req.model_catalog_json is .Some(v) { out.model_catalog_json = .Some(Sourced.new(move v, source_for_keys(layers, ["model_catalog_json"]))) }
+    if req.model_provider is .Some(v) { out.model_provider = .Some(Sourced.new(move v, source_for_keys(layers, ["model_provider"]))) }
+    if req.allowed_model_providers is .Some(v) { out.allowed_model_providers = .Some(Sourced.new(move v, source_for_keys(layers, ["allowed_model_providers"]))) }
+    if req.model_providers is .Some(v) { out.model_providers = .Some(Sourced.new(move v, source_for_keys(layers, ["model_providers"]))) }
+    if req.check_for_update_on_startup is .Some(v) { out.check_for_update_on_startup = .Some(Sourced.new(v, source_for_keys(layers, ["check_for_update_on_startup"]))) }
+    if req.allow_login_shell is .Some(v) { out.allow_login_shell = .Some(Sourced.new(v, source_for_keys(layers, ["allow_login_shell"]))) }
+    if req.feedback is .Some(v) { out.feedback = .Some(Sourced.new(move v, source_for_keys(layers, ["feedback"]))) }
+    if req.allowed_approval_policies is .Some(v) { out.allowed_approval_policies = .Some(Sourced.new(move v, source_for_keys(layers, ["allowed_approval_policies"]))) }
+    if req.allowed_approvals_reviewers is .Some(v) { out.allowed_approvals_reviewers = .Some(Sourced.new(move v, source_for_keys(layers, ["allowed_approvals_reviewers"]))) }
+    if req.allowed_sandbox_modes is .Some(v) { out.allowed_sandbox_modes = .Some(Sourced.new(move v, source_for_keys(layers, ["allowed_sandbox_modes"]))) }
+    if req.allowed_permission_profiles is .Some(v) { out.allowed_permission_profiles = .Some(Sourced.new(move v, source_for_keys(layers, ["allowed_permission_profiles"]))) }
+    if req.default_permissions is .Some(v) { out.default_permissions = .Some(Sourced.new(move v, source_for_keys(layers, ["default_permissions"]))) }
+    if req.allowed_web_search_modes is .Some(v) { out.allowed_web_search_modes = .Some(Sourced.new(move v, source_for_keys(layers, ["allowed_web_search_modes"]))) }
+    if req.allow_managed_hooks_only is .Some(v) { out.allow_managed_hooks_only = .Some(Sourced.new(v, source_for_keys(layers, ["allow_managed_hooks_only"]))) }
+    if req.allow_browser_and_computer_use is .Some(v) { out.allow_browser_and_computer_use = .Some(Sourced.new(v, source_for_keys(layers, ["allow_browser_and_computer_use"]))) }
+    if req.allow_appshots is .Some(v) { out.allow_appshots = .Some(Sourced.new(v, source_for_keys(layers, ["allow_appshots"]))) }
+    if req.allow_local is .Some(v) { out.allow_local = .Some(Sourced.new(v, source_for_keys(layers, ["allow_local"]))) }
+    if req.allow_remote_control is .Some(v) { out.allow_remote_control = .Some(Sourced.new(v, source_for_keys(layers, ["allow_remote_control"]))) }
+    if req.auto_review is .Some(v) { out.auto_review = .Some(Sourced.new(move v, source_for_keys(layers, ["auto_review"]))) }
+    if req.computer_use is .Some(v) { out.computer_use = .Some(Sourced.new(move v, source_for_keys(layers, ["computer_use"]))) }
+    if req.browser_use is .Some(v) { out.browser_use = .Some(Sourced.new(move v, source_for_keys(layers, ["browser_use"]))) }
+    if req.in_app_browser is .Some(v) { out.in_app_browser = .Some(Sourced.new(move v, source_for_keys(layers, ["in_app_browser"]))) }
+    if req.windows is .Some(v) { out.windows = .Some(Sourced.new(move v, source_for_keys(layers, ["windows"]))) }
+    if req.feature_requirements is .Some(v) { out.feature_requirements = .Some(Sourced.new(move v, source_for_keys(layers, ["features", "feature_requirements"]))) }
+    if req.mcp_servers is .Some(v) { out.mcp_servers = .Some(Sourced.new(move v, source_for_keys(layers, ["mcp_servers"]))) }
+    if req.plugins is .Some(v) { out.plugins = .Some(Sourced.new(move v, source_for_keys(layers, ["plugins"]))) }
+    if req.workspace_announcements is .Some(v) { out.workspace_announcements = .Some(Sourced.new(move v, source_for_keys(layers, ["workspace_announcements"]))) }
+    if req.marketplaces is .Some(v) { out.marketplaces = .Some(Sourced.new(move v, source_for_keys(layers, ["marketplaces"]))) }
+    if req.apps is .Some(v) { out.apps = .Some(Sourced.new(move v, source_for_keys(layers, ["apps"]))) }
+    if req.enforce_residency is .Some(v) { out.enforce_residency = .Some(Sourced.new(v, source_for_keys(layers, ["enforce_residency"]))) }
+    if req.application is .Some(v) { out.application = .Some(Sourced.new(move v, source_for_keys(layers, ["application"]))) }
+    if req.workload_grants is .Some(v) { out.workload_grants = .Some(Sourced.new(move v, source_for_keys(layers, ["workload_grants"]))) }
+    if req.permissions is .Some(v) { out.permissions = .Some(Sourced.new(move v, source_for_keys(layers, ["permissions"]))) }
+    if req.models is .Some(v) { out.models = .Some(Sourced.new(move v, source_for_keys(layers, ["models"]))) }
+    if req.additional_developer_instructions is .Some(v) { out.additional_developer_instructions = .Some(Sourced.new(move v, source_for_keys(layers, ["additional_developer_instructions"]))) }
+    if req.guardian_policy_config is .Some(v) {
+        if !v.trim().is_empty() { out.guardian_policy_config = .Some(Sourced.new(move v, source_for_keys(layers, ["guardian_policy_config"]))) }
+    }
+    if req.guardian_extra_policy is .Some(v) {
+        if !v.trim().is_empty() { out.guardian_extra_policy = .Some(Sourced.new(move v, source_for_keys(layers, ["guardian_extra_policy"]))) }
+    }
+
+    if gw_source is .Some(gsrc) {
+        let allowed = match out.allowed_model_providers {
+            .Some(s) => s.clone(),
+            .None => Sourced.new(Vec.new<str>(), gsrc.clone()),
+        }
+        let next_ids = Vec.new<str>()
+        next_ids.push("gateway")
+        for id in allowed.value { if id != "gateway" { next_ids.push(id.clone()) } }
+        if bootstrap {
+            allowed.value = ["gateway"]
+            out.model_provider = .Some(Sourced.new("gateway", gsrc.clone()))
+        } else {
+            allowed.value = move next_ids
+            if out.model_provider is .Some(pin) {
+                let ok = false
+                for id in allowed.value { if id == pin.value { ok = true; break } }
+                if !ok {
+                    fail .Conflict {
+                        field: "model_provider",
+                        existing_source: gsrc.clone(),
+                        incoming_source: pin.source.clone(),
+                        message: "model_provider must be gateway or listed in allowed_model_providers",
+                    }
+                }
+            } else if allowed.value.len() == 1 {
+                out.model_provider = .Some(Sourced.new("gateway", gsrc.clone()))
+            }
+        }
+        out.allowed_model_providers = .Some(move allowed)
+        out.gateway_enrolled = true
+    }
+
+    out.permissions_network = move network
+
+    // Merge OTEL low-to-high.
+    let otel_merged: Option<OtelRequirementsToml> = .None
+    let otel_sources = Vec.new<RequirementSource>()
+    for i in 0u64..layers.len() {
+        if layers[i].otel is .Some(inc) {
+            if merge_otel_requirements(mut otel_merged, inc) {
+                otel_sources.push(layers[i].source.clone())
+            }
+        }
+    }
+    if otel_merged is .Some(om) {
+        let rev = Vec.with_capacity<RequirementSource>(otel_sources.len())
+        let idx = otel_sources.len()
+        while idx > 0 { idx -= 1; rev.push(otel_sources[idx].clone()) }
+        out.otel = .Some(Sourced.new(move om, RequirementSource.composite(rev)))
+    }
+
+    // Domain-specific mergers processed high-to-low (rules, hooks, deny_read, auto_review models, credentials).
+    let rules_out: Option<Sourced<RequirementsExecPolicyToml>> = .None
+    let hooks_out: Option<Sourced<ManagedHooksRequirementsToml>> = .None
+    let hook_dir_source: Option<RequirementSource> = .None
+    let deny_read_list = Vec.new<FilesystemDenyReadPattern>()
+    let deny_read_source: Option<RequirementSource> = .None
+    let ar_models = Vec.new<str>()
+    let ar_models_source: Option<RequirementSource> = .None
+
+    let li = layers.len()
+    while li > 0 {
+        li -= 1
+        let layer = layers[li]
+        // Rules
+        if layer.rules is .Some(inc_rules) {
+            match rules_out {
+                .None => { rules_out = .Some(Sourced.new(inc_rules.clone(), layer.source.clone())) },
+                .Some(existing) => {
+                    let next = existing.clone()
+                    for pr in inc_rules.prefix_rules { next.value.prefix_rules.push(pr.clone()) }
+                    merge_src(mut next.source, layer.source)
+                    rules_out = .Some(move next)
+                },
+            }
+        }
+        // Hooks
+        if layer.hooks is .Some(inc_hooks) {
+            if !inc_hooks.is_empty() {
+                match hooks_out {
+                    .None => {
+                        if inc_hooks.managed_dir is .Some(_) { hook_dir_source = .Some(layer.source.clone()) }
+                        hooks_out = .Some(Sourced.new(inc_hooks.clone(), layer.source.clone()))
+                    },
+                    .Some(existing) => {
+                        let next = existing.clone()
+                        let changed = false
+                        if inc_hooks.managed_dir is .Some(inc_dir) {
+                            match next.value.managed_dir {
+                                .Some(ex_dir) => {
+                                    if ex_dir != inc_dir {
+                                        let esrc = match hook_dir_source { .Some(s) => s.clone(), .None => layer.source.clone() }
+                                        fail .Conflict {
+                                            field: "hooks.managed_dir",
+                                            existing_source: move esrc,
+                                            incoming_source: layer.source.clone(),
+                                            message: "`$ex_dir` conflicts with `$inc_dir`",
+                                        }
+                                    }
+                                },
+                                .None => {
+                                    next.value.managed_dir = .Some(inc_dir.clone())
+                                    hook_dir_source = .Some(layer.source.clone())
+                                    changed = true
+                                },
+                            }
+                        }
+                        if next.value.windows_managed_dir is .None && inc_hooks.windows_managed_dir is .Some(wdir) {
+                            next.value.windows_managed_dir = .Some(wdir.clone())
+                            changed = true
+                        }
+                        if append_hook_events_into(mut next.value.hooks, inc_hooks.hooks.clone()) { changed = true }
+                        if changed { merge_src(mut next.source, layer.source) }
+                        hooks_out = .Some(move next)
+                    },
+                }
+            }
+        }
+        // Credentials & deny_read
+        if layer.permissions is .Some(inc_perms) {
+            if out.permissions is .Some(ex_p) {
+                let np = ex_p.clone()
+                np.value.constrain_credentials(inc_perms)
+                out.permissions = .Some(move np)
+            }
+            if inc_perms.filesystem is .Some(fs) {
+                if fs.deny_read is .Some(dr_list) {
+                    for pat in dr_list {
+                        let exists = false
+                        for cur in deny_read_list { if cur == pat { exists = true; break } }
+                        if !exists {
+                            deny_read_list.push(pat.clone())
+                            match deny_read_source {
+                                .None => { deny_read_source = .Some(layer.source.clone()) },
+                                .Some(es) => {
+                                    let ns = es.clone()
+                                    merge_src(mut ns, layer.source)
+                                    deny_read_source = .Some(move ns)
+                                },
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        // Auto-review required models
+        if layer.auto_review is .Some(ar) {
+            if ar.required_on_models is .Some(slugs) {
+                for slug in slugs {
+                    let exists = false
+                    for cur in ar_models { if cur == slug { exists = true; break } }
+                    if !exists {
+                        ar_models.push(slug.clone())
+                        match ar_models_source {
+                            .None => { ar_models_source = .Some(layer.source.clone()) },
+                            .Some(es) => {
+                                let ns = es.clone()
+                                merge_src(mut ns, layer.source)
+                                ar_models_source = .Some(move ns)
+                            },
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    out.rules = move rules_out
+    out.hooks = move hooks_out
+    if !deny_read_list.is_empty() {
+        let dsrc: RequirementSource = match deny_read_source { .Some(s) => s, .None => .Unknown }
+        match out.permissions {
+            .None => {
+                out.permissions = .Some(Sourced.new(
+                    PermissionsRequirementsToml {
+                        filesystem: .Some(FilesystemRequirementsToml { deny_read: .Some(move deny_read_list) }),
+                    },
+                    move dsrc,
+                ))
+            },
+            .Some(ex) => {
+                let np = ex.clone()
+                let fs = match np.value.filesystem { .Some(f) => f.clone(), .None => FilesystemRequirementsToml.default() }
+                let list = match fs.deny_read { .Some(l) => l.clone(), .None => [] }
+                for pat in deny_read_list {
+                    let exists = false
+                    for cur in list { if cur == pat { exists = true; break } }
+                    if !exists { list.push(pat.clone()) }
+                }
+                fs.deny_read = .Some(move list)
+                np.value.filesystem = .Some(move fs)
+                np.source = move dsrc
+                out.permissions = .Some(move np)
+            },
+        }
+    }
+    if !ar_models.is_empty() {
+        let asrc: RequirementSource = match ar_models_source { .Some(s) => s, .None => .Unknown }
+        match out.auto_review {
+            .None => {
+                out.auto_review = .Some(Sourced.new(
+                    AutoReviewRequirementsToml { required_on_models: .Some(move ar_models), ignore_rules: .None },
+                    move asrc,
+                ))
+            },
+            .Some(ex) => {
+                let na = ex.clone()
+                na.value.required_on_models = .Some(move ar_models)
+                merge_src(mut na.source, asrc)
+                out.auto_review = .Some(move na)
+            },
+        }
+    }
+
+    if out.clone().into_toml().is_empty() { return .None }
+    .Some(move out)
+}
+
+priv fn expand_gateway_requirements(
+    gw: GatewayRequirementsToml,
+    resolution: Option<ConfigServerResolution>,
+) -> TomlTable fails { TomlError } {
+    let oauth: Option<ConfigServerOAuth> = match gw.auth { .Some(a) => .Some(a.oauth.clone()), .None => .None }
+    let delivery: @codex-model-provider-info@.GatewayOAuthDelivery = match gw.auth {
+        .Some(a) => a.delivery.clone(),
+        .None => .Header { name: "Authorization", scheme: "Bearer" },
+    }
+    let server = ConfigServer { base_url: gw.base_url.deref(), oauth: move oauth }
+    let root_url = server.validated_base_url() catch {
+        err => fail TomlError.new(err.message)
+    }
+    let end = root_url.len()
+    while end > 0 && root_url.byte(end - 1) == 47 { end -= 1 }
+    let root = root_url[0..end].clone()
+    server.base_url = root.clone()
+
+    let name_raw = match gw.name { .Some(n) => n.trim().clone(), .None => "Gateway" }
+    if name_raw.is_empty()
+        || @codex-model-provider-info@.uses_builtin_auth(name_raw)
+        || @codex-model-provider-info@.is_azure_provider_name(name_raw) {
+        fail TomlError.new("gateway.name must be a non-empty, non-reserved provider name")
+    }
+    let auth_cfg: Option<@codex-model-provider-info@.OAuthSessionConfig> = match server.explicit_oauth() {
+        .Some(o) => .Some(o),
+        .None => match resolution {
+            .Some(res) => if res.configured == server { res.resolved.explicit_oauth() } else { .None },
+            .None => .None,
+        },
+    }
+    let gw_oauth: Option<@codex-model-provider-info@.GatewayOAuthConfig> = match auth_cfg {
+        .Some(o) => .Some(.OAuth(@codex-model-provider-info@.GatewayOAuthSettings {
+            authorization_url: o.authorization_url,
+            device_authorization_url: o.device_authorization_url,
+            token_url: o.token_url,
+            client_id: o.client_id,
+            resource: o.resource,
+            scopes: o.scopes,
+            redirect_port: o.redirect_port,
+            credentials_store: o.credentials_store,
+            delivery: move delivery,
+            openai_delivery: .None,
+        })),
+        .None => .None,
+    }
+    let provider = @codex-model-provider-info@.ModelProviderInfo {
+        name: move name_raw,
+        base_url: .Some("$root/v1"),
+        model_catalog_url: .Some(@codex-utils-redacted-string@.RedactedString.from_str("$root/v1/models")),
+        usage_url: .Some(@codex-utils-redacted-string@.RedactedString.from_str("$root/v1/usage/me")),
+        wire_api: .Responses,
+        requires_openai_auth: gw.requires_openai_auth,
+        gateway_oauth: move gw_oauth,
+    }
+    provider.validate() catch {
+        err => fail TomlError.new(err.message)
+    }
+    let srv_val = toml_serialize<ConfigServer>(server)?
+    let prov_val = toml_serialize<@codex-model-provider-info@.ModelProviderInfo>(provider)?
+    let mp_tbl = TomlTable.new()
+    let _ = mp_tbl.insert("gateway", prov_val)
+    let out = TomlTable.new()
+    let _ = out.insert("config_server", srv_val)
+    let _ = out.insert("model_providers", .Table(move mp_tbl))
+    move out
+}

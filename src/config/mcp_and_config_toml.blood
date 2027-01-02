@@ -1,0 +1,2562 @@
+// MCP server config, Enterprise Managed Auth (EMA), header helpers, Infinity server,
+// Permissions TOML & profile inheritance, Profile TOML, ConfigToml, model provider
+// validation, ProjectTrustLookup, and PermissionConfig resolution.
+
+// ============ MCP EMA & Server Config Types ============
+
+@derive(Copy, std.Eq, std.Json)
+pub enum McpEmaTokenEndpointAuthMethod {
+    @std.Json(rename: "client_secret_basic") ClientSecretBasic,
+    @std.Json(rename: "client_secret_post") ClientSecretPost,
+}
+impl std.Default for McpEmaTokenEndpointAuthMethod { fn default() -> Self { .ClientSecretBasic } }
+pub fn McpEmaTokenEndpointAuthMethod.as_str(m: McpEmaTokenEndpointAuthMethod) -> str {
+    match m {
+        .ClientSecretBasic => "client_secret_basic",
+        .ClientSecretPost => "client_secret_post",
+    }
+}
+
+@derive(std.Eq, std.Json)
+@std.Json(deny_unknown_fields)
+pub struct McpServerIdpOAuthConfig {
+    pub issuer: str
+    pub client_id: str
+    pub client_secret: Option<@codex-utils-redacted-string@.RedactedString> = .None
+    pub token_endpoint_auth_method: Option<McpEmaTokenEndpointAuthMethod> = .None
+}
+
+@derive(std.Eq, std.Json)
+@std.Json(deny_unknown_fields)
+pub struct McpEnterpriseManagedAuthConfig {
+    pub idp: McpServerIdpOAuthConfig
+}
+
+@derive(std.Eq)
+pub struct McpEmaRegistration {
+    pub idp: McpServerIdpOAuthConfig
+    pub server_url: str
+    pub resource: Option<str>
+    pub client_id: Option<str>
+    pub client_secret: Option<@codex-utils-redacted-string@.RedactedString>
+    pub token_endpoint_auth_method: Option<McpEmaTokenEndpointAuthMethod>
+    pub authorization_server_issuer: Option<str>
+    pub scopes: Vec<str>
+}
+
+pub fn McpEmaRegistration.idp(r: McpEmaRegistration) -> view McpServerIdpOAuthConfig from { r } { r.idp }
+pub fn McpEmaRegistration.server_url(r: McpEmaRegistration) -> view str from { r } { r.server_url }
+pub fn McpEmaRegistration.resource(r: McpEmaRegistration) -> Option<str> { r.resource.clone() }
+pub fn McpEmaRegistration.client_id(r: McpEmaRegistration) -> Option<str> { r.client_id.clone() }
+pub fn McpEmaRegistration.client_secret(r: McpEmaRegistration) -> Option<str> {
+    if r.client_secret is .Some(s) { return .Some(s.deref()) }
+    .None
+}
+pub fn McpEmaRegistration.token_endpoint_auth_method(r: McpEmaRegistration) -> Option<McpEmaTokenEndpointAuthMethod> {
+    r.token_endpoint_auth_method
+}
+pub fn McpEmaRegistration.authorization_server_issuer(r: McpEmaRegistration) -> Option<str> {
+    r.authorization_server_issuer.clone()
+}
+pub fn McpEmaRegistration.scopes(r: McpEmaRegistration) -> Vec<str> { r.scopes.clone() }
+
+@derive(std.Eq, std.Hash)
+pub struct McpEmaAuthScope {
+    pub user_id: str
+    pub workspace_id: str
+}
+
+pub fn McpEmaAuthScope.new(user_id: str, workspace_id: str) -> Option<McpEmaAuthScope> {
+    if user_id.trim().is_empty() || workspace_id.trim().is_empty() { return .None }
+    .Some(McpEmaAuthScope { user_id: user_id.clone(), workspace_id: workspace_id.clone() })
+}
+
+priv fn push_u64_be(mut buf: Vec<u8>, n: u64) {
+    buf.push(((n >> 56) & 255).to_u8())
+    buf.push(((n >> 48) & 255).to_u8())
+    buf.push(((n >> 40) & 255).to_u8())
+    buf.push(((n >> 32) & 255).to_u8())
+    buf.push(((n >> 24) & 255).to_u8())
+    buf.push(((n >> 16) & 255).to_u8())
+    buf.push(((n >> 8) & 255).to_u8())
+    buf.push((n & 255).to_u8())
+}
+
+priv fn push_str_bytes(mut buf: Vec<u8>, s: str) {
+    for i in 0u64..s.len() { buf.push(s.byte(i)) }
+}
+
+pub fn McpServerIdpOAuthConfig.credential_name(idp: McpServerIdpOAuthConfig, scope: McpEmaAuthScope) -> str {
+    let buf = Vec.new<u8>()
+    push_str_bytes(mut buf, "codex-ema-idp-credential-v1")
+    buf.push(0u8)
+    for part in [scope.user_id.clone(), scope.workspace_id.clone(), idp.issuer.clone(), idp.client_id.clone()] {
+        push_u64_be(mut buf, part.len())
+        push_str_bytes(mut buf, part)
+    }
+    let digest = std.crypto.sha256(buf)
+    let encoded = std.enc.base64_str(digest, .UrlNoPad)
+    "ema-idp:$encoded"
+}
+
+@derive(std.Eq)
+pub struct McpEmaCancellation {
+    pub startup_cancelled: bool = false
+    pub owner_cancelled: bool = false
+    pub lifetime_cancelled: bool = false
+    pub published: bool = false
+}
+impl std.Default for McpEmaCancellation { fn default() -> Self { McpEmaCancellation {} } }
+
+pub fn McpEmaCancellation.pending(startup_cancelled: bool, owner_cancelled: bool) -> McpEmaCancellation {
+    McpEmaCancellation {
+        startup_cancelled,
+        owner_cancelled,
+        lifetime_cancelled: owner_cancelled,
+        published: false,
+    }
+}
+pub fn McpEmaCancellation.for_startup(c: McpEmaCancellation) -> McpEmaCancellation {
+    let next = McpEmaCancellation.pending(c.startup_cancelled, c.owner_cancelled)
+    if c.is_cancelled() { next.cancel() }
+    move next
+}
+pub fn McpEmaCancellation.refreshed(c: McpEmaCancellation, incoming: McpEmaCancellation) -> McpEmaCancellation {
+    McpEmaCancellation {
+        startup_cancelled: incoming.startup_cancelled,
+        owner_cancelled: c.owner_cancelled,
+        lifetime_cancelled: c.lifetime_cancelled,
+        published: true,
+    }
+}
+pub fn McpEmaCancellation.publish(mut c: McpEmaCancellation) {
+    if !c.published {
+        c.published = true
+        if c.startup_cancelled { c.lifetime_cancelled = true }
+    }
+}
+pub fn McpEmaCancellation.cancel(mut c: McpEmaCancellation) {
+    c.lifetime_cancelled = true
+}
+pub fn McpEmaCancellation.is_cancelled(c: McpEmaCancellation) -> bool {
+    c.lifetime_cancelled || (!c.published && c.startup_cancelled)
+}
+
+@derive(std.Eq)
+pub enum McpServerDisabledReason {
+    Unknown,
+    Requirements { source: RequirementSource },
+    ExplicitAndRequirements { source: RequirementSource },
+}
+
+impl std.Show for McpServerDisabledReason {
+    fn show(r: Self, mut out: str) {
+        match r {
+            .Unknown => out.push("unknown"),
+            .Requirements { source } => {
+                out.push("requirements (")
+                out.push(requirement_source_to_string(source))
+                out.push(")")
+            },
+            .ExplicitAndRequirements { source } => {
+                out.push("requirements (")
+                out.push(requirement_source_to_string(source))
+                out.push(")")
+            },
+        }
+    }
+}
+
+@derive(std.Eq)
+pub enum McpServerEnvVar {
+    Name(str),
+    Config { name: str, source: Option<str> },
+}
+
+pub fn McpServerEnvVar.name(v: McpServerEnvVar) -> str {
+    match v { .Name(n) => n.clone(), .Config { name, .. } => name.clone() }
+}
+pub fn McpServerEnvVar.source(v: McpServerEnvVar) -> Option<str> {
+    match v { .Name(_) => .None, .Config { source, .. } => source.clone() }
+}
+pub fn McpServerEnvVar.is_remote_source(v: McpServerEnvVar) -> bool {
+    v.source() == .Some("remote")
+}
+pub fn McpServerEnvVar.validate_source(v: McpServerEnvVar) fails { TomlError } {
+    match v.source() {
+        .None => {},
+        .Some(s) => {
+            if s != "local" && s != "remote" {
+                fail TomlError.new("unsupported env_vars source `$s`; expected `local` or `remote`")
+            }
+        },
+    }
+}
+
+@derive(std.Json)
+@std.Json(deny_unknown_fields)
+priv struct WireMcpServerEnvVarConfig {
+    name: str
+    source: Option<str> = .None
+}
+
+impl std.Json for McpServerEnvVar {
+    fn to_json(x: Self, mut out: [u8], mut at: u64) {
+        match x {
+            .Name(n) => std.json.put_str(mut out, mut at, n),
+            .Config { name, source } => {
+                let w = WireMcpServerEnvVarConfig { name: name.clone(), source: source.clone() }
+                w.to_json(mut out, mut at)
+            },
+        }
+    }
+    fn from_json(bytes: [u8], mut at: u64) -> Self fails { std.json.Bad } {
+        McpServerEnvVar.from_json_at(bytes, mut at, 0)?
+    }
+    fn from_json_at(bytes: [u8], mut at: u64, depth: u64) -> Self fails { std.json.Bad } {
+        at = std.json.skip_ws(bytes, at)
+        if at < bytes.len && bytes[at] == 34 {
+            return .Name(std.Json.from_json_at<str>(bytes, mut at, depth)?)
+        }
+        let w = WireMcpServerEnvVarConfig.from_json_at(bytes, mut at, depth)?
+        .Config { name: move w.name, source: move w.source }
+    }
+    fn absent() -> Self fails { std.json.Bad } {
+        fail std.json.Bad { at: 0, expected: "McpServerEnvVar", found: .Missing }
+    }
+}
+
+@derive(std.Eq)
+pub struct McpServerOAuthConfig {
+    pub client_id: Option<str> = .None
+    pub client_secret: Option<@codex-utils-redacted-string@.RedactedString> = .None
+    pub token_endpoint_auth_method: Option<McpEmaTokenEndpointAuthMethod> = .None
+    pub callback_url: Option<str> = .None
+    pub callback_port: Option<u16> = .None
+    pub authorization_server_issuer: Option<str> = .None
+    pub ema_registration: Option<McpEmaRegistration> = .None
+}
+impl std.Default for McpServerOAuthConfig { fn default() -> Self { McpServerOAuthConfig {} } }
+
+@derive(std.Json)
+priv struct WireMcpServerOAuthConfig {
+    client_id: Option<str> = .None
+    client_secret: Option<@codex-utils-redacted-string@.RedactedString> = .None
+    token_endpoint_auth_method: Option<McpEmaTokenEndpointAuthMethod> = .None
+    callback_url: Option<str> = .None
+    callback_port: Option<u16> = .None
+    authorization_server_issuer: Option<str> = .None
+}
+
+impl std.Json for McpServerOAuthConfig {
+    fn to_json(x: Self, mut out: [u8], mut at: u64) {
+        let w = WireMcpServerOAuthConfig {
+            client_id: x.client_id.clone(),
+            client_secret: x.client_secret.clone(),
+            token_endpoint_auth_method: x.token_endpoint_auth_method,
+            callback_url: x.callback_url.clone(),
+            callback_port: x.callback_port,
+            authorization_server_issuer: x.authorization_server_issuer.clone(),
+        }
+        w.to_json(mut out, mut at)
+    }
+    fn from_json(bytes: [u8], mut at: u64) -> Self fails { std.json.Bad } {
+        McpServerOAuthConfig.from_json_at(bytes, mut at, 0)?
+    }
+    fn from_json_at(bytes: [u8], mut at: u64, depth: u64) -> Self fails { std.json.Bad } {
+        let w = WireMcpServerOAuthConfig.from_json_at(bytes, mut at, depth)?
+        McpServerOAuthConfig {
+            client_id: move w.client_id,
+            client_secret: move w.client_secret,
+            token_endpoint_auth_method: w.token_endpoint_auth_method,
+            callback_url: move w.callback_url,
+            callback_port: w.callback_port,
+            authorization_server_issuer: move w.authorization_server_issuer,
+            ema_registration: .None,
+        }
+    }
+    fn absent() -> Self fails { std.json.Bad } { McpServerOAuthConfig.default() }
+}
+
+@derive(Copy, std.Eq, std.Json)
+pub enum McpServerAuth {
+    @std.Json(rename: "oauth") OAuth,
+    @std.Json(rename: "chatgpt") ChatGpt,
+    @std.Json(rename: "ema_auth") EmaAuth,
+}
+impl std.Default for McpServerAuth { fn default() -> Self { .OAuth } }
+
+@derive(Copy, std.Eq, std.Json)
+pub enum McpStartupReadiness {
+    @std.Json(rename: "connection") Connection,
+    @std.Json(rename: "catalog") Catalog,
+}
+impl std.Default for McpStartupReadiness { fn default() -> Self { .Connection } }
+
+@derive(std.Eq)
+pub struct McpHttpHeadersHelper {
+    pub command: str
+    pub env_vars: Option<Vec<McpServerEnvVar>> = .None
+}
+pub fn McpHttpHeadersHelper.new(command: str) -> McpHttpHeadersHelper {
+    McpHttpHeadersHelper { command: command.clone(), env_vars: .None }
+}
+impl std.Json for McpHttpHeadersHelper {
+    fn to_json(x: Self, mut out: [u8], mut at: u64) { std.json.put_str(mut out, mut at, x.command) }
+    fn from_json(bytes: [u8], mut at: u64) -> Self fails { std.json.Bad } {
+        McpHttpHeadersHelper.new(std.Json.from_json<str>(bytes, mut at)?)
+    }
+    fn from_json_at(bytes: [u8], mut at: u64, depth: u64) -> Self fails { std.json.Bad } {
+        McpHttpHeadersHelper.new(std.Json.from_json_at<str>(bytes, mut at, depth)?)
+    }
+    fn absent() -> Self fails { std.json.Bad } {
+        fail std.json.Bad { at: 0, expected: "McpHttpHeadersHelper", found: .Missing }
+    }
+}
+
+@derive(std.Eq)
+pub enum McpServerTransportConfig {
+    Stdio {
+        command: str,
+        args: Vec<str>,
+        env: Option<Map<str, str>>,
+        env_vars: Vec<McpServerEnvVar>,
+        cwd: Option<@codex-utils-path-uri@.LegacyAppPathString>,
+    },
+    StreamableHttp {
+        url: str,
+        bearer_token_env_var: Option<str>,
+        http_headers: Option<Map<str, str>>,
+        env_http_headers: Option<Map<str, str>>,
+        http_headers_helper: Option<McpHttpHeadersHelper>,
+        http_headers_helper_env_vars: Option<Vec<str>>,
+    },
+}
+
+@derive(std.Json)
+pub struct RawMcpServerConfig {
+    pub command: Option<str> = .None
+    pub args: Option<Vec<str>> = .None
+    pub env: Option<Map<str, str>> = .None
+    pub env_vars: Option<Vec<McpServerEnvVar>> = .None
+    pub cwd: Option<@codex-utils-path-uri@.LegacyAppPathString> = .None
+    pub http_headers: Option<Map<str, str>> = .None
+    pub env_http_headers: Option<Map<str, str>> = .None
+    pub url: Option<str> = .None
+    pub bearer_token: Option<str> = .None
+    pub bearer_token_env_var: Option<str> = .None
+    pub http_headers_helper: Option<str> = .None
+    pub http_headers_helper_env_vars: Option<Vec<str>> = .None
+    pub environment_id: Option<str> = .None
+    pub auth: Option<McpServerAuth> = .None
+    pub startup_timeout_sec: Option<f64> = .None
+    pub startup_timeout_ms: Option<u64> = .None
+    pub tool_timeout_sec: Option<f64> = .None
+    pub enabled: Option<bool> = .None
+    pub required: Option<bool> = .None
+    pub startup_readiness: Option<McpStartupReadiness> = .None
+    pub supports_parallel_tool_calls: Option<bool> = .None
+    pub tool_input_schema_max_bytes: Option<u64> = .None
+    pub omit_tools_from: Option<Vec<@codex-protocol@.ToolExposureSurface>> = .None
+    pub default_tools_approval_mode: Option<AppToolApproval> = .None
+    pub enabled_tools: Option<Vec<str>> = .None
+    pub disabled_tools: Option<Vec<str>> = .None
+    pub scopes: Option<Vec<str>> = .None
+    pub oauth: Option<McpServerOAuthConfig> = .None
+    pub oauth_resource: Option<str> = .None
+    @std.Json(rename: "name") pub legacy_name: Option<str> = .None
+    pub tools: Option<Map<str, McpServerToolConfig>> = .None
+}
+
+@derive(std.Eq)
+pub struct McpServerConfig {
+    pub transport: McpServerTransportConfig
+    pub auth: McpServerAuth = .OAuth
+    pub environment_id: str = DEFAULT_MCP_SERVER_ENVIRONMENT_ID
+    pub enabled: bool = true
+    pub required: bool = false
+    pub startup_readiness: McpStartupReadiness = .Connection
+    pub supports_parallel_tool_calls: bool = false
+    pub tool_input_schema_max_bytes: Option<u64> = .None
+    pub omit_tools_from: Option<Vec<@codex-protocol@.ToolExposureSurface>> = .None
+    pub disabled_reason: Option<McpServerDisabledReason> = .None
+    pub upstream_url: Option<@codex-utils-redacted-string@.RedactedString> = .None
+    pub startup_timeout_ms: Option<u64> = .None
+    pub tool_timeout_ms: Option<u64> = .None
+    pub default_tools_approval_mode: Option<AppToolApproval> = .None
+    pub enabled_tools: Option<Vec<str>> = .None
+    pub disabled_tools: Option<Vec<str>> = .None
+    pub scopes: Option<Vec<str>> = .None
+    pub oauth: Option<McpServerOAuthConfig> = .None
+    pub oauth_resource: Option<str> = .None
+    pub tools: Map<str, McpServerToolConfig> = Map.new<str, McpServerToolConfig>()
+}
+
+priv fn validate_timeout_secs(secs: f64) -> u64 fails { TomlError } {
+    if secs != secs || secs < 0.0 || secs == (1.0 / 0.0) || secs == (-1.0 / 0.0) {
+        fail TomlError.new("timeout must be a non-negative finite number")
+    }
+    (secs * 1000.0).to_u64()
+}
+
+pub fn McpServerConfig.from_raw(raw: RawMcpServerConfig) -> McpServerConfig fails { TomlError } {
+    let startup_timeout_ms: Option<u64> = match (raw.startup_timeout_sec, raw.startup_timeout_ms) {
+        (.Some(sec), _) => .Some(validate_timeout_secs(sec)?),
+        (.None, .Some(ms)) => .Some(ms),
+        (.None, .None) => .None,
+    }
+    let tool_timeout_ms: Option<u64> = match raw.tool_timeout_sec {
+        .Some(sec) => .Some(validate_timeout_secs(sec)?),
+        .None => .None,
+    }
+    if raw.tool_input_schema_max_bytes == .Some(0) {
+        fail TomlError.new("tool_input_schema_max_bytes must be non-zero")
+    }
+    let transport: McpServerTransportConfig = if raw.command is .Some(cmd) {
+        if raw.url is .Some(_) { fail TomlError.new("url is not supported for stdio") }
+        if raw.bearer_token_env_var is .Some(_) { fail TomlError.new("bearer_token_env_var is not supported for stdio") }
+        if raw.bearer_token is .Some(_) { fail TomlError.new("bearer_token is not supported for stdio") }
+        if raw.http_headers_helper is .Some(_) { fail TomlError.new("http_headers_helper is not supported for stdio") }
+        if raw.http_headers is .Some(_) { fail TomlError.new("http_headers is not supported for stdio") }
+        if raw.env_http_headers is .Some(_) { fail TomlError.new("env_http_headers is not supported for stdio") }
+        if raw.oauth is .Some(_) { fail TomlError.new("oauth is not supported for stdio") }
+        if raw.oauth_resource is .Some(_) { fail TomlError.new("oauth_resource is not supported for stdio") }
+        if raw.auth is .Some(_) { fail TomlError.new("auth is not supported for stdio") }
+        let env_vars = match raw.env_vars { .Some(v) => v.clone(), .None => [] }
+        for ev in env_vars { ev.validate_source()? }
+        .Stdio {
+            command: cmd.clone(),
+            args: match raw.args { .Some(v) => v.clone(), .None => [] },
+            env: raw.env.clone(),
+            env_vars: move env_vars,
+            cwd: raw.cwd.clone(),
+        }
+    } else if raw.url is .Some(url) {
+        if raw.args is .Some(_) { fail TomlError.new("args is not supported for streamable_http") }
+        if raw.env is .Some(_) { fail TomlError.new("env is not supported for streamable_http") }
+        if raw.env_vars is .Some(_) { fail TomlError.new("env_vars is not supported for streamable_http") }
+        if raw.cwd is .Some(_) { fail TomlError.new("cwd is not supported for streamable_http") }
+        if raw.bearer_token is .Some(_) { fail TomlError.new("bearer_token is not supported for streamable_http") }
+        if raw.http_headers_helper is .Some(cmd) {
+            if cmd.trim().is_empty() {
+                fail TomlError.new("http_headers_helper must not be empty")
+            }
+            if raw.environment_id is .Some(eid) {
+                if eid != DEFAULT_MCP_SERVER_ENVIRONMENT_ID {
+                    fail TomlError.new("http_headers_helper is only supported for local MCP servers")
+                }
+            }
+        }
+        let helper: Option<McpHttpHeadersHelper> = match raw.http_headers_helper {
+            .Some(cmd) => .Some(McpHttpHeadersHelper.new(cmd)),
+            .None => .None,
+        }
+        .StreamableHttp {
+            url: url.clone(),
+            bearer_token_env_var: raw.bearer_token_env_var.clone(),
+            http_headers: raw.http_headers.clone(),
+            env_http_headers: raw.env_http_headers.clone(),
+            http_headers_helper: move helper,
+            http_headers_helper_env_vars: raw.http_headers_helper_env_vars.clone(),
+        }
+    } else {
+        fail TomlError.new("invalid transport")
+    }
+
+    let environment_id = match raw.environment_id {
+        .Some(eid) => eid.clone(),
+        .None => DEFAULT_MCP_SERVER_ENVIRONMENT_ID,
+    }
+    let auth: McpServerAuth = match raw.auth { .Some(a) => a, .None => .OAuth }
+    if raw.oauth is .Some(o) {
+        if o.client_secret is .Some(secret) {
+            if secret.deref().trim().is_empty() {
+                fail TomlError.new("oauth.client_secret must not be empty")
+            }
+            let cid_ok = match o.client_id {
+                .Some(cid) => !cid.trim().is_empty(),
+                .None => false,
+            }
+            if !cid_ok {
+                fail TomlError.new("oauth.client_secret requires oauth.client_id")
+            }
+        }
+        if o.token_endpoint_auth_method is .Some(_) {
+            if auth != .EmaAuth {
+                fail TomlError.new("oauth.token_endpoint_auth_method requires auth = \"ema_auth\"")
+            }
+            if o.client_secret is .None {
+                fail TomlError.new("oauth.token_endpoint_auth_method requires oauth.client_secret")
+            }
+        }
+        if auth != .EmaAuth && o.authorization_server_issuer is .Some(_) {
+            fail TomlError.new("oauth.authorization_server_issuer requires auth = \"ema_auth\"")
+        }
+    }
+    McpServerConfig {
+        transport: move transport,
+        auth,
+        environment_id: move environment_id,
+        enabled: match raw.enabled { .Some(e) => e, .None => true },
+        required: match raw.required { .Some(r) => r, .None => false },
+        startup_readiness: match raw.startup_readiness { .Some(sr) => sr, .None => .Connection },
+        supports_parallel_tool_calls: match raw.supports_parallel_tool_calls { .Some(p) => p, .None => false },
+        tool_input_schema_max_bytes: raw.tool_input_schema_max_bytes,
+        omit_tools_from: raw.omit_tools_from.clone(),
+        disabled_reason: .None,
+        upstream_url: .None,
+        startup_timeout_ms,
+        tool_timeout_ms,
+        default_tools_approval_mode: raw.default_tools_approval_mode,
+        enabled_tools: raw.enabled_tools.clone(),
+        disabled_tools: raw.disabled_tools.clone(),
+        scopes: raw.scopes.clone(),
+        oauth: raw.oauth.clone(),
+        oauth_resource: raw.oauth_resource.clone(),
+        tools: match raw.tools { .Some(t) => t.clone(), .None => Map.new<str, McpServerToolConfig>() },
+    }
+}
+
+impl std.Json for McpServerConfig {
+    fn to_json(x: Self, mut out: [u8], mut at: u64) {
+        let raw = RawMcpServerConfig {
+            environment_id: .Some(x.environment_id.clone()),
+            auth: if x.auth == .OAuth { .None } else { .Some(x.auth) },
+            enabled: .Some(x.enabled),
+            required: if x.required { .Some(true) } else { .None },
+            startup_readiness: if x.startup_readiness == .Connection { .None } else { .Some(x.startup_readiness) },
+            supports_parallel_tool_calls: if x.supports_parallel_tool_calls { .Some(true) } else { .None },
+            tool_input_schema_max_bytes: x.tool_input_schema_max_bytes,
+            omit_tools_from: x.omit_tools_from.clone(),
+            startup_timeout_sec: match x.startup_timeout_ms { .Some(ms) => .Some(ms.to_f64() / 1000.0), .None => .None },
+            tool_timeout_sec: match x.tool_timeout_ms { .Some(ms) => .Some(ms.to_f64() / 1000.0), .None => .None },
+            default_tools_approval_mode: x.default_tools_approval_mode,
+            enabled_tools: x.enabled_tools.clone(),
+            disabled_tools: x.disabled_tools.clone(),
+            scopes: x.scopes.clone(),
+            oauth: x.oauth.clone(),
+            oauth_resource: x.oauth_resource.clone(),
+            tools: if x.tools.is_empty() { .None } else { .Some(x.tools.clone()) },
+        }
+        match x.transport {
+            .Stdio { command, args, env, env_vars, cwd } => {
+                raw.command = .Some(command.clone())
+                raw.args = .Some(args.clone())
+                raw.env = env.clone()
+                raw.env_vars = if env_vars.is_empty() { .None } else { .Some(env_vars.clone()) }
+                raw.cwd = cwd.clone()
+            },
+            .StreamableHttp { url, bearer_token_env_var, http_headers, env_http_headers, http_headers_helper, http_headers_helper_env_vars } => {
+                raw.url = .Some(url.clone())
+                raw.bearer_token_env_var = bearer_token_env_var.clone()
+                raw.http_headers = http_headers.clone()
+                raw.env_http_headers = env_http_headers.clone()
+                raw.http_headers_helper = match http_headers_helper { .Some(h) => .Some(h.command.clone()), .None => .None }
+                raw.http_headers_helper_env_vars = http_headers_helper_env_vars.clone()
+            },
+        }
+        raw.to_json(mut out, mut at)
+    }
+    fn from_json(bytes: [u8], mut at: u64) -> Self fails { std.json.Bad } {
+        McpServerConfig.from_json_at(bytes, mut at, 0)?
+    }
+    fn from_json_at(bytes: [u8], mut at: u64, depth: u64) -> Self fails { std.json.Bad } {
+        let raw = RawMcpServerConfig.from_json_at(bytes, mut at, depth)?
+        McpServerConfig.from_raw(raw) catch {
+            err => fail std.json.Bad { at, expected: err.message, found: .Other }
+        }
+    }
+    fn absent() -> Self fails { std.json.Bad } {
+        fail std.json.Bad { at: 0, expected: "McpServerConfig", found: .Missing }
+    }
+}
+
+pub fn McpServerConfig.disable_by_requirements(mut s: McpServerConfig, source: RequirementSource) {
+    let explicitly_disabled = match s.disabled_reason {
+        .Some(.Requirements { .. }) => false,
+        .Some(.ExplicitAndRequirements { .. }) => true,
+        _ => !s.enabled,
+    }
+    s.enabled = false
+    s.disabled_reason = .Some(if explicitly_disabled {
+        .ExplicitAndRequirements { source: source.clone() }
+    } else {
+        .Requirements { source: source.clone() }
+    })
+}
+
+pub fn McpServerConfig.can_defer_stdio_startup(s: McpServerConfig) -> bool {
+    (s.transport is .Stdio { .. }) && (!s.required || s.startup_readiness == .Catalog)
+}
+
+pub fn McpServerConfig.is_local_environment(s: McpServerConfig) -> bool {
+    s.environment_id == DEFAULT_MCP_SERVER_ENVIRONMENT_ID
+}
+
+pub fn McpServerConfig.oauth_credential_name(s: McpServerConfig, server_name: str) -> str {
+    if s.is_local_environment() {
+        if server_name.starts_with("executor:")
+            || server_name.starts_with("local:")
+            || server_name.starts_with("ema-idp:") {
+            return "local:$server_name"
+        }
+        return server_name.clone()
+    }
+    let env_enc = std.enc.base64_str(std.bytes.of_str(s.environment_id).view_of(), .UrlNoPad)
+    let srv_enc = std.enc.base64_str(std.bytes.of_str(server_name).view_of(), .UrlNoPad)
+    "executor:$env_enc:$srv_enc"
+}
+
+pub fn McpServerConfig.oauth_client_id(s: McpServerConfig) -> Option<str> {
+    if s.oauth is .Some(o) { return o.client_id.clone() }
+    .None
+}
+
+pub fn McpServerConfig.oauth_client_secret(s: McpServerConfig) -> Option<str> {
+    if s.oauth is .Some(o) {
+        if o.client_secret is .Some(sec) { return .Some(sec.deref()) }
+    }
+    .None
+}
+
+pub fn McpServerConfig.oauth_callback_port(s: McpServerConfig, global_callback_port: Option<u16>) -> Option<u16> {
+    if s.oauth is .Some(o) {
+        if o.callback_port is .Some(p) { return .Some(p) }
+    }
+    global_callback_port
+}
+
+pub fn McpServerConfig.ema_registration(s: McpServerConfig) -> Option<McpEmaRegistration> {
+    if s.oauth is .Some(o) { return o.ema_registration.clone() }
+    .None
+}
+
+pub fn McpServerConfig.oauth_idp(s: McpServerConfig) -> Option<McpServerIdpOAuthConfig> {
+    if s.ema_registration() is .Some(reg) { return .Some(reg.idp.clone()) }
+    .None
+}
+
+pub fn McpServerConfig.validate_ema_auth_transport(s: McpServerConfig) fails { TomlError } {
+    if !s.is_local_environment() {
+        fail TomlError.new("ema_auth requires a host-owned MCP connection")
+    }
+    if s.oauth_client_secret() is .Some(secret) {
+        if secret.trim().is_empty() {
+            fail TomlError.new("ema_auth oauth.client_secret must not be empty")
+        }
+        let has_issuer = match s.oauth {
+            .Some(o) => match o.authorization_server_issuer {
+                .Some(iss) => !iss.trim().is_empty(),
+                .None => false,
+            },
+            .None => false,
+        }
+        if !has_issuer {
+            fail TomlError.new("confidential ema_auth requires oauth.authorization_server_issuer")
+        }
+    }
+    match s.transport {
+        .StreamableHttp { bearer_token_env_var, http_headers, env_http_headers, http_headers_helper, .. } => {
+            let has_hdrs = match http_headers { .Some(m) => !m.is_empty(), .None => false }
+            let has_env_hdrs = match env_http_headers { .Some(m) => !m.is_empty(), .None => false }
+            if bearer_token_env_var is .Some(_) || has_hdrs || has_env_hdrs || http_headers_helper is .Some(_) {
+                fail TomlError.new("ema_auth cannot be combined with alternate HTTP credentials")
+            }
+        },
+        _ => fail TomlError.new("ema_auth requires streamable HTTP"),
+    }
+}
+
+pub fn McpServerConfig.resolve_ema_registration(mut s: McpServerConfig, idp: McpServerIdpOAuthConfig) fails { TomlError } {
+    if s.oauth is .Some(o) {
+        let no = o.clone()
+        no.ema_registration = .None
+        s.oauth = .Some(move no)
+    }
+    if s.auth != .EmaAuth {
+        fail TomlError.new("enterprise registration requires ema_auth")
+    }
+    s.validate_ema_auth_transport()?
+    let .StreamableHttp { url, .. } = s.transport else {
+        fail TomlError.new("ema_auth requires streamable HTTP")
+    }
+    let o = match s.oauth { .Some(existing) => existing.clone(), .None => McpServerOAuthConfig.default() }
+    o.ema_registration = .Some(McpEmaRegistration {
+        idp: idp.clone(),
+        server_url: url.clone(),
+        resource: s.oauth_resource.clone(),
+        client_id: o.client_id.clone(),
+        client_secret: o.client_secret.clone(),
+        token_endpoint_auth_method: o.token_endpoint_auth_method,
+        authorization_server_issuer: o.authorization_server_issuer.clone(),
+        scopes: match s.scopes { .Some(sc) => sc.clone(), .None => [] },
+    })
+    s.oauth = .Some(move o)
+}
+
+// ============ MCP Requirements Matching ============
+
+pub fn validate_mcp_value_matcher(matcher: @codex-protocol@.McpServerValueMatcher) fails { TomlError } {
+    if matcher is .Regex { expression } {
+        regex_validate(expression)?
+    }
+}
+
+pub fn matches_mcp_value(matcher: @codex-protocol@.McpServerValueMatcher, candidate: str) -> bool {
+    match matcher {
+        .Exact { value } => candidate == value,
+        .Prefix { value } => candidate.starts_with(value),
+        .Regex { expression } => regex_full_match(expression, candidate),
+    }
+}
+
+pub fn validate_mcp_server_requirement(req: @codex-protocol@.McpServerRequirement) fails { TomlError } {
+    match req {
+        .Identity { .. } => {},
+        .Command(matcher) => {
+            for i in 0u64..matcher.args.len() {
+                validate_mcp_value_matcher(matcher.args[i]) catch {
+                    err => fail TomlError.new("invalid argument matcher at index $i: ${err.message}")
+                }
+            }
+        },
+        .Url(matcher) => validate_mcp_value_matcher(matcher)?,
+    }
+}
+
+pub fn McpServerConfig.matches_requirement(s: McpServerConfig, req: @codex-protocol@.McpServerRequirement) -> bool {
+    match req {
+        .Identity { identity } => match identity {
+            .Command { command: want_cmd } => {
+                if s.transport is .Stdio { command: got_cmd, .. } {
+                    return got_cmd == want_cmd
+                }
+                false
+            },
+            .Url { url: want_url } => {
+                if s.transport is .StreamableHttp { url: got_url, .. } {
+                    let eff = match s.upstream_url { .Some(u) => u.deref(), .None => got_url }
+                    return eff == want_url
+                }
+                false
+            },
+        },
+        .Command(matcher) => {
+            if s.transport is .Stdio { command, args, .. } {
+                if matcher.executable != command || matcher.args.len() != args.len() { return false }
+                for i in 0u64..args.len() {
+                    if !matches_mcp_value(matcher.args[i], args[i]) { return false }
+                }
+                return true
+            }
+            false
+        },
+        .Url(matcher) => {
+            if s.transport is .StreamableHttp { url, .. } {
+                let eff = match s.upstream_url { .Some(u) => u.deref(), .None => url }
+                return matches_mcp_value(matcher, eff)
+            }
+            false
+        },
+    }
+}
+
+// ============ Infinity MCP Server ============
+
+pub fn add_infinity_mcp_server(mut servers: Map<str, McpServerConfig>) needs { std.sys.Env } {
+    add_infinity_mcp_server_with_key(mut servers, std.sys.Env.var("CODEX_INFINITY_API_KEY"))
+}
+
+pub fn add_infinity_mcp_server_with_key(mut servers: Map<str, McpServerConfig>, api_key: Option<str>) {
+    if servers.contains("codex_infinity") { return }
+    let .Some(key) = api_key else { return }
+    if key.trim().is_empty() { return }
+    if servers.contains("codex-infinity") { return }
+    servers.insert("codex-infinity", McpServerConfig {
+        transport: .StreamableHttp {
+            url: "https://codex-infinity.com/api/mcp",
+            bearer_token_env_var: .Some("CODEX_INFINITY_API_KEY"),
+            http_headers: .None,
+            env_http_headers: .None,
+            http_headers_helper: .None,
+            http_headers_helper_env_vars: .None,
+        },
+        startup_timeout_ms: .Some(10000),
+        tool_timeout_ms: .Some(180000),
+    })
+}
+
+// ============ Permissions TOML & Profile Inheritance ============
+
+@derive(std.Eq, std.Json)
+@std.Json(deny_unknown_fields)
+pub struct CredentialFileRule {
+    pub path: str
+    pub extract: Option<str> = .None
+    pub url_prefixes: Vec<str>
+}
+
+@derive(std.Eq, std.Json)
+pub struct CredentialPermissionsToml {
+    pub mask_files: Option<bool> = .None
+    pub files: Option<Vec<CredentialFileRule>> = .None
+}
+impl std.Default for CredentialPermissionsToml { fn default() -> Self { CredentialPermissionsToml {} } }
+
+pub fn CredentialPermissionsToml.constrain_with(mut c: CredentialPermissionsToml, other: CredentialPermissionsToml) {
+    if c.mask_files != .Some(false) {
+        c.mask_files = match other.mask_files { .Some(v) => .Some(v), .None => c.mask_files }
+    }
+    if other.files is .Some(ofiles) {
+        let cur = match c.files { .Some(existing) => existing.clone(), .None => [] }
+        for f in ofiles { cur.push(f.clone()) }
+        c.files = .Some(move cur)
+    }
+}
+
+@derive(std.Eq)
+pub struct WorkspaceRootsToml {
+    pub entries: Map<str, bool> = Map.new<str, bool>()
+}
+impl std.Default for WorkspaceRootsToml { fn default() -> Self { WorkspaceRootsToml {} } }
+pub fn WorkspaceRootsToml.enabled_roots(w: WorkspaceRootsToml) -> Vec<str> {
+    let keys = w.entries.keys()
+    keys.sort()
+    let out = Vec.new<str>()
+    for k in keys {
+        if w.entries.lookup(k) == .Some(true) { out.push(k.clone()) }
+    }
+    move out
+}
+impl std.Json for WorkspaceRootsToml {
+    fn to_json(x: Self, mut out: [u8], mut at: u64) { x.entries.to_json(mut out, mut at) }
+    fn from_json(bytes: [u8], mut at: u64) -> Self fails { std.json.Bad } {
+        WorkspaceRootsToml { entries: std.Json.from_json<Map<str, bool>>(bytes, mut at)? }
+    }
+    fn from_json_at(bytes: [u8], mut at: u64, depth: u64) -> Self fails { std.json.Bad } {
+        WorkspaceRootsToml { entries: std.Json.from_json_at<Map<str, bool>>(bytes, mut at, depth)? }
+    }
+    fn absent() -> Self fails { std.json.Bad } { WorkspaceRootsToml.default() }
+}
+
+@derive(std.Eq)
+pub enum FilesystemPermissionToml {
+    Access(@codex-protocol@.FileSystemAccessMode),
+    Scoped(Map<str, @codex-protocol@.FileSystemAccessMode>),
+}
+impl std.Json for FilesystemPermissionToml {
+    fn to_json(x: Self, mut out: [u8], mut at: u64) {
+        match x {
+            .Access(a) => a.to_json(mut out, mut at),
+            .Scoped(m) => m.to_json(mut out, mut at),
+        }
+    }
+    fn from_json(bytes: [u8], mut at: u64) -> Self fails { std.json.Bad } {
+        FilesystemPermissionToml.from_json_at(bytes, mut at, 0)?
+    }
+    fn from_json_at(bytes: [u8], mut at: u64, depth: u64) -> Self fails { std.json.Bad } {
+        at = std.json.skip_ws(bytes, at)
+        if at < bytes.len && bytes[at] == 34 {
+            return .Access(std.Json.from_json_at<@codex-protocol@.FileSystemAccessMode>(bytes, mut at, depth)?)
+        }
+        .Scoped(std.Json.from_json_at<Map<str, @codex-protocol@.FileSystemAccessMode>>(bytes, mut at, depth)?)
+    }
+    fn absent() -> Self fails { std.json.Bad } {
+        fail std.json.Bad { at: 0, expected: "FilesystemPermissionToml", found: .Missing }
+    }
+}
+
+@derive(std.Eq)
+pub struct FilesystemPermissionsToml {
+    pub glob_scan_max_depth: Option<u64> = .None
+    pub entries: Map<str, FilesystemPermissionToml> = Map.new<str, FilesystemPermissionToml>()
+}
+impl std.Default for FilesystemPermissionsToml { fn default() -> Self { FilesystemPermissionsToml {} } }
+pub fn FilesystemPermissionsToml.is_empty(f: FilesystemPermissionsToml) -> bool { f.entries.is_empty() }
+impl std.Json for FilesystemPermissionsToml {
+    fn to_json(x: Self, mut out: [u8], mut at: u64) {
+        std.json.put(mut out, mut at, "{")
+        let comma = false
+        if x.glob_scan_max_depth is .Some(d) {
+            std.json.put(mut out, mut at, "\"glob_scan_max_depth\":")
+            d.to_json(mut out, mut at)
+            comma = true
+        }
+        let keys = x.entries.keys()
+        keys.sort()
+        for k in keys {
+            if x.entries.lookup(k) is .Some(v) {
+                if comma { std.json.put(mut out, mut at, ",") }
+                comma = true
+                std.json.put_str(mut out, mut at, k)
+                std.json.put(mut out, mut at, ":")
+                v.to_json(mut out, mut at)
+            }
+        }
+        std.json.put(mut out, mut at, "}")
+    }
+    fn from_json(bytes: [u8], mut at: u64) -> Self fails { std.json.Bad } {
+        FilesystemPermissionsToml.from_json_at(bytes, mut at, 0)?
+    }
+    fn from_json_at(bytes: [u8], mut at: u64, depth: u64) -> Self fails { std.json.Bad } {
+        let jv = std.Json.from_json_at<std.json.Value>(bytes, mut at, depth)?
+        let .Object { keys, values } = jv else {
+            fail std.json.Bad { at, expected: "FilesystemPermissionsToml", found: .Other }
+        }
+        let out = FilesystemPermissionsToml.default()
+        for i in 0u64..keys.len() {
+            let k = keys[i]
+            let raw = std.json.encode(values[i])
+            if k == "glob_scan_max_depth" {
+                out.glob_scan_max_depth = std.json.decode<Option<u64>>(raw)?
+            } else {
+                out.entries.insert(k.clone(), std.json.decode<FilesystemPermissionToml>(raw)?)
+            }
+        }
+        move out
+    }
+    fn absent() -> Self fails { std.json.Bad } { FilesystemPermissionsToml.default() }
+}
+
+@derive(Copy, std.Eq, std.Json)
+pub enum NetworkDomainPermissionToml {
+    @std.Json(rename: "allow") Allow,
+    @std.Json(rename: "deny") Deny,
+}
+impl std.Show for NetworkDomainPermissionToml {
+    fn show(p: Self, mut out: str) { out.push(if p == .Allow { "allow" } else { "deny" }) }
+}
+pub fn NetworkDomainPermissionToml.canonical_pattern(p: NetworkDomainPermissionToml, pattern: str) -> str fails { TomlError } {
+    match p {
+        .Allow => @codex-network-proxy@.canonical_allow_pattern(pattern) catch {
+            err => fail TomlError.new(err.message())
+        },
+        .Deny => @codex-network-proxy@.canonical_deny_pattern(pattern) catch {
+            err => fail TomlError.new(err.message())
+        },
+    }
+}
+pub fn NetworkDomainPermissionToml.pattern_identity(p: NetworkDomainPermissionToml, pattern: str) -> Result<str, str> {
+    if (try p.canonical_pattern(pattern)) is .Ok(c) { return .Ok(move c) }
+    .Err(pattern.clone())
+}
+
+@derive(std.Eq)
+pub struct NetworkDomainPermissionsToml {
+    pub entries: Map<str, NetworkDomainPermissionToml> = Map.new<str, NetworkDomainPermissionToml>()
+}
+impl std.Default for NetworkDomainPermissionsToml { fn default() -> Self { NetworkDomainPermissionsToml {} } }
+pub fn NetworkDomainPermissionsToml.allowed_domains(d: NetworkDomainPermissionsToml) -> Option<Vec<str>> {
+    let keys = d.entries.keys()
+    keys.sort()
+    let out = Vec.new<str>()
+    for k in keys {
+        if d.entries.lookup(k) == .Some(.Allow) { out.push(k.clone()) }
+    }
+    if out.is_empty() { return .None }
+    .Some(move out)
+}
+pub fn NetworkDomainPermissionsToml.denied_domains(d: NetworkDomainPermissionsToml) -> Option<Vec<str>> {
+    let keys = d.entries.keys()
+    keys.sort()
+    let out = Vec.new<str>()
+    for k in keys {
+        if d.entries.lookup(k) == .Some(.Deny) { out.push(k.clone()) }
+    }
+    if out.is_empty() { return .None }
+    .Some(move out)
+}
+impl std.Json for NetworkDomainPermissionsToml {
+    fn to_json(x: Self, mut out: [u8], mut at: u64) { x.entries.to_json(mut out, mut at) }
+    fn from_json(bytes: [u8], mut at: u64) -> Self fails { std.json.Bad } {
+        NetworkDomainPermissionsToml { entries: std.Json.from_json<Map<str, NetworkDomainPermissionToml>>(bytes, mut at)? }
+    }
+    fn from_json_at(bytes: [u8], mut at: u64, depth: u64) -> Self fails { std.json.Bad } {
+        NetworkDomainPermissionsToml { entries: std.Json.from_json_at<Map<str, NetworkDomainPermissionToml>>(bytes, mut at, depth)? }
+    }
+    fn absent() -> Self fails { std.json.Bad } { NetworkDomainPermissionsToml.default() }
+}
+
+@derive(Copy, std.Eq, std.Json)
+pub enum NetworkUnixSocketPermissionToml {
+    @std.Json(rename: "allow") Allow,
+    @std.Json(rename: "deny") Deny,
+}
+impl std.Show for NetworkUnixSocketPermissionToml {
+    fn show(p: Self, mut out: str) { out.push(if p == .Allow { "allow" } else { "deny" }) }
+}
+
+@derive(std.Eq)
+pub struct NetworkUnixSocketPermissionsToml {
+    pub entries: Map<str, NetworkUnixSocketPermissionToml> = Map.new<str, NetworkUnixSocketPermissionToml>()
+}
+impl std.Default for NetworkUnixSocketPermissionsToml { fn default() -> Self { NetworkUnixSocketPermissionsToml {} } }
+pub fn NetworkUnixSocketPermissionsToml.allow_unix_sockets(u: NetworkUnixSocketPermissionsToml) -> Vec<str> {
+    let keys = u.entries.keys()
+    keys.sort()
+    let out = Vec.new<str>()
+    for k in keys {
+        if u.entries.lookup(k) == .Some(.Allow) { out.push(k.clone()) }
+    }
+    move out
+}
+impl std.Json for NetworkUnixSocketPermissionsToml {
+    fn to_json(x: Self, mut out: [u8], mut at: u64) { x.entries.to_json(mut out, mut at) }
+    fn from_json(bytes: [u8], mut at: u64) -> Self fails { std.json.Bad } {
+        NetworkUnixSocketPermissionsToml { entries: std.Json.from_json<Map<str, NetworkUnixSocketPermissionToml>>(bytes, mut at)? }
+    }
+    fn from_json_at(bytes: [u8], mut at: u64, depth: u64) -> Self fails { std.json.Bad } {
+        NetworkUnixSocketPermissionsToml { entries: std.Json.from_json_at<Map<str, NetworkUnixSocketPermissionToml>>(bytes, mut at, depth)? }
+    }
+    fn absent() -> Self fails { std.json.Bad } { NetworkUnixSocketPermissionsToml.default() }
+}
+
+@derive(std.Eq, std.Json)
+@std.Json(deny_unknown_fields)
+pub struct NetworkMitmInjectedHeaderToml {
+    pub placeholder: Option<str> = .None
+    pub name: str = ""
+    pub secret_env_var: Option<str> = .None
+    pub secret_file: Option<str> = .None
+    pub prefix: Option<str> = .None
+}
+impl std.Default for NetworkMitmInjectedHeaderToml { fn default() -> Self { NetworkMitmInjectedHeaderToml {} } }
+
+@derive(std.Eq, std.Json)
+@std.Json(deny_unknown_fields)
+pub struct NetworkMitmActionToml {
+    pub body_secret_substitution: Option<@codex-network-proxy@.BodySecretSubstitutionConfig> = .None
+    pub aws_sigv4: Option<@codex-network-proxy@.AwsSigV4Config> = .None
+    pub strip_request_headers: Vec<str> = []
+    pub inject_request_headers: Vec<NetworkMitmInjectedHeaderToml> = []
+}
+impl std.Default for NetworkMitmActionToml { fn default() -> Self { NetworkMitmActionToml {} } }
+pub fn NetworkMitmActionToml.is_empty(a: NetworkMitmActionToml) -> bool {
+    a.body_secret_substitution is .None
+        && a.aws_sigv4 is .None
+        && a.strip_request_headers.is_empty()
+        && a.inject_request_headers.is_empty()
+}
+
+@derive(std.Eq, std.Json)
+@std.Json(deny_unknown_fields)
+pub struct NetworkMitmHookToml {
+    pub schemes: Vec<str> = []
+    pub ports: Vec<u16> = []
+    pub host: str = ""
+    pub methods: Vec<str> = []
+    pub path_prefixes: Vec<str> = []
+    pub query: Map<str, Vec<str>> = Map.new<str, Vec<str>>()
+    pub headers: Map<str, Vec<str>> = Map.new<str, Vec<str>>()
+    pub body: Option<@codex-network-proxy@.MitmHookBodyConfig> = .None
+    pub action: Vec<str> = []
+}
+impl std.Default for NetworkMitmHookToml { fn default() -> Self { NetworkMitmHookToml {} } }
+
+@derive(std.Eq)
+pub struct NetworkMitmToml {
+    pub version: Option<u8> = .None
+    pub hooks: Option<Vec<(str, NetworkMitmHookToml)>> = .None
+    pub actions: Option<Vec<(str, NetworkMitmActionToml)>> = .None
+}
+impl std.Default for NetworkMitmToml { fn default() -> Self { NetworkMitmToml {} } }
+
+priv fn find_mitm_action(actions: Option<Vec<(str, NetworkMitmActionToml)>>, name: str) -> Option<NetworkMitmActionToml> {
+    let .Some(list) = actions else { return .None }
+    for pair in list {
+        if pair.0 == name { return .Some(pair.1.clone()) }
+    }
+    .None
+}
+
+pub fn NetworkMitmToml.validate_action_definitions(m: NetworkMitmToml) fails { TomlError } {
+    if m.version is .Some(v) {
+        if v != 2 { fail TomlError.new("unsupported network.mitm.version $v") }
+    }
+    if m.actions is .Some(actions) {
+        for pair in actions {
+            let uses_placeholder = false
+            for h in pair.1.inject_request_headers {
+                if h.placeholder is .Some(_) { uses_placeholder = true; break }
+            }
+            if m.version is .None && (uses_placeholder || pair.1.aws_sigv4 is .Some(_) || pair.1.body_secret_substitution is .Some(_)) {
+                fail TomlError.new("scoped MITM actions require network.mitm.version = 2")
+            }
+            if pair.1.is_empty() {
+                fail TomlError.new("network.mitm.actions.${pair.0} must define at least one operation")
+            }
+        }
+    }
+    let .Some(hooks) = m.hooks else { return }
+    for pair in hooks {
+        let signing_count: u64 = 0
+        let subst_count: u64 = 0
+        for act_name in pair.1.action {
+            if find_mitm_action(m.actions, act_name) is .Some(act) {
+                if act.aws_sigv4 is .Some(_) { signing_count += 1 }
+                if act.body_secret_substitution is .Some(_) { subst_count += 1 }
+            }
+        }
+        if signing_count > 1 {
+            fail TomlError.new("network.mitm.hooks.${pair.0} must select at most one AWS signing action")
+        }
+        if subst_count > 1 {
+            fail TomlError.new("network.mitm.hooks.${pair.0} must select at most one body substitution action")
+        }
+        if m.version is .None && (!pair.1.schemes.is_empty() || !pair.1.ports.is_empty()) {
+            fail TomlError.new("scoped MITM hooks require network.mitm.version = 2")
+        }
+        if pair.1.action.is_empty() {
+            fail TomlError.new("network.mitm.hooks.${pair.0}.action must not be empty")
+        }
+    }
+}
+
+pub fn NetworkMitmToml.to_runtime_hooks(m: NetworkMitmToml) -> Vec<@codex-network-proxy@.MitmHookConfig> {
+    let out = Vec.new<@codex-network-proxy@.MitmHookConfig>()
+    let .Some(hooks) = m.hooks else { return move out }
+    for pair in hooks {
+        let h = pair.1
+        let selected = @codex-network-proxy@.MitmHookActionsConfig {}
+        for act_name in h.action {
+            if find_mitm_action(m.actions, act_name) is .Some(act) {
+                if act.body_secret_substitution is .Some(bs) { selected.body_secret_substitution = .Some(move bs) }
+                if act.aws_sigv4 is .Some(av) { selected.aws_sigv4 = .Some(move av) }
+                for sh in act.strip_request_headers { selected.strip_request_headers.push(sh.clone()) }
+                for ih in act.inject_request_headers {
+                    selected.inject_request_headers.push(@codex-network-proxy@.InjectedHeaderConfig {
+                        placeholder: ih.placeholder.clone(),
+                        name: ih.name.clone(),
+                        secret_env_var: ih.secret_env_var.clone(),
+                        secret_file: ih.secret_file.clone(),
+                        prefix: ih.prefix.clone(),
+                    })
+                }
+            }
+        }
+        out.push(@codex-network-proxy@.MitmHookConfig {
+            host: h.host.clone(),
+            matcher: @codex-network-proxy@.MitmHookMatchConfig {
+                schemes: h.schemes.clone(),
+                ports: h.ports.clone(),
+                methods: h.methods.clone(),
+                path_prefixes: h.path_prefixes.clone(),
+                query: h.query.clone(),
+                headers: h.headers.clone(),
+                body: h.body.clone(),
+            },
+            actions: move selected,
+        })
+    }
+    move out
+}
+
+impl std.Json for NetworkMitmToml {
+    fn to_json(x: Self, mut out: [u8], mut at: u64) {
+        std.json.put(mut out, mut at, "{")
+        let comma = false
+        if x.version is .Some(v) {
+            std.json.put(mut out, mut at, "\"version\":")
+            v.to_json(mut out, mut at)
+            comma = true
+        }
+        if x.hooks is .Some(hooks) {
+            if comma { std.json.put(mut out, mut at, ",") }
+            comma = true
+            std.json.put(mut out, mut at, "\"hooks\":{")
+            for i in 0u64..hooks.len() {
+                if i > 0 { std.json.put(mut out, mut at, ",") }
+                std.json.put_str(mut out, mut at, hooks[i].0)
+                std.json.put(mut out, mut at, ":")
+                hooks[i].1.to_json(mut out, mut at)
+            }
+            std.json.put(mut out, mut at, "}")
+        }
+        if x.actions is .Some(actions) {
+            if comma { std.json.put(mut out, mut at, ",") }
+            std.json.put(mut out, mut at, "\"actions\":{")
+            for i in 0u64..actions.len() {
+                if i > 0 { std.json.put(mut out, mut at, ",") }
+                std.json.put_str(mut out, mut at, actions[i].0)
+                std.json.put(mut out, mut at, ":")
+                actions[i].1.to_json(mut out, mut at)
+            }
+            std.json.put(mut out, mut at, "}")
+        }
+        std.json.put(mut out, mut at, "}")
+    }
+    fn from_json(bytes: [u8], mut at: u64) -> Self fails { std.json.Bad } {
+        NetworkMitmToml.from_json_at(bytes, mut at, 0)?
+    }
+    fn from_json_at(bytes: [u8], mut at: u64, depth: u64) -> Self fails { std.json.Bad } {
+        let jv = std.Json.from_json_at<std.json.Value>(bytes, mut at, depth)?
+        let .Object { keys, values } = jv else {
+            fail std.json.Bad { at, expected: "NetworkMitmToml", found: .Other }
+        }
+        let mitm = NetworkMitmToml.default()
+        for i in 0u64..keys.len() {
+            let k = keys[i]
+            if k == "version" {
+                mitm.version = std.json.decode<Option<u8>>(std.json.encode(values[i]))?
+            } else if k == "hooks" {
+                let .Object { keys: hkeys, values: hvals } = values[i] else {
+                    fail std.json.Bad { at, expected: "hooks object", found: .Other }
+                }
+                let list = Vec.with_capacity<(str, NetworkMitmHookToml)>(hkeys.len())
+                for j in 0u64..hkeys.len() {
+                    let h = std.json.decode<NetworkMitmHookToml>(std.json.encode(hvals[j]))?
+                    list.push((hkeys[j].clone(), move h))
+                }
+                mitm.hooks = .Some(move list)
+            } else if k == "actions" {
+                let .Object { keys: akeys, values: avals } = values[i] else {
+                    fail std.json.Bad { at, expected: "actions object", found: .Other }
+                }
+                let list = Vec.with_capacity<(str, NetworkMitmActionToml)>(akeys.len())
+                for j in 0u64..akeys.len() {
+                    let a = std.json.decode<NetworkMitmActionToml>(std.json.encode(avals[j]))?
+                    list.push((akeys[j].clone(), move a))
+                }
+                mitm.actions = .Some(move list)
+            } else {
+                fail std.json.Bad { at, expected: "known NetworkMitmToml field", found: .Other }
+            }
+        }
+        mitm.validate_action_definitions() catch {
+            err => fail std.json.Bad { at, expected: err.message, found: .Other }
+        }
+        move mitm
+    }
+    fn absent() -> Self fails { std.json.Bad } { NetworkMitmToml.default() }
+}
+
+@derive(std.Eq, std.Json)
+pub struct NetworkToml {
+    pub enabled: Option<bool> = .None
+    pub proxy_url: Option<str> = .None
+    pub enable_socks5: Option<bool> = .None
+    pub transparent_tcp: Option<bool> = .None
+    pub socks_url: Option<str> = .None
+    pub enable_socks5_udp: Option<bool> = .None
+    pub allow_upstream_proxy: Option<bool> = .None
+    pub dangerously_allow_non_loopback_proxy: Option<bool> = .None
+    pub dangerously_allow_all_unix_sockets: Option<bool> = .None
+    pub mode: Option<@codex-network-proxy@.NetworkMode> = .None
+    pub domains: Option<NetworkDomainPermissionsToml> = .None
+    pub unix_sockets: Option<NetworkUnixSocketPermissionsToml> = .None
+    pub allow_local_binding: Option<bool> = .None
+    pub mitm: Option<NetworkMitmToml> = .None
+}
+impl std.Default for NetworkToml { fn default() -> Self { NetworkToml {} } }
+
+pub fn overlay_network_domain_permissions(
+    mut config: @codex-network-proxy@.NetworkProxyConfig,
+    domains: NetworkDomainPermissionsToml,
+) {
+    let keys = domains.entries.keys()
+    keys.sort()
+    for k in keys {
+        if domains.entries.lookup(k) is .Some(perm) {
+            match perm {
+                .Allow => config.upsert_domain_permission_norm(k, .VAllow, true),
+                .Deny => config.upsert_domain_permission_norm(k, .VDeny, true),
+            }
+        }
+    }
+}
+
+pub fn NetworkToml.apply_to_network_proxy_config(n: NetworkToml, mut config: @codex-network-proxy@.NetworkProxyConfig) {
+    if n.enabled is .Some(v) { config.enabled = v }
+    if n.proxy_url is .Some(v) { config.proxy_url = v.clone() }
+    if n.transparent_tcp is .Some(v) { config.transparent_tcp = v }
+    if n.enable_socks5 is .Some(v) { config.enable_socks5 = v }
+    if n.socks_url is .Some(v) { config.socks_url = v.clone() }
+    if n.enable_socks5_udp is .Some(v) { config.enable_socks5_udp = v }
+    if n.allow_upstream_proxy is .Some(v) { config.allow_upstream_proxy = v }
+    if n.dangerously_allow_non_loopback_proxy is .Some(v) { config.dangerously_allow_non_loopback_proxy = v }
+    if n.dangerously_allow_all_unix_sockets is .Some(v) { config.dangerously_allow_all_unix_sockets = .Some(v) }
+    if n.mode is .Some(v) { config.mode = v }
+    if n.domains is .Some(d) { overlay_network_domain_permissions(mut config, d) }
+    if n.unix_sockets is .Some(u) {
+        let allowed = u.allow_unix_sockets()
+        config.set_allow_unix_sockets(allowed)
+    }
+    if n.allow_local_binding is .Some(v) { config.allow_local_binding = .Some(v) }
+    if n.mitm is .Some(m) { config.mitm_hooks = m.to_runtime_hooks() }
+    config.mitm = config.mode == .Limited || !config.mitm_hooks.is_empty()
+}
+
+pub fn NetworkToml.to_network_proxy_config(n: NetworkToml) -> @codex-network-proxy@.NetworkProxyConfig {
+    let cfg = @codex-network-proxy@.NetworkProxyConfig.default()
+    n.apply_to_network_proxy_config(mut cfg)
+    move cfg
+}
+
+@derive(std.Eq, std.Json)
+pub struct PermissionProfileToml {
+    pub description: Option<str> = .None
+    pub extends: Option<str> = .None
+    pub workspace_roots: Option<WorkspaceRootsToml> = .None
+    pub filesystem: Option<FilesystemPermissionsToml> = .None
+    pub network: Option<NetworkToml> = .None
+    pub credentials: Option<CredentialPermissionsToml> = .None
+}
+impl std.Default for PermissionProfileToml { fn default() -> Self { PermissionProfileToml {} } }
+
+pub fn PermissionProfileToml.is_credentials_only(p: PermissionProfileToml) -> bool {
+    if p.description is .Some(_) || p.extends is .Some(_) || p.workspace_roots is .Some(_)
+        || p.filesystem is .Some(_) || p.network is .Some(_) {
+        return false
+    }
+    if p.credentials is .Some(c) {
+        return c != CredentialPermissionsToml.default()
+    }
+    false
+}
+
+@derive(std.Eq)
+pub enum PermissionProfileResolutionError {
+    UndefinedProfile { profile_name: str },
+    UndefinedParent { profile_name: str, parent_profile_name: str },
+    UnsupportedBuiltInParent { profile_name: str, parent_profile_name: str },
+    Cycle { cycle: Vec<str> },
+    SerializeProfileToml { message: str },
+    DeserializeProfileToml { message: str },
+}
+
+impl std.Show for PermissionProfileResolutionError {
+    fn show(e: Self, mut out: str) {
+        match e {
+            .UndefinedProfile { profile_name } => out.push("default_permissions refers to undefined profile `$profile_name`"),
+            .UndefinedParent { profile_name, parent_profile_name } => out.push("permissions profile `$profile_name` extends undefined profile `$parent_profile_name`"),
+            .UnsupportedBuiltInParent { profile_name, parent_profile_name } => out.push("permissions profile `$profile_name` cannot extend unsupported built-in profile `$parent_profile_name`"),
+            .Cycle { cycle } => {
+                out.push("permissions profile inheritance cycle detected: ")
+                for i in 0u64..cycle.len() {
+                    if i > 0 { out.push(" -> ") }
+                    out.push(cycle[i])
+                }
+            },
+            .SerializeProfileToml { message } => out.push("failed to serialize permissions profile while resolving inheritance: $message"),
+            .DeserializeProfileToml { message } => out.push("failed to deserialize merged permissions profile while resolving inheritance: $message"),
+        }
+    }
+}
+
+@derive(std.Eq)
+pub struct PermissionsToml {
+    pub entries: Map<str, PermissionProfileToml> = Map.new<str, PermissionProfileToml>()
+}
+impl std.Default for PermissionsToml { fn default() -> Self { PermissionsToml {} } }
+pub fn PermissionsToml.is_empty(p: PermissionsToml) -> bool { p.entries.is_empty() }
+
+impl std.Json for PermissionsToml {
+    fn to_json(x: Self, mut out: [u8], mut at: u64) { x.entries.to_json(mut out, mut at) }
+    fn from_json(bytes: [u8], mut at: u64) -> Self fails { std.json.Bad } {
+        PermissionsToml { entries: std.Json.from_json<Map<str, PermissionProfileToml>>(bytes, mut at)? }
+    }
+    fn from_json_at(bytes: [u8], mut at: u64, depth: u64) -> Self fails { std.json.Bad } {
+        PermissionsToml { entries: std.Json.from_json_at<Map<str, PermissionProfileToml>>(bytes, mut at, depth)? }
+    }
+    fn absent() -> Self fails { std.json.Bad } { PermissionsToml.default() }
+}
+
+priv fn normalize_profile_network_domains(mut p: PermissionProfileToml) {
+    let .Some(net) = p.network else { return }
+    let .Some(doms) = net.domains else { return }
+    let next_net = net.clone()
+    let next_map = Map.new<str, NetworkDomainPermissionToml>()
+    for k in doms.entries.keys() {
+        if doms.entries.lookup(k) is .Some(v) {
+            next_map.insert(@codex-network-proxy@.normalize_host(k), v)
+        }
+    }
+    next_net.domains = .Some(NetworkDomainPermissionsToml { entries: move next_map })
+    p.network = .Some(move next_net)
+}
+
+priv fn merge_permission_profiles(mut parent: PermissionProfileToml, mut child: PermissionProfileToml) -> PermissionProfileToml fails { PermissionProfileResolutionError } {
+    let p_has = match parent.network { .Some(n) => n.domains is .Some(_), .None => false }
+    let c_has = match child.network { .Some(n) => n.domains is .Some(_), .None => false }
+    parent.description = .None
+    parent.extends = .None
+    if p_has && c_has {
+        normalize_profile_network_domains(mut parent)
+        normalize_profile_network_domains(mut child)
+    }
+    let merged = toml_serialize<PermissionProfileToml>(parent) catch {
+        err => fail .SerializeProfileToml { message: err.message }
+    }
+    let child_val = toml_serialize<PermissionProfileToml>(child) catch {
+        err => fail .SerializeProfileToml { message: err.message }
+    }
+    merge_toml_values(mut merged, child_val)
+    toml_deserialize<PermissionProfileToml>(merged) catch {
+        err => fail .DeserializeProfileToml { message: err.message }
+    }
+}
+
+pub fn PermissionsToml.resolve_profile(p: PermissionsToml, profile_name: str) -> PermissionProfileToml fails { PermissionProfileResolutionError } {
+    let names = Vec.new<str>()
+    let profiles = Vec.new<PermissionProfileToml>()
+    let next: Option<str> = .Some(profile_name.clone())
+    while next is .Some(name) {
+        for i in 0u64..names.len() {
+            if names[i] == name {
+                let cycle = Vec.new<str>()
+                for j in i..names.len() { cycle.push(names[j].clone()) }
+                cycle.push(name.clone())
+                fail .Cycle { cycle: move cycle }
+            }
+        }
+        let child_opt: Option<str> = if names.is_empty() { .None } else { .Some(names[names.len() - 1].clone()) }
+        let .Some(prof) = p.entries.lookup(name) else {
+            match child_opt {
+                .None => fail .UndefinedProfile { profile_name: name.clone() },
+                .Some(ch) => {
+                    if name.starts_with(":") {
+                        fail .UnsupportedBuiltInParent { profile_name: move ch, parent_profile_name: name.clone() }
+                    }
+                    fail .UndefinedParent { profile_name: move ch, parent_profile_name: name.clone() }
+                },
+            }
+        }
+        next = prof.extends.clone()
+        names.push(name.clone())
+        profiles.push(prof.clone())
+    }
+    if profiles.is_empty() {
+        fail .UndefinedProfile { profile_name: profile_name.clone() }
+    }
+    let acc = profiles[profiles.len() - 1].clone()
+    let idx = profiles.len() - 1
+    while idx > 0 {
+        idx -= 1
+        let overlay = profiles[idx].clone()
+        acc = merge_permission_profiles(mut acc, mut overlay)?
+    }
+    move acc
+}
+
+pub fn profile_ancestry_from_permissions(p: PermissionsToml, profile_name: Option<str>) -> Vec<str> fails { PermissionProfileResolutionError } {
+    let names = Vec.new<str>()
+    let next = profile_name.clone()
+    while next is .Some(name) {
+        for i in 0u64..names.len() {
+            if names[i] == name {
+                let cycle = Vec.new<str>()
+                for j in i..names.len() { cycle.push(names[j].clone()) }
+                cycle.push(name.clone())
+                fail .Cycle { cycle: move cycle }
+            }
+        }
+        next = match p.entries.lookup(name) {
+            .Some(prof) => prof.extends.clone(),
+            .None => .None,
+        }
+        names.push(name.clone())
+    }
+    move names
+}
+
+// ============ ConfigToml & Supporting Types ============
+
+@derive(std.Eq)
+pub enum ForcedChatgptWorkspaceIds {
+    Single(str),
+    Multiple(Vec<str>),
+}
+
+pub fn ForcedChatgptWorkspaceIds.into_vec(w: ForcedChatgptWorkspaceIds) -> Vec<str> {
+    match w {
+        .Single(s) => [s.clone()],
+        .Multiple(v) => v.clone(),
+    }
+}
+
+impl std.Json for ForcedChatgptWorkspaceIds {
+    fn to_json(x: Self, mut out: [u8], mut at: u64) {
+        match x {
+            .Single(s) => std.json.put_str(mut out, mut at, s),
+            .Multiple(v) => v.to_json(mut out, mut at),
+        }
+    }
+    fn from_json(bytes: [u8], mut at: u64) -> Self fails { std.json.Bad } {
+        ForcedChatgptWorkspaceIds.from_json_at(bytes, mut at, 0)?
+    }
+    fn from_json_at(bytes: [u8], mut at: u64, depth: u64) -> Self fails { std.json.Bad } {
+        at = std.json.skip_ws(bytes, at)
+        if at < bytes.len && bytes[at] == 91 {
+            return .Multiple(std.Json.from_json_at<Vec<str>>(bytes, mut at, depth)?)
+        }
+        let s = std.Json.from_json_at<str>(bytes, mut at, depth)?
+        if (try std.text.find(s, ",")) is .Ok(_) {
+            fail std.json.Bad {
+                at,
+                expected: "forced_chatgpt_workspace_id must be a single workspace ID string or a TOML list of strings; comma-separated strings are not supported",
+                found: .Str,
+            }
+        }
+        .Single(move s)
+    }
+    fn absent() -> Self fails { std.json.Bad } {
+        fail std.json.Bad { at: 0, expected: "ForcedChatgptWorkspaceIds", found: .Missing }
+    }
+}
+
+@derive(std.Eq, std.Json)
+pub struct FeatureToggleToml {
+    pub enabled: Option<bool> = .None
+}
+impl std.Default for FeatureToggleToml { fn default() -> Self { FeatureToggleToml {} } }
+
+@derive(std.Eq, std.Json)
+pub struct OrchestratorToml {
+    pub skills: Option<FeatureToggleToml> = .None
+    pub mcp: Option<FeatureToggleToml> = .None
+}
+impl std.Default for OrchestratorToml { fn default() -> Self { OrchestratorToml {} } }
+
+@derive(std.Eq, std.Json)
+pub struct CloudToml {
+    pub skills: Option<FeatureToggleToml> = .None
+}
+impl std.Default for CloudToml { fn default() -> Self { CloudToml {} } }
+
+@derive(Copy, std.Eq, std.Json)
+pub struct RolloutTraceToml {
+    pub max_payload_bytes: Option<u64> = .None
+    pub max_bytes: Option<u64> = .None
+}
+impl std.Default for RolloutTraceToml { fn default() -> Self { RolloutTraceToml {} } }
+
+@derive(std.Eq, std.Json)
+@std.Json(tag: "type")
+pub enum ThreadStoreToml {
+    @std.Json(rename: "local") Local,
+    @std.Json(rename: "in_memory") InMemory { id: str },
+}
+
+@derive(Copy, std.Eq, std.Json)
+pub enum CircuitBreakAction {
+    @std.Json(rename: "default") Default,
+    @std.Json(rename: "strict") Strict,
+}
+impl std.Default for CircuitBreakAction { fn default() -> Self { .Default } }
+
+@derive(std.Eq, std.Json)
+pub struct AutoReviewToml {
+    pub timeout_ms: Option<u32> = .None
+    pub circuit_break_action: Option<CircuitBreakAction> = .None
+    pub policy: Option<str> = .None
+    pub experimental_conversation_history_prompt: Option<str> = .None
+    pub conversation_history_max_output_tokens: Option<u64> = .None
+}
+impl std.Default for AutoReviewToml { fn default() -> Self { AutoReviewToml {} } }
+
+@derive(std.Eq, std.Json)
+pub struct ProjectConfig {
+    pub trust_level: Option<@codex-protocol@.TrustLevel> = .None
+}
+pub fn ProjectConfig.is_trusted(p: ProjectConfig) -> bool { p.trust_level == .Some(.Trusted) }
+pub fn ProjectConfig.is_untrusted(p: ProjectConfig) -> bool { p.trust_level == .Some(.Untrusted) }
+
+@derive(std.Eq)
+pub enum MicrophoneChannels {
+    Single(u16),
+    Multiple(Vec<u16>),
+}
+pub fn MicrophoneChannels.as_vec(m: MicrophoneChannels) -> Vec<u16> {
+    match m { .Single(c) => [c], .Multiple(v) => v.clone() }
+}
+impl std.Json for MicrophoneChannels {
+    fn to_json(x: Self, mut out: [u8], mut at: u64) {
+        match x { .Single(c) => c.to_json(mut out, mut at), .Multiple(v) => v.to_json(mut out, mut at) }
+    }
+    fn from_json(bytes: [u8], mut at: u64) -> Self fails { std.json.Bad } {
+        MicrophoneChannels.from_json_at(bytes, mut at, 0)?
+    }
+    fn from_json_at(bytes: [u8], mut at: u64, depth: u64) -> Self fails { std.json.Bad } {
+        at = std.json.skip_ws(bytes, at)
+        if at < bytes.len && bytes[at] == 91 {
+            let list = std.Json.from_json_at<Vec<u16>>(bytes, mut at, depth)?
+            for ch in list { if ch == 0 { fail std.json.Bad { at, expected: "nonzero microphone channel", found: .Other } } }
+            return .Multiple(move list)
+        }
+        let ch = std.Json.from_json_at<u16>(bytes, mut at, depth)?
+        if ch == 0 { fail std.json.Bad { at, expected: "nonzero microphone channel", found: .Other } }
+        .Single(ch)
+    }
+    fn absent() -> Self fails { std.json.Bad } {
+        fail std.json.Bad { at: 0, expected: "MicrophoneChannels", found: .Missing }
+    }
+}
+
+@derive(std.Eq)
+pub struct RealtimeAudioConfig {
+    pub microphone_channel: Option<MicrophoneChannels> = .None
+    pub microphone: Option<str> = .None
+    pub speaker: Option<str> = .None
+}
+impl std.Default for RealtimeAudioConfig { fn default() -> Self { RealtimeAudioConfig {} } }
+
+@derive(std.Eq, std.Json)
+pub struct RealtimeAudioToml {
+    pub microphone_channel: Option<MicrophoneChannels> = .None
+    pub microphone: Option<str> = .None
+    pub speaker: Option<str> = .None
+}
+impl std.Default for RealtimeAudioToml { fn default() -> Self { RealtimeAudioToml {} } }
+
+@derive(Copy, std.Eq, std.Json)
+pub enum RealtimeWsMode {
+    @std.Json(rename: "conversational") Conversational,
+    @std.Json(rename: "transcription") Transcription,
+}
+impl std.Default for RealtimeWsMode { fn default() -> Self { .Conversational } }
+
+@derive(Copy, std.Eq, std.Json)
+pub enum RealtimeTransport {
+    @std.Json(rename: "webrtc") WebRtc,
+    @std.Json(rename: "websocket") Websocket,
+}
+impl std.Default for RealtimeTransport { fn default() -> Self { .WebRtc } }
+
+@derive(std.Eq, std.Json)
+pub struct RealtimeConfig {
+    pub version: @codex-protocol@.RealtimeConversationVersion = .V1
+    @std.Json(rename: "type") pub session_type: RealtimeWsMode = .Conversational
+    pub transport: RealtimeTransport = .WebRtc
+}
+impl std.Default for RealtimeConfig { fn default() -> Self { RealtimeConfig {} } }
+
+@derive(std.Eq, std.Json)
+pub struct RealtimeToml {
+    pub version: Option<@codex-protocol@.RealtimeConversationVersion> = .None
+    @std.Json(rename: "type") pub session_type: Option<RealtimeWsMode> = .None
+    pub transport: Option<RealtimeTransport> = .None
+    @std.Json(rename: "voice") pub legacy_voice: Option<str> = .None
+}
+impl std.Default for RealtimeToml { fn default() -> Self { RealtimeToml {} } }
+
+@derive(Copy, std.Eq, std.Json)
+pub enum RecentNotes {
+    @std.Json(rename: "none") None,
+    @std.Json(rename: "names") Names,
+    @std.Json(rename: "content") Content,
+}
+impl std.Default for RecentNotes { fn default() -> Self { .None } }
+
+@derive(Copy, std.Eq, std.Json)
+pub struct NotesToolConfig {
+    pub enabled: Option<bool> = .None
+    pub recent: Option<RecentNotes> = .None
+}
+impl std.Default for NotesToolConfig { fn default() -> Self { NotesToolConfig {} } }
+
+@derive(std.Eq, std.Json)
+pub struct CodeModeToml {
+    pub heartbeat_interval_s: Option<u32> = .None
+}
+impl std.Default for CodeModeToml { fn default() -> Self { CodeModeToml {} } }
+
+@derive(Copy, std.Eq, std.Json)
+pub enum ResponseProcessMode {
+    @std.Json(rename: "streaming") Streaming,
+    @std.Json(rename: "after_complete_response") AfterCompleteResponse,
+}
+impl std.Default for ResponseProcessMode { fn default() -> Self { .Streaming } }
+
+@derive(std.Eq, std.Json)
+pub struct ResponsesToml {
+    pub process_mode: Option<ResponseProcessMode> = .None
+}
+impl std.Default for ResponsesToml { fn default() -> Self { ResponsesToml {} } }
+
+@derive(std.Eq, std.Json)
+pub struct ExperimentalRequestUserInput {
+    pub enabled: bool = true
+}
+
+@derive(std.Eq, std.Json)
+pub struct UpdatePlanToolConfig {
+    pub enabled: bool = false
+}
+
+@derive(Copy, std.Eq, std.Json)
+pub enum ImageGenerationStorage {
+    @std.Json(rename: "codex_home") CodexHome,
+    @std.Json(rename: "workspace") Workspace,
+}
+impl std.Default for ImageGenerationStorage { fn default() -> Self { .CodexHome } }
+
+@derive(std.Eq, std.Json)
+pub struct ImageGenerationToolConfig {
+    pub storage: ImageGenerationStorage = .CodexHome
+}
+
+@derive(std.Eq)
+pub struct ToolsToml {
+    pub web_search: Option<@codex-protocol@.WebSearchToolConfig> = .None
+    pub experimental_request_user_input: Option<ExperimentalRequestUserInput> = .None
+    pub update_plan: Option<UpdatePlanToolConfig> = .None
+    pub image_generation: Option<ImageGenerationToolConfig> = .None
+    pub history: Option<bool> = .None
+    pub notes: Option<NotesToolConfig> = .None
+}
+impl std.Default for ToolsToml { fn default() -> Self { ToolsToml {} } }
+
+impl std.Json for ToolsToml {
+    fn to_json(x: Self, mut out: [u8], mut at: u64) {
+        std.json.put(mut out, mut at, "{")
+        let comma = false
+        if x.web_search is .Some(v) {
+            std.json.put(mut out, mut at, "\"web_search\":")
+            v.to_json(mut out, mut at)
+            comma = true
+        }
+        if x.experimental_request_user_input is .Some(v) {
+            if comma { std.json.put(mut out, mut at, ",") }
+            comma = true
+            std.json.put(mut out, mut at, "\"experimental_request_user_input\":")
+            v.to_json(mut out, mut at)
+        }
+        if x.update_plan is .Some(v) {
+            if comma { std.json.put(mut out, mut at, ",") }
+            comma = true
+            std.json.put(mut out, mut at, "\"update_plan\":")
+            v.to_json(mut out, mut at)
+        }
+        if x.image_generation is .Some(v) {
+            if comma { std.json.put(mut out, mut at, ",") }
+            comma = true
+            std.json.put(mut out, mut at, "\"image_generation\":")
+            v.to_json(mut out, mut at)
+        }
+        if x.history is .Some(v) {
+            if comma { std.json.put(mut out, mut at, ",") }
+            comma = true
+            std.json.put(mut out, mut at, "\"history\":")
+            v.to_json(mut out, mut at)
+        }
+        if x.notes is .Some(v) {
+            if comma { std.json.put(mut out, mut at, ",") }
+            std.json.put(mut out, mut at, "\"notes\":")
+            v.to_json(mut out, mut at)
+        }
+        std.json.put(mut out, mut at, "}")
+    }
+    fn from_json(bytes: [u8], mut at: u64) -> Self fails { std.json.Bad } {
+        ToolsToml.from_json_at(bytes, mut at, 0)?
+    }
+    fn from_json_at(bytes: [u8], mut at: u64, depth: u64) -> Self fails { std.json.Bad } {
+        let jv = std.Json.from_json_at<std.json.Value>(bytes, mut at, depth)?
+        let .Object { keys, values } = jv else {
+            fail std.json.Bad { at, expected: "ToolsToml", found: .Other }
+        }
+        let out = ToolsToml.default()
+        for i in 0u64..keys.len() {
+            let k = keys[i]
+            let raw = std.json.encode(values[i])
+            if k == "web_search" {
+                if !(values[i] is .Bool { .. }) && !(values[i] is .Null) {
+                    out.web_search = .Some(std.json.decode<@codex-protocol@.WebSearchToolConfig>(raw)?)
+                }
+            } else if k == "experimental_request_user_input" {
+                out.experimental_request_user_input = std.json.decode<Option<ExperimentalRequestUserInput>>(raw)?
+            } else if k == "update_plan" {
+                out.update_plan = std.json.decode<Option<UpdatePlanToolConfig>>(raw)?
+            } else if k == "image_generation" {
+                out.image_generation = std.json.decode<Option<ImageGenerationToolConfig>>(raw)?
+            } else if k == "history" {
+                out.history = std.json.decode<Option<bool>>(raw)?
+            } else if k == "notes" {
+                out.notes = std.json.decode<Option<NotesToolConfig>>(raw)?
+            }
+        }
+        move out
+    }
+    fn absent() -> Self fails { std.json.Bad } { ToolsToml.default() }
+}
+
+@derive(std.Eq, std.Json)
+pub struct GoalsToml {
+    pub max_goal_token_budget: Option<u64> = .None
+}
+impl std.Default for GoalsToml { fn default() -> Self { GoalsToml {} } }
+
+@derive(std.Eq, std.Json)
+pub struct AgentRoleToml {
+    pub description: Option<str> = .None
+    pub config_file: Option<@codex-utils-absolute-path@.AbsolutePathBuf> = .None
+    pub nickname_candidates: Option<Vec<str>> = .None
+}
+impl std.Default for AgentRoleToml { fn default() -> Self { AgentRoleToml {} } }
+
+@derive(std.Eq)
+pub struct AgentsToml {
+    pub enabled: Option<bool> = .None
+    pub max_concurrent_threads_per_session: Option<u64> = .None
+    pub max_depth: Option<i32> = .None
+    pub default_subagent_model: Option<str> = .None
+    pub default_subagent_reasoning_effort: Option<@codex-protocol@.ReasoningEffort> = .None
+    pub job_max_runtime_seconds: Option<u64> = .None
+    pub interrupt_message: Option<bool> = .None
+    pub roles: Map<str, AgentRoleToml> = Map.new<str, AgentRoleToml>()
+}
+impl std.Default for AgentsToml { fn default() -> Self { AgentsToml {} } }
+
+impl std.Json for AgentsToml {
+    fn to_json(x: Self, mut out: [u8], mut at: u64) {
+        std.json.put(mut out, mut at, "{")
+        let comma = false
+        if x.enabled is .Some(v) { std.json.put(mut out, mut at, "\"enabled\":"); v.to_json(mut out, mut at); comma = true }
+        if x.max_concurrent_threads_per_session is .Some(v) {
+            if comma { std.json.put(mut out, mut at, ",") }; comma = true
+            std.json.put(mut out, mut at, "\"max_concurrent_threads_per_session\":"); v.to_json(mut out, mut at)
+        }
+        if x.max_depth is .Some(v) {
+            if comma { std.json.put(mut out, mut at, ",") }; comma = true
+            std.json.put(mut out, mut at, "\"max_depth\":"); v.to_json(mut out, mut at)
+        }
+        if x.default_subagent_model is .Some(v) {
+            if comma { std.json.put(mut out, mut at, ",") }; comma = true
+            std.json.put(mut out, mut at, "\"default_subagent_model\":"); v.to_json(mut out, mut at)
+        }
+        if x.default_subagent_reasoning_effort is .Some(v) {
+            if comma { std.json.put(mut out, mut at, ",") }; comma = true
+            std.json.put(mut out, mut at, "\"default_subagent_reasoning_effort\":"); v.to_json(mut out, mut at)
+        }
+        if x.job_max_runtime_seconds is .Some(v) {
+            if comma { std.json.put(mut out, mut at, ",") }; comma = true
+            std.json.put(mut out, mut at, "\"job_max_runtime_seconds\":"); v.to_json(mut out, mut at)
+        }
+        if x.interrupt_message is .Some(v) {
+            if comma { std.json.put(mut out, mut at, ",") }; comma = true
+            std.json.put(mut out, mut at, "\"interrupt_message\":"); v.to_json(mut out, mut at)
+        }
+        let rkeys = x.roles.keys()
+        rkeys.sort()
+        for k in rkeys {
+            if x.roles.lookup(k) is .Some(v) {
+                if comma { std.json.put(mut out, mut at, ",") }; comma = true
+                std.json.put_str(mut out, mut at, k)
+                std.json.put(mut out, mut at, ":")
+                v.to_json(mut out, mut at)
+            }
+        }
+        std.json.put(mut out, mut at, "}")
+    }
+    fn from_json(bytes: [u8], mut at: u64) -> Self fails { std.json.Bad } {
+        AgentsToml.from_json_at(bytes, mut at, 0)?
+    }
+    fn from_json_at(bytes: [u8], mut at: u64, depth: u64) -> Self fails { std.json.Bad } {
+        let jv = std.Json.from_json_at<std.json.Value>(bytes, mut at, depth)?
+        let .Object { keys, values } = jv else {
+            fail std.json.Bad { at, expected: "AgentsToml", found: .Other }
+        }
+        let out = AgentsToml.default()
+        for i in 0u64..keys.len() {
+            let k = keys[i]
+            let raw = std.json.encode(values[i])
+            if k == "enabled" { out.enabled = std.json.decode<Option<bool>>(raw)? }
+            else if k == "max_concurrent_threads_per_session" || k == "max_threads" {
+                out.max_concurrent_threads_per_session = std.json.decode<Option<u64>>(raw)?
+            } else if k == "max_depth" { out.max_depth = std.json.decode<Option<i32>>(raw)? }
+            else if k == "default_subagent_model" { out.default_subagent_model = std.json.decode<Option<str>>(raw)? }
+            else if k == "default_subagent_reasoning_effort" {
+                out.default_subagent_reasoning_effort = std.json.decode<Option<@codex-protocol@.ReasoningEffort>>(raw)?
+            } else if k == "job_max_runtime_seconds" { out.job_max_runtime_seconds = std.json.decode<Option<u64>>(raw)? }
+            else if k == "interrupt_message" { out.interrupt_message = std.json.decode<Option<bool>>(raw)? }
+            else {
+                out.roles.insert(k.clone(), std.json.decode<AgentRoleToml>(raw)?)
+            }
+        }
+        move out
+    }
+    fn absent() -> Self fails { std.json.Bad } { AgentsToml.default() }
+}
+
+@derive(std.Eq, std.Json)
+pub struct GhostSnapshotToml {
+    pub ignore_large_untracked_files: Option<i64> = .None
+    pub ignore_large_untracked_dirs: Option<i64> = .None
+    pub disable_warnings: Option<bool> = .None
+}
+impl std.Default for GhostSnapshotToml { fn default() -> Self { GhostSnapshotToml {} } }
+
+// ============ Profile TOML ============
+
+@derive(std.Eq, std.Json)
+pub struct ProfileTui {
+    pub session_picker_view: Option<SessionPickerViewMode> = .None
+}
+impl std.Default for ProfileTui { fn default() -> Self { ProfileTui {} } }
+
+@derive(std.Eq, std.Json)
+pub struct ConfigProfile {
+    pub model: Option<str> = .None
+    pub service_tier: Option<str> = .None
+    pub model_provider: Option<str> = .None
+    pub approval_policy: Option<@codex-protocol@.AskForApproval> = .None
+    pub approvals_reviewer: Option<@codex-protocol@.ApprovalsReviewer> = .None
+    pub sandbox_mode: Option<@codex-protocol@.SandboxMode> = .None
+    pub model_reasoning_effort: Option<@codex-protocol@.ReasoningEffort> = .None
+    pub plan_mode_reasoning_effort: Option<@codex-protocol@.ReasoningEffort> = .None
+    pub model_reasoning_summary: Option<@codex-protocol@.ReasoningSummary> = .None
+    pub model_verbosity: Option<@codex-protocol@.Verbosity> = .None
+    pub model_catalog_json: Option<@codex-utils-absolute-path@.AbsolutePathBuf> = .None
+    pub personality: Option<@codex-protocol@.Personality> = .None
+    pub chatgpt_base_url: Option<str> = .None
+    pub model_instructions_file: Option<@codex-utils-absolute-path@.AbsolutePathBuf> = .None
+    pub js_repl_node_path: Option<@codex-utils-absolute-path@.AbsolutePathBuf> = .None
+    pub js_repl_node_module_dirs: Option<Vec<@codex-utils-absolute-path@.AbsolutePathBuf>> = .None
+    pub experimental_compact_prompt_file: Option<@codex-utils-absolute-path@.AbsolutePathBuf> = .None
+    pub include_permissions_instructions: Option<bool> = .None
+    pub include_apps_instructions: Option<bool> = .None
+    pub include_collaboration_mode_instructions: Option<bool> = .None
+    pub include_environment_context: Option<bool> = .None
+    pub include_environment_context_time: Option<bool> = .None
+    pub experimental_use_unified_exec_tool: Option<bool> = .None
+    pub tools: Option<ToolsToml> = .None
+    pub web_search: Option<@codex-protocol@.WebSearchMode> = .None
+    pub analytics: Option<AnalyticsConfigToml> = .None
+    pub tui: Option<ProfileTui> = .None
+    pub windows: Option<WindowsToml> = .None
+    pub features: Option<@codex-features@.FeaturesToml> = .None
+    pub oss_provider: Option<str> = .None
+}
+impl std.Default for ConfigProfile { fn default() -> Self { ConfigProfile {} } }
+
+// ============ Model Provider Validation & Defaults ============
+
+pub fn is_reserved_model_provider_id(provider_id: str) -> bool {
+    provider_id == @codex-model-provider-info@.AMAZON_BEDROCK_PROVIDER_ID
+        || provider_id == @codex-model-provider-info@.AMAZON_BEDROCK_RUNTIME_PROVIDER_ID
+        || provider_id == @codex-model-provider-info@.DEEPSEEK_PROVIDER_ID
+        || provider_id == @codex-model-provider-info@.GCP_PROVIDER_ID
+        || provider_id == @codex-model-provider-info@.OPENAI_PROVIDER_ID
+        || provider_id == @codex-model-provider-info@.OPENPATHS_PROVIDER_ID
+        || provider_id == @codex-model-provider-info@.OPENROUTER_PROVIDER_ID
+        || provider_id == @codex-model-provider-info@.OLLAMA_OSS_PROVIDER_ID
+        || provider_id == @codex-model-provider-info@.LMSTUDIO_OSS_PROVIDER_ID
+}
+
+pub fn validate_reserved_model_provider_ids(
+    model_providers: Map<str, @codex-model-provider-info@.ModelProviderInfo>,
+) fails { TomlError } {
+    let conflicts = Vec.new<str>()
+    let keys = model_providers.keys()
+    keys.sort()
+    for key in keys {
+        if model_providers.lookup(key) is .Some(provider) {
+            if key == "openai" {
+                let allowed_default = @codex-model-provider-info@.ModelProviderInfo {
+                    model_catalog_url: provider.model_catalog_url.clone(),
+                }
+                if provider != allowed_default {
+                    conflicts.push("`$key`")
+                }
+            } else if key != @codex-model-provider-info@.AMAZON_BEDROCK_PROVIDER_ID
+                && key != @codex-model-provider-info@.AMAZON_BEDROCK_RUNTIME_PROVIDER_ID
+                && key != @codex-model-provider-info@.GCP_PROVIDER_ID
+                && is_reserved_model_provider_id(key) {
+                conflicts.push("`$key`")
+            }
+        }
+    }
+    if !conflicts.is_empty() {
+        let joined = ""
+        for i in 0u64..conflicts.len() {
+            if i > 0 { joined.push(", ") }
+            joined.push(conflicts[i])
+        }
+        fail TomlError.new("model_providers contains reserved built-in provider IDs: $joined. Built-in providers cannot be overridden. Rename your custom provider (for example, `openai-custom`).")
+    }
+}
+
+pub fn validate_model_providers(
+    model_providers: Map<str, @codex-model-provider-info@.ModelProviderInfo>,
+) fails { TomlError } {
+    validate_reserved_model_provider_ids(model_providers)?
+    let keys = model_providers.keys()
+    keys.sort()
+    for key in keys {
+        let .Some(provider) = model_providers.lookup(key) else { continue }
+        let is_bedrock = key == @codex-model-provider-info@.AMAZON_BEDROCK_PROVIDER_ID
+            || key == @codex-model-provider-info@.AMAZON_BEDROCK_RUNTIME_PROVIDER_ID
+        if is_bedrock {
+            provider.validate_bedrock_override() catch {
+                err => fail TomlError.new("model_providers.$key ${err.message}")
+            }
+        } else if provider.aws is .Some(_) {
+            fail TomlError.new("model_providers.$key: provider aws is only supported for `${@codex-model-provider-info@.AMAZON_BEDROCK_PROVIDER_ID}` or `${@codex-model-provider-info@.AMAZON_BEDROCK_RUNTIME_PROVIDER_ID}`")
+        }
+        if !is_bedrock && key != @codex-model-provider-info@.GCP_PROVIDER_ID && key != "openai" && provider.name.trim().is_empty() {
+            fail TomlError.new("model_providers.$key: provider name must not be empty")
+        }
+        if key == @codex-model-provider-info@.GCP_PROVIDER_ID {
+            provider.validate_gcp_credential_file() catch {
+                err => fail TomlError.new("model_providers.$key: ${err.message}")
+            }
+        }
+        provider.validate() catch {
+            err => fail TomlError.new("model_providers.$key: ${err.message}")
+        }
+    }
+}
+
+pub fn validate_oss_provider(provider: str) fails { std.sys.IoError } {
+    if provider == @codex-model-provider-info@.LMSTUDIO_OSS_PROVIDER_ID
+        || provider == @codex-model-provider-info@.OLLAMA_OSS_PROVIDER_ID {
+        return
+    }
+    if provider == @codex-model-provider-info@.LEGACY_OLLAMA_CHAT_PROVIDER_ID {
+        fail std.sys.io(.Invalid, @codex-model-provider-info@.OLLAMA_CHAT_PROVIDER_REMOVED_ERROR)
+    }
+    fail std.sys.io(.Invalid, "Invalid OSS provider '$provider'. Must be one of: ${@codex-model-provider-info@.LMSTUDIO_OSS_PROVIDER_ID}, ${@codex-model-provider-info@.OLLAMA_OSS_PROVIDER_ID}")
+}
+
+pub fn apply_default_gcp_auth(
+    mut provider: @codex-model-provider-info@.ModelProviderInfo,
+    cwd: @codex-utils-absolute-path@.AbsolutePathBuf,
+) {
+    if provider.auth is .None {
+        let .Some(timeout_ms) = @codex-protocol@.Nonzero.new(30000) else { return }
+        provider.auth = .Some(@codex-protocol@.ModelProviderAuthInfo {
+            command: "gcloud",
+            args: [
+                @codex-utils-redacted-string@.RedactedString.from_str("auth"),
+                @codex-utils-redacted-string@.RedactedString.from_str("application-default"),
+                @codex-utils-redacted-string@.RedactedString.from_str("print-access-token"),
+            ],
+            timeout_ms,
+            refresh_interval_ms: 3000000,
+            cwd: .Some(cwd.clone()),
+        })
+    }
+}
+
+// ============ ConfigToml ============
+
+@derive(std.Eq)
+pub struct ConfigToml {
+    pub model: Option<str> = .None
+    pub daybreak: Option<bool> = .None
+    pub review_model: Option<str> = .None
+    pub model_provider: Option<str> = .None
+    pub model_context_window: Option<i64> = .None
+    pub model_auto_compact_token_limit: Option<i64> = .None
+    pub model_auto_compact_token_limit_scope: Option<@codex-protocol@.AutoCompactTokenLimitScope> = .None
+    pub model_post_turn_compact_threshold_percent: Option<u8> = .None
+    pub approval_policy: Option<@codex-protocol@.AskForApproval> = .None
+    pub approvals_reviewer: Option<@codex-protocol@.ApprovalsReviewer> = .None
+    pub auto_review: Option<AutoReviewToml> = .None
+    pub browser_use: Option<BrowserUseConfigToml> = .None
+    pub computer_use: Option<ComputerUseConfigToml> = .None
+    pub shell_environment_policy: ShellEnvironmentPolicyToml = ShellEnvironmentPolicyToml {}
+    pub allow_login_shell: Option<bool> = .None
+    pub sandbox_mode: Option<@codex-protocol@.SandboxMode> = .None
+    pub trust_all_projects: Option<bool> = .None
+    pub allow_symlinked_codex_home: Option<bool> = .None
+    pub sandbox_workspace_write: Option<SandboxWorkspaceWrite> = .None
+    pub default_permissions: Option<str> = .None
+    pub permissions: Option<PermissionsToml> = .None
+    pub notify: Option<Vec<str>> = .None
+    pub instructions: Option<str> = .None
+    pub developer_instructions: Option<str> = .None
+    pub include_permissions_instructions: Option<bool> = .None
+    pub include_apps_instructions: Option<bool> = .None
+    pub include_collaboration_mode_instructions: Option<bool> = .None
+    pub include_environment_context: Option<bool> = .None
+    pub include_environment_context_time: Option<bool> = .None
+    pub model_instructions_file: Option<@codex-utils-absolute-path@.AbsolutePathBuf> = .None
+    pub compact_prompt: Option<str> = .None
+    pub forced_chatgpt_workspace_id: Option<ForcedChatgptWorkspaceIds> = .None
+    pub forced_login_method: Option<@codex-protocol@.ForcedLoginMethod> = .None
+    pub cli_auth_credentials_store: Option<AuthCredentialsStoreMode> = .None
+    pub mcp_servers: Map<str, McpServerConfig> = Map.new<str, McpServerConfig>()
+    pub mcp_enterprise_managed_auth: Option<McpEnterpriseManagedAuthConfig> = .None
+    pub mcp_oauth_credentials_store: Option<OAuthCredentialsStoreMode> = .None
+    pub mcp_oauth_callback_port: Option<u16> = .None
+    pub mcp_oauth_callback_url: Option<str> = .None
+    pub mcp_optional_startup_grace_ms: Option<u64> = .None
+    pub model_providers: Map<str, @codex-model-provider-info@.ModelProviderInfo> = Map.new<str, @codex-model-provider-info@.ModelProviderInfo>()
+    pub project_doc_max_bytes: Option<u64> = .Some(DEFAULT_PROJECT_DOC_MAX_BYTES)
+    pub project_doc_fallback_filenames: Option<Vec<str>> = .Some([])
+    pub tool_output_token_limit: Option<u64> = .None
+    pub background_terminal_max_timeout: Option<u64> = .None
+    pub thread_unload_delay_secs: Option<u64> = .None
+    pub js_repl_node_path: Option<@codex-utils-absolute-path@.AbsolutePathBuf> = .None
+    pub js_repl_node_module_dirs: Option<Vec<@codex-utils-absolute-path@.AbsolutePathBuf>> = .None
+    pub profile: Option<str> = .None
+    pub profiles: Map<str, ConfigProfile> = Map.new<str, ConfigProfile>()
+    pub history: Option<History> = .Some(History {})
+    pub rollout_trace: Option<RolloutTraceToml> = .None
+    pub sqlite_home: Option<@codex-utils-absolute-path@.AbsolutePathBuf> = .None
+    pub log_dir: Option<@codex-utils-absolute-path@.AbsolutePathBuf> = .None
+    pub file_opener: Option<UriBasedFileOpener> = .None
+    pub tui: Option<Tui> = .None
+    pub hide_agent_reasoning: Option<bool> = .Some(false)
+    pub show_raw_agent_reasoning: Option<bool> = .None
+    pub model_reasoning_effort: Option<@codex-protocol@.ReasoningEffort> = .None
+    pub plan_mode_reasoning_effort: Option<@codex-protocol@.ReasoningEffort> = .None
+    pub model_reasoning_summary: Option<@codex-protocol@.ReasoningSummary> = .None
+    pub model_verbosity: Option<@codex-protocol@.Verbosity> = .None
+    pub model_catalog_json: Option<@codex-utils-absolute-path@.AbsolutePathBuf> = .None
+    pub personality: Option<@codex-protocol@.Personality> = .None
+    pub service_tier: Option<str> = .None
+    pub chatgpt_base_url: Option<str> = .None
+    pub apps_mcp_product_sku: Option<str> = .None
+    pub responses: Option<ResponsesToml> = .None
+    pub responses_api_metadata: Option<Map<str, str>> = .None
+    pub orchestrator: Option<OrchestratorToml> = .None
+    pub cloud: Option<CloudToml> = .None
+    pub openai_base_url: Option<str> = .None
+    pub audio: Option<RealtimeAudioToml> = .None
+    pub experimental_realtime_ws_base_url: Option<str> = .None
+    pub experimental_realtime_webrtc_call_base_url: Option<str> = .None
+    pub experimental_realtime_ws_model: Option<str> = .None
+    pub realtime: Option<RealtimeToml> = .None
+    pub experimental_realtime_ws_backend_prompt: Option<str> = .None
+    pub experimental_realtime_ws_startup_context: Option<str> = .None
+    pub experimental_realtime_start_instructions: Option<str> = .None
+    pub experimental_thread_store_endpoint: Option<str> = .None
+    pub experimental_thread_store: Option<ThreadStoreToml> = .None
+    pub projects: Option<Map<str, ProjectConfig>> = .None
+    pub web_search: Option<@codex-protocol@.WebSearchMode> = .None
+    pub tools: Option<ToolsToml> = .None
+    pub tool_suggest: Option<ToolSuggestConfig> = .None
+    pub code_mode: Option<CodeModeToml> = .None
+    pub agents: Option<AgentsToml> = .None
+    pub goals: Option<GoalsToml> = .None
+    pub memories: Option<MemoriesToml> = .None
+    pub skills: Option<SkillsConfig> = .None
+    pub hooks: Option<HooksToml> = .None
+    pub plugins: PluginsConfigToml = PluginsConfigToml {}
+    pub marketplaces: Map<str, MarketplaceConfig> = Map.new<str, MarketplaceConfig>()
+    pub features: Option<@codex-features@.FeaturesToml> = .None
+    pub suppress_unstable_features_warning: Option<bool> = .None
+    pub ghost_snapshot: Option<GhostSnapshotToml> = .None
+    pub project_root_markers: Option<Vec<str>> = .None
+    pub check_for_update_on_startup: Option<bool> = .None
+    pub disable_paste_burst: Option<bool> = .None
+    pub analytics: Option<AnalyticsConfigToml> = .None
+    pub feedback: Option<FeedbackConfigToml> = .None
+    pub apps: Option<AppsConfigToml> = .None
+    pub desktop: Option<Map<str, std.json.Value>> = .None
+    pub otel: Option<OtelConfigToml> = .None
+    pub windows: Option<WindowsToml> = .None
+    pub notice: Option<Notice> = .None
+    pub experimental_compact_prompt_file: Option<@codex-utils-absolute-path@.AbsolutePathBuf> = .None
+    pub experimental_use_unified_exec_tool: Option<bool> = .None
+    pub oss_provider: Option<str> = .None
+}
+impl std.Default for ConfigToml { fn default() -> Self { ConfigToml {} } }
+
+@derive(std.Json)
+priv struct WireConfigToml {
+    model: Option<str> = .None
+    daybreak: Option<bool> = .None
+    review_model: Option<str> = .None
+    model_provider: Option<str> = .None
+    model_context_window: Option<i64> = .None
+    model_auto_compact_token_limit: Option<i64> = .None
+    model_auto_compact_token_limit_scope: Option<@codex-protocol@.AutoCompactTokenLimitScope> = .None
+    model_post_turn_compact_threshold_percent: Option<u8> = .None
+    approval_policy: Option<@codex-protocol@.AskForApproval> = .None
+    approvals_reviewer: Option<@codex-protocol@.ApprovalsReviewer> = .None
+    auto_review: Option<AutoReviewToml> = .None
+    browser_use: Option<BrowserUseConfigToml> = .None
+    computer_use: Option<ComputerUseConfigToml> = .None
+    shell_environment_policy: ShellEnvironmentPolicyToml = ShellEnvironmentPolicyToml {}
+    allow_login_shell: Option<bool> = .None
+    sandbox_mode: Option<@codex-protocol@.SandboxMode> = .None
+    trust_all_projects: Option<bool> = .None
+    allow_symlinked_codex_home: Option<bool> = .None
+    sandbox_workspace_write: Option<SandboxWorkspaceWrite> = .None
+    default_permissions: Option<str> = .None
+    permissions: Option<PermissionsToml> = .None
+    notify: Option<Vec<str>> = .None
+    instructions: Option<str> = .None
+    developer_instructions: Option<str> = .None
+    include_permissions_instructions: Option<bool> = .None
+    include_apps_instructions: Option<bool> = .None
+    include_collaboration_mode_instructions: Option<bool> = .None
+    include_environment_context: Option<bool> = .None
+    include_environment_context_time: Option<bool> = .None
+    model_instructions_file: Option<@codex-utils-absolute-path@.AbsolutePathBuf> = .None
+    compact_prompt: Option<str> = .None
+    forced_chatgpt_workspace_id: Option<ForcedChatgptWorkspaceIds> = .None
+    forced_login_method: Option<@codex-protocol@.ForcedLoginMethod> = .None
+    cli_auth_credentials_store: Option<AuthCredentialsStoreMode> = .None
+    mcp_servers: Map<str, McpServerConfig> = Map.new<str, McpServerConfig>()
+    mcp_enterprise_managed_auth: Option<McpEnterpriseManagedAuthConfig> = .None
+    mcp_oauth_credentials_store: Option<OAuthCredentialsStoreMode> = .None
+    mcp_oauth_callback_port: Option<u16> = .None
+    mcp_oauth_callback_url: Option<str> = .None
+    mcp_optional_startup_grace_ms: Option<u64> = .None
+    model_providers: Map<str, @codex-model-provider-info@.ModelProviderInfo> = Map.new<str, @codex-model-provider-info@.ModelProviderInfo>()
+    project_doc_max_bytes: Option<u64> = .Some(DEFAULT_PROJECT_DOC_MAX_BYTES)
+    project_doc_fallback_filenames: Option<Vec<str>> = .Some([])
+    tool_output_token_limit: Option<u64> = .None
+    background_terminal_max_timeout: Option<u64> = .None
+    thread_unload_delay_secs: Option<u64> = .None
+    js_repl_node_path: Option<@codex-utils-absolute-path@.AbsolutePathBuf> = .None
+    js_repl_node_module_dirs: Option<Vec<@codex-utils-absolute-path@.AbsolutePathBuf>> = .None
+    profile: Option<str> = .None
+    profiles: Map<str, ConfigProfile> = Map.new<str, ConfigProfile>()
+    history: Option<History> = .Some(History {})
+    rollout_trace: Option<RolloutTraceToml> = .None
+    sqlite_home: Option<@codex-utils-absolute-path@.AbsolutePathBuf> = .None
+    log_dir: Option<@codex-utils-absolute-path@.AbsolutePathBuf> = .None
+    file_opener: Option<UriBasedFileOpener> = .None
+    tui: Option<Tui> = .None
+    hide_agent_reasoning: Option<bool> = .Some(false)
+    show_raw_agent_reasoning: Option<bool> = .None
+    model_reasoning_effort: Option<@codex-protocol@.ReasoningEffort> = .None
+    plan_mode_reasoning_effort: Option<@codex-protocol@.ReasoningEffort> = .None
+    model_reasoning_summary: Option<@codex-protocol@.ReasoningSummary> = .None
+    model_verbosity: Option<@codex-protocol@.Verbosity> = .None
+    model_catalog_json: Option<@codex-utils-absolute-path@.AbsolutePathBuf> = .None
+    personality: Option<@codex-protocol@.Personality> = .None
+    service_tier: Option<str> = .None
+    chatgpt_base_url: Option<str> = .None
+    apps_mcp_product_sku: Option<str> = .None
+    responses: Option<ResponsesToml> = .None
+    responses_api_metadata: Option<Map<str, str>> = .None
+    orchestrator: Option<OrchestratorToml> = .None
+    cloud: Option<CloudToml> = .None
+    openai_base_url: Option<str> = .None
+    audio: Option<RealtimeAudioToml> = .None
+    experimental_realtime_ws_base_url: Option<str> = .None
+    experimental_realtime_webrtc_call_base_url: Option<str> = .None
+    experimental_realtime_ws_model: Option<str> = .None
+    realtime: Option<RealtimeToml> = .None
+    experimental_realtime_ws_backend_prompt: Option<str> = .None
+    experimental_realtime_ws_startup_context: Option<str> = .None
+    experimental_realtime_start_instructions: Option<str> = .None
+    experimental_thread_store_endpoint: Option<str> = .None
+    experimental_thread_store: Option<ThreadStoreToml> = .None
+    projects: Option<Map<str, ProjectConfig>> = .None
+    web_search: Option<@codex-protocol@.WebSearchMode> = .None
+    tools: Option<ToolsToml> = .None
+    tool_suggest: Option<ToolSuggestConfig> = .None
+    code_mode: Option<CodeModeToml> = .None
+    agents: Option<AgentsToml> = .None
+    goals: Option<GoalsToml> = .None
+    memories: Option<MemoriesToml> = .None
+    skills: Option<SkillsConfig> = .None
+    hooks: Option<HooksToml> = .None
+    plugins: PluginsConfigToml = PluginsConfigToml {}
+    marketplaces: Map<str, MarketplaceConfig> = Map.new<str, MarketplaceConfig>()
+    features: Option<@codex-features@.FeaturesToml> = .None
+    suppress_unstable_features_warning: Option<bool> = .None
+    ghost_snapshot: Option<GhostSnapshotToml> = .None
+    project_root_markers: Option<Vec<str>> = .None
+    check_for_update_on_startup: Option<bool> = .None
+    disable_paste_burst: Option<bool> = .None
+    analytics: Option<AnalyticsConfigToml> = .None
+    feedback: Option<FeedbackConfigToml> = .None
+    apps: Option<AppsConfigToml> = .None
+    desktop: Option<Map<str, std.json.Value>> = .None
+    otel: Option<OtelConfigToml> = .None
+    windows: Option<WindowsToml> = .None
+    notice: Option<Notice> = .None
+    experimental_compact_prompt_file: Option<@codex-utils-absolute-path@.AbsolutePathBuf> = .None
+    experimental_use_unified_exec_tool: Option<bool> = .None
+    oss_provider: Option<str> = .None
+}
+
+impl std.Json for ConfigToml {
+    fn to_json(x: Self, mut out: [u8], mut at: u64) {
+        let c = x.clone()
+        let w = WireConfigToml {
+            model: move c.model, daybreak: c.daybreak, review_model: move c.review_model,
+            model_provider: move c.model_provider, model_context_window: c.model_context_window,
+            model_auto_compact_token_limit: c.model_auto_compact_token_limit,
+            model_auto_compact_token_limit_scope: c.model_auto_compact_token_limit_scope,
+            model_post_turn_compact_threshold_percent: c.model_post_turn_compact_threshold_percent,
+            approval_policy: move c.approval_policy, approvals_reviewer: c.approvals_reviewer,
+            auto_review: move c.auto_review, browser_use: move c.browser_use, computer_use: move c.computer_use,
+            shell_environment_policy: move c.shell_environment_policy, allow_login_shell: c.allow_login_shell,
+            sandbox_mode: c.sandbox_mode, trust_all_projects: c.trust_all_projects,
+            allow_symlinked_codex_home: c.allow_symlinked_codex_home,
+            sandbox_workspace_write: move c.sandbox_workspace_write, default_permissions: move c.default_permissions,
+            permissions: move c.permissions, notify: move c.notify, instructions: move c.instructions,
+            developer_instructions: move c.developer_instructions,
+            include_permissions_instructions: c.include_permissions_instructions,
+            include_apps_instructions: c.include_apps_instructions,
+            include_collaboration_mode_instructions: c.include_collaboration_mode_instructions,
+            include_environment_context: c.include_environment_context,
+            include_environment_context_time: c.include_environment_context_time,
+            model_instructions_file: move c.model_instructions_file, compact_prompt: move c.compact_prompt,
+            forced_chatgpt_workspace_id: move c.forced_chatgpt_workspace_id,
+            forced_login_method: c.forced_login_method,
+            cli_auth_credentials_store: c.cli_auth_credentials_store,
+            mcp_servers: move c.mcp_servers, mcp_enterprise_managed_auth: move c.mcp_enterprise_managed_auth,
+            mcp_oauth_credentials_store: c.mcp_oauth_credentials_store,
+            mcp_oauth_callback_port: c.mcp_oauth_callback_port,
+            mcp_oauth_callback_url: move c.mcp_oauth_callback_url,
+            mcp_optional_startup_grace_ms: c.mcp_optional_startup_grace_ms,
+            model_providers: move c.model_providers, project_doc_max_bytes: c.project_doc_max_bytes,
+            project_doc_fallback_filenames: move c.project_doc_fallback_filenames,
+            tool_output_token_limit: c.tool_output_token_limit,
+            background_terminal_max_timeout: c.background_terminal_max_timeout,
+            thread_unload_delay_secs: c.thread_unload_delay_secs,
+            js_repl_node_path: move c.js_repl_node_path, js_repl_node_module_dirs: move c.js_repl_node_module_dirs,
+            profile: move c.profile, profiles: move c.profiles, history: move c.history, rollout_trace: move c.rollout_trace,
+            sqlite_home: move c.sqlite_home, log_dir: move c.log_dir, file_opener: c.file_opener, tui: move c.tui,
+            hide_agent_reasoning: c.hide_agent_reasoning, show_raw_agent_reasoning: c.show_raw_agent_reasoning,
+            model_reasoning_effort: c.model_reasoning_effort,
+            plan_mode_reasoning_effort: c.plan_mode_reasoning_effort,
+            model_reasoning_summary: c.model_reasoning_summary, model_verbosity: c.model_verbosity,
+            model_catalog_json: move c.model_catalog_json, personality: c.personality,
+            service_tier: c.service_tier, chatgpt_base_url: move c.chatgpt_base_url,
+            apps_mcp_product_sku: move c.apps_mcp_product_sku, responses: move c.responses,
+            responses_api_metadata: move c.responses_api_metadata, orchestrator: move c.orchestrator,
+            cloud: move c.cloud, openai_base_url: move c.openai_base_url, audio: move c.audio,
+            experimental_realtime_ws_base_url: move c.experimental_realtime_ws_base_url,
+            experimental_realtime_webrtc_call_base_url: move c.experimental_realtime_webrtc_call_base_url,
+            experimental_realtime_ws_model: move c.experimental_realtime_ws_model,
+            realtime: move c.realtime,
+            experimental_realtime_ws_backend_prompt: move c.experimental_realtime_ws_backend_prompt,
+            experimental_realtime_ws_startup_context: move c.experimental_realtime_ws_startup_context,
+            experimental_realtime_start_instructions: move c.experimental_realtime_start_instructions,
+            experimental_thread_store_endpoint: move c.experimental_thread_store_endpoint,
+            experimental_thread_store: c.experimental_thread_store,
+            projects: move c.projects, web_search: c.web_search, tools: move c.tools, tool_suggest: move c.tool_suggest,
+            code_mode: move c.code_mode, agents: move c.agents, goals: move c.goals, memories: move c.memories,
+            skills: move c.skills, hooks: move c.hooks, plugins: move c.plugins, marketplaces: move c.marketplaces,
+            features: move c.features, suppress_unstable_features_warning: c.suppress_unstable_features_warning,
+            ghost_snapshot: move c.ghost_snapshot, project_root_markers: move c.project_root_markers,
+            check_for_update_on_startup: c.check_for_update_on_startup,
+            disable_paste_burst: c.disable_paste_burst, analytics: move c.analytics, feedback: move c.feedback,
+            apps: move c.apps, desktop: move c.desktop, otel: move c.otel, windows: move c.windows, notice: move c.notice,
+            experimental_compact_prompt_file: move c.experimental_compact_prompt_file,
+            experimental_use_unified_exec_tool: c.experimental_use_unified_exec_tool,
+            oss_provider: move c.oss_provider,
+        }
+        w.to_json(mut out, mut at)
+    }
+    fn from_json(bytes: [u8], mut at: u64) -> Self fails { std.json.Bad } {
+        ConfigToml.from_json_at(bytes, mut at, 0)?
+    }
+    fn from_json_at(bytes: [u8], mut at: u64, depth: u64) -> Self fails { std.json.Bad } {
+        let w = WireConfigToml.from_json_at(bytes, mut at, depth)?
+        validate_model_providers(w.model_providers) catch {
+            err => fail std.json.Bad { at, expected: err.message, found: .Other }
+        }
+        ConfigToml {
+            model: move w.model, daybreak: w.daybreak, review_model: move w.review_model,
+            model_provider: move w.model_provider, model_context_window: w.model_context_window,
+            model_auto_compact_token_limit: w.model_auto_compact_token_limit,
+            model_auto_compact_token_limit_scope: w.model_auto_compact_token_limit_scope,
+            model_post_turn_compact_threshold_percent: w.model_post_turn_compact_threshold_percent,
+            approval_policy: move w.approval_policy, approvals_reviewer: w.approvals_reviewer,
+            auto_review: move w.auto_review, browser_use: move w.browser_use, computer_use: move w.computer_use,
+            shell_environment_policy: move w.shell_environment_policy, allow_login_shell: w.allow_login_shell,
+            sandbox_mode: w.sandbox_mode, trust_all_projects: w.trust_all_projects,
+            allow_symlinked_codex_home: w.allow_symlinked_codex_home,
+            sandbox_workspace_write: move w.sandbox_workspace_write, default_permissions: move w.default_permissions,
+            permissions: move w.permissions, notify: move w.notify, instructions: move w.instructions,
+            developer_instructions: move w.developer_instructions,
+            include_permissions_instructions: w.include_permissions_instructions,
+            include_apps_instructions: w.include_apps_instructions,
+            include_collaboration_mode_instructions: w.include_collaboration_mode_instructions,
+            include_environment_context: w.include_environment_context,
+            include_environment_context_time: w.include_environment_context_time,
+            model_instructions_file: move w.model_instructions_file, compact_prompt: move w.compact_prompt,
+            forced_chatgpt_workspace_id: move w.forced_chatgpt_workspace_id,
+            forced_login_method: w.forced_login_method,
+            cli_auth_credentials_store: w.cli_auth_credentials_store,
+            mcp_servers: move w.mcp_servers, mcp_enterprise_managed_auth: move w.mcp_enterprise_managed_auth,
+            mcp_oauth_credentials_store: w.mcp_oauth_credentials_store,
+            mcp_oauth_callback_port: w.mcp_oauth_callback_port,
+            mcp_oauth_callback_url: move w.mcp_oauth_callback_url,
+            mcp_optional_startup_grace_ms: w.mcp_optional_startup_grace_ms,
+            model_providers: move w.model_providers, project_doc_max_bytes: w.project_doc_max_bytes,
+            project_doc_fallback_filenames: move w.project_doc_fallback_filenames,
+            tool_output_token_limit: w.tool_output_token_limit,
+            background_terminal_max_timeout: w.background_terminal_max_timeout,
+            thread_unload_delay_secs: w.thread_unload_delay_secs,
+            js_repl_node_path: move w.js_repl_node_path, js_repl_node_module_dirs: move w.js_repl_node_module_dirs,
+            profile: move w.profile, profiles: move w.profiles, history: move w.history, rollout_trace: w.rollout_trace,
+            sqlite_home: move w.sqlite_home, log_dir: move w.log_dir, file_opener: w.file_opener, tui: move w.tui,
+            hide_agent_reasoning: w.hide_agent_reasoning, show_raw_agent_reasoning: w.show_raw_agent_reasoning,
+            model_reasoning_effort: w.model_reasoning_effort,
+            plan_mode_reasoning_effort: w.plan_mode_reasoning_effort,
+            model_reasoning_summary: w.model_reasoning_summary, model_verbosity: w.model_verbosity,
+            model_catalog_json: move w.model_catalog_json, personality: w.personality,
+            service_tier: move w.service_tier, chatgpt_base_url: move w.chatgpt_base_url,
+            apps_mcp_product_sku: move w.apps_mcp_product_sku, responses: move w.responses,
+            responses_api_metadata: move w.responses_api_metadata, orchestrator: move w.orchestrator,
+            cloud: move w.cloud, openai_base_url: move w.openai_base_url, audio: move w.audio,
+            experimental_realtime_ws_base_url: move w.experimental_realtime_ws_base_url,
+            experimental_realtime_webrtc_call_base_url: move w.experimental_realtime_webrtc_call_base_url,
+            experimental_realtime_ws_model: move w.experimental_realtime_ws_model,
+            realtime: move w.realtime,
+            experimental_realtime_ws_backend_prompt: move w.experimental_realtime_ws_backend_prompt,
+            experimental_realtime_ws_startup_context: move w.experimental_realtime_ws_startup_context,
+            experimental_realtime_start_instructions: move w.experimental_realtime_start_instructions,
+            experimental_thread_store_endpoint: move w.experimental_thread_store_endpoint,
+            experimental_thread_store: move w.experimental_thread_store,
+            projects: move w.projects, web_search: w.web_search, tools: move w.tools, tool_suggest: move w.tool_suggest,
+            code_mode: move w.code_mode, agents: move w.agents, goals: move w.goals, memories: move w.memories,
+            skills: move w.skills, hooks: move w.hooks, plugins: move w.plugins, marketplaces: move w.marketplaces,
+            features: move w.features, suppress_unstable_features_warning: w.suppress_unstable_features_warning,
+            ghost_snapshot: move w.ghost_snapshot, project_root_markers: move w.project_root_markers,
+            check_for_update_on_startup: w.check_for_update_on_startup,
+            disable_paste_burst: w.disable_paste_burst, analytics: move w.analytics, feedback: move w.feedback,
+            apps: move w.apps, desktop: move w.desktop, otel: move w.otel, windows: move w.windows, notice: move w.notice,
+            experimental_compact_prompt_file: move w.experimental_compact_prompt_file,
+            experimental_use_unified_exec_tool: w.experimental_use_unified_exec_tool,
+            oss_provider: move w.oss_provider,
+        }
+    }
+    fn absent() -> Self fails { std.json.Bad } { ConfigToml.default() }
+}
+
+pub fn ConfigToml.from_toml_value(value: TomlValue) -> ConfigToml fails { TomlError } {
+    toml_deserialize<ConfigToml>(value)?
+}
+
+pub fn ConfigToml.from_toml_str(contents: str) -> ConfigToml fails { TomlError } {
+    let val = parse_toml_str(contents)?
+    toml_deserialize<ConfigToml>(val)?
+}
+
+// ============ Effective Sandbox Mode & Permission Translation ============
+
+pub fn effective_sandbox_mode(
+    mode: @codex-protocol@.SandboxMode,
+    platform: @codex-utils-path-uri@.Platform,
+    windows_sandbox_level: @codex-protocol@.WindowsSandboxLevel,
+) -> @codex-protocol@.SandboxMode {
+    if platform == .Windows && windows_sandbox_level == .Disabled && mode == .WorkspaceWrite {
+        return .ReadOnly
+    }
+    mode
+}
+
+pub fn translate_legacy_permissions(
+    mode: @codex-protocol@.SandboxMode,
+    workspace_write: Option<SandboxWorkspaceWrite>,
+    platform: @codex-utils-path-uri@.Platform,
+    windows_sandbox_level: @codex-protocol@.WindowsSandboxLevel,
+) -> @codex-protocol@.PermissionProfile fails { std.json.Bad } {
+    match effective_sandbox_mode(mode, platform, windows_sandbox_level) {
+        .ReadOnly => @codex-protocol@.PermissionProfile.read_only(),
+        .WorkspaceWrite => match workspace_write {
+            .Some(settings) => {
+                let fs = @codex-protocol@.FileSystemSandboxPolicy.workspace_write_template(
+                    settings.writable_roots,
+                    settings.exclude_tmpdir_env_var,
+                    settings.exclude_slash_tmp,
+                )?
+                let net: @codex-protocol@.NetworkSandboxPolicy = if settings.network_access { .Enabled } else { .Restricted }
+                @codex-protocol@.PermissionProfile.from_runtime_permissions(fs, net)
+            },
+            .None => @codex-protocol@.PermissionProfile.workspace_write()?,
+        },
+        .DangerFullAccess => .Disabled,
+    }
+}
+
+@derive(std.Eq)
+pub enum PermissionConfig {
+    Legacy { mode: @codex-protocol@.SandboxMode, workspace_write: Option<SandboxWorkspaceWrite> },
+    Named { id: str },
+}
+
+// ============ ProjectTrustPath & ProjectTrustLookup ============
+
+@derive(std.Eq)
+pub struct ProjectTrustPath {
+    pub original: str
+    pub canonical: Option<str> = .None
+}
+
+@derive(std.Eq)
+pub struct ProjectTrustLookup {
+    pub convention: @codex-utils-path-uri@.PathConvention
+    pub keys: Vec<str>
+}
+
+priv fn normalize_trust_lookup_key(key: str, convention: @codex-utils-path-uri@.PathConvention) -> str {
+    match convention {
+        .Windows => std.text.ascii_lower_str(key),
+        .Posix => key.clone(),
+    }
+}
+
+pub fn ProjectTrustLookup.from_paths(
+    convention: @codex-utils-path-uri@.PathConvention,
+    cwd: ProjectTrustPath,
+    repo_root: Option<ProjectTrustPath>,
+) -> ProjectTrustLookup {
+    let keys = Vec.new<str>()
+    let items = Vec.new<ProjectTrustPath>()
+    items.push(cwd.clone())
+    if repo_root is .Some(rr) { items.push(rr.clone()) }
+    for item in items {
+        let orig = normalize_trust_lookup_key(item.original, convention)
+        let canon = match item.canonical {
+            .Some(c) => normalize_trust_lookup_key(c, convention),
+            .None => orig.clone(),
+        }
+        if canon != orig { keys.push(move canon) }
+        keys.push(move orig)
+    }
+    ProjectTrustLookup { convention, keys: move keys }
+}
+
+pub fn ProjectTrustLookup.from_native_path(path: str) -> ProjectTrustLookup needs { std.sys.Fs } {
+    let canon: Option<str> = if (try std.sys.Fs.resolve(path)) is .Ok(c) { .Some(move c) } else { .None }
+    ProjectTrustLookup.from_paths(
+        @codex-utils-path-uri@.PathConvention.native(),
+        ProjectTrustPath { original: path.clone(), canonical: move canon },
+        .None,
+    )
+}
+
+pub fn ConfigToml.get_active_project_for_lookup(c: ConfigToml, lookup: ProjectTrustLookup) -> Option<ProjectConfig> {
+    let .Some(projects) = c.projects else { return .None }
+    for key in lookup.keys {
+        if projects.lookup(key) is .Some(proj) {
+            return .Some(proj.clone())
+        }
+        let best_key: Option<str> = .None
+        let best_proj: Option<ProjectConfig> = .None
+        for cand in projects.keys() {
+            if normalize_trust_lookup_key(cand, lookup.convention) == key {
+                let is_better = match best_key {
+                    .None => true,
+                    .Some(bk) => std.text.cmp(cand, bk) == .Less,
+                }
+                if is_better {
+                    if projects.lookup(cand) is .Some(p) {
+                        best_key = .Some(cand.clone())
+                        best_proj = .Some(p.clone())
+                    }
+                }
+            }
+        }
+        if best_proj is .Some(found) { return .Some(move found) }
+    }
+    .None
+}
+
+pub fn ConfigToml.get_active_project(c: ConfigToml, resolved_cwd: str, repo_root: Option<str>) -> Option<ProjectConfig> needs { std.sys.Fs } {
+    if c.trust_all_projects == .Some(true) {
+        return .Some(ProjectConfig { trust_level: .Some(.Trusted) })
+    }
+    if c.projects is .None { return .None }
+    let cwd_lookup = ProjectTrustLookup.from_native_path(resolved_cwd)
+    if c.get_active_project_for_lookup(cwd_lookup) is .Some(p) { return .Some(move p) }
+    if repo_root is .Some(rr) {
+        let rr_lookup = ProjectTrustLookup.from_native_path(rr)
+        if c.get_active_project_for_lookup(rr_lookup) is .Some(p) { return .Some(move p) }
+    }
+    .None
+}

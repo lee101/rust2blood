@@ -10,12 +10,18 @@ use std::{collections::BTreeMap, path::Path};
 mod agent_identity;
 #[path = "aws_auth/mod.rs"]
 mod aws_auth;
+#[path = "code_mode/mod.rs"]
+mod code_mode;
 #[path = "code_mode_protocol/mod.rs"]
 mod code_mode_protocol;
 #[path = "codex_api/mod.rs"]
 pub(crate) mod codex_api;
 #[path = "codex_execpolicy/mod.rs"]
 mod codex_execpolicy;
+#[path = "config/mod.rs"]
+mod config;
+#[path = "exec_server_protocol/mod.rs"]
+mod exec_server_protocol;
 #[path = "features/mod.rs"]
 mod features;
 #[path = "file_system/mod.rs"]
@@ -32,6 +38,8 @@ mod model_provider_info;
 pub(crate) mod network_proxy;
 #[path = "otel/mod.rs"]
 mod otel;
+#[path = "plugin_archive_verification/mod.rs"]
+mod plugin_archive_verification;
 #[path = "prompts/mod.rs"]
 mod prompts;
 #[path = "protocol/mod.rs"]
@@ -56,6 +64,8 @@ mod utils_audio;
 mod utils_cli;
 #[path = "v8_poc/mod.rs"]
 mod v8_poc;
+#[path = "voice_host/mod.rs"]
+mod voice_host;
 #[path = "workload_identity/mod.rs"]
 mod workload_identity;
 #[path = "worktree/mod.rs"]
@@ -103,9 +113,12 @@ impl Platform {
 const PORTS: &[Port] = &[
     agent_identity::PORT,
     aws_auth::PORT,
+    code_mode::PORT,
     code_mode_protocol::PORT,
     codex_api::PORT,
     codex_execpolicy::PORT,
+    config::PORT,
+    exec_server_protocol::PORT,
     features::PORT,
     file_system::PORT,
     git_utils::PORT,
@@ -120,11 +133,13 @@ const PORTS: &[Port] = &[
     utils_audio::PORT,
     utils_cli::PORT,
     v8_poc::PORT,
+    voice_host::PORT,
     workload_identity::PORT,
     worktree::PORT,
     model_provider_info::PORT,
     network_proxy::PORT,
     otel::PORT,
+    plugin_archive_verification::PORT,
     prompts::PORT,
     protocol::PORT,
     Port {
@@ -536,7 +551,9 @@ impl Port {
     ) -> Result<String, String> {
         let reference = self.platform.reference(target)?;
         let modules = match self.source {
-            Source::Pinned(_, manifest) if source == root.join("src/lib.rs") => {
+            Source::Pinned(_, manifest)
+                if source == root.join("src/lib.rs") || source == root.join("src/main.rs") =>
+            {
                 source_pin::check(root, manifest)?;
                 &[][..]
             }
@@ -737,7 +754,9 @@ mod tests {
                 let Source::Pinned(version, files) = port.source else {
                     unreachable!()
                 };
-                assert!(files.contains("  src/lib.rs\n"));
+                assert!(
+                    files.contains("  src/lib.rs\n") || files.contains("  src/main.rs\n")
+                );
                 assert!(
                     port.check_version(&serde_json::json!({"version":version}))
                         .is_ok()

@@ -1,0 +1,468 @@
+// JSON-RPC wire envelopes used by exec-server.
+// Exec-server uses the Codex JSON-RPC dialect, which omits "jsonrpc": "2.0" on the wire.
+
+pub const JSONRPC_VERSION: str = "2.0"
+
+// A maximum-size fs/walk response has at most 50,000 entries and needs roughly
+// 150,000 JSON values. Keep ample headroom for legitimate protocol messages
+// while preventing compact arrays from expanding into millions of heap values.
+pub const MAX_JSONRPC_VALUE_NODES: u64 = 256 * 1024
+
+// Synthetic one-entry map keys produced by serde_json with arbitrary_precision / raw_value.
+pub const SERDE_JSON_NUMBER_TOKEN: str = "$$serde_json::private::Number"
+pub const SERDE_JSON_RAW_VALUE_TOKEN: str = "$$serde_json::private::RawValue"
+
+@derive(std.Eq)
+pub enum RequestId {
+    String(str),
+    Integer(i64),
+}
+
+pub fn RequestId.display(id: RequestId) -> str {
+    match id {
+        .String(value) => value.clone(),
+        .Integer(value) => "$value",
+    }
+}
+
+impl std.Show for RequestId {
+    fn show(x: Self, mut out: str) {
+        out.push(x.display())
+    }
+}
+
+impl std.Json for RequestId {
+    fn to_json(x: Self, mut out: [u8], mut at: u64) {
+        match x {
+            .String(value) => value.to_json(mut out, mut at),
+            .Integer(value) => value.to_json(mut out, mut at),
+        }
+    }
+
+    fn from_json(bytes: [u8], mut at: u64) -> Self fails { std.json.Bad } {
+        RequestId.from_json_at(bytes, mut at, 0)?
+    }
+
+    fn from_json_at(bytes: [u8], mut at: u64, depth: u64) -> Self fails { std.json.Bad } {
+        at = std.json.skip_ws(bytes, at)
+        if at >= bytes.len() {
+            fail esp_wire_error(at, "RequestId")
+        }
+        if bytes[at] == 34 {
+            let s = std.Json.from_json_at<str>(bytes, mut at, depth)?
+            return .String(move s)
+        }
+        let n = std.Json.from_json_at<i64>(bytes, mut at, depth)?
+        .Integer(n)
+    }
+
+    fn absent() -> Self fails { std.json.Bad } {
+        fail esp_wire_error(0, "RequestId")
+    }
+}
+
+@derive(std.Eq)
+pub struct JSONRPCErrorError {
+    pub code: i64,
+    pub data: Option<std.json.Value> = .None,
+    pub message: str,
+}
+
+@derive(std.Json)
+priv struct RawJSONRPCErrorError {
+    code: i64,
+    data: Option<std.json.Value> = .None,
+    message: str,
+}
+
+impl std.Json for JSONRPCErrorError {
+    fn to_json(x: Self, mut out: [u8], mut at: u64) {
+        std.json.put(mut out, mut at, "{")
+        let comma = false
+        esp_write_field("code", x.code, mut comma, mut out, mut at)
+        esp_write_opt_skip_none("data", x.data, mut comma, mut out, mut at)
+        esp_write_field("message", x.message, mut comma, mut out, mut at)
+        std.json.put(mut out, mut at, "}")
+    }
+
+    fn from_json(bytes: [u8], mut at: u64) -> Self fails { std.json.Bad } {
+        JSONRPCErrorError.from_json_at(bytes, mut at, 0)?
+    }
+
+    fn from_json_at(bytes: [u8], mut at: u64, depth: u64) -> Self fails { std.json.Bad } {
+        let raw = RawJSONRPCErrorError.from_json_at(bytes, mut at, depth)?
+        JSONRPCErrorError {
+            code: raw.code,
+            data: move raw.data,
+            message: move raw.message,
+        }
+    }
+
+    fn absent() -> Self fails { std.json.Bad } {
+        fail esp_wire_error(0, "JSONRPCErrorError")
+    }
+}
+
+/// A request that expects a response.
+@derive(std.Eq)
+pub struct JSONRPCRequest {
+    pub id: RequestId,
+    pub method: str,
+    pub params: Option<std.json.Value> = .None,
+    pub trace: Option<@codex-protocol@.W3cTraceContext> = .None,
+}
+
+@derive(std.Json)
+priv struct RawJSONRPCRequest {
+    id: RequestId,
+    method: str,
+    params: Option<std.json.Value> = .None,
+    trace: Option<@codex-protocol@.W3cTraceContext> = .None,
+}
+
+impl std.Json for JSONRPCRequest {
+    fn to_json(x: Self, mut out: [u8], mut at: u64) {
+        std.json.put(mut out, mut at, "{")
+        let comma = false
+        esp_write_field("id", x.id, mut comma, mut out, mut at)
+        esp_write_field("method", x.method, mut comma, mut out, mut at)
+        esp_write_opt_skip_none("params", x.params, mut comma, mut out, mut at)
+        esp_write_opt_skip_none("trace", x.trace, mut comma, mut out, mut at)
+        std.json.put(mut out, mut at, "}")
+    }
+
+    fn from_json(bytes: [u8], mut at: u64) -> Self fails { std.json.Bad } {
+        JSONRPCRequest.from_json_at(bytes, mut at, 0)?
+    }
+
+    fn from_json_at(bytes: [u8], mut at: u64, depth: u64) -> Self fails { std.json.Bad } {
+        let raw = RawJSONRPCRequest.from_json_at(bytes, mut at, depth)?
+        JSONRPCRequest {
+            id: move raw.id,
+            method: move raw.method,
+            params: move raw.params,
+            trace: move raw.trace,
+        }
+    }
+
+    fn absent() -> Self fails { std.json.Bad } {
+        fail esp_wire_error(0, "JSONRPCRequest")
+    }
+}
+
+/// A notification that does not expect a response.
+@derive(std.Eq)
+pub struct JSONRPCNotification {
+    pub method: str,
+    pub params: Option<std.json.Value> = .None,
+}
+
+@derive(std.Json)
+priv struct RawJSONRPCNotification {
+    method: str,
+    params: Option<std.json.Value> = .None,
+}
+
+impl std.Json for JSONRPCNotification {
+    fn to_json(x: Self, mut out: [u8], mut at: u64) {
+        std.json.put(mut out, mut at, "{")
+        let comma = false
+        esp_write_field("method", x.method, mut comma, mut out, mut at)
+        esp_write_opt_skip_none("params", x.params, mut comma, mut out, mut at)
+        std.json.put(mut out, mut at, "}")
+    }
+
+    fn from_json(bytes: [u8], mut at: u64) -> Self fails { std.json.Bad } {
+        JSONRPCNotification.from_json_at(bytes, mut at, 0)?
+    }
+
+    fn from_json_at(bytes: [u8], mut at: u64, depth: u64) -> Self fails { std.json.Bad } {
+        let raw = RawJSONRPCNotification.from_json_at(bytes, mut at, depth)?
+        JSONRPCNotification {
+            method: move raw.method,
+            params: move raw.params,
+        }
+    }
+
+    fn absent() -> Self fails { std.json.Bad } {
+        fail esp_wire_error(0, "JSONRPCNotification")
+    }
+}
+
+/// A successful response to a request.
+@derive(std.Eq, std.Json)
+pub struct JSONRPCResponse {
+    pub id: RequestId,
+    pub result: std.json.Value,
+}
+
+/// A response indicating that a request failed.
+@derive(std.Eq, std.Json)
+pub struct JSONRPCError {
+    pub error: JSONRPCErrorError,
+    pub id: RequestId,
+}
+
+/// Any valid exec-server JSON-RPC object that can be decoded from or encoded onto the wire.
+@derive(std.Eq)
+pub enum JSONRPCMessage {
+    Request(JSONRPCRequest),
+    Notification(JSONRPCNotification),
+    Response(JSONRPCResponse),
+    Error(JSONRPCError),
+}
+
+priv fn match_literal(bytes: [u8], mut at: u64, lit: str) -> bool {
+    if bytes.len() - at < lit.len() {
+        return false
+    }
+    let i: u64 = 0
+    while i < lit.len() {
+        if bytes[at + i] != lit.byte(i) {
+            return false
+        }
+        i += 1
+    }
+    at += lit.len()
+    true
+}
+
+priv fn parse_bounded_value_inner(
+    bytes: [u8],
+    mut at: u64,
+    mut remaining: u64,
+    depth: u64,
+) -> std.json.Value fails { std.json.Bad } {
+    if depth >= std.json.MAX_VALUE_DEPTH {
+        fail esp_wire_error(at, "JSON nesting limit exceeded")
+    }
+    at = std.json.skip_ws(bytes, at)
+    if at >= bytes.len() {
+        fail esp_wire_error(at, "JSON value")
+    }
+    let b = bytes[at]
+    if b == 34 {
+        let s = std.Json.from_json_at<str>(bytes, mut at, depth)?
+        return .Str { value: move s }
+    }
+    if b == 116 {
+        if !match_literal(bytes, mut at, "true") {
+            fail esp_wire_error(at, "true")
+        }
+        return .Bool { value: true }
+    }
+    if b == 102 {
+        if !match_literal(bytes, mut at, "false") {
+            fail esp_wire_error(at, "false")
+        }
+        return .Bool { value: false }
+    }
+    if b == 110 {
+        if !match_literal(bytes, mut at, "null") {
+            fail esp_wire_error(at, "null")
+        }
+        return .Null
+    }
+    if b == 45 || (b >= 48 && b <= 57) {
+        let num = std.Json.from_json_at<std.json.Number>(bytes, mut at, depth)?
+        return .Number { value: move num }
+    }
+    if b == 91 {
+        at += 1
+        let items = std.buf.new<std.json.Value>()
+        at = std.json.skip_ws(bytes, at)
+        if at < bytes.len() && bytes[at] == 93 {
+            at += 1
+            return .List { items: move items }
+        }
+        loop {
+            let elem = parse_bounded_value(bytes, mut at, mut remaining, depth + 1)?
+            std.buf.push(mut items, move elem)
+            at = std.json.skip_ws(bytes, at)
+            if at >= bytes.len() {
+                fail esp_wire_error(at, "] or ,")
+            }
+            if bytes[at] == 93 {
+                at += 1
+                break
+            }
+            if bytes[at] != 44 {
+                fail esp_wire_error(at, "] or ,")
+            }
+            at += 1
+        }
+        return .List { items: move items }
+    }
+    if b == 123 {
+        at += 1
+        at = std.json.skip_ws(bytes, at)
+        if at < bytes.len() && bytes[at] == 125 {
+            at += 1
+            let empty = std.json.object()
+            return empty.finish()
+        }
+        let first_key = std.Json.from_json_at<str>(bytes, mut at, depth)?
+        at = std.json.skip_ws(bytes, at)
+        if at >= bytes.len() || bytes[at] != 58 {
+            fail esp_wire_error(at, ":")
+        }
+        at += 1
+        if first_key == SERDE_JSON_NUMBER_TOKEN {
+            let encoded = std.Json.from_json_at<str>(bytes, mut at, depth)?
+            at = std.json.skip_ws(bytes, at)
+            if at >= bytes.len() || bytes[at] != 125 {
+                fail esp_wire_error(at, "}")
+            }
+            at += 1
+            let nbytes = std.bytes.of_str(encoded)
+            let npos: u64 = 0
+            let num = std.Json.from_json_at<std.json.Number>(nbytes, mut npos, depth)?
+            npos = std.json.skip_ws(nbytes, npos)
+            if npos != nbytes.len() {
+                fail esp_wire_error(at, "valid JSON number")
+            }
+            return .Number { value: move num }
+        }
+        if first_key == SERDE_JSON_RAW_VALUE_TOKEN {
+            let encoded = std.Json.from_json_at<str>(bytes, mut at, depth)?
+            at = std.json.skip_ws(bytes, at)
+            if at >= bytes.len() || bytes[at] != 125 {
+                fail esp_wire_error(at, "}")
+            }
+            at += 1
+            let rbytes = std.bytes.of_str(encoded)
+            let rpos: u64 = 0
+            // Reuse the wrapper's 1 budget slot for the decoded root while charging children.
+            let inner = parse_bounded_value_inner(rbytes, mut rpos, mut remaining, depth)?
+            rpos = std.json.skip_ws(rbytes, rpos)
+            if rpos != rbytes.len() {
+                fail esp_wire_error(at, "end of raw JSON value")
+            }
+            return move inner
+        }
+        let obj = std.json.object()
+        let seen = Set.new<str>()
+        seen.insert(first_key.clone())
+        let first_val = parse_bounded_value(bytes, mut at, mut remaining, depth + 1)?
+        obj.push(first_key, first_val)
+        loop {
+            at = std.json.skip_ws(bytes, at)
+            if at >= bytes.len() {
+                fail esp_wire_error(at, "} or ,")
+            }
+            if bytes[at] == 125 {
+                at += 1
+                break
+            }
+            if bytes[at] != 44 {
+                fail esp_wire_error(at, "} or ,")
+            }
+            at += 1
+            let key_pos = std.json.skip_ws(bytes, at)
+            let key = std.Json.from_json_at<str>(bytes, mut at, depth)?
+            if seen.contains(key) {
+                fail esp_wire_error(key_pos, "duplicate JSON object key `$key`")
+            }
+            seen.insert(key.clone())
+            at = std.json.skip_ws(bytes, at)
+            if at >= bytes.len() || bytes[at] != 58 {
+                fail esp_wire_error(at, ":")
+            }
+            at += 1
+            let val = parse_bounded_value(bytes, mut at, mut remaining, depth + 1)?
+            obj.push(key, val)
+        }
+        return obj.finish()
+    }
+    fail esp_wire_error(at, "a JSON value within the exec-server complexity limit")
+}
+
+priv fn parse_bounded_value(
+    bytes: [u8],
+    mut at: u64,
+    mut remaining: u64,
+    depth: u64,
+) -> std.json.Value fails { std.json.Bad } {
+    if remaining == 0 {
+        fail esp_wire_error(
+            at,
+            "JSON-RPC message exceeds the limit of $MAX_JSONRPC_VALUE_NODES JSON values",
+        )
+    }
+    remaining -= 1
+    parse_bounded_value_inner(bytes, mut at, mut remaining, depth)?
+}
+
+priv fn decode_from_value<T: std.Json>(val: std.json.Value) -> T fails { std.json.Bad } {
+    let encoded = std.json.encode(val)
+    std.json.decode<T>(encoded)?
+}
+
+impl std.Json for JSONRPCMessage {
+    fn to_json(x: Self, mut out: [u8], mut at: u64) {
+        match x {
+            .Request(req) => req.to_json(mut out, mut at),
+            .Notification(notif) => notif.to_json(mut out, mut at),
+            .Response(resp) => resp.to_json(mut out, mut at),
+            .Error(err) => err.to_json(mut out, mut at),
+        }
+    }
+
+    fn from_json(bytes: [u8], mut at: u64) -> Self fails { std.json.Bad } {
+        JSONRPCMessage.from_json_at(bytes, mut at, 0)?
+    }
+
+    fn from_json_at(bytes: [u8], mut at: u64, depth: u64) -> Self fails { std.json.Bad } {
+        let start = at
+        let remaining = MAX_JSONRPC_VALUE_NODES
+        let val = parse_bounded_value(bytes, mut at, mut remaining, depth)?
+        let has_method = false
+        let has_id = false
+        let has_result = false
+        match val {
+            .Object { keys, .. } => {
+                let i: u64 = 0
+                while i < std.buf.len(keys) {
+                    let k = std.buf.get(keys, i)
+                    if k == "method" { has_method = true }
+                    else if k == "id" { has_id = true }
+                    else if k == "result" { has_result = true }
+                    i += 1
+                }
+            },
+            _ => fail esp_wire_error(start, "expected a JSON-RPC object"),
+        }
+        if has_method {
+            if has_id {
+                let req = decode_from_value<JSONRPCRequest>(val)?
+                return .Request(move req)
+            }
+            let notif = decode_from_value<JSONRPCNotification>(val)?
+            return .Notification(move notif)
+        }
+        if has_result {
+            let resp = decode_from_value<JSONRPCResponse>(val)?
+            return .Response(move resp)
+        }
+        let err = decode_from_value<JSONRPCError>(val)?
+        .Error(move err)
+    }
+
+    fn absent() -> Self fails { std.json.Bad } {
+        fail esp_wire_error(0, "JSONRPCMessage")
+    }
+}
+
+/// Parse a JSON-RPC message string, returning a human-readable error string on failure.
+pub fn parse_jsonrpc_message(text: str) -> Result<JSONRPCMessage, str> {
+    let bytes = std.bytes.of_str(text)
+    let at: u64 = 0
+    let msg = JSONRPCMessage.from_json_at(bytes, mut at, 0) catch { e => {
+        return .Err(e.expected.clone())
+    } }
+    at = std.json.skip_ws(bytes, at)
+    if at != bytes.len() {
+        return .Err("trailing characters")
+    }
+    .Ok(move msg)
+}

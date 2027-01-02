@@ -1,0 +1,2270 @@
+// Exec-server JSON-RPC protocol methods, request/response envelopes, and wire adapters.
+
+pub const INITIALIZE_METHOD: str = "initialize"
+pub const INITIALIZED_METHOD: str = "initialized"
+pub const EXEC_METHOD: str = "process/start"
+pub const EXEC_READ_METHOD: str = "process/read"
+pub const EXEC_WRITE_METHOD: str = "process/write"
+pub const EXEC_SIGNAL_METHOD: str = "process/signal"
+pub const EXEC_TERMINATE_METHOD: str = "process/terminate"
+pub const EXEC_OUTPUT_DELTA_METHOD: str = "process/output"
+pub const EXEC_EXITED_METHOD: str = "process/exited"
+pub const EXEC_CLOSED_METHOD: str = "process/closed"
+pub const PLUGIN_RECONCILE_METHOD: str = "plugin/reconcile"
+
+pub const ENVIRONMENT_INFO_METHOD: str = "environment/info"
+pub const ENVIRONMENT_STATUS_METHOD: str = "environment/status"
+pub const FS_READ_FILE_METHOD: str = "fs/readFile"
+pub const FS_OPEN_METHOD: str = "fs/open"
+pub const FS_READ_BLOCK_METHOD: str = "fs/readBlock"
+pub const FS_WRITE_BLOCK_METHOD: str = "fs/writeBlock"
+pub const FS_CLOSE_METHOD: str = "fs/close"
+pub const FS_WRITE_FILE_METHOD: str = "fs/writeFile"
+pub const FS_CREATE_DIRECTORY_METHOD: str = "fs/createDirectory"
+pub const FS_GET_METADATA_METHOD: str = "fs/getMetadata"
+pub const FS_GET_METADATA_BATCH_METHOD: str = "fs/getMetadataBatch"
+pub const FS_WATCH_MISSING_METHOD: str = "fs/watchMissing"
+pub const FS_MISSING_CHANGED_METHOD: str = "fs/missingChanged"
+pub const FS_CANONICALIZE_METHOD: str = "fs/canonicalize"
+pub const FS_READ_DIRECTORY_METHOD: str = "fs/readDirectory"
+pub const FS_WALK_METHOD: str = "fs/walk"
+pub const FS_REMOVE_METHOD: str = "fs/remove"
+pub const FS_COPY_METHOD: str = "fs/copy"
+pub const CAPABILITY_ROOTS_DISCOVER_METHOD: str = "capabilityRoots/discoverV1"
+pub const HTTP_REQUEST_METHOD: str = "http/request"
+pub const HTTP_REQUEST_BODY_DELTA_METHOD: str = "http/request/bodyDelta"
+pub const MAX_HTTP_BODY_DELTA_BYTES: u64 = 1024 * 1024
+
+// WalkOptions, WalkOutcome, and FsWalkResponse use codex-file-system WalkOptions / WalkOutcome directly.
+
+/// Ordered plugin manifest paths recognized beneath a plugin root.
+pub fn discoverable_plugin_manifest_paths() -> Vec<str> {
+    [
+        ".codex-plugin/plugin.json",
+        ".claude-plugin/plugin.json",
+        ".cursor-plugin/plugin.json",
+    ]
+}
+
+/// The RPC cannot override the account, service URL, or installation root.
+@derive(std.Eq, std.Json)
+@std.Json(deny_unknown_fields)
+pub struct PluginReconcileParams {}
+
+impl std.Default for PluginReconcileParams {
+    fn default() -> Self {
+        PluginReconcileParams {}
+    }
+}
+
+@derive(std.Eq, std.Json)
+pub struct PluginReconcileResponse {
+    pub changed: bool = false,
+    @std.Json(rename: "failedRemotePluginIds") pub failed_remote_plugin_ids: Vec<str> = [],
+}
+
+impl std.Default for PluginReconcileResponse {
+    fn default() -> Self {
+        PluginReconcileResponse {}
+    }
+}
+
+/// Shared immutable bytes, encoded as a base64 string on the wire.
+@derive(std.Eq)
+pub struct ByteChunk {
+    pub bytes: Vec<u8>,
+}
+
+pub fn ByteChunk.from_bytes(bytes: Vec<u8>) -> ByteChunk {
+    ByteChunk { bytes: bytes.clone() }
+}
+
+pub fn ByteChunk.into_inner(move chunk: ByteChunk) -> Vec<u8> {
+    move chunk.bytes
+}
+
+pub fn ByteChunk.as_bytes(chunk: ByteChunk) -> Vec<u8> {
+    chunk.bytes.clone()
+}
+
+impl std.Json for ByteChunk {
+    fn to_json(x: Self, mut out: [u8], mut at: u64) {
+        let encoded = std.enc.base64_str(x.bytes, .Standard)
+        encoded.to_json(mut out, mut at)
+    }
+
+    fn from_json(bytes: [u8], mut at: u64) -> Self fails { std.json.Bad } {
+        ByteChunk.from_json_at(bytes, mut at, 0)?
+    }
+
+    fn from_json_at(bytes: [u8], mut at: u64, depth: u64) -> Self fails { std.json.Bad } {
+        let start = at
+        let encoded = std.Json.from_json_at<str>(bytes, mut at, depth)?
+        let decoded = std.enc.base64_decode_vec(encoded, .Standard) catch {
+            _ => fail esp_wire_error(start, "valid base64 ByteChunk")
+        }
+        ByteChunk { bytes: move decoded }
+    }
+
+    fn absent() -> Self fails { std.json.Bad } {
+        fail esp_wire_error(0, "ByteChunk")
+    }
+}
+
+@derive(std.Eq, std.Json)
+pub struct InitializeParams {
+    @std.Json(rename: "clientName") pub client_name: str,
+    @std.Json(rename: "resumeSessionId") pub resume_session_id: Option<str> = .None,
+}
+
+@derive(std.Eq)
+pub struct InitializeResponse {
+    pub session_id: str,
+    pub checked_binary_file_read: bool = false,
+    pub environment_info: Option<EnvironmentInfo> = .None,
+}
+
+@derive(std.Json)
+priv struct RawInitializeResponse {
+    @std.Json(rename: "sessionId") session_id: str,
+    @std.Json(rename: "checkedBinaryFileRead") checked_binary_file_read: bool = false,
+    @std.Json(rename: "environmentInfo") environment_info: Option<EnvironmentInfo> = .None,
+}
+
+impl std.Json for InitializeResponse {
+    fn to_json(x: Self, mut out: [u8], mut at: u64) {
+        std.json.put(mut out, mut at, "{")
+        let comma = false
+        esp_write_field("sessionId", x.session_id, mut comma, mut out, mut at)
+        esp_write_bool_skip_false("checkedBinaryFileRead", x.checked_binary_file_read, mut comma, mut out, mut at)
+        esp_write_opt_skip_none("environmentInfo", x.environment_info, mut comma, mut out, mut at)
+        std.json.put(mut out, mut at, "}")
+    }
+
+    fn from_json(bytes: [u8], mut at: u64) -> Self fails { std.json.Bad } {
+        InitializeResponse.from_json_at(bytes, mut at, 0)?
+    }
+
+    fn from_json_at(bytes: [u8], mut at: u64, depth: u64) -> Self fails { std.json.Bad } {
+        let raw = RawInitializeResponse.from_json_at(bytes, mut at, depth)?
+        InitializeResponse {
+            session_id: move raw.session_id,
+            checked_binary_file_read: raw.checked_binary_file_read,
+            environment_info: move raw.environment_info,
+        }
+    }
+
+    fn absent() -> Self fails { std.json.Bad } {
+        fail esp_wire_error(0, "InitializeResponse")
+    }
+}
+
+/// Shell detected for an execution/filesystem environment.
+@derive(std.Eq, std.Json)
+pub struct ShellInfo {
+    pub name: str,
+    pub path: str,
+}
+
+pub fn ShellInfo.from_detected_shell(shell: @codex-shell-command@.DetectedShell) -> ShellInfo {
+    ShellInfo {
+        name: shell.name(),
+        path: shell.shell_path.clone(),
+    }
+}
+
+/// Features supported by an executor-local network proxy.
+@derive(std.Eq)
+pub struct NetworkProxyCapabilities {
+    pub launch: bool = false,
+    pub credential_masking: @codex-network-proxy@.RemoteCredentialMasking = .Disabled,
+}
+
+impl std.Default for NetworkProxyCapabilities {
+    fn default() -> Self {
+        NetworkProxyCapabilities {}
+    }
+}
+
+/// Features supported by the selected exec-server environment.
+@derive(std.Eq)
+pub struct EnvironmentCapabilities {
+    pub network_proxy_launch: bool = false,
+    pub network_proxy_review_domains: bool = false,
+    pub network_proxy_transparent_tcp: bool = false,
+    pub credential_masking: bool = false,
+    pub credential_masking_custom_providers: bool = false,
+    pub capability_discovery_sandbox: bool = false,
+    pub fs_metadata_batch: bool = false,
+    pub fs_watch_missing: bool = false,
+    pub capability_discovery_v2: bool = false,
+    pub plugin_reconcile: bool = false,
+    pub environment_config_read: bool = false,
+    pub http_header_env_vars: bool = false,
+    pub sandboxed_file_streaming: bool = false,
+    pub file_write_streaming: bool = false,
+    pub shell_snapshot_v2: bool = false,
+    pub windows_mxc: bool = false,
+    pub linux_root_write_preserves_devices: bool = false,
+    pub linux_approved_root_write_preserves_restrictions: bool = false,
+}
+
+impl std.Default for EnvironmentCapabilities {
+    fn default() -> Self {
+        EnvironmentCapabilities {}
+    }
+}
+
+pub fn EnvironmentCapabilities.network_proxy(caps: EnvironmentCapabilities) -> NetworkProxyCapabilities {
+    let masking: @codex-network-proxy@.RemoteCredentialMasking = if !caps.credential_masking {
+        .Disabled
+    } else if caps.credential_masking_custom_providers {
+        .WithConfiguredProviders
+    } else {
+        .BuiltInOnly
+    }
+    NetworkProxyCapabilities {
+        launch: caps.network_proxy_launch,
+        credential_masking: masking,
+    }
+}
+
+@derive(std.Json)
+priv struct RawEnvironmentCapabilities {
+    @std.Json(rename: "networkProxyLaunch") network_proxy_launch: bool = false,
+    @std.Json(rename: "networkProxyReviewDomains") network_proxy_review_domains: bool = false,
+    @std.Json(rename: "networkProxyTransparentTcp") network_proxy_transparent_tcp: bool = false,
+    @std.Json(rename: "credentialMasking") credential_masking: bool = false,
+    @std.Json(rename: "credentialMaskingCustomProviders") credential_masking_custom_providers: bool = false,
+    @std.Json(rename: "capabilityDiscoverySandbox") capability_discovery_sandbox: bool = false,
+    @std.Json(rename: "fsMetadataBatch") fs_metadata_batch: bool = false,
+    @std.Json(rename: "fsWatchMissing") fs_watch_missing: bool = false,
+    @std.Json(rename: "capabilityDiscoveryV2") capability_discovery_v2: bool = false,
+    @std.Json(rename: "pluginReconcile") plugin_reconcile: bool = false,
+    @std.Json(rename: "environmentConfigRead") environment_config_read: bool = false,
+    @std.Json(rename: "httpHeaderEnvVars") http_header_env_vars: bool = false,
+    @std.Json(rename: "sandboxedFileStreaming") sandboxed_file_streaming: bool = false,
+    @std.Json(rename: "fileWriteStreaming") file_write_streaming: bool = false,
+    @std.Json(rename: "shellSnapshotV2") shell_snapshot_v2: bool = false,
+    @std.Json(rename: "windowsMxc") windows_mxc: bool = false,
+    @std.Json(rename: "linuxRootWritePreservesDevices") linux_root_write_preserves_devices: bool = false,
+    @std.Json(rename: "linuxApprovedRootWritePreservesRestrictions") linux_approved_root_write_preserves_restrictions: bool = false,
+}
+
+impl std.Json for EnvironmentCapabilities {
+    fn to_json(x: Self, mut out: [u8], mut at: u64) {
+        std.json.put(mut out, mut at, "{")
+        let comma = false
+        esp_write_field("networkProxyLaunch", x.network_proxy_launch, mut comma, mut out, mut at)
+        esp_write_bool_skip_false("networkProxyReviewDomains", x.network_proxy_review_domains, mut comma, mut out, mut at)
+        esp_write_bool_skip_false("networkProxyTransparentTcp", x.network_proxy_transparent_tcp, mut comma, mut out, mut at)
+        esp_write_bool_skip_false("credentialMasking", x.credential_masking, mut comma, mut out, mut at)
+        esp_write_bool_skip_false("credentialMaskingCustomProviders", x.credential_masking_custom_providers, mut comma, mut out, mut at)
+        esp_write_field("capabilityDiscoverySandbox", x.capability_discovery_sandbox, mut comma, mut out, mut at)
+        esp_write_bool_skip_false("fsMetadataBatch", x.fs_metadata_batch, mut comma, mut out, mut at)
+        esp_write_bool_skip_false("fsWatchMissing", x.fs_watch_missing, mut comma, mut out, mut at)
+        esp_write_field("capabilityDiscoveryV2", x.capability_discovery_v2, mut comma, mut out, mut at)
+        esp_write_bool_skip_false("pluginReconcile", x.plugin_reconcile, mut comma, mut out, mut at)
+        esp_write_field("environmentConfigRead", x.environment_config_read, mut comma, mut out, mut at)
+        esp_write_field("httpHeaderEnvVars", x.http_header_env_vars, mut comma, mut out, mut at)
+        esp_write_field("sandboxedFileStreaming", x.sandboxed_file_streaming, mut comma, mut out, mut at)
+        esp_write_field("fileWriteStreaming", x.file_write_streaming, mut comma, mut out, mut at)
+        esp_write_field("shellSnapshotV2", x.shell_snapshot_v2, mut comma, mut out, mut at)
+        esp_write_field("windowsMxc", x.windows_mxc, mut comma, mut out, mut at)
+        esp_write_bool_skip_false("linuxRootWritePreservesDevices", x.linux_root_write_preserves_devices, mut comma, mut out, mut at)
+        esp_write_bool_skip_false("linuxApprovedRootWritePreservesRestrictions", x.linux_approved_root_write_preserves_restrictions, mut comma, mut out, mut at)
+        std.json.put(mut out, mut at, "}")
+    }
+
+    fn from_json(bytes: [u8], mut at: u64) -> Self fails { std.json.Bad } {
+        EnvironmentCapabilities.from_json_at(bytes, mut at, 0)?
+    }
+
+    fn from_json_at(bytes: [u8], mut at: u64, depth: u64) -> Self fails { std.json.Bad } {
+        let raw = RawEnvironmentCapabilities.from_json_at(bytes, mut at, depth)?
+        EnvironmentCapabilities {
+            network_proxy_launch: raw.network_proxy_launch,
+            network_proxy_review_domains: raw.network_proxy_review_domains,
+            network_proxy_transparent_tcp: raw.network_proxy_transparent_tcp,
+            credential_masking: raw.credential_masking,
+            credential_masking_custom_providers: raw.credential_masking_custom_providers,
+            capability_discovery_sandbox: raw.capability_discovery_sandbox,
+            fs_metadata_batch: raw.fs_metadata_batch,
+            fs_watch_missing: raw.fs_watch_missing,
+            capability_discovery_v2: raw.capability_discovery_v2,
+            plugin_reconcile: raw.plugin_reconcile,
+            environment_config_read: raw.environment_config_read,
+            http_header_env_vars: raw.http_header_env_vars,
+            sandboxed_file_streaming: raw.sandboxed_file_streaming,
+            file_write_streaming: raw.file_write_streaming,
+            shell_snapshot_v2: raw.shell_snapshot_v2,
+            windows_mxc: raw.windows_mxc,
+            linux_root_write_preserves_devices: raw.linux_root_write_preserves_devices,
+            linux_approved_root_write_preserves_restrictions: raw.linux_approved_root_write_preserves_restrictions,
+        }
+    }
+
+    fn absent() -> Self fails { std.json.Bad } {
+        fail esp_wire_error(0, "EnvironmentCapabilities")
+    }
+}
+
+/// Information about an execution/filesystem environment.
+@derive(std.Eq)
+pub struct EnvironmentInfo {
+    pub shell: ShellInfo,
+    pub executor_version: str = "0.0.0",
+    pub provider_id: Option<str> = .None,
+    pub cwd: Option<@codex-utils-path-uri@.PathUri> = .None,
+    pub user_home_dir: Option<@codex-utils-path-uri@.PathUri> = .None,
+    pub platform_os: Option<str> = .None,
+    pub prepend_path_dirs: Vec<@codex-utils-path-uri@.PathUri> = [],
+    pub temporary_directories: Option<Vec<@codex-utils-path-uri@.PathUri>> = .None,
+    pub temp_dir: Option<@codex-utils-path-uri@.PathUri> = .None,
+    pub capabilities: EnvironmentCapabilities = EnvironmentCapabilities {},
+}
+
+@derive(std.Json)
+priv struct RawEnvironmentInfo {
+    shell: ShellInfo,
+    @std.Json(rename: "executorVersion") executor_version: Option<str> = .None,
+    @std.Json(rename: "providerId") provider_id: Option<str> = .None,
+    cwd: Option<@codex-utils-path-uri@.PathUri> = .None,
+    @std.Json(rename: "userHomeDir") user_home_dir: Option<@codex-utils-path-uri@.PathUri> = .None,
+    @std.Json(rename: "platformOs") platform_os: Option<str> = .None,
+    @std.Json(rename: "prependPathDirs") prepend_path_dirs: Vec<@codex-utils-path-uri@.PathUri> = [],
+    @std.Json(rename: "temporaryDirectories") temporary_directories: Option<Vec<@codex-utils-path-uri@.PathUri>> = .None,
+    @std.Json(rename: "tempDir") temp_dir: Option<@codex-utils-path-uri@.PathUri> = .None,
+    capabilities: EnvironmentCapabilities = EnvironmentCapabilities {},
+}
+
+impl std.Json for EnvironmentInfo {
+    fn to_json(x: Self, mut out: [u8], mut at: u64) {
+        std.json.put(mut out, mut at, "{")
+        let comma = false
+        esp_write_field("shell", x.shell, mut comma, mut out, mut at)
+        esp_write_field("executorVersion", x.executor_version, mut comma, mut out, mut at)
+        esp_write_opt_skip_none("providerId", x.provider_id, mut comma, mut out, mut at)
+        esp_write_opt_field("cwd", x.cwd, mut comma, mut out, mut at)
+        esp_write_opt_skip_none("userHomeDir", x.user_home_dir, mut comma, mut out, mut at)
+        esp_write_opt_skip_none("platformOs", x.platform_os, mut comma, mut out, mut at)
+        if !x.prepend_path_dirs.is_empty() {
+            esp_write_field("prependPathDirs", x.prepend_path_dirs, mut comma, mut out, mut at)
+        }
+        esp_write_opt_skip_none("temporaryDirectories", x.temporary_directories, mut comma, mut out, mut at)
+        esp_write_opt_skip_none("tempDir", x.temp_dir, mut comma, mut out, mut at)
+        esp_write_field("capabilities", x.capabilities, mut comma, mut out, mut at)
+        std.json.put(mut out, mut at, "}")
+    }
+
+    fn from_json(bytes: [u8], mut at: u64) -> Self fails { std.json.Bad } {
+        EnvironmentInfo.from_json_at(bytes, mut at, 0)?
+    }
+
+    fn from_json_at(bytes: [u8], mut at: u64, depth: u64) -> Self fails { std.json.Bad } {
+        let raw = RawEnvironmentInfo.from_json_at(bytes, mut at, depth)?
+        let version = match raw.executor_version {
+            .Some(v) => move v,
+            .None => "0.0.0",
+        }
+        EnvironmentInfo {
+            shell: move raw.shell,
+            executor_version: move version,
+            provider_id: move raw.provider_id,
+            cwd: move raw.cwd,
+            user_home_dir: move raw.user_home_dir,
+            platform_os: move raw.platform_os,
+            prepend_path_dirs: move raw.prepend_path_dirs,
+            temporary_directories: move raw.temporary_directories,
+            temp_dir: move raw.temp_dir,
+            capabilities: move raw.capabilities,
+        }
+    }
+
+    fn absent() -> Self fails { std.json.Bad } {
+        fail esp_wire_error(0, "EnvironmentInfo")
+    }
+}
+
+priv fn normalize_temp_path(path: str, cwd: Option<str>) -> Option<@codex-utils-path-uri@.PathUri> needs { std.sys.Env } {
+    if (try @codex-utils-path-uri@.PathUri.from_host_native_path(path)) is .Ok(uri) {
+        return .Some(move uri)
+    }
+    if !(std.os.target() is .Windows) {
+        if cwd is .Some(base) {
+            let joined = std.path.join(base, path)
+            if (try @codex-utils-path-uri@.PathUri.from_host_native_path(joined)) is .Ok(uri) {
+                return .Some(move uri)
+            }
+        }
+    }
+    .None
+}
+
+priv fn local_temporary_directories_with_cwd(cwd: Option<str>) -> Vec<@codex-utils-path-uri@.PathUri> needs { std.sys.Env } {
+    let names: Vec<str> = if std.os.target() is .Windows {
+        ["TEMP", "TMP"]
+    } else {
+        ["TMPDIR"]
+    }
+    let dirs = Vec.new<@codex-utils-path-uri@.PathUri>()
+    let i: u64 = 0
+    while i < names.len() {
+        let name = names[i]
+        if std.sys.Env.var(name) is .Some(raw) {
+            if !raw.is_empty() {
+                if normalize_temp_path(raw, cwd) is .Some(uri) {
+                    let exists = false
+                    let j: u64 = 0
+                    while j < dirs.len() {
+                        if dirs[j] == uri {
+                            exists = true
+                            break
+                        }
+                        j += 1
+                    }
+                    if !exists {
+                        dirs.push(move uri)
+                    }
+                }
+            }
+        }
+        i += 1
+    }
+    move dirs
+}
+
+pub fn EnvironmentInfo.local_temporary_directories() -> Vec<@codex-utils-path-uri@.PathUri> needs { std.sys.Env, std.sys.Fs } {
+    let cwd: Option<str> = match (try std.sys.Fs.resolve(".")) {
+        .Ok(c) => .Some(move c),
+        .Err(_) => .None,
+    }
+    local_temporary_directories_with_cwd(cwd)
+}
+
+pub fn EnvironmentInfo.local() -> EnvironmentInfo needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio } {
+    let is_linux = std.os.target() is .Linux
+    let is_macos = std.os.target() is .MacOs
+    let is_unix = is_linux || is_macos
+    let cwd_str: Option<str> = match (try std.sys.Fs.resolve(".")) {
+        .Ok(c) => .Some(move c),
+        .Err(_) => .None,
+    }
+    let temporary_directories = local_temporary_directories_with_cwd(cwd_str)
+    let raw_temp = match std.sys.Env.var("TMPDIR") {
+        .Some(v) => if v.is_empty() { "/tmp" } else { move v },
+        .None => "/tmp",
+    }
+    let temp_dir = normalize_temp_path(raw_temp, cwd_str)
+    let shell = @codex-shell-command@.default_user_shell()
+    let credential_masking = is_unix && (shell.shell_type is .Bash || shell.shell_type is .Zsh)
+    let cwd_uri: Option<@codex-utils-path-uri@.PathUri> = match cwd_str {
+        .Some(c) => match (try @codex-utils-path-uri@.PathUri.from_host_native_path(c)) {
+            .Ok(u) => .Some(move u),
+            .Err(_) => .None,
+        },
+        .None => .None,
+    }
+    let home_uri: Option<@codex-utils-path-uri@.PathUri> = match (try @codex-utils-path-uri@.PathUri.from_host_native_path("~")) {
+        .Ok(u) => .Some(move u),
+        .Err(_) => .None,
+    }
+    let platform_os: str = match std.os.target() {
+        .Linux => "linux",
+        .MacOs => "macos",
+        .Windows => "windows",
+        .Wasm => "wasm",
+    }
+    let prepend_path_dirs = Vec.new<@codex-utils-path-uri@.PathUri>()
+    let ctx = @codex-install-context@.current()
+    if ctx.package_layout is .Some(layout) {
+        if layout.path_dir is .Some(path_dir) {
+            if (try @codex-utils-path-uri@.PathUri.from_host_native_path(path_dir)) is .Ok(u) {
+                prepend_path_dirs.push(move u)
+            }
+        }
+    }
+    EnvironmentInfo {
+        shell: ShellInfo.from_detected_shell(shell),
+        executor_version: "0.0.0",
+        provider_id: .None,
+        cwd: move cwd_uri,
+        user_home_dir: move home_uri,
+        platform_os: .Some(platform_os),
+        prepend_path_dirs: move prepend_path_dirs,
+        temporary_directories: .Some(move temporary_directories),
+        temp_dir: move temp_dir,
+        capabilities: EnvironmentCapabilities {
+            network_proxy_launch: true,
+            network_proxy_review_domains: true,
+            network_proxy_transparent_tcp: is_linux,
+            credential_masking: credential_masking,
+            credential_masking_custom_providers: credential_masking,
+            capability_discovery_sandbox: true,
+            fs_metadata_batch: true,
+            fs_watch_missing: is_linux,
+            capability_discovery_v2: true,
+            plugin_reconcile: false,
+            environment_config_read: true,
+            http_header_env_vars: true,
+            sandboxed_file_streaming: true,
+            file_write_streaming: true,
+            shell_snapshot_v2: is_unix,
+            windows_mxc: false,
+            linux_root_write_preserves_devices: is_linux,
+            linux_approved_root_write_preserves_restrictions: is_linux,
+        },
+    }
+}
+
+/// High-level status reported by exec-server itself.
+@derive(std.Eq, Copy, std.Json)
+pub enum EnvironmentStatusKind {
+    @std.Json(rename: "ready") Ready,
+}
+
+/// Status returned by an initialized exec-server connection.
+@derive(std.Eq, std.Json)
+pub struct EnvironmentStatus {
+    pub status: EnvironmentStatusKind,
+}
+
+/// Optional tool attribution for executor telemetry and child environments, not authorization.
+@derive(std.Eq)
+pub struct ExecMetadata {
+    pub thread_id: Option<@codex-protocol@.ThreadId> = .None,
+    pub tool_call_id: Option<str> = .None,
+}
+
+impl std.Default for ExecMetadata {
+    fn default() -> Self {
+        ExecMetadata {}
+    }
+}
+
+@derive(std.Json)
+priv struct RawExecMetadata {
+    @std.Json(rename: "threadId") thread_id: Option<@codex-protocol@.ThreadId> = .None,
+    @std.Json(rename: "toolCallId") tool_call_id: Option<str> = .None,
+}
+
+impl std.Json for ExecMetadata {
+    fn to_json(x: Self, mut out: [u8], mut at: u64) {
+        std.json.put(mut out, mut at, "{")
+        let comma = false
+        esp_write_opt_skip_none("threadId", x.thread_id, mut comma, mut out, mut at)
+        esp_write_opt_skip_none("toolCallId", x.tool_call_id, mut comma, mut out, mut at)
+        std.json.put(mut out, mut at, "}")
+    }
+
+    fn from_json(bytes: [u8], mut at: u64) -> Self fails { std.json.Bad } {
+        ExecMetadata.from_json_at(bytes, mut at, 0)?
+    }
+
+    fn from_json_at(bytes: [u8], mut at: u64, depth: u64) -> Self fails { std.json.Bad } {
+        let raw = RawExecMetadata.from_json_at(bytes, mut at, depth)?
+        ExecMetadata {
+            thread_id: move raw.thread_id,
+            tool_call_id: move raw.tool_call_id,
+        }
+    }
+
+    fn absent() -> Self fails { std.json.Bad } {
+        fail esp_wire_error(0, "ExecMetadata")
+    }
+}
+
+@derive(std.Eq, std.Json)
+pub struct ExecEnvPolicy {
+    pub inherit: @codex-protocol@.ShellEnvironmentPolicyInherit,
+    @std.Json(rename: "ignoreDefaultExcludes") pub ignore_default_excludes: bool,
+    pub exclude: Vec<str>,
+    @std.Json(rename: "set") pub set_vars: Map<str, str>,
+    @std.Json(rename: "includeOnly") pub include_only: Vec<str>,
+}
+
+/// Identifies shell state owned by one attachment within an executor session.
+@derive(std.Eq, std.Json)
+pub struct ShellSnapshotRequest {
+    @std.Json(rename: "scopeId") pub scope_id: str,
+    pub shell: ShellInfo,
+}
+
+@derive(std.Eq)
+pub struct ExecParams {
+    pub process_id: ProcessId,
+    pub metadata: Option<ExecMetadata> = .None,
+    pub argv: Vec<str>,
+    pub cwd: @codex-utils-path-uri@.PathUri,
+    pub env_policy: Option<ExecEnvPolicy> = .None,
+    pub shell_snapshot: Option<ShellSnapshotRequest> = .None,
+    pub env: Map<str, str>,
+    pub tty: bool,
+    pub pipe_stdin: bool = false,
+    pub arg0: Option<str> = .None,
+    pub sandbox: Option<@codex-file-system@.FileSystemSandboxContext> = .None,
+    pub enforce_managed_network: bool = false,
+    pub managed_network: Option<@codex-network-proxy@.ManagedNetworkSandboxContext> = .None,
+    pub network_proxy: Option<@codex-network-proxy@.RemoteNetworkProxyLaunchConfig> = .None,
+}
+
+pub fn ExecParams.requests_transparent_tcp(p: ExecParams) -> bool {
+    if p.network_proxy is .Some(launch) {
+        if launch.proxy.transparent_tcp {
+            return true
+        }
+    }
+    if p.managed_network is .Some(ctx) {
+        if ctx.transparent_tcp {
+            return true
+        }
+    }
+    false
+}
+
+@derive(std.Json)
+priv struct RawExecParams {
+    @std.Json(rename: "processId") process_id: ProcessId,
+    metadata: Option<ExecMetadata> = .None,
+    argv: Vec<str>,
+    cwd: @codex-utils-path-uri@.PathUri,
+    @std.Json(rename: "envPolicy") env_policy: Option<ExecEnvPolicy> = .None,
+    @std.Json(rename: "shellSnapshot") shell_snapshot: Option<ShellSnapshotRequest> = .None,
+    env: Map<str, str>,
+    tty: bool,
+    @std.Json(rename: "pipeStdin") pipe_stdin: bool = false,
+    arg0: Option<str>,
+    sandbox: Option<@codex-file-system@.FileSystemSandboxContext> = .None,
+    @std.Json(rename: "enforceManagedNetwork") enforce_managed_network: bool = false,
+    @std.Json(rename: "managedNetwork") managed_network: Option<@codex-network-proxy@.ManagedNetworkSandboxContext> = .None,
+    @std.Json(rename: "networkProxy") network_proxy: Option<@codex-network-proxy@.RemoteNetworkProxyLaunchConfig> = .None,
+}
+
+impl std.Json for ExecParams {
+    fn to_json(x: Self, mut out: [u8], mut at: u64) {
+        std.json.put(mut out, mut at, "{")
+        let comma = false
+        esp_write_field("processId", x.process_id, mut comma, mut out, mut at)
+        esp_write_opt_skip_none("metadata", x.metadata, mut comma, mut out, mut at)
+        esp_write_field("argv", x.argv, mut comma, mut out, mut at)
+        esp_write_field("cwd", x.cwd, mut comma, mut out, mut at)
+        esp_write_opt_field("envPolicy", x.env_policy, mut comma, mut out, mut at)
+        esp_write_opt_skip_none("shellSnapshot", x.shell_snapshot, mut comma, mut out, mut at)
+        esp_write_field("env", x.env, mut comma, mut out, mut at)
+        esp_write_field("tty", x.tty, mut comma, mut out, mut at)
+        esp_write_field("pipeStdin", x.pipe_stdin, mut comma, mut out, mut at)
+        esp_write_opt_field("arg0", x.arg0, mut comma, mut out, mut at)
+        esp_write_opt_field("sandbox", x.sandbox, mut comma, mut out, mut at)
+        esp_write_field("enforceManagedNetwork", x.enforce_managed_network, mut comma, mut out, mut at)
+        esp_write_opt_field("managedNetwork", x.managed_network, mut comma, mut out, mut at)
+        esp_write_opt_skip_none("networkProxy", x.network_proxy, mut comma, mut out, mut at)
+        std.json.put(mut out, mut at, "}")
+    }
+
+    fn from_json(bytes: [u8], mut at: u64) -> Self fails { std.json.Bad } {
+        ExecParams.from_json_at(bytes, mut at, 0)?
+    }
+
+    fn from_json_at(bytes: [u8], mut at: u64, depth: u64) -> Self fails { std.json.Bad } {
+        let raw = RawExecParams.from_json_at(bytes, mut at, depth)?
+        ExecParams {
+            process_id: move raw.process_id,
+            metadata: move raw.metadata,
+            argv: move raw.argv,
+            cwd: move raw.cwd,
+            env_policy: move raw.env_policy,
+            shell_snapshot: move raw.shell_snapshot,
+            env: move raw.env,
+            tty: raw.tty,
+            pipe_stdin: raw.pipe_stdin,
+            arg0: move raw.arg0,
+            sandbox: move raw.sandbox,
+            enforce_managed_network: raw.enforce_managed_network,
+            managed_network: move raw.managed_network,
+            network_proxy: move raw.network_proxy,
+        }
+    }
+
+    fn absent() -> Self fails { std.json.Bad } {
+        fail esp_wire_error(0, "ExecParams")
+    }
+}
+
+/// Executor ingress for process requests from clients that may omit the sandbox policy cwd.
+@derive(std.Json)
+pub struct WireExecParams {
+    @std.Json(rename: "processId") pub process_id: ProcessId,
+    pub metadata: Option<ExecMetadata> = .None,
+    pub argv: Vec<str>,
+    pub cwd: @codex-utils-path-uri@.PathUri,
+    @std.Json(rename: "envPolicy") pub env_policy: Option<ExecEnvPolicy> = .None,
+    @std.Json(rename: "shellSnapshot") pub shell_snapshot: Option<ShellSnapshotRequest> = .None,
+    pub env: Map<str, str>,
+    pub tty: bool,
+    @std.Json(rename: "pipeStdin") pub pipe_stdin: bool = false,
+    pub arg0: Option<str> = .None,
+    pub sandbox: Option<@codex-file-system@.WireFileSystemSandboxContext> = .None,
+    @std.Json(rename: "enforceManagedNetwork") pub enforce_managed_network: bool = false,
+    @std.Json(rename: "managedNetwork") pub managed_network: Option<@codex-network-proxy@.ManagedNetworkSandboxContext> = .None,
+    @std.Json(rename: "networkProxy") pub network_proxy: Option<@codex-network-proxy@.RemoteNetworkProxyLaunchConfig> = .None,
+}
+
+pub fn WireExecParams.into_exec_params(move wire: WireExecParams) -> ExecParams {
+    let cwd_copy = wire.cwd.clone()
+    let sandbox: Option<@codex-file-system@.FileSystemSandboxContext> = match wire.sandbox {
+        .Some(s) => {
+            let policy_cwd = match s.cwd() {
+                .Some(c) => move c,
+                .None => cwd_copy.clone(),
+            }
+            .Some(s.into_context(policy_cwd))
+        },
+        .None => .None,
+    }
+    ExecParams {
+        process_id: move wire.process_id,
+        metadata: move wire.metadata,
+        argv: move wire.argv,
+        cwd: move wire.cwd,
+        env_policy: move wire.env_policy,
+        shell_snapshot: move wire.shell_snapshot,
+        env: move wire.env,
+        tty: wire.tty,
+        pipe_stdin: wire.pipe_stdin,
+        arg0: move wire.arg0,
+        sandbox: move sandbox,
+        enforce_managed_network: wire.enforce_managed_network,
+        managed_network: move wire.managed_network,
+        network_proxy: move wire.network_proxy,
+    }
+}
+
+/// Optional JSON-RPC error data for a rejected process/start.
+@derive(std.Eq, Copy)
+pub enum ProcessStartErrorData {
+    SpawnNotFound,
+    SpawnPermissionDenied,
+    SpawnFailed,
+    SandboxUnavailable,
+    SandboxPreparation,
+}
+
+@derive(std.Json)
+priv struct KindTag {
+    kind: str,
+}
+
+impl std.Json for ProcessStartErrorData {
+    fn to_json(x: Self, mut out: [u8], mut at: u64) {
+        let tag = match x {
+            .SpawnNotFound => "{\"kind\":\"spawnNotFound\"}",
+            .SpawnPermissionDenied => "{\"kind\":\"spawnPermissionDenied\"}",
+            .SpawnFailed => "{\"kind\":\"spawnFailed\"}",
+            .SandboxUnavailable => "{\"kind\":\"sandboxUnavailable\"}",
+            .SandboxPreparation => "{\"kind\":\"sandboxPreparation\"}",
+        }
+        std.json.put(mut out, mut at, tag)
+    }
+
+    fn from_json(bytes: [u8], mut at: u64) -> Self fails { std.json.Bad } {
+        ProcessStartErrorData.from_json_at(bytes, mut at, 0)?
+    }
+
+    fn from_json_at(bytes: [u8], mut at: u64, depth: u64) -> Self fails { std.json.Bad } {
+        let start = at
+        let tag = KindTag.from_json_at(bytes, mut at, depth)?
+        match tag.kind {
+            "spawnNotFound" => .SpawnNotFound,
+            "spawnPermissionDenied" => .SpawnPermissionDenied,
+            "spawnFailed" => .SpawnFailed,
+            "sandboxUnavailable" => .SandboxUnavailable,
+            "sandboxPreparation" => .SandboxPreparation,
+            _ => fail esp_wire_error(start, "ProcessStartErrorData"),
+        }
+    }
+
+    fn absent() -> Self fails { std.json.Bad } {
+        fail esp_wire_error(0, "ProcessStartErrorData")
+    }
+}
+
+pub fn ProcessStartErrorData.attach_to(
+    data: ProcessStartErrorData,
+    error: JSONRPCErrorError,
+) -> JSONRPCErrorError {
+    let encoded = std.json.encode(data)
+    let val = std.json.decode<std.json.Value>(encoded) catch { _ => .Null }
+    JSONRPCErrorError {
+        code: error.code,
+        data: .Some(move val),
+        message: error.message.clone(),
+    }
+}
+
+@derive(std.Eq, Copy, std.Json)
+pub enum ProcessSandboxType {
+    @std.Json(rename: "none") None,
+    @std.Json(rename: "macosSeatbelt") MacosSeatbelt,
+    @std.Json(rename: "linuxSeccomp") LinuxSeccomp,
+    @std.Json(rename: "windowsRestrictedToken") WindowsRestrictedToken,
+    @std.Json(rename: "windowsMxc") WindowsMxc,
+}
+
+@derive(std.Eq, std.Json)
+pub struct ExecResponse {
+    @std.Json(rename: "processId") pub process_id: ProcessId,
+    @std.Json(rename: "sandboxType") pub sandbox_type: Option<ProcessSandboxType> = .None,
+}
+
+@derive(std.Eq, Copy, std.Json)
+pub enum ExecOutputStream {
+    @std.Json(rename: "stdout") Stdout,
+    @std.Json(rename: "stderr") Stderr,
+    @std.Json(rename: "pty") Pty,
+}
+
+@derive(std.Eq, std.Json)
+pub struct ReadParams {
+    @std.Json(rename: "processId") pub process_id: ProcessId,
+    @std.Json(rename: "afterSeq") pub after_seq: Option<u64>,
+    @std.Json(rename: "maxBytes") pub max_bytes: Option<u64>,
+    @std.Json(rename: "waitMs") pub wait_ms: Option<u64>,
+}
+
+@derive(std.Eq, std.Json)
+pub struct ProcessOutputChunk {
+    pub seq: u64,
+    pub stream: ExecOutputStream,
+    pub chunk: ByteChunk,
+}
+
+@derive(std.Eq, std.Json)
+pub struct ReadResponse {
+    pub chunks: Vec<ProcessOutputChunk>,
+    @std.Json(rename: "nextSeq") pub next_seq: u64,
+    pub exited: bool,
+    @std.Json(rename: "exitCode") pub exit_code: Option<i32>,
+    pub closed: bool,
+    pub failure: Option<str>,
+    @std.Json(rename: "sandboxDenied") pub sandbox_denied: bool = false,
+}
+
+@derive(std.Eq, std.Json)
+pub struct WriteParams {
+    @std.Json(rename: "processId") pub process_id: ProcessId,
+    pub chunk: ByteChunk,
+    @std.Json(rename: "writeId") pub write_id: str,
+}
+
+@derive(std.Eq, Copy, std.Json)
+pub enum WriteStatus {
+    @std.Json(rename: "accepted") Accepted,
+    @std.Json(rename: "unknownProcess") UnknownProcess,
+    @std.Json(rename: "stdinClosed") StdinClosed,
+    @std.Json(rename: "starting") Starting,
+}
+
+@derive(std.Eq, std.Json)
+pub struct WriteResponse {
+    pub status: WriteStatus,
+}
+
+@derive(std.Eq, Copy, std.Json)
+pub enum ProcessSignal {
+    @std.Json(rename: "interrupt") Interrupt,
+}
+
+@derive(std.Eq, std.Json)
+pub struct SignalParams {
+    @std.Json(rename: "processId") pub process_id: ProcessId,
+    pub signal: ProcessSignal,
+}
+
+@derive(std.Eq, std.Json)
+pub struct SignalResponse {}
+
+@derive(std.Eq)
+pub struct TerminateParams {
+    pub process_id: ProcessId,
+    pub graceful: bool = false,
+}
+
+@derive(std.Json)
+priv struct RawTerminateParams {
+    @std.Json(rename: "processId") process_id: ProcessId,
+    graceful: bool = false,
+}
+
+impl std.Json for TerminateParams {
+    fn to_json(x: Self, mut out: [u8], mut at: u64) {
+        std.json.put(mut out, mut at, "{")
+        let comma = false
+        esp_write_field("processId", x.process_id, mut comma, mut out, mut at)
+        esp_write_bool_skip_false("graceful", x.graceful, mut comma, mut out, mut at)
+        std.json.put(mut out, mut at, "}")
+    }
+
+    fn from_json(bytes: [u8], mut at: u64) -> Self fails { std.json.Bad } {
+        TerminateParams.from_json_at(bytes, mut at, 0)?
+    }
+
+    fn from_json_at(bytes: [u8], mut at: u64, depth: u64) -> Self fails { std.json.Bad } {
+        let raw = RawTerminateParams.from_json_at(bytes, mut at, depth)?
+        TerminateParams {
+            process_id: move raw.process_id,
+            graceful: raw.graceful,
+        }
+    }
+
+    fn absent() -> Self fails { std.json.Bad } {
+        fail esp_wire_error(0, "TerminateParams")
+    }
+}
+
+@derive(std.Eq, std.Json)
+pub struct TerminateResponse {
+    pub running: bool,
+}
+
+// ============ Filesystem RPC Types ============
+
+@derive(std.Eq)
+pub struct FsReadFileParams {
+    pub path: @codex-utils-path-uri@.PathUri,
+    pub follow_symlinks: Option<bool> = .None,
+    pub sandbox: Option<@codex-file-system@.FileSystemSandboxContext> = .None,
+}
+
+@derive(std.Json)
+priv struct RawFsReadFileParams {
+    path: @codex-utils-path-uri@.PathUri,
+    @std.Json(rename: "followSymlinks") follow_symlinks: Option<bool> = .None,
+    sandbox: Option<@codex-file-system@.FileSystemSandboxContext>,
+}
+
+impl std.Json for FsReadFileParams {
+    fn to_json(x: Self, mut out: [u8], mut at: u64) {
+        std.json.put(mut out, mut at, "{")
+        let comma = false
+        esp_write_field("path", x.path, mut comma, mut out, mut at)
+        esp_write_opt_skip_none("followSymlinks", x.follow_symlinks, mut comma, mut out, mut at)
+        esp_write_opt_field("sandbox", x.sandbox, mut comma, mut out, mut at)
+        std.json.put(mut out, mut at, "}")
+    }
+
+    fn from_json(bytes: [u8], mut at: u64) -> Self fails { std.json.Bad } {
+        FsReadFileParams.from_json_at(bytes, mut at, 0)?
+    }
+
+    fn from_json_at(bytes: [u8], mut at: u64, depth: u64) -> Self fails { std.json.Bad } {
+        let raw = RawFsReadFileParams.from_json_at(bytes, mut at, depth)?
+        FsReadFileParams {
+            path: move raw.path,
+            follow_symlinks: raw.follow_symlinks,
+            sandbox: move raw.sandbox,
+        }
+    }
+
+    fn absent() -> Self fails { std.json.Bad } {
+        fail esp_wire_error(0, "FsReadFileParams")
+    }
+}
+
+pub struct WireFsReadFileParams {
+    pub path: @codex-utils-path-uri@.PathUri,
+    pub follow_symlinks: Option<bool> = .None,
+    pub sandbox: Option<@codex-file-system@.WireFileSystemSandboxContext> = .None,
+    pub stream_response: bool = false,
+    pub check_config: Option<EnvironmentConfigReadParams> = .None,
+}
+
+@derive(std.Json)
+priv struct RawWireFsReadFileParams {
+    path: @codex-utils-path-uri@.PathUri,
+    @std.Json(rename: "followSymlinks") follow_symlinks: Option<bool> = .None,
+    sandbox: Option<@codex-file-system@.WireFileSystemSandboxContext> = .None,
+    @std.Json(rename: "streamResponse") stream_response: bool = false,
+    @std.Json(rename: "checkConfig") check_config: Option<EnvironmentConfigReadParams> = .None,
+}
+
+impl std.Json for WireFsReadFileParams {
+    fn to_json(x: Self, mut out: [u8], mut at: u64) {
+        std.json.put(mut out, mut at, "{")
+        let comma = false
+        esp_write_field("path", x.path, mut comma, mut out, mut at)
+        esp_write_opt_skip_none("followSymlinks", x.follow_symlinks, mut comma, mut out, mut at)
+        esp_write_opt_field("sandbox", x.sandbox, mut comma, mut out, mut at)
+        esp_write_bool_skip_false("streamResponse", x.stream_response, mut comma, mut out, mut at)
+        esp_write_opt_skip_none("checkConfig", x.check_config, mut comma, mut out, mut at)
+        std.json.put(mut out, mut at, "}")
+    }
+
+    fn from_json(bytes: [u8], mut at: u64) -> Self fails { std.json.Bad } {
+        WireFsReadFileParams.from_json_at(bytes, mut at, 0)?
+    }
+
+    fn from_json_at(bytes: [u8], mut at: u64, depth: u64) -> Self fails { std.json.Bad } {
+        let raw = RawWireFsReadFileParams.from_json_at(bytes, mut at, depth)?
+        WireFsReadFileParams {
+            path: move raw.path,
+            follow_symlinks: raw.follow_symlinks,
+            sandbox: move raw.sandbox,
+            stream_response: raw.stream_response,
+            check_config: move raw.check_config,
+        }
+    }
+
+    fn absent() -> Self fails { std.json.Bad } {
+        fail esp_wire_error(0, "WireFsReadFileParams")
+    }
+}
+
+pub fn WireFsReadFileParams.from_request(req: FsReadFileParams) -> WireFsReadFileParams {
+    let sandbox: Option<@codex-file-system@.WireFileSystemSandboxContext> = match req.sandbox {
+        .Some(s) => .Some(@codex-file-system@.WireFileSystemSandboxContext.from_context(s)),
+        .None => .None,
+    }
+    WireFsReadFileParams {
+        path: req.path.clone(),
+        follow_symlinks: req.follow_symlinks,
+        sandbox: move sandbox,
+        stream_response: false,
+        check_config: .None,
+    }
+}
+
+pub fn WireFsReadFileParams.try_into_request(
+    move wire: WireFsReadFileParams,
+    resolve: @codex-file-system@.WireFileSystemSandboxContext -> Result<@codex-file-system@.FileSystemSandboxContext, JSONRPCErrorError>,
+) -> Result<FsReadFileParams, JSONRPCErrorError> {
+    let sandbox: Option<@codex-file-system@.FileSystemSandboxContext> = match wire.sandbox {
+        .Some(w) => match resolve(w) {
+            .Ok(s) => .Some(move s),
+            .Err(e) => return .Err(move e),
+        },
+        .None => .None,
+    }
+    .Ok(FsReadFileParams {
+        path: move wire.path,
+        follow_symlinks: wire.follow_symlinks,
+        sandbox: move sandbox,
+    })
+}
+
+/// Policy inputs instead of a stream. The file has not been opened.
+@derive(std.Eq, std.Json)
+pub struct FileReadContext {
+    pub path: @codex-utils-path-uri@.PathUri,
+    pub root: @codex-utils-path-uri@.PathUri,
+    pub config: EnvironmentConfigReadResponse,
+}
+
+@derive(std.Eq, std.Json)
+pub struct FsReadFileResponse {
+    @std.Json(rename: "dataBase64") pub data_base64: str,
+}
+
+/// Defaults preserve read-only opens for legacy callers.
+@derive(std.Eq, Copy, std.Json)
+pub enum FsOpenMode {
+    @std.Json(rename: "read") Read,
+    @std.Json(rename: "replace") Replace,
+}
+
+impl std.Default for FsOpenMode {
+    fn default() -> Self {
+        .Read
+    }
+}
+
+@derive(std.Eq, std.Json)
+pub struct FsOpenParams {
+    @std.Json(rename: "handleId") pub handle_id: str,
+    pub path: @codex-utils-path-uri@.PathUri,
+    pub mode: FsOpenMode = .Read,
+    pub sandbox: Option<@codex-file-system@.FileSystemSandboxContext>,
+}
+
+@derive(std.Json)
+pub struct WireFsOpenParams {
+    @std.Json(rename: "handleId") pub handle_id: str,
+    pub path: @codex-utils-path-uri@.PathUri,
+    pub mode: FsOpenMode = .Read,
+    pub sandbox: Option<@codex-file-system@.WireFileSystemSandboxContext> = .None,
+}
+
+pub fn WireFsOpenParams.from_request(req: FsOpenParams) -> WireFsOpenParams {
+    let sandbox: Option<@codex-file-system@.WireFileSystemSandboxContext> = match req.sandbox {
+        .Some(s) => .Some(@codex-file-system@.WireFileSystemSandboxContext.from_context(s)),
+        .None => .None,
+    }
+    WireFsOpenParams {
+        handle_id: req.handle_id.clone(),
+        path: req.path.clone(),
+        mode: req.mode,
+        sandbox: move sandbox,
+    }
+}
+
+pub fn WireFsOpenParams.try_into_request(
+    move wire: WireFsOpenParams,
+    resolve: @codex-file-system@.WireFileSystemSandboxContext -> Result<@codex-file-system@.FileSystemSandboxContext, JSONRPCErrorError>,
+) -> Result<FsOpenParams, JSONRPCErrorError> {
+    let sandbox: Option<@codex-file-system@.FileSystemSandboxContext> = match wire.sandbox {
+        .Some(w) => match resolve(w) {
+            .Ok(s) => .Some(move s),
+            .Err(e) => return .Err(move e),
+        },
+        .None => .None,
+    }
+    .Ok(FsOpenParams {
+        handle_id: move wire.handle_id,
+        path: move wire.path,
+        mode: wire.mode,
+        sandbox: move sandbox,
+    })
+}
+
+@derive(std.Eq, std.Json)
+pub struct FsOpenResponse {
+    @std.Json(rename: "handleId") pub handle_id: str,
+}
+
+@derive(std.Eq, std.Json)
+pub struct FsReadBlockParams {
+    @std.Json(rename: "handleId") pub handle_id: str,
+    pub offset: u64,
+    pub len: u64,
+}
+
+@derive(std.Eq, std.Json)
+pub struct FsReadBlockResponse {
+    pub chunk: ByteChunk,
+    pub eof: bool,
+}
+
+@derive(std.Eq, std.Json)
+pub struct FsWriteBlockParams {
+    @std.Json(rename: "handleId") pub handle_id: str,
+    pub offset: u64,
+    pub chunk: ByteChunk,
+}
+
+@derive(std.Eq, std.Json)
+pub struct FsWriteBlockResponse {}
+
+@derive(std.Eq, std.Json)
+pub struct FsCloseParams {
+    @std.Json(rename: "handleId") pub handle_id: str,
+}
+
+@derive(std.Eq, std.Json)
+pub struct FsCloseResponse {}
+
+@derive(std.Eq)
+pub struct FsWriteFileParams {
+    pub path: @codex-utils-path-uri@.PathUri,
+    pub data_base64: str,
+    pub follow_symlinks: Option<bool> = .None,
+    pub sandbox: Option<@codex-file-system@.FileSystemSandboxContext> = .None,
+}
+
+@derive(std.Json)
+priv struct RawFsWriteFileParams {
+    path: @codex-utils-path-uri@.PathUri,
+    @std.Json(rename: "dataBase64") data_base64: str,
+    @std.Json(rename: "followSymlinks") follow_symlinks: Option<bool> = .None,
+    sandbox: Option<@codex-file-system@.FileSystemSandboxContext>,
+}
+
+impl std.Json for FsWriteFileParams {
+    fn to_json(x: Self, mut out: [u8], mut at: u64) {
+        std.json.put(mut out, mut at, "{")
+        let comma = false
+        esp_write_field("path", x.path, mut comma, mut out, mut at)
+        esp_write_field("dataBase64", x.data_base64, mut comma, mut out, mut at)
+        esp_write_opt_skip_none("followSymlinks", x.follow_symlinks, mut comma, mut out, mut at)
+        esp_write_opt_field("sandbox", x.sandbox, mut comma, mut out, mut at)
+        std.json.put(mut out, mut at, "}")
+    }
+
+    fn from_json(bytes: [u8], mut at: u64) -> Self fails { std.json.Bad } {
+        FsWriteFileParams.from_json_at(bytes, mut at, 0)?
+    }
+
+    fn from_json_at(bytes: [u8], mut at: u64, depth: u64) -> Self fails { std.json.Bad } {
+        let raw = RawFsWriteFileParams.from_json_at(bytes, mut at, depth)?
+        FsWriteFileParams {
+            path: move raw.path,
+            data_base64: move raw.data_base64,
+            follow_symlinks: raw.follow_symlinks,
+            sandbox: move raw.sandbox,
+        }
+    }
+
+    fn absent() -> Self fails { std.json.Bad } {
+        fail esp_wire_error(0, "FsWriteFileParams")
+    }
+}
+
+pub struct WireFsWriteFileParams {
+    pub path: @codex-utils-path-uri@.PathUri,
+    pub data_base64: str,
+    pub follow_symlinks: Option<bool> = .None,
+    pub sandbox: Option<@codex-file-system@.WireFileSystemSandboxContext> = .None,
+}
+
+@derive(std.Json)
+priv struct RawWireFsWriteFileParams {
+    path: @codex-utils-path-uri@.PathUri,
+    @std.Json(rename: "dataBase64") data_base64: str,
+    @std.Json(rename: "followSymlinks") follow_symlinks: Option<bool> = .None,
+    sandbox: Option<@codex-file-system@.WireFileSystemSandboxContext> = .None,
+}
+
+impl std.Json for WireFsWriteFileParams {
+    fn to_json(x: Self, mut out: [u8], mut at: u64) {
+        std.json.put(mut out, mut at, "{")
+        let comma = false
+        esp_write_field("path", x.path, mut comma, mut out, mut at)
+        esp_write_field("dataBase64", x.data_base64, mut comma, mut out, mut at)
+        esp_write_opt_skip_none("followSymlinks", x.follow_symlinks, mut comma, mut out, mut at)
+        esp_write_opt_field("sandbox", x.sandbox, mut comma, mut out, mut at)
+        std.json.put(mut out, mut at, "}")
+    }
+
+    fn from_json(bytes: [u8], mut at: u64) -> Self fails { std.json.Bad } {
+        WireFsWriteFileParams.from_json_at(bytes, mut at, 0)?
+    }
+
+    fn from_json_at(bytes: [u8], mut at: u64, depth: u64) -> Self fails { std.json.Bad } {
+        let raw = RawWireFsWriteFileParams.from_json_at(bytes, mut at, depth)?
+        WireFsWriteFileParams {
+            path: move raw.path,
+            data_base64: move raw.data_base64,
+            follow_symlinks: raw.follow_symlinks,
+            sandbox: move raw.sandbox,
+        }
+    }
+
+    fn absent() -> Self fails { std.json.Bad } {
+        fail esp_wire_error(0, "WireFsWriteFileParams")
+    }
+}
+
+pub fn WireFsWriteFileParams.from_request(req: FsWriteFileParams) -> WireFsWriteFileParams {
+    let sandbox: Option<@codex-file-system@.WireFileSystemSandboxContext> = match req.sandbox {
+        .Some(s) => .Some(@codex-file-system@.WireFileSystemSandboxContext.from_context(s)),
+        .None => .None,
+    }
+    WireFsWriteFileParams {
+        path: req.path.clone(),
+        data_base64: req.data_base64.clone(),
+        follow_symlinks: req.follow_symlinks,
+        sandbox: move sandbox,
+    }
+}
+
+pub fn WireFsWriteFileParams.try_into_request(
+    move wire: WireFsWriteFileParams,
+    resolve: @codex-file-system@.WireFileSystemSandboxContext -> Result<@codex-file-system@.FileSystemSandboxContext, JSONRPCErrorError>,
+) -> Result<FsWriteFileParams, JSONRPCErrorError> {
+    let sandbox: Option<@codex-file-system@.FileSystemSandboxContext> = match wire.sandbox {
+        .Some(w) => match resolve(w) {
+            .Ok(s) => .Some(move s),
+            .Err(e) => return .Err(move e),
+        },
+        .None => .None,
+    }
+    .Ok(FsWriteFileParams {
+        path: move wire.path,
+        data_base64: move wire.data_base64,
+        follow_symlinks: wire.follow_symlinks,
+        sandbox: move sandbox,
+    })
+}
+
+@derive(std.Eq, std.Json)
+pub struct FsWriteFileResponse {}
+
+@derive(std.Eq)
+pub struct FsCreateDirectoryParams {
+    pub path: @codex-utils-path-uri@.PathUri,
+    pub recursive: Option<bool> = .None,
+    pub follow_symlinks: Option<bool> = .None,
+    pub sandbox: Option<@codex-file-system@.FileSystemSandboxContext> = .None,
+}
+
+@derive(std.Json)
+priv struct RawFsCreateDirectoryParams {
+    path: @codex-utils-path-uri@.PathUri,
+    recursive: Option<bool>,
+    @std.Json(rename: "followSymlinks") follow_symlinks: Option<bool> = .None,
+    sandbox: Option<@codex-file-system@.FileSystemSandboxContext>,
+}
+
+impl std.Json for FsCreateDirectoryParams {
+    fn to_json(x: Self, mut out: [u8], mut at: u64) {
+        std.json.put(mut out, mut at, "{")
+        let comma = false
+        esp_write_field("path", x.path, mut comma, mut out, mut at)
+        esp_write_opt_field("recursive", x.recursive, mut comma, mut out, mut at)
+        esp_write_opt_skip_none("followSymlinks", x.follow_symlinks, mut comma, mut out, mut at)
+        esp_write_opt_field("sandbox", x.sandbox, mut comma, mut out, mut at)
+        std.json.put(mut out, mut at, "}")
+    }
+
+    fn from_json(bytes: [u8], mut at: u64) -> Self fails { std.json.Bad } {
+        FsCreateDirectoryParams.from_json_at(bytes, mut at, 0)?
+    }
+
+    fn from_json_at(bytes: [u8], mut at: u64, depth: u64) -> Self fails { std.json.Bad } {
+        let raw = RawFsCreateDirectoryParams.from_json_at(bytes, mut at, depth)?
+        FsCreateDirectoryParams {
+            path: move raw.path,
+            recursive: raw.recursive,
+            follow_symlinks: raw.follow_symlinks,
+            sandbox: move raw.sandbox,
+        }
+    }
+
+    fn absent() -> Self fails { std.json.Bad } {
+        fail esp_wire_error(0, "FsCreateDirectoryParams")
+    }
+}
+
+pub struct WireFsCreateDirectoryParams {
+    pub path: @codex-utils-path-uri@.PathUri,
+    pub recursive: Option<bool> = .None,
+    pub follow_symlinks: Option<bool> = .None,
+    pub sandbox: Option<@codex-file-system@.WireFileSystemSandboxContext> = .None,
+}
+
+@derive(std.Json)
+priv struct RawWireFsCreateDirectoryParams {
+    path: @codex-utils-path-uri@.PathUri,
+    recursive: Option<bool>,
+    @std.Json(rename: "followSymlinks") follow_symlinks: Option<bool> = .None,
+    sandbox: Option<@codex-file-system@.WireFileSystemSandboxContext> = .None,
+}
+
+impl std.Json for WireFsCreateDirectoryParams {
+    fn to_json(x: Self, mut out: [u8], mut at: u64) {
+        std.json.put(mut out, mut at, "{")
+        let comma = false
+        esp_write_field("path", x.path, mut comma, mut out, mut at)
+        esp_write_opt_field("recursive", x.recursive, mut comma, mut out, mut at)
+        esp_write_opt_skip_none("followSymlinks", x.follow_symlinks, mut comma, mut out, mut at)
+        esp_write_opt_field("sandbox", x.sandbox, mut comma, mut out, mut at)
+        std.json.put(mut out, mut at, "}")
+    }
+
+    fn from_json(bytes: [u8], mut at: u64) -> Self fails { std.json.Bad } {
+        WireFsCreateDirectoryParams.from_json_at(bytes, mut at, 0)?
+    }
+
+    fn from_json_at(bytes: [u8], mut at: u64, depth: u64) -> Self fails { std.json.Bad } {
+        let raw = RawWireFsCreateDirectoryParams.from_json_at(bytes, mut at, depth)?
+        WireFsCreateDirectoryParams {
+            path: move raw.path,
+            recursive: raw.recursive,
+            follow_symlinks: raw.follow_symlinks,
+            sandbox: move raw.sandbox,
+        }
+    }
+
+    fn absent() -> Self fails { std.json.Bad } {
+        fail esp_wire_error(0, "WireFsCreateDirectoryParams")
+    }
+}
+
+pub fn WireFsCreateDirectoryParams.from_request(req: FsCreateDirectoryParams) -> WireFsCreateDirectoryParams {
+    let sandbox: Option<@codex-file-system@.WireFileSystemSandboxContext> = match req.sandbox {
+        .Some(s) => .Some(@codex-file-system@.WireFileSystemSandboxContext.from_context(s)),
+        .None => .None,
+    }
+    WireFsCreateDirectoryParams {
+        path: req.path.clone(),
+        recursive: req.recursive,
+        follow_symlinks: req.follow_symlinks,
+        sandbox: move sandbox,
+    }
+}
+
+pub fn WireFsCreateDirectoryParams.try_into_request(
+    move wire: WireFsCreateDirectoryParams,
+    resolve: @codex-file-system@.WireFileSystemSandboxContext -> Result<@codex-file-system@.FileSystemSandboxContext, JSONRPCErrorError>,
+) -> Result<FsCreateDirectoryParams, JSONRPCErrorError> {
+    let sandbox: Option<@codex-file-system@.FileSystemSandboxContext> = match wire.sandbox {
+        .Some(w) => match resolve(w) {
+            .Ok(s) => .Some(move s),
+            .Err(e) => return .Err(move e),
+        },
+        .None => .None,
+    }
+    .Ok(FsCreateDirectoryParams {
+        path: move wire.path,
+        recursive: wire.recursive,
+        follow_symlinks: wire.follow_symlinks,
+        sandbox: move sandbox,
+    })
+}
+
+@derive(std.Eq, std.Json)
+pub struct FsCreateDirectoryResponse {}
+
+@derive(std.Eq)
+pub struct FsGetMetadataParams {
+    pub path: @codex-utils-path-uri@.PathUri,
+    pub follow_symlinks: Option<bool> = .None,
+    pub sandbox: Option<@codex-file-system@.FileSystemSandboxContext> = .None,
+}
+
+@derive(std.Json)
+priv struct RawFsGetMetadataParams {
+    path: @codex-utils-path-uri@.PathUri,
+    @std.Json(rename: "followSymlinks") follow_symlinks: Option<bool> = .None,
+    sandbox: Option<@codex-file-system@.FileSystemSandboxContext>,
+}
+
+impl std.Json for FsGetMetadataParams {
+    fn to_json(x: Self, mut out: [u8], mut at: u64) {
+        std.json.put(mut out, mut at, "{")
+        let comma = false
+        esp_write_field("path", x.path, mut comma, mut out, mut at)
+        esp_write_opt_skip_none("followSymlinks", x.follow_symlinks, mut comma, mut out, mut at)
+        esp_write_opt_field("sandbox", x.sandbox, mut comma, mut out, mut at)
+        std.json.put(mut out, mut at, "}")
+    }
+
+    fn from_json(bytes: [u8], mut at: u64) -> Self fails { std.json.Bad } {
+        FsGetMetadataParams.from_json_at(bytes, mut at, 0)?
+    }
+
+    fn from_json_at(bytes: [u8], mut at: u64, depth: u64) -> Self fails { std.json.Bad } {
+        let raw = RawFsGetMetadataParams.from_json_at(bytes, mut at, depth)?
+        FsGetMetadataParams {
+            path: move raw.path,
+            follow_symlinks: raw.follow_symlinks,
+            sandbox: move raw.sandbox,
+        }
+    }
+
+    fn absent() -> Self fails { std.json.Bad } {
+        fail esp_wire_error(0, "FsGetMetadataParams")
+    }
+}
+
+pub struct WireFsGetMetadataParams {
+    pub path: @codex-utils-path-uri@.PathUri,
+    pub follow_symlinks: Option<bool> = .None,
+    pub sandbox: Option<@codex-file-system@.WireFileSystemSandboxContext> = .None,
+}
+
+@derive(std.Json)
+priv struct RawWireFsGetMetadataParams {
+    path: @codex-utils-path-uri@.PathUri,
+    @std.Json(rename: "followSymlinks") follow_symlinks: Option<bool> = .None,
+    sandbox: Option<@codex-file-system@.WireFileSystemSandboxContext> = .None,
+}
+
+impl std.Json for WireFsGetMetadataParams {
+    fn to_json(x: Self, mut out: [u8], mut at: u64) {
+        std.json.put(mut out, mut at, "{")
+        let comma = false
+        esp_write_field("path", x.path, mut comma, mut out, mut at)
+        esp_write_opt_skip_none("followSymlinks", x.follow_symlinks, mut comma, mut out, mut at)
+        esp_write_opt_field("sandbox", x.sandbox, mut comma, mut out, mut at)
+        std.json.put(mut out, mut at, "}")
+    }
+
+    fn from_json(bytes: [u8], mut at: u64) -> Self fails { std.json.Bad } {
+        WireFsGetMetadataParams.from_json_at(bytes, mut at, 0)?
+    }
+
+    fn from_json_at(bytes: [u8], mut at: u64, depth: u64) -> Self fails { std.json.Bad } {
+        let raw = RawWireFsGetMetadataParams.from_json_at(bytes, mut at, depth)?
+        WireFsGetMetadataParams {
+            path: move raw.path,
+            follow_symlinks: raw.follow_symlinks,
+            sandbox: move raw.sandbox,
+        }
+    }
+
+    fn absent() -> Self fails { std.json.Bad } {
+        fail esp_wire_error(0, "WireFsGetMetadataParams")
+    }
+}
+
+pub fn WireFsGetMetadataParams.from_request(req: FsGetMetadataParams) -> WireFsGetMetadataParams {
+    let sandbox: Option<@codex-file-system@.WireFileSystemSandboxContext> = match req.sandbox {
+        .Some(s) => .Some(@codex-file-system@.WireFileSystemSandboxContext.from_context(s)),
+        .None => .None,
+    }
+    WireFsGetMetadataParams {
+        path: req.path.clone(),
+        follow_symlinks: req.follow_symlinks,
+        sandbox: move sandbox,
+    }
+}
+
+pub fn WireFsGetMetadataParams.try_into_request(
+    move wire: WireFsGetMetadataParams,
+    resolve: @codex-file-system@.WireFileSystemSandboxContext -> Result<@codex-file-system@.FileSystemSandboxContext, JSONRPCErrorError>,
+) -> Result<FsGetMetadataParams, JSONRPCErrorError> {
+    let sandbox: Option<@codex-file-system@.FileSystemSandboxContext> = match wire.sandbox {
+        .Some(w) => match resolve(w) {
+            .Ok(s) => .Some(move s),
+            .Err(e) => return .Err(move e),
+        },
+        .None => .None,
+    }
+    .Ok(FsGetMetadataParams {
+        path: move wire.path,
+        follow_symlinks: wire.follow_symlinks,
+        sandbox: move sandbox,
+    })
+}
+
+@derive(std.Eq)
+pub struct FsGetMetadataBatchParams {
+    pub paths: Vec<@codex-utils-path-uri@.PathUri>,
+    pub follow_symlinks: Option<bool> = .None,
+    pub sandbox: Option<@codex-file-system@.FileSystemSandboxContext> = .None,
+}
+
+@derive(std.Json)
+priv struct RawFsGetMetadataBatchParams {
+    paths: Vec<@codex-utils-path-uri@.PathUri>,
+    @std.Json(rename: "followSymlinks") follow_symlinks: Option<bool> = .None,
+    sandbox: Option<@codex-file-system@.FileSystemSandboxContext>,
+}
+
+impl std.Json for FsGetMetadataBatchParams {
+    fn to_json(x: Self, mut out: [u8], mut at: u64) {
+        std.json.put(mut out, mut at, "{")
+        let comma = false
+        esp_write_field("paths", x.paths, mut comma, mut out, mut at)
+        esp_write_opt_skip_none("followSymlinks", x.follow_symlinks, mut comma, mut out, mut at)
+        esp_write_opt_field("sandbox", x.sandbox, mut comma, mut out, mut at)
+        std.json.put(mut out, mut at, "}")
+    }
+
+    fn from_json(bytes: [u8], mut at: u64) -> Self fails { std.json.Bad } {
+        FsGetMetadataBatchParams.from_json_at(bytes, mut at, 0)?
+    }
+
+    fn from_json_at(bytes: [u8], mut at: u64, depth: u64) -> Self fails { std.json.Bad } {
+        let raw = RawFsGetMetadataBatchParams.from_json_at(bytes, mut at, depth)?
+        FsGetMetadataBatchParams {
+            paths: move raw.paths,
+            follow_symlinks: raw.follow_symlinks,
+            sandbox: move raw.sandbox,
+        }
+    }
+
+    fn absent() -> Self fails { std.json.Bad } {
+        fail esp_wire_error(0, "FsGetMetadataBatchParams")
+    }
+}
+
+/// Serde-compatible Result<FileMetadata, JSONRPCErrorError> wire entry: {"Ok": ...} or {"Err": ...}.
+@derive(std.Eq)
+pub enum MetadataBatchEntry {
+    Ok(@codex-file-system@.FileMetadata),
+    Err(JSONRPCErrorError),
+}
+
+@derive(std.Json)
+priv struct MetadataBatchOk {
+    @std.Json(rename: "Ok") ok: @codex-file-system@.FileMetadata,
+}
+
+@derive(std.Json)
+priv struct MetadataBatchErr {
+    @std.Json(rename: "Err") err: JSONRPCErrorError,
+}
+
+impl std.Json for MetadataBatchEntry {
+    fn to_json(x: Self, mut out: [u8], mut at: u64) {
+        match x {
+            .Ok(meta) => {
+                std.json.put(mut out, mut at, "{\"Ok\":")
+                meta.to_json(mut out, mut at)
+                std.json.put(mut out, mut at, "}")
+            },
+            .Err(err) => {
+                std.json.put(mut out, mut at, "{\"Err\":")
+                err.to_json(mut out, mut at)
+                std.json.put(mut out, mut at, "}")
+            },
+        }
+    }
+
+    fn from_json(bytes: [u8], mut at: u64) -> Self fails { std.json.Bad } {
+        MetadataBatchEntry.from_json_at(bytes, mut at, 0)?
+    }
+
+    fn from_json_at(bytes: [u8], mut at: u64, depth: u64) -> Self fails { std.json.Bad } {
+        let start = at
+        let pos = start
+        if (try MetadataBatchOk.from_json_at(bytes, mut pos, depth)) is .Ok(v) {
+            at = pos
+            return .Ok(move v.ok)
+        }
+        let pos2 = start
+        let e = MetadataBatchErr.from_json_at(bytes, mut pos2, depth)?
+        at = pos2
+        .Err(move e.err)
+    }
+
+    fn absent() -> Self fails { std.json.Bad } {
+        fail esp_wire_error(0, "MetadataBatchEntry")
+    }
+}
+
+@derive(std.Eq, std.Json)
+pub struct FsGetMetadataBatchResponse {
+    pub results: Vec<MetadataBatchEntry>,
+}
+
+/// One unsandboxed metadata observation per connection. A newer id supersedes the prior watch.
+@derive(std.Eq, std.Json)
+pub struct FsWatchMissingParams {
+    @std.Json(rename: "watchId") pub watch_id: u64,
+    pub missing: Vec<@codex-utils-path-uri@.PathUri>,
+    pub present: Option<@codex-utils-path-uri@.PathUri>,
+}
+
+@derive(std.Eq, std.Json)
+pub struct FsWatchMissingResponse {
+    pub watching: bool,
+}
+
+@derive(std.Eq, std.Json)
+pub struct FsMissingChangedNotification {
+    @std.Json(rename: "watchId") pub watch_id: u64,
+}
+
+@derive(std.Eq, std.Json)
+pub struct FsGetMetadataResponse {
+    @std.Json(rename: "isDirectory") pub is_directory: bool,
+    @std.Json(rename: "isFile") pub is_file: bool,
+    @std.Json(rename: "isSymlink") pub is_symlink: bool,
+    pub size: u64,
+    @std.Json(rename: "createdAtMs") pub created_at_ms: i64,
+    @std.Json(rename: "modifiedAtMs") pub modified_at_ms: i64,
+}
+
+@derive(std.Eq, std.Json)
+pub struct FsCanonicalizeParams {
+    pub path: @codex-utils-path-uri@.PathUri,
+    pub sandbox: Option<@codex-file-system@.FileSystemSandboxContext>,
+}
+
+@derive(std.Json)
+pub struct WireFsCanonicalizeParams {
+    pub path: @codex-utils-path-uri@.PathUri,
+    pub sandbox: Option<@codex-file-system@.WireFileSystemSandboxContext> = .None,
+}
+
+pub fn WireFsCanonicalizeParams.from_request(req: FsCanonicalizeParams) -> WireFsCanonicalizeParams {
+    let sandbox: Option<@codex-file-system@.WireFileSystemSandboxContext> = match req.sandbox {
+        .Some(s) => .Some(@codex-file-system@.WireFileSystemSandboxContext.from_context(s)),
+        .None => .None,
+    }
+    WireFsCanonicalizeParams { path: req.path.clone(), sandbox: move sandbox }
+}
+
+pub fn WireFsCanonicalizeParams.try_into_request(
+    move wire: WireFsCanonicalizeParams,
+    resolve: @codex-file-system@.WireFileSystemSandboxContext -> Result<@codex-file-system@.FileSystemSandboxContext, JSONRPCErrorError>,
+) -> Result<FsCanonicalizeParams, JSONRPCErrorError> {
+    let sandbox: Option<@codex-file-system@.FileSystemSandboxContext> = match wire.sandbox {
+        .Some(w) => match resolve(w) {
+            .Ok(s) => .Some(move s),
+            .Err(e) => return .Err(move e),
+        },
+        .None => .None,
+    }
+    .Ok(FsCanonicalizeParams { path: move wire.path, sandbox: move sandbox })
+}
+
+@derive(std.Eq, std.Json)
+pub struct FsCanonicalizeResponse {
+    pub path: @codex-utils-path-uri@.PathUri,
+}
+
+@derive(std.Eq, std.Json)
+pub struct FsReadDirectoryParams {
+    pub path: @codex-utils-path-uri@.PathUri,
+    pub sandbox: Option<@codex-file-system@.FileSystemSandboxContext>,
+}
+
+@derive(std.Json)
+pub struct WireFsReadDirectoryParams {
+    pub path: @codex-utils-path-uri@.PathUri,
+    pub sandbox: Option<@codex-file-system@.WireFileSystemSandboxContext> = .None,
+}
+
+pub fn WireFsReadDirectoryParams.from_request(req: FsReadDirectoryParams) -> WireFsReadDirectoryParams {
+    let sandbox: Option<@codex-file-system@.WireFileSystemSandboxContext> = match req.sandbox {
+        .Some(s) => .Some(@codex-file-system@.WireFileSystemSandboxContext.from_context(s)),
+        .None => .None,
+    }
+    WireFsReadDirectoryParams { path: req.path.clone(), sandbox: move sandbox }
+}
+
+pub fn WireFsReadDirectoryParams.try_into_request(
+    move wire: WireFsReadDirectoryParams,
+    resolve: @codex-file-system@.WireFileSystemSandboxContext -> Result<@codex-file-system@.FileSystemSandboxContext, JSONRPCErrorError>,
+) -> Result<FsReadDirectoryParams, JSONRPCErrorError> {
+    let sandbox: Option<@codex-file-system@.FileSystemSandboxContext> = match wire.sandbox {
+        .Some(w) => match resolve(w) {
+            .Ok(s) => .Some(move s),
+            .Err(e) => return .Err(move e),
+        },
+        .None => .None,
+    }
+    .Ok(FsReadDirectoryParams { path: move wire.path, sandbox: move sandbox })
+}
+
+@derive(std.Eq, std.Json)
+pub struct FsReadDirectoryEntry {
+    @std.Json(rename: "fileName") pub file_name: str,
+    @std.Json(rename: "isDirectory") pub is_directory: bool,
+    @std.Json(rename: "isFile") pub is_file: bool,
+}
+
+@derive(std.Eq, std.Json)
+pub struct FsReadDirectoryResponse {
+    pub entries: Vec<FsReadDirectoryEntry>,
+}
+
+@derive(std.Eq, std.Json)
+pub struct FsWalkParams {
+    pub path: @codex-utils-path-uri@.PathUri,
+    pub options: @codex-file-system@.WalkOptions,
+    pub sandbox: Option<@codex-file-system@.FileSystemSandboxContext>,
+}
+
+@derive(std.Json)
+pub struct WireFsWalkParams {
+    pub path: @codex-utils-path-uri@.PathUri,
+    pub options: @codex-file-system@.WalkOptions,
+    pub sandbox: Option<@codex-file-system@.WireFileSystemSandboxContext> = .None,
+}
+
+pub fn WireFsWalkParams.from_request(req: FsWalkParams) -> WireFsWalkParams {
+    let sandbox: Option<@codex-file-system@.WireFileSystemSandboxContext> = match req.sandbox {
+        .Some(s) => .Some(@codex-file-system@.WireFileSystemSandboxContext.from_context(s)),
+        .None => .None,
+    }
+    WireFsWalkParams { path: req.path.clone(), options: req.options, sandbox: move sandbox }
+}
+
+pub fn WireFsWalkParams.try_into_request(
+    move wire: WireFsWalkParams,
+    resolve: @codex-file-system@.WireFileSystemSandboxContext -> Result<@codex-file-system@.FileSystemSandboxContext, JSONRPCErrorError>,
+) -> Result<FsWalkParams, JSONRPCErrorError> {
+    let sandbox: Option<@codex-file-system@.FileSystemSandboxContext> = match wire.sandbox {
+        .Some(w) => match resolve(w) {
+            .Ok(s) => .Some(move s),
+            .Err(e) => return .Err(move e),
+        },
+        .None => .None,
+    }
+    .Ok(FsWalkParams { path: move wire.path, options: wire.options, sandbox: move sandbox })
+}
+
+@derive(std.Eq)
+pub struct FsRemoveParams {
+    pub path: @codex-utils-path-uri@.PathUri,
+    pub recursive: Option<bool> = .None,
+    pub force: Option<bool> = .None,
+    pub follow_symlinks: Option<bool> = .None,
+    pub sandbox: Option<@codex-file-system@.FileSystemSandboxContext> = .None,
+}
+
+@derive(std.Json)
+priv struct RawFsRemoveParams {
+    path: @codex-utils-path-uri@.PathUri,
+    recursive: Option<bool>,
+    force: Option<bool>,
+    @std.Json(rename: "followSymlinks") follow_symlinks: Option<bool> = .None,
+    sandbox: Option<@codex-file-system@.FileSystemSandboxContext>,
+}
+
+impl std.Json for FsRemoveParams {
+    fn to_json(x: Self, mut out: [u8], mut at: u64) {
+        std.json.put(mut out, mut at, "{")
+        let comma = false
+        esp_write_field("path", x.path, mut comma, mut out, mut at)
+        esp_write_opt_field("recursive", x.recursive, mut comma, mut out, mut at)
+        esp_write_opt_field("force", x.force, mut comma, mut out, mut at)
+        esp_write_opt_skip_none("followSymlinks", x.follow_symlinks, mut comma, mut out, mut at)
+        esp_write_opt_field("sandbox", x.sandbox, mut comma, mut out, mut at)
+        std.json.put(mut out, mut at, "}")
+    }
+
+    fn from_json(bytes: [u8], mut at: u64) -> Self fails { std.json.Bad } {
+        FsRemoveParams.from_json_at(bytes, mut at, 0)?
+    }
+
+    fn from_json_at(bytes: [u8], mut at: u64, depth: u64) -> Self fails { std.json.Bad } {
+        let raw = RawFsRemoveParams.from_json_at(bytes, mut at, depth)?
+        FsRemoveParams {
+            path: move raw.path,
+            recursive: raw.recursive,
+            force: raw.force,
+            follow_symlinks: raw.follow_symlinks,
+            sandbox: move raw.sandbox,
+        }
+    }
+
+    fn absent() -> Self fails { std.json.Bad } {
+        fail esp_wire_error(0, "FsRemoveParams")
+    }
+}
+
+pub struct WireFsRemoveParams {
+    pub path: @codex-utils-path-uri@.PathUri,
+    pub recursive: Option<bool> = .None,
+    pub force: Option<bool> = .None,
+    pub follow_symlinks: Option<bool> = .None,
+    pub sandbox: Option<@codex-file-system@.WireFileSystemSandboxContext> = .None,
+}
+
+@derive(std.Json)
+priv struct RawWireFsRemoveParams {
+    path: @codex-utils-path-uri@.PathUri,
+    recursive: Option<bool>,
+    force: Option<bool>,
+    @std.Json(rename: "followSymlinks") follow_symlinks: Option<bool> = .None,
+    sandbox: Option<@codex-file-system@.WireFileSystemSandboxContext> = .None,
+}
+
+impl std.Json for WireFsRemoveParams {
+    fn to_json(x: Self, mut out: [u8], mut at: u64) {
+        std.json.put(mut out, mut at, "{")
+        let comma = false
+        esp_write_field("path", x.path, mut comma, mut out, mut at)
+        esp_write_opt_field("recursive", x.recursive, mut comma, mut out, mut at)
+        esp_write_opt_field("force", x.force, mut comma, mut out, mut at)
+        esp_write_opt_skip_none("followSymlinks", x.follow_symlinks, mut comma, mut out, mut at)
+        esp_write_opt_field("sandbox", x.sandbox, mut comma, mut out, mut at)
+        std.json.put(mut out, mut at, "}")
+    }
+
+    fn from_json(bytes: [u8], mut at: u64) -> Self fails { std.json.Bad } {
+        WireFsRemoveParams.from_json_at(bytes, mut at, 0)?
+    }
+
+    fn from_json_at(bytes: [u8], mut at: u64, depth: u64) -> Self fails { std.json.Bad } {
+        let raw = RawWireFsRemoveParams.from_json_at(bytes, mut at, depth)?
+        WireFsRemoveParams {
+            path: move raw.path,
+            recursive: raw.recursive,
+            force: raw.force,
+            follow_symlinks: raw.follow_symlinks,
+            sandbox: move raw.sandbox,
+        }
+    }
+
+    fn absent() -> Self fails { std.json.Bad } {
+        fail esp_wire_error(0, "WireFsRemoveParams")
+    }
+}
+
+pub fn WireFsRemoveParams.from_request(req: FsRemoveParams) -> WireFsRemoveParams {
+    let sandbox: Option<@codex-file-system@.WireFileSystemSandboxContext> = match req.sandbox {
+        .Some(s) => .Some(@codex-file-system@.WireFileSystemSandboxContext.from_context(s)),
+        .None => .None,
+    }
+    WireFsRemoveParams {
+        path: req.path.clone(),
+        recursive: req.recursive,
+        force: req.force,
+        follow_symlinks: req.follow_symlinks,
+        sandbox: move sandbox,
+    }
+}
+
+pub fn WireFsRemoveParams.try_into_request(
+    move wire: WireFsRemoveParams,
+    resolve: @codex-file-system@.WireFileSystemSandboxContext -> Result<@codex-file-system@.FileSystemSandboxContext, JSONRPCErrorError>,
+) -> Result<FsRemoveParams, JSONRPCErrorError> {
+    let sandbox: Option<@codex-file-system@.FileSystemSandboxContext> = match wire.sandbox {
+        .Some(w) => match resolve(w) {
+            .Ok(s) => .Some(move s),
+            .Err(e) => return .Err(move e),
+        },
+        .None => .None,
+    }
+    .Ok(FsRemoveParams {
+        path: move wire.path,
+        recursive: wire.recursive,
+        force: wire.force,
+        follow_symlinks: wire.follow_symlinks,
+        sandbox: move sandbox,
+    })
+}
+
+@derive(std.Eq, std.Json)
+pub struct FsRemoveResponse {}
+
+@derive(std.Eq, std.Json)
+pub struct FsCopyParams {
+    @std.Json(rename: "sourcePath") pub source_path: @codex-utils-path-uri@.PathUri,
+    @std.Json(rename: "destinationPath") pub destination_path: @codex-utils-path-uri@.PathUri,
+    pub recursive: bool,
+    pub sandbox: Option<@codex-file-system@.FileSystemSandboxContext>,
+}
+
+@derive(std.Json)
+pub struct WireFsCopyParams {
+    @std.Json(rename: "sourcePath") pub source_path: @codex-utils-path-uri@.PathUri,
+    @std.Json(rename: "destinationPath") pub destination_path: @codex-utils-path-uri@.PathUri,
+    pub recursive: bool,
+    pub sandbox: Option<@codex-file-system@.WireFileSystemSandboxContext> = .None,
+}
+
+pub fn WireFsCopyParams.from_request(req: FsCopyParams) -> WireFsCopyParams {
+    let sandbox: Option<@codex-file-system@.WireFileSystemSandboxContext> = match req.sandbox {
+        .Some(s) => .Some(@codex-file-system@.WireFileSystemSandboxContext.from_context(s)),
+        .None => .None,
+    }
+    WireFsCopyParams {
+        source_path: req.source_path.clone(),
+        destination_path: req.destination_path.clone(),
+        recursive: req.recursive,
+        sandbox: move sandbox,
+    }
+}
+
+pub fn WireFsCopyParams.try_into_request(
+    move wire: WireFsCopyParams,
+    resolve: @codex-file-system@.WireFileSystemSandboxContext -> Result<@codex-file-system@.FileSystemSandboxContext, JSONRPCErrorError>,
+) -> Result<FsCopyParams, JSONRPCErrorError> {
+    let sandbox: Option<@codex-file-system@.FileSystemSandboxContext> = match wire.sandbox {
+        .Some(w) => match resolve(w) {
+            .Ok(s) => .Some(move s),
+            .Err(e) => return .Err(move e),
+        },
+        .None => .None,
+    }
+    .Ok(FsCopyParams {
+        source_path: move wire.source_path,
+        destination_path: move wire.destination_path,
+        recursive: wire.recursive,
+        sandbox: move sandbox,
+    })
+}
+
+@derive(std.Eq, std.Json)
+pub struct FsCopyResponse {}
+
+// ============ Capability Discovery V1 ============
+
+/// One caller-selected capability root.
+@derive(std.Eq, std.Json)
+pub struct CapabilityRootDiscoverRequest {
+    pub id: str,
+    pub path: @codex-utils-path-uri@.PathUri,
+    pub sandbox: Option<@codex-file-system@.FileSystemSandboxContext> = .None,
+}
+
+@derive(std.Json)
+pub struct WireCapabilityRootDiscoverRequest {
+    pub id: str,
+    pub path: @codex-utils-path-uri@.PathUri,
+    pub sandbox: Option<@codex-file-system@.WireFileSystemSandboxContext> = .None,
+}
+
+pub fn WireCapabilityRootDiscoverRequest.try_into_request(
+    move wire: WireCapabilityRootDiscoverRequest,
+    resolve: @codex-file-system@.WireFileSystemSandboxContext -> Result<@codex-file-system@.FileSystemSandboxContext, JSONRPCErrorError>,
+) -> Result<CapabilityRootDiscoverRequest, JSONRPCErrorError> {
+    let sandbox: Option<@codex-file-system@.FileSystemSandboxContext> = match wire.sandbox {
+        .Some(w) => match resolve(w) {
+            .Ok(s) => .Some(move s),
+            .Err(e) => return .Err(move e),
+        },
+        .None => .None,
+    }
+    .Ok(CapabilityRootDiscoverRequest {
+        id: move wire.id,
+        path: move wire.path,
+        sandbox: move sandbox,
+    })
+}
+
+/// Roots to inspect for plugin and skill capability manifests.
+@derive(std.Eq, std.Json)
+pub struct CapabilityRootsDiscoverParams {
+    pub roots: Vec<CapabilityRootDiscoverRequest>,
+}
+
+@derive(std.Json)
+pub struct WireCapabilityRootsDiscoverParams {
+    pub roots: Vec<WireCapabilityRootDiscoverRequest>,
+}
+
+pub fn WireCapabilityRootsDiscoverParams.try_into_request(
+    move wire: WireCapabilityRootsDiscoverParams,
+    resolve: @codex-file-system@.WireFileSystemSandboxContext -> Result<@codex-file-system@.FileSystemSandboxContext, JSONRPCErrorError>,
+) -> Result<CapabilityRootsDiscoverParams, JSONRPCErrorError> {
+    let out = Vec.with_capacity<CapabilityRootDiscoverRequest>(wire.roots.len())
+    let i: u64 = 0
+    while i < wire.roots.len() {
+        let item = wire.roots[i].clone()
+        match item.try_into_request(resolve) {
+            .Ok(r) => out.push(move r),
+            .Err(e) => return .Err(move e),
+        }
+        i += 1
+    }
+    .Ok(CapabilityRootsDiscoverParams { roots: move out })
+}
+
+/// UTF-8 capability contents materialized by the exec-server.
+@derive(std.Eq, std.Json)
+pub struct CapabilityTextFile {
+    pub path: @codex-utils-path-uri@.PathUri,
+    pub contents: str,
+}
+
+/// Plugin files declared directly by a selected root.
+@derive(std.Eq, std.Json)
+pub struct DiscoveredPluginFiles {
+    pub manifest: CapabilityTextFile,
+    @std.Json(rename: "mcpConfig") pub mcp_config: Option<CapabilityTextFile> = .None,
+    @std.Json(rename: "appsConfig") pub apps_config: Option<CapabilityTextFile> = .None,
+}
+
+/// A skill instructions file and its optional sibling metadata.
+@derive(std.Eq, std.Json)
+pub struct DiscoveredSkillFiles {
+    pub instructions: CapabilityTextFile,
+    pub metadata: Option<CapabilityTextFile> = .None,
+}
+
+/// Manifest bundle for one selected root.
+@derive(std.Eq, std.Json)
+pub struct CapabilityRootDiscovery {
+    pub id: str,
+    pub path: @codex-utils-path-uri@.PathUri,
+    pub plugin: Option<DiscoveredPluginFiles> = .None,
+    pub skills: Vec<DiscoveredSkillFiles> = [],
+    @std.Json(rename: "namespaceManifests") pub namespace_manifests: Vec<CapabilityTextFile> = [],
+    pub warnings: Vec<str> = [],
+    pub error: Option<str> = .None,
+}
+
+/// Executor-local discovery results in request order.
+@derive(std.Eq, std.Json)
+pub struct CapabilityRootsDiscoverResponse {
+    pub roots: Vec<CapabilityRootDiscovery>,
+}
+
+pub struct ExecutorCapabilityDiscoverySnapshotEntry {
+    pub selected_root: @codex-protocol@.SelectedCapabilityRoot,
+    pub result: Result<CapabilityRootDiscovery, str>,
+}
+
+/// Immutable results for the selected capability roots visible in one model step.
+pub struct ExecutorCapabilityDiscoverySnapshot {
+    priv roots: Vec<ExecutorCapabilityDiscoverySnapshotEntry>,
+    priv sandbox_contexts: Map<str, @codex-file-system@.FileSystemSandboxContext>,
+}
+
+pub fn ExecutorCapabilityDiscoverySnapshot.new(
+    selected_roots: Vec<@codex-protocol@.SelectedCapabilityRoot>,
+    discoveries: Vec<Result<CapabilityRootDiscovery, str>>,
+    sandbox_contexts: Map<str, @codex-file-system@.FileSystemSandboxContext>,
+) -> ExecutorCapabilityDiscoverySnapshot {
+    let n = if selected_roots.len() < discoveries.len() { selected_roots.len() } else { discoveries.len() }
+    let entries = Vec.with_capacity<ExecutorCapabilityDiscoverySnapshotEntry>(n)
+    let i: u64 = 0
+    while i < n {
+        entries.push(ExecutorCapabilityDiscoverySnapshotEntry {
+            selected_root: selected_roots[i].clone(),
+            result: discoveries[i].clone(),
+        })
+        i += 1
+    }
+    ExecutorCapabilityDiscoverySnapshot {
+        roots: move entries,
+        sandbox_contexts: sandbox_contexts.clone(),
+    }
+}
+
+pub fn ExecutorCapabilityDiscoverySnapshot.roots(
+    s: ExecutorCapabilityDiscoverySnapshot,
+) -> Vec<ExecutorCapabilityDiscoverySnapshotEntry> {
+    s.roots.clone()
+}
+
+pub fn ExecutorCapabilityDiscoverySnapshot.sandbox_contexts(
+    s: ExecutorCapabilityDiscoverySnapshot,
+) -> Map<str, @codex-file-system@.FileSystemSandboxContext> {
+    s.sandbox_contexts.clone()
+}
+
+// ============ Executor HTTP RPC ============
+
+@derive(std.Eq)
+pub struct HttpHeader {
+    pub name: str,
+    pub value: str,
+    pub value_env_var: Option<str> = .None,
+}
+
+@derive(std.Json)
+priv struct RawHttpHeader {
+    name: str,
+    value: str,
+    @std.Json(rename: "valueEnvVar") value_env_var: Option<str> = .None,
+}
+
+impl std.Json for HttpHeader {
+    fn to_json(x: Self, mut out: [u8], mut at: u64) {
+        std.json.put(mut out, mut at, "{")
+        let comma = false
+        esp_write_field("name", x.name, mut comma, mut out, mut at)
+        esp_write_field("value", x.value, mut comma, mut out, mut at)
+        esp_write_opt_skip_none("valueEnvVar", x.value_env_var, mut comma, mut out, mut at)
+        std.json.put(mut out, mut at, "}")
+    }
+
+    fn from_json(bytes: [u8], mut at: u64) -> Self fails { std.json.Bad } {
+        HttpHeader.from_json_at(bytes, mut at, 0)?
+    }
+
+    fn from_json_at(bytes: [u8], mut at: u64, depth: u64) -> Self fails { std.json.Bad } {
+        let raw = RawHttpHeader.from_json_at(bytes, mut at, depth)?
+        HttpHeader {
+            name: move raw.name,
+            value: move raw.value,
+            value_env_var: move raw.value_env_var,
+        }
+    }
+
+    fn absent() -> Self fails { std.json.Bad } {
+        fail esp_wire_error(0, "HttpHeader")
+    }
+}
+
+@derive(std.Eq, Copy, std.Json)
+pub enum HttpRedirectPolicy {
+    @std.Json(rename: "follow") Follow,
+    @std.Json(rename: "stop") Stop,
+}
+
+impl std.Default for HttpRedirectPolicy {
+    fn default() -> Self {
+        .Follow
+    }
+}
+
+@derive(std.Eq)
+pub struct HttpRequestParams {
+    pub method: str,
+    pub url: str,
+    pub headers: Vec<HttpHeader> = [],
+    pub body: Option<ByteChunk> = .None,
+    pub timeout_ms: Option<u64> = .None,
+    pub redirect_policy: HttpRedirectPolicy = .Follow,
+    pub request_id: str,
+    pub stream_response: bool = false,
+}
+
+@derive(std.Json)
+priv struct RawHttpRequestParams {
+    method: str,
+    url: str,
+    headers: Vec<HttpHeader> = [],
+    @std.Json(rename: "bodyBase64") body: Option<ByteChunk> = .None,
+    @std.Json(rename: "timeoutMs") timeout_ms: Option<u64> = .None,
+    @std.Json(rename: "redirectPolicy") redirect_policy: HttpRedirectPolicy = .Follow,
+    @std.Json(rename: "requestId") request_id: str,
+    @std.Json(rename: "streamResponse") stream_response: bool = false,
+}
+
+impl std.Json for HttpRequestParams {
+    fn to_json(x: Self, mut out: [u8], mut at: u64) {
+        std.json.put(mut out, mut at, "{")
+        let comma = false
+        esp_write_field("method", x.method, mut comma, mut out, mut at)
+        esp_write_field("url", x.url, mut comma, mut out, mut at)
+        esp_write_field("headers", x.headers, mut comma, mut out, mut at)
+        esp_write_opt_field("bodyBase64", x.body, mut comma, mut out, mut at)
+        esp_write_opt_skip_none("timeoutMs", x.timeout_ms, mut comma, mut out, mut at)
+        esp_write_field("redirectPolicy", x.redirect_policy, mut comma, mut out, mut at)
+        esp_write_field("requestId", x.request_id, mut comma, mut out, mut at)
+        esp_write_field("streamResponse", x.stream_response, mut comma, mut out, mut at)
+        std.json.put(mut out, mut at, "}")
+    }
+
+    fn from_json(bytes: [u8], mut at: u64) -> Self fails { std.json.Bad } {
+        HttpRequestParams.from_json_at(bytes, mut at, 0)?
+    }
+
+    fn from_json_at(bytes: [u8], mut at: u64, depth: u64) -> Self fails { std.json.Bad } {
+        let raw = RawHttpRequestParams.from_json_at(bytes, mut at, depth)?
+        HttpRequestParams {
+            method: move raw.method,
+            url: move raw.url,
+            headers: move raw.headers,
+            body: move raw.body,
+            timeout_ms: raw.timeout_ms,
+            redirect_policy: raw.redirect_policy,
+            request_id: move raw.request_id,
+            stream_response: raw.stream_response,
+        }
+    }
+
+    fn absent() -> Self fails { std.json.Bad } {
+        fail esp_wire_error(0, "HttpRequestParams")
+    }
+}
+
+@derive(std.Eq, std.Json)
+pub struct HttpRequestResponse {
+    pub status: u16,
+    pub headers: Vec<HttpHeader>,
+    @std.Json(rename: "bodyBase64") pub body: ByteChunk,
+}
+
+@derive(std.Eq, std.Json)
+pub struct HttpRequestBodyDeltaNotification {
+    @std.Json(rename: "requestId") pub request_id: str,
+    pub seq: u64,
+    @std.Json(rename: "deltaBase64") pub delta: ByteChunk,
+    pub done: bool = false,
+    pub error: Option<str> = .None,
+}
+
+// ============ Process Notifications ============
+
+@derive(std.Eq, std.Json)
+pub struct ExecOutputDeltaNotification {
+    @std.Json(rename: "processId") pub process_id: ProcessId,
+    pub seq: u64,
+    pub stream: ExecOutputStream,
+    pub chunk: ByteChunk,
+}
+
+@derive(std.Eq, std.Json)
+pub struct ExecExitedNotification {
+    @std.Json(rename: "processId") pub process_id: ProcessId,
+    pub seq: u64,
+    @std.Json(rename: "exitCode") pub exit_code: i32,
+    @std.Json(rename: "sandboxDenied") pub sandbox_denied: Option<bool> = .None,
+}
+
+@derive(std.Eq, std.Json)
+pub struct ExecClosedNotification {
+    @std.Json(rename: "processId") pub process_id: ProcessId,
+    pub seq: u64,
+}

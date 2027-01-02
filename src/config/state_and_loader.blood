@@ -1,0 +1,1928 @@
+// ============================================================================
+// state_and_loader.blood — ConfigLayerStack, CloudConfigBundle, ThreadConfig,
+// Loader, Strict Diagnostics, Edits, and Schema
+// ============================================================================
+
+@derive(Copy, std.Eq)
+pub enum ConfigLayerStackOrdering {
+    LowestPrecedenceFirst,
+    HighestPrecedenceFirst,
+}
+
+@derive(std.Eq)
+pub struct ConfigLayerEntry {
+    pub name: ConfigLayerSource
+    pub config: TomlValue
+    pub version: str
+    pub disabled_reason: Option<str>
+}
+
+pub fn ConfigLayerEntry.new(name: ConfigLayerSource, config: TomlValue) -> ConfigLayerEntry {
+    let version = version_for_toml(config)
+    ConfigLayerEntry {
+        name: name.clone(),
+        config: config.clone(),
+        version,
+        disabled_reason: .None,
+    }
+}
+
+pub fn ConfigLayerEntry.new_disabled(
+    name: ConfigLayerSource,
+    config: TomlValue,
+    disabled_reason: str,
+) -> ConfigLayerEntry {
+    let version = version_for_toml(config)
+    ConfigLayerEntry {
+        name: name.clone(),
+        config: config.clone(),
+        version,
+        disabled_reason: .Some(disabled_reason.clone()),
+    }
+}
+
+pub fn ConfigLayerEntry.is_disabled(e: ConfigLayerEntry) -> bool {
+    e.disabled_reason is .Some(_)
+}
+
+pub fn ConfigLayerEntry.metadata(e: ConfigLayerEntry) -> ConfigLayerMetadata {
+    ConfigLayerMetadata {
+        name: e.name.clone(),
+        version: e.version.clone(),
+    }
+}
+
+pub fn ConfigLayerEntry.as_layer(e: ConfigLayerEntry) -> ConfigLayer {
+    ConfigLayer {
+        name: e.name.clone(),
+        version: e.version.clone(),
+        config: e.config.to_json_value(),
+        disabled_reason: e.disabled_reason.clone(),
+    }
+}
+
+pub fn ConfigLayerEntry.config_toml_file(e: ConfigLayerEntry) -> Option<@codex-utils-absolute-path@.AbsolutePathBuf> needs { std.sys.Env } {
+    match e.name {
+        .User { file, .. } => .Some(file.clone()),
+        .System { file } => .Some(file.clone()),
+        .Project { dot_codex_folder } => .Some(dot_codex_folder.join(CONFIG_TOML_FILE)),
+        _ => .None,
+    }
+}
+
+pub struct ProjectLayers {
+    pub entries: Vec<ConfigLayerEntry>
+}
+
+pub struct ConfigLoadOptions {
+    pub include_packaged_defaults: bool = true
+    pub include_user_layer: bool = true
+    pub include_project_layers: bool = true
+    pub include_system_layer: bool = true
+}
+
+pub struct LoaderOverrides {
+    pub managed_config_path: Option<str> = .None
+    pub managed_preferences_base64: Option<str> = .None
+    pub macos_managed_config_requirements_base64: Option<str> = .None
+    pub managed_config_requirements_path: Option<str> = .None
+}
+
+// ============================================================================
+// Layer sorting helper (O(n log n) merge sort by precedence, stable)
+// ============================================================================
+
+priv fn sort_layer_entries_by_precedence(entries: Vec<ConfigLayerEntry>) -> Vec<ConfigLayerEntry> {
+    if entries.len() <= 1 { return entries.clone() }
+    let mid = entries.len() / 2
+    let left = Vec.with_capacity<ConfigLayerEntry>(mid)
+    let right = Vec.with_capacity<ConfigLayerEntry>(entries.len() - mid)
+    for i in 0u64..mid { left.push(entries[i].clone()) }
+    for i in mid..entries.len() { right.push(entries[i].clone()) }
+    let sl = sort_layer_entries_by_precedence(left)
+    let sr = sort_layer_entries_by_precedence(right)
+    let out = Vec.with_capacity<ConfigLayerEntry>(sl.len() + sr.len())
+    let i: u64 = 0
+    let j: u64 = 0
+    while i < sl.len() && j < sr.len() {
+        if sl[i].name.precedence() <= sr[j].name.precedence() {
+            out.push(sl[i].clone())
+            i += 1
+        } else {
+            out.push(sr[j].clone())
+            j += 1
+        }
+    }
+    while i < sl.len() { out.push(sl[i].clone()); i += 1 }
+    while j < sr.len() { out.push(sr[j].clone()); j += 1 }
+    move out
+}
+
+priv fn verify_layer_ordering(layers: [ConfigLayerEntry]) fails { std.sys.IoError } {
+    for i in 1u64..layers.len {
+        if layers[i - 1].name.precedence() > layers[i].name.precedence() {
+            fail std.sys.io(.Invalid, "config layers are not in correct precedence order")
+        }
+    }
+    let prev_project: Option<str> = .None
+    for layer in layers {
+        if layer.name is .Project { dot_codex_folder } {
+            let cur = "${dot_codex_folder.as_path()}"
+            if prev_project is .Some(prev) {
+                if prev == cur {
+                    fail std.sys.io(.Invalid, "duplicate project config layer")
+                }
+            }
+            prev_project = .Some(move cur)
+        }
+    }
+}
+
+// ============================================================================
+// ConfigLayerStack
+// ============================================================================
+
+pub struct ConfigLayerStack {
+    pub layers: Vec<ConfigLayerEntry>
+    pub requirements: ConfigRequirements
+    pub requirements_toml: ConfigRequirementsToml
+    pub guardian_policy: Option<GuardianPolicySnapshot> = .None
+    pub config_server_applied: bool = false
+}
+
+pub fn ConfigLayerStack.new(
+    layers: Vec<ConfigLayerEntry>,
+    requirements: ConfigRequirements,
+    requirements_toml: ConfigRequirementsToml,
+) -> ConfigLayerStack fails { std.sys.IoError } {
+    verify_layer_ordering(layers)?
+    let stack = ConfigLayerStack {
+        layers: layers.clone(),
+        requirements: requirements.clone(),
+        requirements_toml: requirements_toml.clone(),
+        guardian_policy: .None,
+        config_server_applied: false,
+    }
+    stack.validate_project_mitm_profiles()?
+    move stack
+}
+
+pub fn ConfigLayerStack.new_with_policy(
+    layers: Vec<ConfigLayerEntry>,
+    requirements: ConfigRequirements,
+    requirements_toml: ConfigRequirementsToml,
+    guardian_policy: Option<GuardianPolicySnapshot>,
+) -> ConfigLayerStack fails { std.sys.IoError } {
+    let stack = ConfigLayerStack.new(layers, requirements, requirements_toml)?
+    stack.guardian_policy = guardian_policy.clone()
+    move stack
+}
+
+pub fn ConfigLayerStack.all_layers_low_to_high(s: ConfigLayerStack) -> Vec<ConfigLayerEntry> {
+    s.layers.clone()
+}
+
+pub fn ConfigLayerStack.all_layers_high_to_low(s: ConfigLayerStack) -> Vec<ConfigLayerEntry> {
+    let out = Vec.with_capacity<ConfigLayerEntry>(s.layers.len())
+    let i = s.layers.len()
+    while i > 0 {
+        i -= 1
+        out.push(s.layers[i].clone())
+    }
+    move out
+}
+
+pub fn ConfigLayerStack.layers_low_to_high(s: ConfigLayerStack) -> Vec<ConfigLayerEntry> {
+    let out = Vec.new<ConfigLayerEntry>()
+    for entry in s.layers {
+        if !entry.is_disabled() {
+            out.push(entry.clone())
+        }
+    }
+    move out
+}
+
+pub fn ConfigLayerStack.layers_high_to_low(s: ConfigLayerStack) -> Vec<ConfigLayerEntry> {
+    let out = Vec.new<ConfigLayerEntry>()
+    let i = s.layers.len()
+    while i > 0 {
+        i -= 1
+        if !s.layers[i].is_disabled() {
+            out.push(s.layers[i].clone())
+        }
+    }
+    move out
+}
+
+pub fn ConfigLayerStack.get_layers(
+    s: ConfigLayerStack,
+    ordering: ConfigLayerStackOrdering,
+    include_disabled: bool,
+) -> Vec<ConfigLayerEntry> {
+    match ordering {
+        .LowestPrecedenceFirst => if include_disabled { s.all_layers_low_to_high() } else { s.layers_low_to_high() },
+        .HighestPrecedenceFirst => if include_disabled { s.all_layers_high_to_low() } else { s.layers_high_to_low() },
+    }
+}
+
+pub fn ConfigLayerStack.effective_config(s: ConfigLayerStack) -> TomlValue {
+    let merged = TomlValue.Table(TomlTable.new())
+    for layer in s.layers {
+        if layer.is_disabled() { continue }
+        let eff = layer.name.effective_values(layer.config)
+        merge_toml_values(mut merged, eff)
+    }
+    move merged
+}
+
+pub fn ConfigLayerStack.origins(s: ConfigLayerStack) -> Map<str, ConfigLayerMetadata> {
+    let origins = Map.new<str, ConfigLayerMetadata>()
+    let path = Vec.new<str>()
+    for layer in s.layers {
+        if layer.is_disabled() { continue }
+        let meta = layer.metadata()
+        let eff = layer.name.effective_values(layer.config)
+        record_origins_all(eff, meta, mut path, mut origins)
+    }
+    move origins
+}
+
+pub fn ConfigLayerStack.origins_with_path_filter(
+    s: ConfigLayerStack,
+    prefix: str,
+) -> Map<str, ConfigLayerMetadata> {
+    let all = s.origins()
+    if prefix.is_empty() { return move all }
+    let out = Map.new<str, ConfigLayerMetadata>()
+    let dot_prefix = "${prefix}."
+    for k in all.keys() {
+        if k == prefix || k.starts_with(dot_prefix) {
+            if all.lookup(k) is .Some(v) {
+                out.insert(k.clone(), v.clone())
+            }
+        }
+    }
+    move out
+}
+
+pub fn ConfigLayerStack.get_active_user_layer(s: ConfigLayerStack) -> Option<ConfigLayerEntry> {
+    for layer in s.layers {
+        if !layer.is_disabled() && (layer.name is .User { profile: .None, .. }) {
+            return .Some(layer.clone())
+        }
+    }
+    .None
+}
+
+pub fn ConfigLayerStack.get_user_config_file(s: ConfigLayerStack) -> Option<@codex-utils-absolute-path@.AbsolutePathBuf> {
+    for layer in s.layers {
+        if layer.name is .User { file, .. } {
+            return .Some(file.clone())
+        }
+    }
+    .None
+}
+
+pub fn ConfigLayerStack.effective_user_config(s: ConfigLayerStack) -> TomlValue {
+    let merged = TomlValue.Table(TomlTable.new())
+    for layer in s.layers {
+        if layer.is_disabled() { continue }
+        match layer.name {
+            .PackagedDefaults { .. } | .User { .. } => {
+                let eff = layer.name.effective_values(layer.config)
+                merge_toml_values(mut merged, eff)
+            },
+            _ => {},
+        }
+    }
+    move merged
+}
+
+pub fn ConfigLayerStack.with_user_config(
+    s: ConfigLayerStack,
+    file: @codex-utils-absolute-path@.AbsolutePathBuf,
+    config: TomlValue,
+) -> ConfigLayerStack fails { std.sys.IoError } {
+    let next_layers = Vec.new<ConfigLayerEntry>()
+    let replaced = false
+    for layer in s.layers {
+        if layer.name is .User { profile: .None, .. } {
+            next_layers.push(ConfigLayerEntry.new(.User { file: file.clone(), profile: .None }, config.clone()))
+            replaced = true
+        } else {
+            next_layers.push(layer.clone())
+        }
+    }
+    if !replaced {
+        next_layers.push(ConfigLayerEntry.new(.User { file: file.clone(), profile: .None }, config.clone()))
+        next_layers = sort_layer_entries_by_precedence(next_layers)
+    }
+    ConfigLayerStack.new_with_policy(
+        next_layers,
+        s.requirements,
+        s.requirements_toml,
+        s.guardian_policy,
+    )?
+}
+
+pub fn ConfigLayerStack.with_user_config_profile(
+    s: ConfigLayerStack,
+    profile_name: str,
+) -> ConfigLayerStack fails { std.sys.IoError } {
+    let user_file = match s.get_user_config_file() {
+        .Some(f) => f,
+        .None => fail std.sys.io(.NotFound, "no user config layer present"),
+    }
+    let user_cfg = match s.get_active_user_layer() {
+        .Some(l) => l.config.clone(),
+        .None => TomlValue.Table(TomlTable.new()),
+    }
+    if user_cfg is .Table(tbl) {
+        let next_tbl = tbl.clone()
+        let _ = next_tbl.insert("profile", TomlValue.String(profile_name.clone()))
+        user_cfg = TomlValue.Table(move next_tbl)
+    }
+    s.with_user_config(user_file, user_cfg)?
+}
+
+pub fn ConfigLayerStack.with_session_config(
+    s: ConfigLayerStack,
+    session_config: TomlValue,
+) -> ConfigLayerStack fails { std.sys.IoError } {
+    let next_layers = Vec.new<ConfigLayerEntry>()
+    for layer in s.layers {
+        if !(layer.name is .SessionFlags) {
+            next_layers.push(layer.clone())
+        }
+    }
+    next_layers.push(ConfigLayerEntry.new(.SessionFlags, session_config.clone()))
+    next_layers = sort_layer_entries_by_precedence(next_layers)
+    ConfigLayerStack.new_with_policy(
+        next_layers,
+        s.requirements,
+        s.requirements_toml,
+        s.guardian_policy,
+    )?
+}
+
+pub fn ConfigLayerStack.with_session_mcp_servers(
+    s: ConfigLayerStack,
+    mcp_servers: TomlTable,
+) -> ConfigLayerStack fails { std.sys.IoError } {
+    let existing = TomlValue.Table(TomlTable.new())
+    for layer in s.layers {
+        if !layer.is_disabled() && (layer.name is .SessionFlags) {
+            existing = layer.config.clone()
+        }
+    }
+    let patch = TomlTable.new()
+    let _ = patch.insert("mcp_servers", TomlValue.Table(mcp_servers.clone()))
+    merge_toml_values(mut existing, TomlValue.Table(move patch))
+    s.with_session_config(existing)?
+}
+
+pub fn ConfigLayerStack.with_session_plugins(
+    s: ConfigLayerStack,
+    plugins: TomlTable,
+) -> ConfigLayerStack fails { std.sys.IoError } {
+    let existing = TomlValue.Table(TomlTable.new())
+    for layer in s.layers {
+        if !layer.is_disabled() && (layer.name is .SessionFlags) {
+            existing = layer.config.clone()
+        }
+    }
+    let patch = TomlTable.new()
+    let _ = patch.insert("plugins", TomlValue.Table(plugins.clone()))
+    merge_toml_values(mut existing, TomlValue.Table(move patch))
+    s.with_session_config(existing)?
+}
+
+pub fn ConfigLayerStack.with_session_apps(
+    s: ConfigLayerStack,
+    apps: TomlTable,
+) -> ConfigLayerStack fails { std.sys.IoError } {
+    let existing = TomlValue.Table(TomlTable.new())
+    for layer in s.layers {
+        if !layer.is_disabled() && (layer.name is .SessionFlags) {
+            existing = layer.config.clone()
+        }
+    }
+    let patch = TomlTable.new()
+    let _ = patch.insert("apps", TomlValue.Table(apps.clone()))
+    merge_toml_values(mut existing, TomlValue.Table(move patch))
+    s.with_session_config(existing)?
+}
+
+pub fn ConfigLayerStack.with_memory_preference(
+    s: ConfigLayerStack,
+    enabled: bool,
+) -> ConfigLayerStack fails { std.sys.IoError } {
+    let existing = TomlValue.Table(TomlTable.new())
+    for layer in s.layers {
+        if !layer.is_disabled() && (layer.name is .SessionFlags) {
+            existing = layer.config.clone()
+        }
+    }
+    let features = TomlTable.new()
+    let _ = features.insert("memories", TomlValue.Boolean(enabled))
+    let patch = TomlTable.new()
+    let _ = patch.insert("features", TomlValue.Table(move features))
+    merge_toml_values(mut existing, TomlValue.Table(move patch))
+    s.with_session_config(existing)?
+}
+
+pub fn ConfigLayerStack.rebuild_preserving_session(
+    s: ConfigLayerStack,
+    fresh_layers: Vec<ConfigLayerEntry>,
+    requirements: ConfigRequirements,
+    requirements_toml: ConfigRequirementsToml,
+) -> ConfigLayerStack fails { std.sys.IoError } {
+    let combined = fresh_layers.clone()
+    let has_session = false
+    for l in combined {
+        if l.name is .SessionFlags { has_session = true; break }
+    }
+    if !has_session {
+        for l in s.layers {
+            if l.name is .SessionFlags {
+                combined.push(l.clone())
+            }
+        }
+        combined = sort_layer_entries_by_precedence(combined)
+    }
+    ConfigLayerStack.new_with_policy(
+        combined,
+        requirements,
+        requirements_toml,
+        s.guardian_policy,
+    )?
+}
+
+pub fn ConfigLayerStack.with_user_layer_from(
+    s: ConfigLayerStack,
+    other: ConfigLayerStack,
+) -> ConfigLayerStack fails { std.sys.IoError } {
+    let .Some(user_layer) = other.get_active_user_layer() else {
+        return s.clone()
+    }
+    if user_layer.name is .User { file, .. } {
+        return s.with_user_config(file, user_layer.config)?
+    }
+    s.clone()
+}
+
+pub fn ConfigLayerStack.apply_guardian_policy(
+    mut s: ConfigLayerStack,
+    snapshot: GuardianPolicySnapshot,
+) {
+    copy_guardian_requirements(
+        mut s.requirements,
+        mut s.requirements_toml,
+        snapshot.requirements,
+        snapshot.requirements_toml,
+    )
+    s.guardian_policy = .Some(snapshot.clone())
+}
+
+pub fn ConfigLayerStack.retain_guardian_policy_from(
+    mut s: ConfigLayerStack,
+    previous: ConfigLayerStack,
+) {
+    if s.guardian_policy is .None {
+        if previous.guardian_policy is .Some(snap) {
+            s.apply_guardian_policy(snap)
+        }
+    }
+}
+
+pub fn ConfigLayerStack.guardian_config(s: ConfigLayerStack) -> Option<TomlValue> {
+    let .Some(snap) = s.guardian_policy else { return .None }
+    if snap.managed_config.is_empty() { return .None }
+    let merged = TomlValue.Table(TomlTable.new())
+    for layer in snap.managed_config {
+        merge_toml_values(mut merged, layer.value)
+    }
+    .Some(move merged)
+}
+
+pub fn ConfigLayerStack.refresh_mcp_requirements(
+    mut s: ConfigLayerStack,
+    mcp_servers: Map<str, @codex-protocol@.McpServerRequirement>,
+    source: RequirementSource,
+) {
+    s.requirements.mcp_servers = .Some(Sourced { value: mcp_servers.clone(), source: source.clone() })
+    s.requirements_toml.mcp_servers = .Some(mcp_servers.clone())
+}
+
+pub fn ConfigLayerStack.validate_project_mitm_profiles(s: ConfigLayerStack) fails { std.sys.IoError } {
+    for layer in s.layers {
+        if layer.is_disabled() { continue }
+        if !(layer.name is .Project { .. }) { continue }
+        if layer.config is .Table(root) {
+            if root.get("permissions") is .Some(.Table(perms)) {
+                for (profile_name, pval) in perms.entries {
+                    if pval is .Table(ptbl) {
+                        if ptbl.get("network") is .Some(.Table(ntbl)) {
+                            if ntbl.get("mitm") is .Some(_) {
+                                fail std.sys.io(
+                                    .Invalid,
+                                    "project config layer cannot define network.mitm in permission profile '${profile_name}'",
+                                )
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+pub fn ConfigLayerStack.permissions_before_project(s: ConfigLayerStack) -> Option<PermissionsToml> {
+    let merged = TomlValue.Table(TomlTable.new())
+    for layer in s.layers {
+        if layer.is_disabled() { continue }
+        if layer.name.precedence() >= 25 { continue }
+        merge_toml_values(mut merged, layer.config)
+    }
+    if merged is .Table(tbl) {
+        if tbl.get("permissions") is .Some(pv) {
+            let parsed = toml_deserialize<PermissionsToml>(pv) catch { _ => { return .None } }
+            return .Some(move parsed)
+        }
+    }
+    .None
+}
+
+pub fn ConfigLayerStack.ensure_config_server_applied(
+    mut s: ConfigLayerStack,
+) -> Option<ConfigServer> {
+    if s.config_server_applied { return .None }
+    s.config_server_applied = true
+    match s.requirements_toml.config_server {
+        .Some(cs) => .Some(cs.clone()),
+        .None => .None,
+    }
+}
+
+pub fn ConfigLayerStack.feature_warnings(s: ConfigLayerStack) -> Vec<str> {
+    let warnings = Vec.new<str>()
+    let cfg = s.effective_config()
+    if cfg is .Table(tbl) {
+        if tbl.get("features") is .Some(.Table(ftbl)) {
+            for (k, _) in ftbl.entries {
+                if !@codex-features@.is_known_feature_key(k) {
+                    warnings.push(ignored_feature_warning(k))
+                }
+            }
+        }
+    }
+    move warnings
+}
+
+pub fn ConfigLayerStack.bundled_skills_enabled_from_stack(s: ConfigLayerStack) -> bool {
+    let enabled = true
+    for layer in s.layers {
+        if layer.is_disabled() { continue }
+        if layer.config is .Table(tbl) {
+            if tbl.get("skills") is .Some(.Table(stbl)) {
+                if stbl.get("bundled") is .Some(.Table(btbl)) {
+                    if btbl.get("enabled") is .Some(.Boolean(b)) {
+                        enabled = b
+                    }
+                }
+            }
+        }
+    }
+    enabled
+}
+
+pub fn ConfigLayerStack.skill_config_rules_from_stack(
+    s: ConfigLayerStack,
+    cwd: Option<@codex-utils-absolute-path@.AbsolutePathBuf>,
+) -> SkillConfigRules needs { std.sys.Env, std.sys.Fs } {
+    let rules = Vec.new<SkillConfigRule>()
+    for layer in s.layers {
+        if layer.is_disabled() { continue }
+        let base_dir: Option<@codex-utils-absolute-path@.AbsolutePathBuf> = match layer.name {
+            .User { file, .. } => file.parent(),
+            .System { file } => file.parent(),
+            .Project { dot_codex_folder } => .Some(dot_codex_folder.clone()),
+            _ => cwd.clone(),
+        }
+        if layer.config is .Table(tbl) {
+            if tbl.get("skills") is .Some(.Table(stbl)) {
+                if stbl.get("config") is .Some(.Array(items)) {
+                    for item in items {
+                        if item is .Table(rtbl) {
+                            let enabled = match rtbl.get("enabled") {
+                                .Some(.Boolean(b)) => b,
+                                _ => true,
+                            }
+                            let path_str: Option<str> = match rtbl.get("path") {
+                                .Some(.String(p)) => .Some(p.clone()),
+                                _ => .None,
+                            }
+                            let name_str: Option<str> = match rtbl.get("name") {
+                                .Some(.String(n)) => .Some(n.clone()),
+                                _ => .None,
+                            }
+                            if path_str is .Some(raw_p) {
+                                let resolved = match base_dir {
+                                    .Some(bd) => @codex-utils-absolute-path@.AbsolutePathBuf.resolve_path_against_base(raw_p, "${bd.as_path()}"),
+                                    .None => @codex-utils-absolute-path@.AbsolutePathBuf.from_absolute_path(raw_p) catch { _ => { continue } },
+                                }
+                                let uri = @codex-utils-path-uri@.PathUri.from_abs_path(resolved) catch { _ => { continue } }
+                                rules.push(SkillConfigRule {
+                                    selector: .Path(move uri),
+                                    enabled,
+                                })
+                            } else if name_str is .Some(n) {
+                                rules.push(SkillConfigRule {
+                                    selector: .Name(n),
+                                    enabled,
+                                })
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+    SkillConfigRules { entries: move rules }
+}
+
+// ============================================================================
+// Permission config resolution & HTTP headers helper validation
+// ============================================================================
+
+pub fn ConfigToml.derive_permission_profile(
+    cfg: ConfigToml,
+    profile_name: Option<str>,
+) -> Option<PermissionProfileToml> fails { PermissionProfileResolutionError } {
+    let selected: Option<str> = match profile_name {
+        .Some(n) => .Some(n.clone()),
+        .None => cfg.default_permissions.clone(),
+    }
+    let .Some(name) = selected else { return .None }
+    let perms = cfg.permissions.clone() ?? PermissionsToml { entries: Map.new<str, PermissionProfileToml>() }
+    let resolved = perms.resolve_profile(name)?
+    .Some(move resolved)
+}
+
+pub fn resolve_permission_config(
+    cfg: ConfigToml,
+    profile_name: Option<str>,
+    sandbox_mode_override: Option<@codex-protocol@.SandboxMode>,
+) -> PermissionConfig fails { PermissionProfileResolutionError } {
+    let selected: Option<str> = match profile_name {
+        .Some(n) => .Some(n.clone()),
+        .None => cfg.default_permissions.clone(),
+    }
+    if selected is .Some(id) {
+        let perms = cfg.permissions.clone() ?? PermissionsToml { entries: Map.new<str, PermissionProfileToml>() }
+        let _ = perms.resolve_profile(id)?
+        return .Named { id }
+    }
+    let base_mode = sandbox_mode_override ?? cfg.sandbox_mode ?? @codex-protocol@.SandboxMode.ReadOnly
+    let mode = effective_sandbox_mode(base_mode, @codex-utils-path-uri@.Platform.Linux, @codex-protocol@.WindowsSandboxLevel.Disabled)
+    let ws = cfg.sandbox_workspace_write.clone()
+    .Legacy { mode, workspace_write: move ws }
+}
+
+pub fn resolve_http_headers_helper_env(
+    helper: McpHttpHeadersHelper,
+) -> Map<str, str> needs { std.sys.Env } {
+    let out = Map.new<str, str>()
+    if helper.env_vars is .Some(vars) {
+        for ev in vars {
+            let var_name = match ev {
+                .Name(n) => n.clone(),
+                .Config { name, .. } => name.clone(),
+            }
+            if std.sys.Env.var(var_name) is .Some(val) {
+                out.insert(var_name, move val)
+            }
+        }
+    }
+    move out
+}
+
+pub fn validate_http_headers_helper_grants(
+    helper: McpHttpHeadersHelper,
+    requirements: ConfigRequirements,
+) fails { std.sys.IoError } {
+    if helper.command.trim().is_empty() {
+        fail std.sys.io(.Invalid, "http_headers_helper command must not be empty")
+    }
+    let _ = requirements
+}
+
+pub fn load_global_mcp_servers(
+    codex_home: @codex-utils-absolute-path@.AbsolutePathBuf,
+) -> Map<str, McpServerConfig> needs { std.sys.Fs, std.sys.Env } fails { std.sys.IoError } {
+    let cfg_path = codex_home.join(CONFIG_TOML_FILE)
+    let contents = read_text_file("${cfg_path.as_path()}") catch {
+        err => {
+            if err.kind is .NotFound { return Map.new<str, McpServerConfig>() }
+            fail err
+        }
+    }
+    let parsed = ConfigToml.from_toml_str(contents) catch {
+        err => fail std.sys.io(.Invalid, err.message)
+    }
+    let out = Map.new<str, McpServerConfig>()
+    for name in parsed.mcp_servers.keys() {
+        if parsed.mcp_servers.lookup(name) is .Some(server) {
+            out.insert(name.clone(), server.clone())
+        }
+    }
+    move out
+}
+
+// ============================================================================
+// Cloud Config Fragments & CloudConfigBundle
+// ============================================================================
+
+@derive(std.Eq)
+pub enum CloudConfigFragmentSource {
+    ConfigToml { id: str, name: Option<str> },
+    RequirementsToml { id: str, name: Option<str> },
+}
+
+@derive(std.Eq)
+pub struct CloudConfigFragment {
+    pub id: str
+    pub name: Option<str> = .None
+    pub contents: str
+}
+
+@derive(std.Eq)
+pub struct CloudConfigLayerError {
+    pub fragment_id: str
+    pub message: str
+}
+
+pub fn cloud_config_layers_from_fragments(
+    fragments: [CloudConfigFragment],
+) -> Vec<ConfigLayerEntry> fails { CloudConfigLayerError } {
+    let out = Vec.with_capacity<ConfigLayerEntry>(fragments.len)
+    for frag in fragments {
+        let parsed = parse_toml_str(frag.contents) catch {
+            err => fail CloudConfigLayerError {
+                fragment_id: frag.id.clone(),
+                message: err.message,
+            }
+        }
+        let label = match frag.name {
+            .Some(n) => n.clone(),
+            .None => frag.id.clone(),
+        }
+        let source = ConfigLayerSource.EnterpriseManaged {
+            id: frag.id.clone(),
+            name: move label,
+        }
+        out.push(ConfigLayerEntry.new(source, parsed))
+    }
+    move out
+}
+
+@derive(std.Eq)
+pub struct CloudConfigTomlBundle {
+    pub fragments: Vec<CloudConfigFragment> = []
+}
+
+@derive(std.Eq)
+pub struct CloudRequirementsFragment {
+    pub id: str
+    pub name: Option<str> = .None
+    pub contents: str
+}
+
+@derive(std.Eq)
+pub struct CloudRequirementsTomlBundle {
+    pub fragments: Vec<CloudRequirementsFragment> = []
+}
+
+@derive(std.Eq)
+pub struct CloudConfigBundle {
+    pub revision: Option<str> = .None
+    pub config: CloudConfigTomlBundle = CloudConfigTomlBundle {}
+    pub requirements: CloudRequirementsTomlBundle = CloudRequirementsTomlBundle {}
+}
+
+pub struct CloudConfigBundleLayers {
+    pub config_layers: Vec<ConfigLayerEntry>
+    pub requirements_layers: Vec<RequirementsLayerEntry>
+}
+
+pub fn CloudConfigBundle.to_layers(
+    bundle: CloudConfigBundle,
+) -> CloudConfigBundleLayers fails { CloudConfigLayerError } {
+    let config_layers = cloud_config_layers_from_fragments(bundle.config.fragments)?
+    let req_layers = Vec.with_capacity<RequirementsLayerEntry>(bundle.requirements.fragments.len())
+    for frag in bundle.requirements.fragments {
+        let toml_val = parse_toml_str(frag.contents) catch {
+            err => fail CloudConfigLayerError {
+                fragment_id: frag.id.clone(),
+                message: err.message,
+            }
+        }
+        let label = match frag.name {
+            .Some(n) => n.clone(),
+            .None => frag.id.clone(),
+        }
+        let src = RequirementSource.EnterpriseManaged {
+            id: frag.id.clone(),
+            name: move label,
+        }
+        req_layers.push(RequirementsLayerEntry.from_toml_value(src, toml_val))
+    }
+    CloudConfigBundleLayers {
+        config_layers: move config_layers,
+        requirements_layers: move req_layers,
+    }
+}
+
+@derive(Copy, std.Eq)
+pub enum CloudConfigBundleLoadErrorCode {
+    Unavailable,
+    Unauthorized,
+    InvalidBundle,
+    Transport,
+    Internal,
+}
+
+@derive(std.Eq)
+pub struct CloudConfigBundleLoadError {
+    pub code: CloudConfigBundleLoadErrorCode
+    pub message: str
+}
+
+@derive(std.Eq)
+pub struct CloudConfigBundlePolicyRevision {
+    pub revision: str
+    pub etag: Option<str> = .None
+}
+
+@derive(std.Eq)
+pub struct BundleConfigServer {
+    pub base_url: str
+    pub bearer_token: Option<str> = .None
+}
+
+@derive(std.Eq)
+pub struct CloudConfigBundlePolicy {
+    pub revision: Option<CloudConfigBundlePolicyRevision> = .None
+    pub bundle: CloudConfigBundle = CloudConfigBundle {}
+    pub config_server: Option<BundleConfigServer> = .None
+}
+
+@derive(Copy, std.Eq)
+pub enum CloudConfigBundleBindingStatus {
+    Unbound,
+    Bound,
+    Expired,
+}
+
+@derive(std.Eq)
+pub struct CloudConfigBundleBinding {
+    pub status: CloudConfigBundleBindingStatus = .Unbound
+    pub revision: Option<str> = .None
+    pub workspace_id: Option<str> = .None
+}
+
+pub struct CloudConfigBundleBindingGuard {
+    pub binding: CloudConfigBundleBinding
+}
+
+@derive(std.Eq)
+pub struct CloudConfigBundlePolicyChanges {
+    pub config_changed: bool = false
+    pub requirements_changed: bool = false
+    pub revision_changed: bool = false
+}
+
+pub struct CloudConfigBundleSnapshot {
+    pub policy: CloudConfigBundlePolicy
+    pub binding: CloudConfigBundleBinding
+}
+
+pub struct CloudConfigBundleFixture {
+    pub snapshot: CloudConfigBundleSnapshot
+}
+
+pub enum CloudConfigBundleLoader {
+    Disabled,
+    Static(CloudConfigBundleSnapshot),
+}
+
+pub fn CloudConfigBundleLoader.load(
+    loader: CloudConfigBundleLoader,
+) -> Option<CloudConfigBundleSnapshot> {
+    match loader {
+        .Disabled => .None,
+        .Static(snap) => .Some(snap.clone()),
+    }
+}
+
+// ============================================================================
+// Thread Config Loader
+// ============================================================================
+
+@derive(std.Eq)
+pub struct ThreadConfigContext {
+    pub thread_id: str
+    pub cwd: Option<@codex-utils-absolute-path@.AbsolutePathBuf> = .None
+    pub workspace_id: Option<str> = .None
+}
+
+@derive(std.Eq)
+pub struct SessionThreadConfig {
+    pub config: TomlValue
+}
+
+@derive(std.Eq)
+pub struct UserThreadConfig {
+    pub config: TomlValue
+}
+
+@derive(Copy, std.Eq)
+pub enum ThreadConfigSource {
+    Local,
+    Remote,
+    Static,
+}
+
+@derive(Copy, std.Eq)
+pub enum ThreadConfigLoadErrorCode {
+    NotFound,
+    Unauthorized,
+    InvalidConfig,
+    Transport,
+}
+
+@derive(std.Eq)
+pub struct ThreadConfigLoadError {
+    pub code: ThreadConfigLoadErrorCode
+    pub message: str
+}
+
+pub struct StaticThreadConfigLoader {
+    pub session: Option<SessionThreadConfig> = .None
+    pub user: Option<UserThreadConfig> = .None
+}
+
+pub struct NoopThreadConfigLoader {}
+
+pub struct RemoteThreadConfigLoader {
+    pub endpoint: str
+}
+
+pub enum ThreadConfigLoader {
+    Noop(NoopThreadConfigLoader),
+    Static(StaticThreadConfigLoader),
+    Remote(RemoteThreadConfigLoader),
+}
+
+pub fn ThreadConfigLoader.load_session(
+    loader: ThreadConfigLoader,
+    _ctx: ThreadConfigContext,
+) -> Option<SessionThreadConfig> fails { ThreadConfigLoadError } {
+    match loader {
+        .Noop(_) => .None,
+        .Static(st) => st.session.clone(),
+        .Remote(rem) => fail ThreadConfigLoadError {
+            code: .Transport,
+            message: "remote thread config endpoint unavailable offline: ${rem.endpoint}",
+        },
+    }
+}
+
+pub fn ThreadConfigLoader.load_user(
+    loader: ThreadConfigLoader,
+    _ctx: ThreadConfigContext,
+) -> Option<UserThreadConfig> fails { ThreadConfigLoadError } {
+    match loader {
+        .Noop(_) => .None,
+        .Static(st) => st.user.clone(),
+        .Remote(rem) => fail ThreadConfigLoadError {
+            code: .Transport,
+            message: "remote thread config endpoint unavailable offline: ${rem.endpoint}",
+        },
+    }
+}
+
+// ============================================================================
+// Strict Config Diagnostics & Warnings
+// ============================================================================
+
+pub fn config_error_from_typed_toml(
+    file: @codex-utils-absolute-path@.AbsolutePathBuf,
+    contents: str,
+    err: TomlError,
+) -> ConfigError {
+    config_error_from_toml("${file.as_path()}", contents, err)
+}
+
+pub fn config_error_from_ignored_toml_fields(
+    file: @codex-utils-absolute-path@.AbsolutePathBuf,
+    contents: str,
+    ignored_paths: [str],
+) -> Option<ConfigError> {
+    if ignored_paths.len == 0 { return .None }
+    let first = ignored_paths[0].clone()
+    let segments = Vec.new<str>()
+    for seg in first.split(".") {
+        segments.push("$seg")
+    }
+    let range = match toml_span_for_key_path(contents, segments) {
+        .Some(span) => text_range_from_span(contents, span.0, span.1),
+        .None => TextRange {
+            start: TextPosition { line: 1, column: 1 },
+            end: TextPosition { line: 1, column: 1 },
+        },
+    }
+    .Some(ConfigError {
+        path: "${file.as_path()}",
+        range,
+        message: "unknown configuration key `${first}`",
+    })
+}
+
+pub fn first_layer_config_error_from_entries(
+    entries: [ConfigLayerEntry],
+) -> Option<ConfigError> needs { std.sys.Env } {
+    for entry in entries {
+        if entry.is_disabled() { continue }
+        let res = try ConfigToml.from_toml_value(entry.config)
+        if res is .Err(err) {
+            let path = match entry.config_toml_file() {
+                .Some(p) => "${p.as_path()}",
+                .None => "/config.toml",
+            }
+            return .Some(ConfigError {
+                path,
+                range: TextRange {
+                    start: TextPosition { line: 1, column: 1 },
+                    end: TextPosition { line: 1, column: 1 },
+                },
+                message: err.message,
+            })
+        }
+    }
+    .None
+}
+
+pub fn first_layer_config_error(stack: ConfigLayerStack) -> Option<ConfigError> needs { std.sys.Env } {
+    first_layer_config_error_from_entries(stack.layers_low_to_high())
+}
+
+pub fn ignored_config_warning(key_path: str) -> str {
+    "Ignoring unrecognized configuration key `${key_path}`."
+}
+
+pub fn status_line_provider_warning(provider: str) -> str {
+    "Ignoring invalid status_line_provider `${provider}`."
+}
+
+// ============================================================================
+// Project Root Discovery, Trust Keys & Loader
+// ============================================================================
+
+@derive(Copy, std.Eq)
+pub enum ProjectTrustDecision {
+    Trusted,
+    Untrusted,
+    Unset,
+}
+
+pub struct LocalTomlLayer {
+    pub source: ConfigLayerSource
+    pub contents: str
+    pub config: TomlValue
+}
+
+pub struct LocalTomlLayerStack {
+    pub layers: Vec<LocalTomlLayer>
+}
+
+pub struct LocalConfigLayers {
+    pub layers: Vec<ConfigLayerEntry>
+    pub project_trust: ProjectTrustDecision
+}
+
+pub struct LocalApplicationRequirements {
+    pub requirements: Option<ApplicationRequirementsToml>
+    pub source: Option<RequirementSource>
+}
+
+pub fn system_config_toml_file() -> str {
+    "/etc/codex/${CONFIG_TOML_FILE}"
+}
+
+pub fn refresh_managed_preferences() -> bool {
+    false
+}
+
+priv fn fs_path_exists(path: str) -> bool needs { std.sys.Fs } {
+    std.sys.Fs.exists(path) catch { _ => false }
+}
+
+priv fn read_text_file(path: str) -> str needs { std.sys.Fs } fails { std.sys.IoError } {
+    let bytes = std.sys.Fs.read(path)?
+    std.text.from_utf8_slice(bytes) catch {
+        _ => fail std.sys.io(.Invalid, "invalid UTF-8 in ${path}")
+    }
+}
+
+pub fn has_local_managed_configuration(
+    overrides: LoaderOverrides,
+) -> bool needs { std.sys.Fs } {
+    let sys_path = match overrides.managed_config_path {
+        .Some(p) => p.clone(),
+        .None => system_config_toml_file(),
+    }
+    if fs_path_exists(sys_path) { return true }
+    let req_path = match overrides.managed_config_requirements_path {
+        .Some(p) => p.clone(),
+        .None => "/etc/codex/requirements.toml",
+    }
+    if fs_path_exists(req_path) { return true }
+    overrides.managed_preferences_base64 is .Some(_)
+        || overrides.macos_managed_config_requirements_base64 is .Some(_)
+}
+
+/// Normalize a path string into a canonical project trust lookup key.
+pub fn project_trust_key(path: str) -> str needs { std.sys.Fs, std.sys.Env } {
+    let canonical = @codex-utils-absolute-path@.canonicalize_existing(path) catch {
+        _ => path.clone()
+    }
+    if canonical.len() > 1 && canonical.ends_with("/") {
+        "${canonical[0..canonical.len() - 1]}"
+    } else {
+        move canonical
+    }
+}
+
+pub fn normalized_project_trust_keys(
+    cwd: str,
+    repo_root: Option<str>,
+) -> Vec<str> needs { std.sys.Fs, std.sys.Env } {
+    let out = Vec.new<str>()
+    let k1 = project_trust_key(cwd)
+    out.push(k1.clone())
+    if repo_root is .Some(rr) {
+        let k2 = project_trust_key(rr)
+        if k2 != k1 {
+            out.push(move k2)
+        }
+    }
+    move out
+}
+
+/// Discover the nearest project root directory starting from `cwd` using
+/// ExecutorFileSystem and git checkout discovery.
+pub fn discover_project_root(
+    cwd: @codex-utils-absolute-path@.AbsolutePathBuf,
+    markers: [str],
+) -> Option<@codex-utils-absolute-path@.AbsolutePathBuf> needs { @codex-file-system@.ExecutorFileSystem, std.sys.Env } {
+    if markers.len == 0 {
+        return .Some(cwd.clone())
+    }
+    let found = @codex-file-system@.find_nearest_native_ancestor_with_markers(
+        cwd.clone(),
+        markers,
+        @codex-file-system@.FindUpErrorPolicy.Ignore,
+        .None,
+    ) catch { _ => .None }
+    if found is .Some(root) {
+        return .Some(move root)
+    }
+    if @codex-git-utils@.discover_git_checkout(cwd.clone()) is .Some(checkout) {
+        return .Some(checkout.root)
+    }
+    .None
+}
+
+/// Local filesystem helper for finding the nearest project root containing any
+/// of `markers` (defaults to `[".git"]`).
+pub fn find_project_root(
+    cwd: @codex-utils-absolute-path@.AbsolutePathBuf,
+    markers: [str],
+) -> Option<@codex-utils-absolute-path@.AbsolutePathBuf> needs { std.sys.Fs, std.sys.Env } {
+    if markers.len == 0 {
+        return .Some(cwd.clone())
+    }
+    let current = cwd.clone()
+    loop {
+        for m in markers {
+            let probe = current.join(m)
+            if fs_path_exists("${probe.as_path()}") {
+                return .Some(move current)
+            }
+        }
+        let .Some(parent) = current.parent() else { return .None }
+        current = move parent
+    }
+}
+
+/// Resolve relative path fields inside a raw config TOML table against `base_dir`.
+pub fn resolve_relative_paths_in_config_toml(
+    value: TomlValue,
+    base_dir: @codex-utils-absolute-path@.AbsolutePathBuf,
+) -> TomlValue needs { std.sys.Env } {
+    let base_str = "${base_dir.as_path()}"
+    if value is .Table(root_ref) {
+        let root = root_ref.clone()
+        let single_path_keys = [
+            "experimental_instructions_file",
+            "model_instructions_file",
+            "developer_instructions_file",
+            "model_catalog_json",
+        ]
+        for key in single_path_keys {
+            if root.get(key) is .Some(.String(raw)) {
+                if !raw.is_empty() && !std.path.is_abs(raw) {
+                    let resolved = @codex-utils-absolute-path@.AbsolutePathBuf.resolve_path_against_base(raw, base_str)
+                    let _ = root.insert(key.clone(), TomlValue.String("${resolved.as_path()}"))
+                }
+            }
+        }
+        if root.get("mcp_servers") is .Some(.Table(servers)) {
+            let next_servers = TomlTable.new()
+            for (name, sval) in servers.entries {
+                if sval is .Table(stbl_ref) {
+                    let stbl = stbl_ref.clone()
+                    if stbl.get("cwd") is .Some(.String(raw_cwd)) {
+                        if !raw_cwd.is_empty() && !std.path.is_abs(raw_cwd) {
+                            let resolved = @codex-utils-absolute-path@.AbsolutePathBuf.resolve_path_against_base(raw_cwd, base_str)
+                            let _ = stbl.insert("cwd", TomlValue.String("${resolved.as_path()}"))
+                        }
+                    }
+                    let _ = next_servers.insert(name.clone(), TomlValue.Table(move stbl))
+                } else {
+                    let _ = next_servers.insert(name.clone(), sval.clone())
+                }
+            }
+            let _ = root.insert("mcp_servers", TomlValue.Table(move next_servers))
+        }
+        return TomlValue.Table(move root)
+    }
+    value.clone()
+}
+
+pub fn load_requirements_toml(
+    path: str,
+) -> Option<ConfigRequirementsToml> needs { std.sys.Fs } fails { std.sys.IoError } {
+    let contents = read_text_file(path) catch {
+        err => {
+            if err.kind is .NotFound { return .None }
+            fail err
+        }
+    }
+    let val = parse_toml_str(contents) catch {
+        err => fail std.sys.io(.Invalid, "${path}: ${err.message}")
+    }
+    let parsed = toml_deserialize<ConfigRequirementsToml>(val) catch {
+        err => fail std.sys.io(.Invalid, "${path}: ${err.message}")
+    }
+    .Some(move parsed)
+}
+
+pub fn load_managed_requirements_with_layers(
+    overrides: LoaderOverrides,
+) -> (ConfigRequirements, ConfigRequirementsToml, Vec<RequirementsLayerEntry>) needs { std.sys.Fs, std.sys.Env } fails { std.sys.IoError } {
+    let layers = Vec.new<RequirementsLayerEntry>()
+    let req_path = match overrides.managed_config_requirements_path {
+        .Some(p) => p.clone(),
+        .None => "/etc/codex/requirements.toml",
+    }
+    let contents_opt: Option<str> = match try read_text_file(req_path) {
+        .Ok(text) => .Some(move text),
+        .Err(err) => {
+            if err.kind is .NotFound { .None } else { fail err }
+        },
+    }
+    if contents_opt is .Some(contents) {
+        let abs = @codex-utils-absolute-path@.AbsolutePathBuf.from_absolute_path(req_path)?
+        layers.push(RequirementsLayerEntry.from_toml(
+            .SystemRequirementsToml { file: move abs },
+            contents,
+        ))
+    }
+    let composed_opt = compose_requirements(layers) catch {
+        err => fail std.sys.io(.Invalid, requirements_composition_error_to_string(err))
+    }
+    let (reqs, merged) = match composed_opt {
+        .Some(with_src) => {
+            let merged_toml = with_src.into_toml()
+            let parsed_reqs = ConfigRequirements.from_with_sources(with_src) catch {
+                err => fail std.sys.io(.Invalid, constraint_error_to_string(err))
+            }
+            (move parsed_reqs, move merged_toml)
+        },
+        .None => (ConfigRequirements.default(), ConfigRequirementsToml.default()),
+    }
+    (move reqs, move merged, move layers)
+}
+
+pub fn load_managed_requirements_state(
+    overrides: LoaderOverrides,
+) -> (ConfigRequirements, ConfigRequirementsToml) needs { std.sys.Fs, std.sys.Env } fails { std.sys.IoError } {
+    let (reqs, merged, _) = load_managed_requirements_with_layers(overrides)?
+    (move reqs, move merged)
+}
+
+pub fn load_local_application_requirements(
+    overrides: LoaderOverrides,
+) -> LocalApplicationRequirements needs { std.sys.Fs, std.sys.Env } fails { std.sys.IoError } {
+    let (_, merged, layers) = load_managed_requirements_with_layers(overrides)?
+    let src: Option<RequirementSource> = if layers.is_empty() {
+        .None
+    } else {
+        .Some(layers[layers.len() - 1].source.clone())
+    }
+    LocalApplicationRequirements {
+        requirements: merged.application,
+        source: move src,
+    }
+}
+
+pub fn load_guardian_policy_snapshot(
+    path: str,
+) -> Option<GuardianPolicySnapshot> needs { std.sys.Fs, std.sys.Env } fails { std.sys.IoError } {
+    let contents = read_text_file(path) catch {
+        err => {
+            if err.kind is .NotFound { return .None }
+            fail err
+        }
+    }
+    let val = parse_toml_str(contents) catch {
+        err => fail std.sys.io(.Invalid, "${path}: ${err.message}")
+    }
+    let abs = @codex-utils-absolute-path@.AbsolutePathBuf.from_absolute_path(path)?
+    let layer = GuardianFallbackLayer.new(.System { file: move abs }, val)
+    .Some(GuardianPolicySnapshot {
+        revision: 0,
+        requirements: ConfigRequirements.default(),
+        requirements_toml: ConfigRequirementsToml.default(),
+        managed_config: [move layer],
+    })
+}
+
+priv fn read_optional_toml_layer(
+    path: @codex-utils-absolute-path@.AbsolutePathBuf,
+    source: ConfigLayerSource,
+) -> Option<ConfigLayerEntry> needs { std.sys.Fs, std.sys.Env } fails { std.sys.IoError } {
+    let path_str = "${path.as_path()}"
+    let contents = read_text_file(path_str) catch {
+        err => {
+            if err.kind is .NotFound { return .None }
+            fail err
+        }
+    }
+    let parsed = parse_toml_str(contents) catch {
+        err => fail io_error_from_config_error(config_error_from_toml(path_str, contents, err))
+    }
+    let base_dir = path.parent() ?? path.clone()
+    let resolved = resolve_relative_paths_in_config_toml(parsed, base_dir)
+    .Some(ConfigLayerEntry.new(source, resolved))
+}
+
+/// Read an optional TOML file through the abstract ExecutorFileSystem service.
+pub fn read_toml_via_executor_fs(
+    path: @codex-utils-absolute-path@.AbsolutePathBuf,
+) -> Option<TomlValue> needs { @codex-file-system@.ExecutorFileSystem, std.sys.Env } fails { std.sys.IoError } {
+    let uri = @codex-utils-path-uri@.PathUri.from_abs_path(path) catch {
+        err => fail std.sys.io(.Invalid, err.reason)
+    }
+    let contents = @codex-file-system@.ExecutorFileSystem.read_file_text(
+        uri,
+        @codex-file-system@.ReadFileOptions.default(),
+        .None,
+    ) catch {
+        err => {
+            if err.kind is .NotFound { return .None }
+            fail err
+        }
+    }
+    let parsed = parse_toml_str(contents) catch {
+        err => fail io_error_from_config_error(config_error_from_toml("${path.as_path()}", contents, err))
+    }
+    .Some(move parsed)
+}
+
+pub fn load_local_config_layers(
+    codex_home: @codex-utils-absolute-path@.AbsolutePathBuf,
+    cwd: Option<@codex-utils-absolute-path@.AbsolutePathBuf>,
+    cli_overrides: [(str, TomlValue)],
+    overrides: LoaderOverrides,
+) -> LocalConfigLayers needs { std.sys.Fs, std.sys.Env } fails { std.sys.IoError } {
+    let layers = Vec.new<ConfigLayerEntry>()
+
+    // 1. Packaged defaults (precedence -10)
+    let defaults_val = parse_toml_str(DEFAULT_PACKAGED_DEFAULTS_TOML) catch {
+        err => fail std.sys.io(.Invalid, "packaged defaults: ${err.message}")
+    }
+    let defaults_file = codex_home.join("defaults.toml")
+    layers.push(ConfigLayerEntry.new(.PackagedDefaults { file: move defaults_file }, defaults_val))
+
+    // 2. User config layer (precedence 20)
+    let user_file = codex_home.join(CONFIG_TOML_FILE)
+    let user_config_opt = read_optional_toml_layer(user_file.clone(), .User { file: user_file.clone(), profile: .None })?
+    let user_toml = TomlValue.Table(TomlTable.new())
+    if user_config_opt is .Some(entry) {
+        user_toml = entry.config.clone()
+        layers.push(move entry)
+    }
+
+    // 3. Project layers (precedence 25), gated by project trust
+    let trust_decision = ProjectTrustDecision.Unset
+    if cwd is .Some(work_dir) {
+        let markers_opt = project_root_markers_from_config(user_toml) catch { _ => .None }
+        let markers = markers_opt ?? default_project_root_markers()
+        let root_opt = find_project_root(work_dir.clone(), markers)
+        let repo_root_str: Option<str> = match root_opt {
+            .Some(r) => .Some("${r.as_path()}"),
+            .None => .None,
+        }
+        let parsed_user = ConfigToml.from_toml_value(user_toml) catch { _ => ConfigToml {} }
+        if parsed_user.get_active_project("${work_dir.as_path()}", repo_root_str) is .Some(proj_cfg) {
+            if proj_cfg.is_trusted() {
+                trust_decision = .Trusted
+            } else if proj_cfg.is_untrusted() {
+                trust_decision = .Untrusted
+            }
+        }
+        let dirs_to_check = Vec.new<@codex-utils-absolute-path@.AbsolutePathBuf>()
+        let stop_dir = root_opt ?? work_dir.clone()
+        let cur = work_dir.clone()
+        loop {
+            dirs_to_check.push(cur.clone())
+            if "${cur.as_path()}" == "${stop_dir.as_path()}" { break }
+            let .Some(parent) = cur.parent() else { break }
+            cur = move parent
+        }
+        // Emit project layers from root down to cwd (so deeper directories override ancestors)
+        let idx = dirs_to_check.len()
+        while idx > 0 {
+            idx -= 1
+            let dir = dirs_to_check[idx].clone()
+            let dot_codex = dir.join(".codex")
+            let cfg_file = dot_codex.join(CONFIG_TOML_FILE)
+            let cfg_file_str = "${cfg_file.as_path()}"
+            if fs_path_exists(cfg_file_str) {
+                let contents = read_text_file(cfg_file_str)?
+                let parsed = parse_toml_str(contents) catch {
+                    err => fail io_error_from_config_error(config_error_from_toml(cfg_file_str, contents, err))
+                }
+                let resolved = resolve_relative_paths_in_config_toml(parsed, dot_codex.clone())
+                let source = ConfigLayerSource.Project { dot_codex_folder: dot_codex }
+                if trust_decision == .Trusted {
+                    layers.push(ConfigLayerEntry.new(source, resolved))
+                } else {
+                    layers.push(ConfigLayerEntry.new_disabled(
+                        source,
+                        resolved,
+                        "project is not trusted",
+                    ))
+                }
+            }
+        }
+    }
+
+    // 4. System layer (precedence 10)
+    let sys_path_str = match overrides.managed_config_path {
+        .Some(p) => p.clone(),
+        .None => system_config_toml_file(),
+    }
+    if (try @codex-utils-absolute-path@.AbsolutePathBuf.from_absolute_path(sys_path_str)) is .Ok(sys_abs) {
+        if read_optional_toml_layer(sys_abs.clone(), .System { file: sys_abs })? is .Some(entry) {
+            layers.push(move entry)
+        }
+    }
+
+    // 5. CLI overrides (SessionFlags, precedence 30)
+    if cli_overrides.len > 0 {
+        let cli_val = build_cli_overrides_layer(cli_overrides)
+        layers.push(ConfigLayerEntry.new(.SessionFlags, cli_val))
+    }
+
+    let ordered_layers = sort_layer_entries_by_precedence(layers)
+    LocalConfigLayers {
+        layers: move ordered_layers,
+        project_trust: trust_decision,
+    }
+}
+
+pub fn load_config_layers_state(
+    codex_home: @codex-utils-absolute-path@.AbsolutePathBuf,
+    cwd: Option<@codex-utils-absolute-path@.AbsolutePathBuf>,
+    cli_overrides: [(str, TomlValue)],
+    overrides: LoaderOverrides,
+) -> ConfigLayerStack needs { std.sys.Fs, std.sys.Env } fails { std.sys.IoError } {
+    let local = load_local_config_layers(codex_home, cwd, cli_overrides, overrides)?
+    let (reqs, reqs_toml) = load_managed_requirements_state(overrides)?
+    ConfigLayerStack.new(local.layers, reqs, reqs_toml)?
+}
+
+// ============================================================================
+// Marketplace & Plugin Config Edits (format-preserving + atomic write)
+// ============================================================================
+
+@derive(std.Eq)
+pub struct MarketplaceConfigUpdate {
+    pub last_updated: Option<str> = .None
+    pub last_revision: Option<str> = .None
+    pub source_type: Option<str> = .None
+    pub source: Option<str> = .None
+    pub ref_name: Option<str> = .None
+    pub sparse_paths: Option<Vec<str>> = .None
+}
+
+@derive(std.Eq)
+pub enum RemoveMarketplaceConfigOutcome {
+    Removed,
+    NotFound,
+    NameCaseMismatch { configured_name: str },
+}
+
+priv fn split_lines_preserve(s: str) -> Vec<str> {
+    let lines = Vec.new<str>()
+    let start: u64 = 0
+    let i: u64 = 0
+    while i < s.len() {
+        if s.byte(i) == 10 {
+            lines.push("${s[start..i + 1]}")
+            start = i + 1
+        }
+        i += 1
+    }
+    if start < s.len() {
+        lines.push("${s[start..s.len()]}")
+    }
+    move lines
+}
+
+priv fn strip_line_ending(line: str) -> str {
+    let end = line.len()
+    if end > 0 && line.byte(end - 1) == 10 { end -= 1 }
+    if end > 0 && line.byte(end - 1) == 13 { end -= 1 }
+    "${line[0..end]}"
+}
+
+priv fn parse_section_header_name(line: str) -> Option<str> {
+    let stripped = strip_line_ending(line)
+    let trimmed = "${stripped.trim()}"
+    if !trimmed.starts_with("[") || trimmed.starts_with("[[") { return .None }
+    let close = find_matching_bracket(trimmed)
+    if close == 0 { return .None }
+    // Verify nothing but whitespace or comment follows `]`
+    let rest = trimmed[close + 1..trimmed.len()].trim()
+    if !rest.is_empty() && !rest.starts_with("#") { return .None }
+    .Some("${trimmed[1..close].trim()}")
+}
+
+priv fn find_matching_bracket(s: str) -> u64 {
+    let in_double = false
+    let in_single = false
+    let esc = false
+    let i: u64 = 1
+    while i < s.len() {
+        let b = s.byte(i)
+        if in_double {
+            if esc { esc = false }
+            else if b == 92 { esc = true }
+            else if b == 34 { in_double = false }
+        } else if in_single {
+            if b == 39 { in_single = false }
+        } else {
+            if b == 34 { in_double = true }
+            else if b == 39 { in_single = true }
+            else if b == 93 { return i }
+        }
+        i += 1
+    }
+    0
+}
+
+priv fn format_dotted_header(prefix: str, key: str) -> str {
+    let fk = toml_format_key(key)
+    "${prefix}.${fk}"
+}
+
+priv fn section_matches_key(header: str, prefix: str, target_key: str) -> bool {
+    let expected = format_dotted_header(prefix, target_key)
+    if header == expected { return true }
+    let dot_pref = "${prefix}."
+    if !header.starts_with(dot_pref) { return false }
+    let rest = "${header[dot_pref.len()..header.len()].trim()}"
+    let probe = "${rest} = 1"
+    let parsed_val = parse_toml_str(probe) catch { _ => { return false } }
+    if parsed_val is .Table(t) {
+        if t.entries.len() == 1 && t.entries[0].0 == target_key {
+            return true
+        }
+    }
+    false
+}
+
+priv fn replace_or_append_toml_section(
+    original: str,
+    prefix: str,
+    key: str,
+    rendered_kv_lines: [str],
+) -> str {
+    let lines = split_lines_preserve(original)
+    let out = Vec.new<str>()
+    let i: u64 = 0
+    let found = false
+    while i < lines.len() {
+        if parse_section_header_name(lines[i]) is .Some(hdr) {
+            if section_matches_key(hdr, prefix, key) {
+                found = true
+                out.push(lines[i].clone())
+                // Advance through existing section body until next section header
+                i += 1
+                let body_start = i
+                while i < lines.len() {
+                    let trimmed = strip_line_ending(lines[i]).trim()
+                    if trimmed.starts_with("[") { break }
+                    i += 1
+                }
+                // Preserve comments inside the section
+                let preserved_comments = Vec.new<str>()
+                let j = body_start
+                while j < i {
+                    let t = strip_line_ending(lines[j]).trim()
+                    if t.starts_with("#") {
+                        preserved_comments.push(lines[j].clone())
+                    }
+                    j += 1
+                }
+                for c in preserved_comments { out.push(c.clone()) }
+                for kv in rendered_kv_lines {
+                    out.push("${kv}\n")
+                }
+                if i < lines.len() {
+                    out.push("\n")
+                }
+                continue
+            }
+        }
+        out.push(lines[i].clone())
+        i += 1
+    }
+    if !found {
+        if !out.is_empty() {
+            let last = out[out.len() - 1].clone()
+            if !last.ends_with("\n") {
+                out.push("\n")
+            }
+            if !strip_line_ending(last).trim().is_empty() {
+                out.push("\n")
+            }
+        }
+        let hdr_text = format_dotted_header(prefix, key)
+        out.push("[${hdr_text}]\n")
+        for kv in rendered_kv_lines {
+            out.push("${kv}\n")
+        }
+    }
+    let result = ""
+    for l in out { result.push(l) }
+    move result
+}
+
+priv fn remove_toml_section(
+    original: str,
+    prefix: str,
+    key: str,
+) -> (str, bool) {
+    let lines = split_lines_preserve(original)
+    let out = Vec.new<str>()
+    let i: u64 = 0
+    let removed = false
+    while i < lines.len() {
+        if parse_section_header_name(lines[i]) is .Some(hdr) {
+            if section_matches_key(hdr, prefix, key) {
+                removed = true
+                i += 1
+                while i < lines.len() {
+                    let trimmed = strip_line_ending(lines[i]).trim()
+                    if trimmed.starts_with("[") { break }
+                    i += 1
+                }
+                continue
+            }
+        }
+        out.push(lines[i].clone())
+        i += 1
+    }
+    let result = ""
+    for l in out { result.push(l) }
+    (move result, removed)
+}
+
+priv fn read_and_validate_config_for_edit(
+    config_path: str,
+) -> (str, str) needs { std.sys.Fs, std.sys.Env } fails { std.sys.IoError } {
+    let paths = @codex-utils-path@.resolve_symlink_write_paths(config_path)
+    let existing = match paths.read_path {
+        .Some(rp) => read_text_file(rp) catch {
+            err => {
+                if err.kind is .NotFound { "" } else { fail err }
+            }
+        },
+        .None => "",
+    }
+    if !existing.trim().is_empty() {
+        let _ = parse_toml_str(existing) catch {
+            err => fail std.sys.io(.Invalid, "invalid config.toml: ${err.message}")
+        }
+    }
+    (move existing, paths.write_path)
+}
+
+pub fn record_user_marketplace(
+    codex_home: @codex-utils-absolute-path@.AbsolutePathBuf,
+    marketplace_name: str,
+    update: MarketplaceConfigUpdate,
+) needs { std.sys.Fs, std.sys.Env } fails { std.sys.IoError } {
+    if marketplace_name.trim().is_empty() {
+        fail std.sys.io(.Invalid, "marketplace name must not be empty")
+    }
+    let config_path = "${codex_home.join(CONFIG_TOML_FILE).as_path()}"
+    let (existing, write_path) = read_and_validate_config_for_edit(config_path)?
+    let kv = Vec.new<str>()
+    if update.last_updated is .Some(v) {
+        let enc = encode_toml_value(TomlValue.String(v.clone()))
+        kv.push("last_updated = ${enc}")
+    }
+    if update.last_revision is .Some(v) {
+        let enc = encode_toml_value(TomlValue.String(v.clone()))
+        kv.push("last_revision = ${enc}")
+    }
+    if update.source_type is .Some(v) {
+        let enc = encode_toml_value(TomlValue.String(v.clone()))
+        kv.push("source_type = ${enc}")
+    }
+    if update.source is .Some(v) {
+        let enc = encode_toml_value(TomlValue.String(v.clone()))
+        kv.push("source = ${enc}")
+    }
+    if update.ref_name is .Some(v) {
+        let enc = encode_toml_value(TomlValue.String(v.clone()))
+        kv.push("ref = ${enc}")
+    }
+    if update.sparse_paths is .Some(sp) {
+        let arr = Vec.with_capacity<TomlValue>(sp.len())
+        for p in sp { arr.push(TomlValue.String(p.clone())) }
+        let enc = encode_toml_value(TomlValue.Array(move arr))
+        kv.push("sparse_paths = ${enc}")
+    }
+    let updated = replace_or_append_toml_section(existing, "marketplaces", marketplace_name, kv)
+    @codex-utils-path@.write_atomically(write_path, updated)?
+}
+
+pub fn remove_user_marketplace_config(
+    codex_home: @codex-utils-absolute-path@.AbsolutePathBuf,
+    marketplace_name: str,
+) -> RemoveMarketplaceConfigOutcome needs { std.sys.Fs, std.sys.Env } fails { std.sys.IoError } {
+    let config_path = "${codex_home.join(CONFIG_TOML_FILE).as_path()}"
+    let (existing, write_path) = read_and_validate_config_for_edit(config_path)?
+    let (updated, removed) = remove_toml_section(existing, "marketplaces", marketplace_name)
+    if !removed {
+        // Check for case-insensitive mismatch in parsed [marketplaces] table
+        if !existing.trim().is_empty() {
+            if (try parse_toml_str(existing)) is .Ok(.Table(root)) {
+                if root.get("marketplaces") is .Some(.Table(mp_tbl)) {
+                    let target_lower = std.text.ascii_lower_str(marketplace_name)
+                    for (k, _) in mp_tbl.entries {
+                        if std.text.ascii_lower_str(k) == target_lower {
+                            return .NameCaseMismatch { configured_name: k.clone() }
+                        }
+                    }
+                }
+            }
+        }
+        return .NotFound
+    }
+    @codex-utils-path@.write_atomically(write_path, updated)?
+    .Removed
+}
+
+pub fn remove_user_marketplace(
+    codex_home: @codex-utils-absolute-path@.AbsolutePathBuf,
+    marketplace_name: str,
+) -> RemoveMarketplaceConfigOutcome needs { std.sys.Fs, std.sys.Env } fails { std.sys.IoError } {
+    remove_user_marketplace_config(codex_home, marketplace_name)?
+}
+
+pub fn set_user_plugin_enabled(
+    codex_home: @codex-utils-absolute-path@.AbsolutePathBuf,
+    plugin_key: str,
+    enabled: bool,
+) needs { std.sys.Fs, std.sys.Env } fails { std.sys.IoError } {
+    if plugin_key.trim().is_empty() {
+        fail std.sys.io(.Invalid, "plugin key must not be empty")
+    }
+    let config_path = "${codex_home.join(CONFIG_TOML_FILE).as_path()}"
+    let (existing, write_path) = read_and_validate_config_for_edit(config_path)?
+    let flag = if enabled { "true" } else { "false" }
+    let kv = ["enabled = ${flag}"]
+    let updated = replace_or_append_toml_section(existing, "plugins", plugin_key, kv)
+    @codex-utils-path@.write_atomically(write_path, updated)?
+}
+
+pub fn clear_user_plugin(
+    codex_home: @codex-utils-absolute-path@.AbsolutePathBuf,
+    plugin_key: str,
+) -> bool needs { std.sys.Fs, std.sys.Env } fails { std.sys.IoError } {
+    let config_path = "${codex_home.join(CONFIG_TOML_FILE).as_path()}"
+    let (existing, write_path) = read_and_validate_config_for_edit(config_path)?
+    let (updated, removed) = remove_toml_section(existing, "plugins", plugin_key)
+    if !removed { return false }
+    @codex-utils-path@.write_atomically(write_path, updated)?
+    true
+}
+
+pub fn config_paths_match(a: str, b: str) -> bool needs { std.sys.Fs, std.sys.Env } {
+    @codex-utils-path@.paths_match_after_normalization(a, b)
+}
+
+// ============================================================================
+// Schema canonicalization & generation
+// ============================================================================
+
+/// Canonicalize a JSON value by recursively sorting all object keys in
+/// lexicographical order (O(n log n) via merge sort).
+pub fn canonicalize(value: std.json.Value) -> std.json.Value {
+    match value {
+        .Object { keys, values } => {
+            let pairs = Vec.with_capacity<(str, std.json.Value)>(keys.len())
+            for i in 0u64..keys.len() {
+                pairs.push((keys[i].clone(), canonicalize(values[i])))
+            }
+            let sorted = sort_json_entries(pairs)
+            let out_keys = std.buf.new<str>()
+            let out_vals = std.buf.new<std.json.Value>()
+            for pair in sorted {
+                std.buf.push(mut out_keys, pair.0.clone())
+                std.buf.push(mut out_vals, pair.1.clone())
+            }
+            std.json.Value.Object { keys: move out_keys, values: move out_vals }
+        },
+        .List { items } => {
+            let out = std.buf.new<std.json.Value>()
+            for i in 0u64..items.len() {
+                std.buf.push(mut out, canonicalize(items[i]))
+            }
+            std.json.Value.List { items: move out }
+        },
+        other => other.clone(),
+    }
+}
+
+priv fn sort_json_entries(entries: Vec<(str, std.json.Value)>) -> Vec<(str, std.json.Value)> {
+    if entries.len() <= 1 { return entries.clone() }
+    let mid = entries.len() / 2
+    let left = Vec.with_capacity<(str, std.json.Value)>(mid)
+    let right = Vec.with_capacity<(str, std.json.Value)>(entries.len() - mid)
+    for i in 0u64..mid { left.push(entries[i].clone()) }
+    for i in mid..entries.len() { right.push(entries[i].clone()) }
+    let sl = sort_json_entries(left)
+    let sr = sort_json_entries(right)
+    let out = Vec.with_capacity<(str, std.json.Value)>(sl.len() + sr.len())
+    let i: u64 = 0
+    let j: u64 = 0
+    while i < sl.len() && j < sr.len() {
+        if sl[i].0 <= sr[j].0 {
+            out.push(sl[i].clone())
+            i += 1
+        } else {
+            out.push(sr[j].clone())
+            j += 1
+        }
+    }
+    while i < sl.len() { out.push(sl[i].clone()); i += 1 }
+    while j < sr.len() { out.push(sr[j].clone()); j += 1 }
+    move out
+}
+
+pub fn config_schema_json() -> Vec<u8> {
+    let schema = "{\"$$schema\":\"http://json-schema.org/draft-07/schema#\",\"title\":\"ConfigToml\",\"type\":\"object\",\"properties\":{\"approval_policy\":{\"type\":\"string\"},\"features\":{\"type\":\"object\"},\"mcp_servers\":{\"type\":\"object\"},\"model\":{\"type\":\"string\"},\"model_provider\":{\"type\":\"string\"},\"model_providers\":{\"type\":\"object\"},\"permissions\":{\"type\":\"object\"},\"plugins\":{\"type\":\"object\"},\"profile\":{\"type\":\"string\"},\"profiles\":{\"type\":\"object\"},\"projects\":{\"type\":\"object\"},\"sandbox_mode\":{\"type\":\"string\"},\"tui\":{\"type\":\"object\"}}}\n"
+    let out = Vec.with_capacity<u8>(schema.len())
+    for i in 0u64..schema.len() {
+        out.push(schema.byte(i))
+    }
+    move out
+}
+
+pub fn write_config_schema(path: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let bytes = config_schema_json()
+    let text = std.text.from_utf8_slice(bytes) catch {
+        _ => fail std.sys.io(.Invalid, "schema utf8 error")
+    }
+    @codex-utils-path@.write_atomically(path, text)?
+}

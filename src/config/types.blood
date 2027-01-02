@@ -1,0 +1,2269 @@
+// Configuration value types: TUI effects/rendering/keymap/notifications/presets,
+// analytics/feedback/history/memories/apps/otel/notice/plugins/marketplaces,
+// shell environment policy, skills config, hooks config, and browser/computer use.
+
+// ============ TUI Effects, Rendering, and Keymap ============
+
+@derive(Copy, std.Eq, std.Json)
+pub struct TuiEffects {
+    pub starfield: bool = true
+    pub shimmer: bool = true
+    pub welcome: bool = true
+    pub effort: bool = true
+    pub progress: bool = true
+    pub title: bool = true
+}
+
+impl std.Default for TuiEffects {
+    fn default() -> Self { TuiEffects {} }
+}
+
+@derive(Copy, std.Eq, std.Json)
+pub struct TuiRendering {
+    pub mermaid: bool = true
+    pub math: bool = true
+    pub tables: bool = true
+    pub lists: bool = true
+}
+
+impl std.Default for TuiRendering {
+    fn default() -> Self { TuiRendering {} }
+}
+
+// Unicode General Category Cf (Format) check for KeybindingSpec.is_literal_character.
+// Covers all Unicode Cf ranges (ASCII/Latin/Arabic/Syriac/Mongolian/General Punctuation
+// zero-width & bidi controls, BOM U+FEFF, Interlinear Annotation, Musical/Shorthand, Tags U+E0000..E007F).
+priv fn is_unicode_format_cp(cp: u32) -> bool {
+    cp == 0x00AD
+        || (cp >= 0x0600 && cp <= 0x0605)
+        || cp == 0x061C
+        || cp == 0x06DD
+        || cp == 0x070F
+        || cp == 0x0890 || cp == 0x0891
+        || cp == 0x08E2
+        || cp == 0x180E
+        || (cp >= 0x200B && cp <= 0x200F)
+        || (cp >= 0x202A && cp <= 0x202E)
+        || (cp >= 0x2060 && cp <= 0x2064)
+        || (cp >= 0x2066 && cp <= 0x206F)
+        || cp == 0xFEFF
+        || (cp >= 0xFFF9 && cp <= 0xFFFB)
+        || cp == 0x110BD || cp == 0x110CD
+        || (cp >= 0x13430 && cp <= 0x1343F)
+        || (cp >= 0x1BCA0 && cp <= 0x1BCA3)
+        || (cp >= 0x1D173 && cp <= 0x1D17A)
+        || cp == 0xE0001
+        || (cp >= 0xE0020 && cp <= 0xE007F)
+}
+
+priv fn is_unicode_control_cp(cp: u32) -> bool {
+    cp <= 0x1F || (cp >= 0x7F && cp <= 0x9F)
+}
+
+priv fn is_unicode_whitespace_cp(cp: u32) -> bool {
+    cp == 0x09 || cp == 0x0A || cp == 0x0B || cp == 0x0C || cp == 0x0D || cp == 0x20
+        || cp == 0x85 || cp == 0xA0 || cp == 0x1680
+        || (cp >= 0x2000 && cp <= 0x200A)
+        || cp == 0x2028 || cp == 0x2029 || cp == 0x202F || cp == 0x205F || cp == 0x3000
+}
+
+// Decode a single UTF-8 scalar value if `s` consists of exactly one character.
+priv fn single_utf8_codepoint(s: str) -> Option<u32> {
+    let n = s.len()
+    if n == 0 || n > 4 { return .None }
+    let b0 = s.byte(0)
+    if b0 < 0x80 {
+        if n != 1 { return .None }
+        return .Some(b0.to_u32())
+    }
+    if (b0 & 0xE0) == 0xC0 {
+        if n != 2 { return .None }
+        let b1 = s.byte(1)
+        if (b1 & 0xC0) != 0x80 { return .None }
+        return .Some(((b0 & 0x1F).to_u32() << 6) | (b1 & 0x3F).to_u32())
+    }
+    if (b0 & 0xF0) == 0xE0 {
+        if n != 3 { return .None }
+        let b1 = s.byte(1)
+        let b2 = s.byte(2)
+        if (b1 & 0xC0) != 0x80 || (b2 & 0xC0) != 0x80 { return .None }
+        return .Some(((b0 & 0x0F).to_u32() << 12) | ((b1 & 0x3F).to_u32() << 6) | (b2 & 0x3F).to_u32())
+    }
+    if (b0 & 0xF8) == 0xF0 {
+        if n != 4 { return .None }
+        let b1 = s.byte(1)
+        let b2 = s.byte(2)
+        let b3 = s.byte(3)
+        if (b1 & 0xC0) != 0x80 || (b2 & 0xC0) != 0x80 || (b3 & 0xC0) != 0x80 { return .None }
+        return .Some(
+            ((b0 & 0x07).to_u32() << 18)
+                | ((b1 & 0x3F).to_u32() << 12)
+                | ((b2 & 0x3F).to_u32() << 6)
+                | (b3 & 0x3F).to_u32()
+        )
+    }
+    .None
+}
+
+@derive(std.Eq)
+pub struct KeybindingSpec {
+    pub value: str
+}
+
+pub fn KeybindingSpec.is_literal_codepoint(cp: u32) -> bool {
+    !is_unicode_control_cp(cp) && !is_unicode_whitespace_cp(cp) && cp != 45 && !is_unicode_format_cp(cp)
+}
+
+pub fn KeybindingSpec.as_str(k: KeybindingSpec) -> view str from { k } { k.value }
+
+pub fn normalize_keybinding_spec(raw: str) -> str fails { TomlError } {
+    let strokes = split_whitespace_strs(raw)
+    if strokes.is_empty() {
+        return normalize_keybinding_stroke(raw)?
+    }
+    if strokes.len() > 2 {
+        fail TomlError.new("invalid keybinding `$raw`: key chords may contain at most 2 strokes (for example `ctrl-x ctrl-s`).")
+    }
+    if std.text.eq_ignore_ascii_case(strokes[0], "leader") {
+        if strokes.len() != 2 {
+            fail TomlError.new("invalid keybinding `$raw`: `leader` must be followed by one key (for example `leader c`).")
+        }
+        let comp = normalize_keybinding_stroke(strokes[1])?
+        return "leader $comp"
+    }
+    let out = ""
+    for i in 0u64..strokes.len() {
+        if i > 0 { out.push(" ") }
+        out.push(normalize_keybinding_stroke(strokes[i])?)
+    }
+    move out
+}
+
+priv fn split_whitespace_strs(s: str) -> Vec<str> {
+    let out = Vec.new<str>()
+    let n = s.len()
+    let i: u64 = 0
+    while i < n {
+        while i < n && (s.byte(i) == 32 || s.byte(i) == 9 || s.byte(i) == 10 || s.byte(i) == 13) { i += 1 }
+        if i >= n { break }
+        let start = i
+        while i < n && !(s.byte(i) == 32 || s.byte(i) == 9 || s.byte(i) == 10 || s.byte(i) == 13) { i += 1 }
+        out.push(s[start..i].clone())
+    }
+    move out
+}
+
+priv fn normalize_keybinding_stroke(raw: str) -> str fails { TomlError } {
+    let lower = std.text.ascii_lower_str(raw.trim())
+    if lower.is_empty() {
+        fail TomlError.new("keybinding cannot be empty. Use values like `ctrl-a` or `shift-enter`.\nSee the Codex keymap documentation for supported actions and examples.")
+    }
+    let segments = Vec.new<str>()
+    let start: u64 = 0
+    for i in 0u64..lower.len() {
+        if lower.byte(i) == 45 {
+            if i > start { segments.push(lower[start..i].clone()) }
+            start = i + 1
+        }
+    }
+    if lower.len() > start { segments.push(lower[start..lower.len()].clone()) }
+    if segments.is_empty() {
+        fail TomlError.new("invalid keybinding `$raw`. Use values like `ctrl-a`, `shift-enter`, or `page-down`.")
+    }
+    let has_ctrl = false
+    let has_alt = false
+    let has_shift = false
+    let has_super = false
+    let key_segments = Vec.new<str>()
+    let saw_key = false
+    for seg in segments {
+        let is_ctrl = seg == "ctrl" || seg == "control"
+        let is_alt = seg == "alt" || seg == "option"
+        let is_shift = seg == "shift"
+        let is_super = seg == "super" || seg == "cmd" || seg == "command"
+        if !saw_key && (is_ctrl || is_alt || is_shift || is_super) {
+            if is_ctrl {
+                if has_ctrl { fail TomlError.new("duplicate modifier in keybinding `$raw`. Use each modifier at most once.") }
+                has_ctrl = true
+            } else if is_alt {
+                if has_alt { fail TomlError.new("duplicate modifier in keybinding `$raw`. Use each modifier at most once.") }
+                has_alt = true
+            } else if is_shift {
+                if has_shift { fail TomlError.new("duplicate modifier in keybinding `$raw`. Use each modifier at most once.") }
+                has_shift = true
+            } else {
+                if has_super { fail TomlError.new("duplicate modifier in keybinding `$raw`. Use each modifier at most once.") }
+                has_super = true
+            }
+            continue
+        }
+        saw_key = true
+        key_segments.push(seg.clone())
+    }
+    if key_segments.is_empty() {
+        fail TomlError.new("missing key in keybinding `$raw`. Add a key name like `a`, `enter`, or `page-down`.")
+    }
+    for seg in key_segments {
+        if seg == "ctrl" || seg == "control" || seg == "alt" || seg == "option" || seg == "shift" || seg == "super" || seg == "cmd" || seg == "command" {
+            fail TomlError.new("invalid keybinding `$raw`: modifiers must come before the key (for example `ctrl-a`).")
+        }
+    }
+    let joined_key = ""
+    for i in 0u64..key_segments.len() {
+        if i > 0 { joined_key.push("-") }
+        joined_key.push(key_segments[i])
+    }
+    let key = normalize_key_name(joined_key, raw)?
+    let out = ""
+    if has_ctrl { out.push("ctrl-") }
+    if has_alt { out.push("alt-") }
+    if has_shift { out.push("shift-") }
+    if has_super { out.push("super-") }
+    out.push(key)
+    move out
+}
+
+priv fn normalize_key_name(key: str, original: str) -> str fails { TomlError } {
+    let alias = if key == "escape" { "esc" }
+        else if key == "return" { "enter" }
+        else if key == "spacebar" { "space" }
+        else if key == "pgup" || key == "pageup" { "page-up" }
+        else if key == "pgdn" || key == "pagedown" { "page-down" }
+        else if key == "del" { "delete" }
+        else { key.clone() }
+    if single_utf8_codepoint(alias) is .Some(cp) {
+        if KeybindingSpec.is_literal_codepoint(cp) {
+            return move alias
+        }
+    }
+    if alias == "enter" || alias == "tab" || alias == "backspace" || alias == "esc" || alias == "delete"
+        || alias == "up" || alias == "down" || alias == "left" || alias == "right"
+        || alias == "home" || alias == "end" || alias == "page-up" || alias == "page-down"
+        || alias == "space" || alias == "minus" {
+        return move alias
+    }
+    if alias.len() >= 2 && alias.byte(0) == 102 {
+        let rest = alias[1..alias.len()]
+        if parse_small_u8(rest) is .Some(num) {
+            if num >= 1 && num <= MAX_FUNCTION_KEY {
+                return move alias
+            }
+        }
+    }
+    fail TomlError.new("unknown key `$key` in keybinding `$original`. Use a printable character (for example `a`), function keys (`f1`-`f24`), or one of: enter, tab, backspace, esc, delete, arrows, home/end, page-up/page-down, space, minus.\nSee the Codex keymap documentation for supported actions and examples.")
+}
+
+priv fn parse_small_u8(s: str) -> Option<u8> {
+    if s.is_empty() || s.len() > 3 { return .None }
+    let acc: u16 = 0
+    for i in 0u64..s.len() {
+        let b = s.byte(i)
+        if b < 48 || b > 57 { return .None }
+        acc = acc * 10 + (b - 48).to_u16()
+    }
+    if acc > 255 { return .None }
+    .Some(acc.to_u8())
+}
+
+impl std.Json for KeybindingSpec {
+    fn to_json(x: Self, mut out: [u8], mut at: u64) {
+        std.json.put_str(mut out, mut at, x.value)
+    }
+    fn from_json(bytes: [u8], mut at: u64) -> Self fails { std.json.Bad } {
+        KeybindingSpec.from_json_at(bytes, mut at, 0)?
+    }
+    fn from_json_at(bytes: [u8], mut at: u64, depth: u64) -> Self fails { std.json.Bad } {
+        let raw = std.Json.from_json_at<str>(bytes, mut at, depth)?
+        let norm = normalize_keybinding_spec(raw) catch {
+            err => fail std.json.Bad { at, expected: err.message, found: .Str }
+        }
+        KeybindingSpec { value: move norm }
+    }
+    fn absent() -> Self fails { std.json.Bad } {
+        fail std.json.Bad { at: 0, expected: "KeybindingSpec", found: .Missing }
+    }
+}
+
+@derive(std.Eq)
+pub enum KeybindingsSpec {
+    One(KeybindingSpec),
+    Many(Vec<KeybindingSpec>),
+}
+
+pub fn KeybindingsSpec.specs(k: KeybindingsSpec) -> Vec<KeybindingSpec> {
+    match k {
+        .One(s) => [s.clone()],
+        .Many(list) => list.clone(),
+    }
+}
+
+impl std.Json for KeybindingsSpec {
+    fn to_json(x: Self, mut out: [u8], mut at: u64) {
+        match x {
+            .One(s) => s.to_json(mut out, mut at),
+            .Many(list) => list.to_json(mut out, mut at),
+        }
+    }
+    fn from_json(bytes: [u8], mut at: u64) -> Self fails { std.json.Bad } {
+        KeybindingsSpec.from_json_at(bytes, mut at, 0)?
+    }
+    fn from_json_at(bytes: [u8], mut at: u64, depth: u64) -> Self fails { std.json.Bad } {
+        at = std.json.skip_ws(bytes, at)
+        if at < bytes.len && bytes[at] == 91 {
+            let list = std.Json.from_json_at<Vec<KeybindingSpec>>(bytes, mut at, depth)?
+            return .Many(move list)
+        }
+        let one = KeybindingSpec.from_json_at(bytes, mut at, depth)?
+        .One(move one)
+    }
+    fn absent() -> Self fails { std.json.Bad } {
+        fail std.json.Bad { at: 0, expected: "a keybinding string or a list of keybinding strings", found: .Missing }
+    }
+}
+
+@derive(std.Eq, std.Json)
+pub struct TuiGlobalKeymap {
+    pub leader: Option<KeybindingsSpec> = .None
+    pub change_host: Option<KeybindingsSpec> = .None
+    pub choose_cloud_environment: Option<KeybindingsSpec> = .None
+    pub focus_main_composer: Option<KeybindingsSpec> = .None
+    pub focus_sidebar_content: Option<KeybindingsSpec> = .None
+    pub focus_sidebar_tabs: Option<KeybindingsSpec> = .None
+    pub hide_pane: Option<KeybindingsSpec> = .None
+    pub hide_all_sidebars: Option<KeybindingsSpec> = .None
+    pub close_sidebar_tab: Option<KeybindingsSpec> = .None
+    pub sidebar_up: Option<KeybindingsSpec> = .None
+    pub sidebar_down: Option<KeybindingsSpec> = .None
+    pub focus_pane_left: Option<KeybindingsSpec> = .None
+    pub focus_pane_right: Option<KeybindingsSpec> = .None
+    pub minimize_pane_width: Option<KeybindingsSpec> = .None
+    pub maximize_pane_width: Option<KeybindingsSpec> = .None
+    pub equalize_pane_widths: Option<KeybindingsSpec> = .None
+    pub resize_panes: Option<KeybindingsSpec> = .None
+    pub move_divider_left: Option<KeybindingsSpec> = .None
+    pub move_divider_right: Option<KeybindingsSpec> = .None
+    pub toggle_pane_zoom: Option<KeybindingsSpec> = .None
+    pub back: Option<KeybindingsSpec> = .None
+    pub forward: Option<KeybindingsSpec> = .None
+    pub open_agents: Option<KeybindingsSpec> = .None
+    pub open_transcript: Option<KeybindingsSpec> = .None
+    pub find_transcript: Option<KeybindingsSpec> = .None
+    pub select_transcript: Option<KeybindingsSpec> = .None
+    pub focus_activity: Option<KeybindingsSpec> = .None
+    pub open_external_editor: Option<KeybindingsSpec> = .None
+    pub copy: Option<KeybindingsSpec> = .None
+    pub clear_terminal: Option<KeybindingsSpec> = .None
+    pub submit: Option<KeybindingsSpec> = .None
+    pub queue: Option<KeybindingsSpec> = .None
+    pub toggle_shortcuts: Option<KeybindingsSpec> = .None
+    pub toggle_vim_mode: Option<KeybindingsSpec> = .None
+    pub toggle_fast_mode: Option<KeybindingsSpec> = .None
+    pub toggle_raw_output: Option<KeybindingsSpec> = .None
+    pub toggle_side_conversation: Option<KeybindingsSpec> = .None
+}
+impl std.Default for TuiGlobalKeymap { fn default() -> Self { TuiGlobalKeymap {} } }
+
+@derive(std.Eq, std.Json)
+pub struct TuiChatKeymap {
+    pub scroll_up: Option<KeybindingsSpec> = .None
+    pub scroll_down: Option<KeybindingsSpec> = .None
+    pub open_presets: Option<KeybindingsSpec> = .None
+    pub toggle_voice: Option<KeybindingsSpec> = .None
+    pub toggle_voice_mute: Option<KeybindingsSpec> = .None
+    pub interrupt_turn: Option<KeybindingsSpec> = .None
+    pub decrease_reasoning_effort: Option<KeybindingsSpec> = .None
+    pub increase_reasoning_effort: Option<KeybindingsSpec> = .None
+    pub previous_permission_mode: Option<KeybindingsSpec> = .None
+    pub next_permission_mode: Option<KeybindingsSpec> = .None
+    pub edit_queued_message: Option<KeybindingsSpec> = .None
+    pub prompt_stack_back: Option<KeybindingsSpec> = .None
+    pub skip_question: Option<KeybindingsSpec> = .None
+}
+impl std.Default for TuiChatKeymap { fn default() -> Self { TuiChatKeymap {} } }
+
+@derive(std.Eq, std.Json)
+pub struct TuiComposerKeymap {
+    pub submit: Option<KeybindingsSpec> = .None
+    pub queue: Option<KeybindingsSpec> = .None
+    pub toggle_shortcuts: Option<KeybindingsSpec> = .None
+    pub history_search_previous: Option<KeybindingsSpec> = .None
+    pub history_search_next: Option<KeybindingsSpec> = .None
+    pub undo: Option<KeybindingsSpec> = .None
+    pub redo: Option<KeybindingsSpec> = .None
+}
+impl std.Default for TuiComposerKeymap { fn default() -> Self { TuiComposerKeymap {} } }
+
+@derive(std.Eq, std.Json)
+pub struct TuiEditorKeymap {
+    pub insert_newline: Option<KeybindingsSpec> = .None
+    pub move_left: Option<KeybindingsSpec> = .None
+    pub move_right: Option<KeybindingsSpec> = .None
+    pub move_up: Option<KeybindingsSpec> = .None
+    pub move_down: Option<KeybindingsSpec> = .None
+    pub move_word_left: Option<KeybindingsSpec> = .None
+    pub move_word_right: Option<KeybindingsSpec> = .None
+    pub move_line_start: Option<KeybindingsSpec> = .None
+    pub move_line_end: Option<KeybindingsSpec> = .None
+    pub delete_backward: Option<KeybindingsSpec> = .None
+    pub delete_forward: Option<KeybindingsSpec> = .None
+    pub delete_backward_word: Option<KeybindingsSpec> = .None
+    pub delete_forward_word: Option<KeybindingsSpec> = .None
+    pub kill_line_start: Option<KeybindingsSpec> = .None
+    pub kill_whole_line: Option<KeybindingsSpec> = .None
+    pub kill_line_end: Option<KeybindingsSpec> = .None
+    pub yank: Option<KeybindingsSpec> = .None
+}
+impl std.Default for TuiEditorKeymap { fn default() -> Self { TuiEditorKeymap {} } }
+
+@derive(std.Eq, std.Json)
+pub struct TuiVimNormalKeymap {
+    pub enter_insert: Option<KeybindingsSpec> = .None
+    pub append_after_cursor: Option<KeybindingsSpec> = .None
+    pub append_line_end: Option<KeybindingsSpec> = .None
+    pub insert_line_start: Option<KeybindingsSpec> = .None
+    pub open_line_below: Option<KeybindingsSpec> = .None
+    pub open_line_above: Option<KeybindingsSpec> = .None
+    pub enter_replace_mode: Option<KeybindingsSpec> = .None
+    pub move_left: Option<KeybindingsSpec> = .None
+    pub move_right: Option<KeybindingsSpec> = .None
+    pub move_up: Option<KeybindingsSpec> = .None
+    pub move_down: Option<KeybindingsSpec> = .None
+    pub move_word_forward: Option<KeybindingsSpec> = .None
+    pub move_word_backward: Option<KeybindingsSpec> = .None
+    pub move_word_end: Option<KeybindingsSpec> = .None
+    pub move_line_start: Option<KeybindingsSpec> = .None
+    pub move_line_end: Option<KeybindingsSpec> = .None
+    pub find_forward: Option<KeybindingsSpec> = .None
+    pub find_backward: Option<KeybindingsSpec> = .None
+    pub till_forward: Option<KeybindingsSpec> = .None
+    pub till_backward: Option<KeybindingsSpec> = .None
+    pub jump_top: Option<KeybindingsSpec> = .None
+    pub jump_bottom: Option<KeybindingsSpec> = .None
+    pub delete_char: Option<KeybindingsSpec> = .None
+    pub replace_char: Option<KeybindingsSpec> = .None
+    pub toggle_case: Option<KeybindingsSpec> = .None
+    pub repeat_last_change: Option<KeybindingsSpec> = .None
+    pub substitute_char: Option<KeybindingsSpec> = .None
+    pub delete_to_line_end: Option<KeybindingsSpec> = .None
+    pub change_to_line_end: Option<KeybindingsSpec> = .None
+    pub yank_line: Option<KeybindingsSpec> = .None
+    pub delete_char_backward: Option<KeybindingsSpec> = .None
+    pub substitute_line: Option<KeybindingsSpec> = .None
+    pub paste_before: Option<KeybindingsSpec> = .None
+    pub paste_after: Option<KeybindingsSpec> = .None
+    pub start_delete_operator: Option<KeybindingsSpec> = .None
+    pub start_yank_operator: Option<KeybindingsSpec> = .None
+    pub start_change_operator: Option<KeybindingsSpec> = .None
+    pub undo: Option<KeybindingsSpec> = .None
+    pub redo: Option<KeybindingsSpec> = .None
+    pub cancel_operator: Option<KeybindingsSpec> = .None
+}
+impl std.Default for TuiVimNormalKeymap { fn default() -> Self { TuiVimNormalKeymap {} } }
+
+@derive(std.Eq, std.Json)
+pub struct TuiVimOperatorKeymap {
+    pub delete_line: Option<KeybindingsSpec> = .None
+    pub yank_line: Option<KeybindingsSpec> = .None
+    pub motion_left: Option<KeybindingsSpec> = .None
+    pub motion_right: Option<KeybindingsSpec> = .None
+    pub motion_up: Option<KeybindingsSpec> = .None
+    pub motion_down: Option<KeybindingsSpec> = .None
+    pub motion_word_forward: Option<KeybindingsSpec> = .None
+    pub motion_word_backward: Option<KeybindingsSpec> = .None
+    pub motion_word_end: Option<KeybindingsSpec> = .None
+    pub motion_line_start: Option<KeybindingsSpec> = .None
+    pub motion_line_end: Option<KeybindingsSpec> = .None
+    pub motion_find_forward: Option<KeybindingsSpec> = .None
+    pub motion_find_backward: Option<KeybindingsSpec> = .None
+    pub motion_till_forward: Option<KeybindingsSpec> = .None
+    pub motion_till_backward: Option<KeybindingsSpec> = .None
+    pub motion_jump_top: Option<KeybindingsSpec> = .None
+    pub motion_jump_bottom: Option<KeybindingsSpec> = .None
+    pub select_inner_text_object: Option<KeybindingsSpec> = .None
+    pub select_around_text_object: Option<KeybindingsSpec> = .None
+    pub cancel: Option<KeybindingsSpec> = .None
+}
+impl std.Default for TuiVimOperatorKeymap { fn default() -> Self { TuiVimOperatorKeymap {} } }
+
+@derive(std.Eq, std.Json)
+pub struct TuiVimSearchKeymap {
+    pub forward: Option<KeybindingsSpec> = .None
+    pub backward: Option<KeybindingsSpec> = .None
+    pub next: Option<KeybindingsSpec> = .None
+    pub previous: Option<KeybindingsSpec> = .None
+}
+impl std.Default for TuiVimSearchKeymap { fn default() -> Self { TuiVimSearchKeymap {} } }
+
+@derive(std.Eq, std.Json)
+pub struct TuiVimTextObjectKeymap {
+    pub word: Option<KeybindingsSpec> = .None
+    pub big_word: Option<KeybindingsSpec> = .None
+    pub parentheses: Option<KeybindingsSpec> = .None
+    pub brackets: Option<KeybindingsSpec> = .None
+    pub braces: Option<KeybindingsSpec> = .None
+    pub double_quote: Option<KeybindingsSpec> = .None
+    pub single_quote: Option<KeybindingsSpec> = .None
+    pub backtick: Option<KeybindingsSpec> = .None
+    pub cancel: Option<KeybindingsSpec> = .None
+}
+impl std.Default for TuiVimTextObjectKeymap { fn default() -> Self { TuiVimTextObjectKeymap {} } }
+
+@derive(std.Eq, std.Json)
+pub struct TuiPagerKeymap {
+    pub scroll_up: Option<KeybindingsSpec> = .None
+    pub scroll_down: Option<KeybindingsSpec> = .None
+    pub page_up: Option<KeybindingsSpec> = .None
+    pub page_down: Option<KeybindingsSpec> = .None
+    pub half_page_up: Option<KeybindingsSpec> = .None
+    pub half_page_down: Option<KeybindingsSpec> = .None
+    pub jump_top: Option<KeybindingsSpec> = .None
+    pub jump_bottom: Option<KeybindingsSpec> = .None
+    pub close: Option<KeybindingsSpec> = .None
+    pub close_transcript: Option<KeybindingsSpec> = .None
+    pub find: Option<KeybindingsSpec> = .None
+    pub mark_markdown: Option<KeybindingsSpec> = .None
+}
+impl std.Default for TuiPagerKeymap { fn default() -> Self { TuiPagerKeymap {} } }
+
+@derive(std.Eq, std.Json)
+pub struct TuiListKeymap {
+    pub move_up: Option<KeybindingsSpec> = .None
+    pub move_down: Option<KeybindingsSpec> = .None
+    pub move_left: Option<KeybindingsSpec> = .None
+    pub move_right: Option<KeybindingsSpec> = .None
+    pub page_up: Option<KeybindingsSpec> = .None
+    pub page_down: Option<KeybindingsSpec> = .None
+    pub jump_top: Option<KeybindingsSpec> = .None
+    pub jump_bottom: Option<KeybindingsSpec> = .None
+    pub reveal_in_file_manager: Option<KeybindingsSpec> = .None
+    pub accept: Option<KeybindingsSpec> = .None
+    pub cancel: Option<KeybindingsSpec> = .None
+}
+impl std.Default for TuiListKeymap { fn default() -> Self { TuiListKeymap {} } }
+
+@derive(std.Eq, std.Json)
+pub struct TuiAgentsKeymap {
+    pub next_group: Option<KeybindingsSpec> = .None
+    pub previous_group: Option<KeybindingsSpec> = .None
+    pub resume: Option<KeybindingsSpec> = .None
+    pub search: Option<KeybindingsSpec> = .None
+    pub new_task: Option<KeybindingsSpec> = .None
+    pub new_worktree: Option<KeybindingsSpec> = .None
+    pub fork: Option<KeybindingsSpec> = .None
+    pub rename: Option<KeybindingsSpec> = .None
+    pub stop: Option<KeybindingsSpec> = .None
+    pub archive: Option<KeybindingsSpec> = .None
+    pub delete: Option<KeybindingsSpec> = .None
+    pub hide: Option<KeybindingsSpec> = .None
+    pub toggle_pin: Option<KeybindingsSpec> = .None
+    pub toggle_grouping: Option<KeybindingsSpec> = .None
+}
+impl std.Default for TuiAgentsKeymap { fn default() -> Self { TuiAgentsKeymap {} } }
+
+@derive(std.Eq, std.Json)
+pub struct TuiApprovalKeymap {
+    pub open_fullscreen: Option<KeybindingsSpec> = .None
+    pub open_thread: Option<KeybindingsSpec> = .None
+    pub approve: Option<KeybindingsSpec> = .None
+    pub approve_for_session: Option<KeybindingsSpec> = .None
+    pub approve_for_prefix: Option<KeybindingsSpec> = .None
+    pub deny: Option<KeybindingsSpec> = .None
+    pub decline: Option<KeybindingsSpec> = .None
+    pub cancel: Option<KeybindingsSpec> = .None
+}
+impl std.Default for TuiApprovalKeymap { fn default() -> Self { TuiApprovalKeymap {} } }
+
+@derive(std.Eq, std.Json)
+pub struct TuiKeymap {
+    pub global: TuiGlobalKeymap = TuiGlobalKeymap {}
+    pub chat: TuiChatKeymap = TuiChatKeymap {}
+    pub composer: TuiComposerKeymap = TuiComposerKeymap {}
+    pub editor: TuiEditorKeymap = TuiEditorKeymap {}
+    pub vim_normal: TuiVimNormalKeymap = TuiVimNormalKeymap {}
+    pub vim_operator: TuiVimOperatorKeymap = TuiVimOperatorKeymap {}
+    pub vim_search: TuiVimSearchKeymap = TuiVimSearchKeymap {}
+    pub vim_text_object: TuiVimTextObjectKeymap = TuiVimTextObjectKeymap {}
+    pub pager: TuiPagerKeymap = TuiPagerKeymap {}
+    pub list: TuiListKeymap = TuiListKeymap {}
+    pub agents: TuiAgentsKeymap = TuiAgentsKeymap {}
+    pub approval: TuiApprovalKeymap = TuiApprovalKeymap {}
+}
+impl std.Default for TuiKeymap { fn default() -> Self { TuiKeymap {} } }
+
+// ============ Core Config Enums & Structs ============
+
+@derive(Copy, std.Eq)
+pub enum ImageGenerationPromptGuidance {
+    Control,
+    Contextual,
+    MinimalRewrite,
+}
+
+pub struct ImageGenerationSettings {
+    pub provider: @codex-model-provider-info@.ModelProviderInfo
+    pub http_client_factory: @codex-http-client@.factory.HttpClientFactory
+    pub gif_enabled: bool
+    pub per_environment_context: bool
+    pub deferred: bool
+    pub prompt_guidance: ImageGenerationPromptGuidance
+}
+
+pub const IMAGE_GENERATION_NAMESPACE: str = "image_gen"
+
+@derive(Copy, std.Eq, std.Json)
+pub enum AgentsOverviewGrouping {
+    @std.Json(rename: "project") Project,
+    @std.Json(rename: "status") Status,
+    @std.Json(rename: "model") Model,
+}
+impl std.Default for AgentsOverviewGrouping { fn default() -> Self { .Project } }
+pub fn AgentsOverviewGrouping.as_str(g: AgentsOverviewGrouping) -> str {
+    match g { .Project => "project", .Status => "status", .Model => "model" }
+}
+
+@derive(Copy, std.Eq, std.Json)
+pub enum SessionPickerViewMode {
+    @std.Json(rename: "comfortable") Comfortable,
+    @std.Json(rename: "dense") Dense,
+}
+impl std.Default for SessionPickerViewMode { fn default() -> Self { .Dense } }
+pub fn SessionPickerViewMode.as_str(m: SessionPickerViewMode) -> str {
+    match m { .Comfortable => "comfortable", .Dense => "dense" }
+}
+impl std.Show for SessionPickerViewMode { fn show(m: Self, mut out: str) { out.push(m.as_str()) } }
+
+@derive(Copy, std.Eq, std.Json)
+pub enum ResumeCwdMode {
+    @std.Json(rename: "current") Current,
+    @std.Json(rename: "session") Session,
+}
+pub fn ResumeCwdMode.as_str(m: ResumeCwdMode) -> str {
+    match m { .Current => "current", .Session => "session" }
+}
+
+@derive(Copy, std.Eq, std.Json)
+pub enum AuthCredentialsStoreMode {
+    @std.Json(rename: "file") File,
+    @std.Json(rename: "keyring") Keyring,
+    @std.Json(rename: "auto") Auto,
+    @std.Json(rename: "ephemeral") Ephemeral,
+}
+impl std.Default for AuthCredentialsStoreMode { fn default() -> Self { .File } }
+
+@derive(Copy, std.Eq, std.Json)
+pub enum OAuthCredentialsStoreMode {
+    @std.Json(rename: "auto") Auto,
+    @std.Json(rename: "file") File,
+    @std.Json(rename: "keyring") Keyring,
+    @std.Json(rename: "disabled") Disabled,
+}
+impl std.Default for OAuthCredentialsStoreMode { fn default() -> Self { .Auto } }
+
+@derive(Copy, std.Eq, std.Json)
+pub enum AuthKeyringBackendKind {
+    @std.Json(rename: "direct") Direct,
+    @std.Json(rename: "secrets") Secrets,
+}
+impl std.Default for AuthKeyringBackendKind { fn default() -> Self { .Direct } }
+
+@derive(Copy, std.Eq, std.Json)
+pub enum WindowsSandboxModeToml {
+    @std.Json(rename: "elevated") Elevated,
+    @std.Json(rename: "unelevated") Unelevated,
+    @std.Json(rename: "mxc") Mxc,
+}
+
+@derive(std.Eq, std.Json)
+pub struct WindowsToml {
+    pub sandbox: Option<WindowsSandboxModeToml> = .None
+    pub allow_mxc: Option<bool> = .None
+}
+impl std.Default for WindowsToml { fn default() -> Self { WindowsToml {} } }
+
+@derive(Copy, std.Eq, std.Json)
+pub enum UriBasedFileOpener {
+    @std.Json(rename: "vscode") VsCode,
+    @std.Json(rename: "vscode-insiders") VsCodeInsiders,
+    @std.Json(rename: "windsurf") Windsurf,
+    @std.Json(rename: "cursor") Cursor,
+    @std.Json(rename: "none") None,
+}
+
+@derive(Copy, std.Eq, std.Json)
+pub enum HistoryPersistence {
+    @std.Json(rename: "save-all") SaveAll,
+    @std.Json(rename: "none") None,
+}
+impl std.Default for HistoryPersistence { fn default() -> Self { .SaveAll } }
+
+@derive(std.Eq, std.Json)
+pub struct History {
+    pub persistence: HistoryPersistence = .SaveAll
+    pub max_bytes: Option<u64> = .None
+}
+impl std.Default for History { fn default() -> Self { History {} } }
+
+@derive(std.Eq, std.Json)
+pub struct AnalyticsConfigToml {
+    pub enabled: Option<bool> = .None
+}
+impl std.Default for AnalyticsConfigToml { fn default() -> Self { AnalyticsConfigToml {} } }
+
+@derive(std.Eq, std.Json)
+pub struct FeedbackConfigToml {
+    pub enabled: Option<bool> = .None
+}
+impl std.Default for FeedbackConfigToml { fn default() -> Self { FeedbackConfigToml {} } }
+
+@derive(Copy, std.Eq, std.Hash, std.Json)
+pub enum ToolSuggestDiscoverableType {
+    @std.Json(rename: "connector") Connector,
+    @std.Json(rename: "plugin") Plugin,
+}
+
+@derive(std.Eq, std.Hash, std.Json)
+pub struct ToolSuggestDiscoverable {
+    @std.Json(rename: "type") pub kind: ToolSuggestDiscoverableType
+    pub id: str
+}
+
+@derive(std.Eq, std.Hash, std.Json)
+pub struct ToolSuggestDisabledTool {
+    @std.Json(rename: "type") pub kind: ToolSuggestDiscoverableType
+    pub id: str
+}
+
+pub fn ToolSuggestDisabledTool.plugin(id: str) -> ToolSuggestDisabledTool {
+    ToolSuggestDisabledTool { kind: .Plugin, id: id.clone() }
+}
+pub fn ToolSuggestDisabledTool.connector(id: str) -> ToolSuggestDisabledTool {
+    ToolSuggestDisabledTool { kind: .Connector, id: id.clone() }
+}
+pub fn ToolSuggestDisabledTool.normalized(t: ToolSuggestDisabledTool) -> Option<ToolSuggestDisabledTool> {
+    let trimmed = t.id.trim()
+    if trimmed.is_empty() { return .None }
+    .Some(ToolSuggestDisabledTool { kind: t.kind, id: trimmed.clone() })
+}
+
+@derive(std.Eq, std.Json)
+pub struct ToolSuggestConfig {
+    pub discoverables: Vec<ToolSuggestDiscoverable> = []
+    pub disabled_tools: Vec<ToolSuggestDisabledTool> = []
+}
+impl std.Default for ToolSuggestConfig { fn default() -> Self { ToolSuggestConfig {} } }
+
+// ============ Memories ============
+
+@derive(std.Eq, std.Json)
+pub struct MemoriesToml {
+    pub version: Option<@codex-protocol@.MemoryVersion> = .None
+    pub dual_write: Option<bool> = .None
+    pub disable_on_external_context: Option<bool> = .None
+    pub no_memories_if_mcp_or_web_search: Option<bool> = .None
+    pub generate_memories: Option<bool> = .None
+    pub use_memories: Option<bool> = .None
+    pub dedicated_tools: Option<bool> = .None
+    pub max_raw_memories_for_consolidation: Option<u64> = .None
+    pub max_unused_days: Option<i64> = .None
+    pub max_rollout_age_days: Option<i64> = .None
+    pub max_rollouts_per_startup: Option<u64> = .None
+    pub min_rollout_idle_hours: Option<i64> = .None
+    pub min_rate_limit_remaining_percent: Option<i64> = .None
+    pub extract_model: Option<str> = .None
+    pub consolidation_model: Option<str> = .None
+    pub consolidation_service_tier: Option<str> = .None
+}
+impl std.Default for MemoriesToml { fn default() -> Self { MemoriesToml {} } }
+
+@derive(std.Eq, std.Json)
+pub struct MemoriesConfig {
+    pub version: @codex-protocol@.MemoryVersion = .V1
+    pub dual_write: bool = false
+    pub disable_on_external_context: bool = false
+    pub generate_memories: bool = true
+    pub use_memories: bool = true
+    pub dedicated_tools: bool = false
+    pub max_raw_memories_for_consolidation: u64 = DEFAULT_MEMORIES_MAX_RAW_MEMORIES_FOR_CONSOLIDATION
+    pub max_unused_days: i64 = DEFAULT_MEMORIES_MAX_UNUSED_DAYS
+    pub max_rollout_age_days: i64 = DEFAULT_MEMORIES_MAX_ROLLOUT_AGE_DAYS
+    pub max_rollouts_per_startup: u64 = DEFAULT_MEMORIES_MAX_ROLLOUTS_PER_STARTUP
+    pub min_rollout_idle_hours: i64 = DEFAULT_MEMORIES_MIN_ROLLOUT_IDLE_HOURS
+    pub min_rate_limit_remaining_percent: i64 = DEFAULT_MEMORIES_MIN_RATE_LIMIT_REMAINING_PERCENT
+    pub extract_model: Option<str> = .None
+    pub consolidation_model: Option<str> = .None
+    pub consolidation_service_tier: str = "default"
+}
+impl std.Default for MemoriesConfig { fn default() -> Self { MemoriesConfig {} } }
+
+priv fn clamp_u64(v: u64, lo: u64, hi: u64) -> u64 {
+    if v < lo { return lo }
+    if v > hi { return hi }
+    v
+}
+priv fn clamp_i64(v: i64, lo: i64, hi: i64) -> i64 {
+    if v < lo { return lo }
+    if v > hi { return hi }
+    v
+}
+
+pub fn MemoriesConfig.from_toml(t: MemoriesToml) -> MemoriesConfig {
+    let d = MemoriesConfig {}
+    let disable_ext = match t.disable_on_external_context {
+        .Some(v) => v,
+        .None => match t.no_memories_if_mcp_or_web_search {
+            .Some(v) => v,
+            .None => d.disable_on_external_context,
+        },
+    }
+    let tier = match t.consolidation_service_tier {
+        .Some(raw) => match @codex-protocol@.ServiceTier.from_request_value(raw) {
+            .Some(st) => st.request_value(),
+            .None => raw.clone(),
+        },
+        .None => d.consolidation_service_tier,
+    }
+    MemoriesConfig {
+        version: match t.version { .Some(v) => v, .None => d.version },
+        dual_write: match t.dual_write { .Some(v) => v, .None => d.dual_write },
+        disable_on_external_context: disable_ext,
+        generate_memories: match t.generate_memories { .Some(v) => v, .None => d.generate_memories },
+        use_memories: match t.use_memories { .Some(v) => v, .None => d.use_memories },
+        dedicated_tools: match t.dedicated_tools { .Some(v) => v, .None => d.dedicated_tools },
+        max_raw_memories_for_consolidation: clamp_u64(
+            match t.max_raw_memories_for_consolidation { .Some(v) => v, .None => d.max_raw_memories_for_consolidation },
+            1, 4096,
+        ),
+        max_unused_days: clamp_i64(match t.max_unused_days { .Some(v) => v, .None => d.max_unused_days }, 0, 365),
+        max_rollout_age_days: clamp_i64(match t.max_rollout_age_days { .Some(v) => v, .None => d.max_rollout_age_days }, 0, 90),
+        max_rollouts_per_startup: clamp_u64(
+            match t.max_rollouts_per_startup { .Some(v) => v, .None => d.max_rollouts_per_startup },
+            1, 128,
+        ),
+        min_rollout_idle_hours: clamp_i64(match t.min_rollout_idle_hours { .Some(v) => v, .None => d.min_rollout_idle_hours }, 1, 48),
+        min_rate_limit_remaining_percent: clamp_i64(
+            match t.min_rate_limit_remaining_percent { .Some(v) => v, .None => d.min_rate_limit_remaining_percent },
+            0, 100,
+        ),
+        extract_model: t.extract_model.clone(),
+        consolidation_model: t.consolidation_model.clone(),
+        consolidation_service_tier: move tier,
+    }
+}
+
+// ============ Apps Configuration ============
+
+@derive(Copy, std.Eq, std.Json)
+pub enum AppToolApproval {
+    @std.Json(rename: "auto") Auto,
+    @std.Json(rename: "prompt") Prompt,
+    @std.Json(rename: "writes") Writes,
+    @std.Json(rename: "approve") Approve,
+}
+impl std.Default for AppToolApproval { fn default() -> Self { .Auto } }
+
+pub fn AppToolApproval.restrict_to(a: AppToolApproval, requested: AppToolApproval) -> AppToolApproval {
+    if a == .Prompt || requested == .Prompt { return .Prompt }
+    if a == .Approve { return requested }
+    if requested == .Approve { return a }
+    if a == .Auto && requested == .Auto { return .Auto }
+    if a == .Writes && requested == .Writes { return .Writes }
+    .Prompt
+}
+
+@derive(std.Eq, std.Json)
+pub struct AppsDefaultConfig {
+    pub enabled: bool = true
+    pub approvals_reviewer: Option<@codex-protocol@.ApprovalsReviewer> = .None
+    pub destructive_enabled: bool = true
+    pub open_world_enabled: bool = true
+    pub default_tools_approval_mode: Option<AppToolApproval> = .None
+}
+impl std.Default for AppsDefaultConfig { fn default() -> Self { AppsDefaultConfig {} } }
+
+@derive(std.Eq, std.Json)
+pub struct AppToolConfig {
+    pub enabled: Option<bool> = .None
+    pub approval_mode: Option<AppToolApproval> = .None
+    pub approvals_reviewer: Option<@codex-protocol@.ApprovalsReviewer> = .None
+}
+impl std.Default for AppToolConfig { fn default() -> Self { AppToolConfig {} } }
+
+@derive(std.Eq)
+pub struct AppToolsConfig {
+    pub tools: Map<str, AppToolConfig>
+}
+impl std.Default for AppToolsConfig {
+    fn default() -> Self { AppToolsConfig { tools: Map.new<str, AppToolConfig>() } }
+}
+pub fn AppToolsConfig.for_tool(c: AppToolsConfig, name: str, title: Option<str>) -> Option<AppToolConfig> {
+    if c.tools.lookup(name) is .Some(v) { return .Some(v.clone()) }
+    if title is .Some(t) {
+        if c.tools.lookup(t) is .Some(v) { return .Some(v.clone()) }
+    }
+    .None
+}
+impl std.Json for AppToolsConfig {
+    fn to_json(x: Self, mut out: [u8], mut at: u64) { x.tools.to_json(mut out, mut at) }
+    fn from_json(bytes: [u8], mut at: u64) -> Self fails { std.json.Bad } {
+        AppToolsConfig { tools: std.Json.from_json<Map<str, AppToolConfig>>(bytes, mut at)? }
+    }
+    fn from_json_at(bytes: [u8], mut at: u64, depth: u64) -> Self fails { std.json.Bad } {
+        AppToolsConfig { tools: std.Json.from_json_at<Map<str, AppToolConfig>>(bytes, mut at, depth)? }
+    }
+    fn absent() -> Self fails { std.json.Bad } { AppToolsConfig.default() }
+}
+
+@derive(std.Eq, std.Json)
+pub struct AppLinkConfig {
+    pub approvals_reviewer: Option<@codex-protocol@.ApprovalsReviewer> = .None
+    pub default_tools_approval_mode: Option<AppToolApproval> = .None
+}
+impl std.Default for AppLinkConfig { fn default() -> Self { AppLinkConfig {} } }
+
+@derive(std.Eq)
+pub struct AppLinksConfig {
+    pub links: Map<str, AppLinkConfig>
+}
+impl std.Default for AppLinksConfig {
+    fn default() -> Self { AppLinksConfig { links: Map.new<str, AppLinkConfig>() } }
+}
+impl std.Json for AppLinksConfig {
+    fn to_json(x: Self, mut out: [u8], mut at: u64) { x.links.to_json(mut out, mut at) }
+    fn from_json(bytes: [u8], mut at: u64) -> Self fails { std.json.Bad } {
+        AppLinksConfig { links: std.Json.from_json<Map<str, AppLinkConfig>>(bytes, mut at)? }
+    }
+    fn from_json_at(bytes: [u8], mut at: u64, depth: u64) -> Self fails { std.json.Bad } {
+        AppLinksConfig { links: std.Json.from_json_at<Map<str, AppLinkConfig>>(bytes, mut at, depth)? }
+    }
+    fn absent() -> Self fails { std.json.Bad } { AppLinksConfig.default() }
+}
+
+@derive(std.Eq, std.Json)
+pub struct AppConfig {
+    pub enabled: bool = true
+    pub omit_tools_from: Option<Vec<@codex-protocol@.ToolExposureSurface>> = .None
+    pub approvals_reviewer: Option<@codex-protocol@.ApprovalsReviewer> = .None
+    pub destructive_enabled: Option<bool> = .None
+    pub open_world_enabled: Option<bool> = .None
+    pub default_tools_approval_mode: Option<AppToolApproval> = .None
+    pub default_tools_enabled: Option<bool> = .None
+    pub tools: Option<AppToolsConfig> = .None
+    pub links: Option<AppLinksConfig> = .None
+}
+impl std.Default for AppConfig { fn default() -> Self { AppConfig {} } }
+
+@derive(std.Eq)
+pub struct AppsConfigToml {
+    pub default_config: Option<AppsDefaultConfig> = .None
+    pub apps: Map<str, AppConfig> = Map.new<str, AppConfig>()
+}
+impl std.Default for AppsConfigToml { fn default() -> Self { AppsConfigToml {} } }
+
+priv fn normalize_preapproval(mode: Option<AppToolApproval>) -> Option<AppToolApproval> {
+    if mode == .Some(.Approve) { return .Some(.Auto) }
+    mode
+}
+
+pub fn AppsConfigToml.remove_tool_preapprovals(mut c: AppsConfigToml) {
+    if c.default_config is .Some(d) {
+        let nd = d.clone()
+        nd.default_tools_approval_mode = normalize_preapproval(nd.default_tools_approval_mode)
+        c.default_config = .Some(move nd)
+    }
+    let keys = c.apps.keys()
+    for k in keys {
+        if c.apps.lookup(k) is .Some(app) {
+            let na = app.clone()
+            na.default_tools_approval_mode = normalize_preapproval(na.default_tools_approval_mode)
+            if na.tools is .Some(tc) {
+                let ntc = AppToolsConfig.default()
+                for tk in tc.tools.keys() {
+                    if tc.tools.lookup(tk) is .Some(tv) {
+                        let ntv = tv.clone()
+                        ntv.approval_mode = normalize_preapproval(ntv.approval_mode)
+                        ntc.tools.insert(tk.clone(), move ntv)
+                    }
+                }
+                na.tools = .Some(move ntc)
+            }
+            if na.links is .Some(lc) {
+                let nlc = AppLinksConfig.default()
+                for lk in lc.links.keys() {
+                    if lc.links.lookup(lk) is .Some(lv) {
+                        let nlv = lv.clone()
+                        nlv.default_tools_approval_mode = normalize_preapproval(nlv.default_tools_approval_mode)
+                        nlc.links.insert(lk.clone(), move nlv)
+                    }
+                }
+                na.links = .Some(move nlc)
+            }
+            c.apps.insert(k.clone(), move na)
+        }
+    }
+}
+
+impl std.Json for AppsConfigToml {
+    fn to_json(x: Self, mut out: [u8], mut at: u64) {
+        std.json.put(mut out, mut at, "{")
+        let comma = false
+        if x.default_config is .Some(d) {
+            std.json.put_str(mut out, mut at, "_default")
+            std.json.put(mut out, mut at, ":")
+            d.to_json(mut out, mut at)
+            comma = true
+        }
+        let keys = x.apps.keys()
+        keys.sort()
+        for k in keys {
+            if x.apps.lookup(k) is .Some(v) {
+                if comma { std.json.put(mut out, mut at, ",") }
+                comma = true
+                std.json.put_str(mut out, mut at, k)
+                std.json.put(mut out, mut at, ":")
+                v.to_json(mut out, mut at)
+            }
+        }
+        std.json.put(mut out, mut at, "}")
+    }
+    fn from_json(bytes: [u8], mut at: u64) -> Self fails { std.json.Bad } {
+        AppsConfigToml.from_json_at(bytes, mut at, 0)?
+    }
+    fn from_json_at(bytes: [u8], mut at: u64, depth: u64) -> Self fails { std.json.Bad } {
+        let jv = std.Json.from_json_at<std.json.Value>(bytes, mut at, depth)?
+        let .Object { keys, values } = jv else {
+            fail std.json.Bad { at, expected: "AppsConfigToml object", found: .Other }
+        }
+        let out = AppsConfigToml.default()
+        for i in 0u64..keys.len() {
+            let k = keys[i]
+            let raw = std.json.encode(values[i])
+            if k == "_default" {
+                let d = std.json.decode<AppsDefaultConfig>(raw)?
+                out.default_config = .Some(move d)
+            } else {
+                let app = std.json.decode<AppConfig>(raw)?
+                out.apps.insert(k.clone(), move app)
+            }
+        }
+        move out
+    }
+    fn absent() -> Self fails { std.json.Bad } { AppsConfigToml.default() }
+}
+
+// ============ OTEL Configuration ============
+
+@derive(Copy, std.Eq, std.Json)
+pub enum OtelHttpProtocol {
+    @std.Json(rename: "binary") Binary,
+    @std.Json(rename: "json") Json,
+}
+
+@derive(std.Eq, std.Json)
+pub struct OtelTlsConfig {
+    @std.Json(rename: "ca-certificate") pub ca_certificate: Option<@codex-utils-absolute-path@.AbsolutePathBuf> = .None
+    @std.Json(rename: "client-certificate") pub client_certificate: Option<@codex-utils-absolute-path@.AbsolutePathBuf> = .None
+    @std.Json(rename: "client-private-key") pub client_private_key: Option<@codex-utils-absolute-path@.AbsolutePathBuf> = .None
+}
+impl std.Default for OtelTlsConfig { fn default() -> Self { OtelTlsConfig {} } }
+
+@derive(std.Eq)
+pub enum OtelExporterKind {
+    None,
+    Gateway,
+    Statsig,
+    OtlpHttp {
+        endpoint: str,
+        headers: Map<str, @codex-utils-redacted-string@.RedactedString>,
+        protocol: OtelHttpProtocol,
+        tls: Option<OtelTlsConfig>,
+    },
+    OtlpGrpc {
+        endpoint: str,
+        headers: Map<str, @codex-utils-redacted-string@.RedactedString>,
+        tls: Option<OtelTlsConfig>,
+    },
+}
+
+pub fn OtelExporterKind.is_explicit_otlp(k: OtelExporterKind) -> bool {
+    match k {
+        .Gateway => true,
+        .OtlpHttp { .. } => true,
+        .OtlpGrpc { .. } => true,
+        .None => false,
+        .Statsig => false,
+    }
+}
+
+@derive(std.Json)
+@std.Json(deny_unknown_fields)
+priv struct WireOtlpHttpBody {
+    endpoint: str
+    headers: Map<str, @codex-utils-redacted-string@.RedactedString> = Map.new<str, @codex-utils-redacted-string@.RedactedString>()
+    protocol: OtelHttpProtocol
+    tls: Option<OtelTlsConfig> = .None
+}
+
+@derive(std.Json)
+@std.Json(deny_unknown_fields)
+priv struct WireOtlpGrpcBody {
+    endpoint: str
+    headers: Map<str, @codex-utils-redacted-string@.RedactedString> = Map.new<str, @codex-utils-redacted-string@.RedactedString>()
+    tls: Option<OtelTlsConfig> = .None
+}
+
+impl std.Json for OtelExporterKind {
+    fn to_json(x: Self, mut out: [u8], mut at: u64) {
+        match x {
+            .None => std.json.put_str(mut out, mut at, "none"),
+            .Gateway => std.json.put_str(mut out, mut at, "gateway"),
+            .Statsig => std.json.put_str(mut out, mut at, "statsig"),
+            .OtlpHttp { endpoint, headers, protocol, tls } => {
+                std.json.put(mut out, mut at, "{\"otlp-http\":")
+                let body = WireOtlpHttpBody { endpoint: endpoint.clone(), headers: headers.clone(), protocol, tls: tls.clone() }
+                body.to_json(mut out, mut at)
+                std.json.put(mut out, mut at, "}")
+            },
+            .OtlpGrpc { endpoint, headers, tls } => {
+                std.json.put(mut out, mut at, "{\"otlp-grpc\":")
+                let body = WireOtlpGrpcBody { endpoint: endpoint.clone(), headers: headers.clone(), tls: tls.clone() }
+                body.to_json(mut out, mut at)
+                std.json.put(mut out, mut at, "}")
+            },
+        }
+    }
+    fn from_json(bytes: [u8], mut at: u64) -> Self fails { std.json.Bad } {
+        OtelExporterKind.from_json_at(bytes, mut at, 0)?
+    }
+    fn from_json_at(bytes: [u8], mut at: u64, depth: u64) -> Self fails { std.json.Bad } {
+        let jv = std.Json.from_json_at<std.json.Value>(bytes, mut at, depth)?
+        match jv {
+            .Str { value: s } => {
+                if s == "none" { return .None }
+                if s == "gateway" { return .Gateway }
+                if s == "statsig" { return .Statsig }
+                fail std.json.Bad { at, expected: "OtelExporterKind", found: .Str }
+            },
+            .Object { keys, values } => {
+                if keys.len() != 1 {
+                    fail std.json.Bad { at, expected: "single-key OtelExporterKind object", found: .Other }
+                }
+                let raw = std.json.encode(values[0])
+                if keys[0] == "otlp-http" {
+                    let b = std.json.decode<WireOtlpHttpBody>(raw)?
+                    return .OtlpHttp { endpoint: move b.endpoint, headers: move b.headers, protocol: b.protocol, tls: move b.tls }
+                }
+                if keys[0] == "otlp-grpc" {
+                    let b = std.json.decode<WireOtlpGrpcBody>(raw)?
+                    return .OtlpGrpc { endpoint: move b.endpoint, headers: move b.headers, tls: move b.tls }
+                }
+                fail std.json.Bad { at, expected: "otlp-http or otlp-grpc", found: .Other }
+            },
+            _ => fail std.json.Bad { at, expected: "OtelExporterKind", found: .Other },
+        }
+    }
+    fn absent() -> Self fails { std.json.Bad } {
+        fail std.json.Bad { at: 0, expected: "OtelExporterKind", found: .Missing }
+    }
+}
+
+@derive(std.Eq, std.Json)
+pub struct OtelConfigToml {
+    pub headers_helper: Option<str> = .None
+    pub headers_helper_refresh_interval_ms: Option<u64> = .None
+    pub tool_result: Option<@codex-protocol@.ToolResultLogConfig> = .None
+    pub log_sse_deltas: Option<bool> = .None
+    pub log_user_prompt: Option<bool> = .None
+    pub log_agent_responses: Option<bool> = .None
+    pub log_guardian_assessments: Option<bool> = .None
+    pub environment: Option<str> = .None
+    pub exporter: Option<OtelExporterKind> = .None
+    pub trace_exporter: Option<OtelExporterKind> = .None
+    pub metrics_exporter: Option<OtelExporterKind> = .None
+    pub span_attributes: Option<Map<str, str>> = .None
+    pub resource_attributes: Option<Map<str, str>> = .None
+    pub tracestate: Option<Map<str, Map<str, str>>> = .None
+}
+impl std.Default for OtelConfigToml { fn default() -> Self { OtelConfigToml {} } }
+
+@derive(std.Eq)
+pub struct OtelConfig {
+    pub headers_helper: Option<str> = .None
+    pub headers_helper_refresh_interval_ms: Option<u64> = .None
+    pub tool_result: @codex-protocol@.ToolResultLogConfig = @codex-protocol@.ToolResultLogConfig { max_bytes: 2048 }
+    pub log_sse_deltas: bool = true
+    pub log_user_prompt: bool = false
+    pub log_agent_responses: bool = false
+    pub log_guardian_assessments: bool = false
+    pub environment: str = DEFAULT_OTEL_ENVIRONMENT
+    pub exporter: OtelExporterKind = .None
+    pub trace_exporter: OtelExporterKind = .None
+    pub metrics_exporter: OtelExporterKind = .Statsig
+    pub span_attributes: Map<str, str> = Map.new<str, str>()
+    pub resource_attributes: Map<str, str> = Map.new<str, str>()
+    pub tracestate: Map<str, Map<str, str>> = Map.new<str, Map<str, str>>()
+}
+impl std.Default for OtelConfig { fn default() -> Self { OtelConfig {} } }
+pub fn OtelConfig.agent_response_logging_enabled(c: OtelConfig) -> bool {
+    c.log_agent_responses && c.exporter.is_explicit_otlp()
+}
+pub fn OtelConfig.guardian_assessment_logging_enabled(c: OtelConfig) -> bool {
+    c.log_guardian_assessments && c.exporter.is_explicit_otlp()
+}
+
+// ============ Notifications, QuickDial, StatusLine, Tui, Notice ============
+
+@derive(std.Eq)
+pub enum Notifications {
+    Enabled(bool),
+    Custom(Vec<str>),
+}
+impl std.Default for Notifications { fn default() -> Self { .Enabled(true) } }
+impl std.Json for Notifications {
+    fn to_json(x: Self, mut out: [u8], mut at: u64) {
+        match x {
+            .Enabled(b) => b.to_json(mut out, mut at),
+            .Custom(v) => v.to_json(mut out, mut at),
+        }
+    }
+    fn from_json(bytes: [u8], mut at: u64) -> Self fails { std.json.Bad } {
+        Notifications.from_json_at(bytes, mut at, 0)?
+    }
+    fn from_json_at(bytes: [u8], mut at: u64, depth: u64) -> Self fails { std.json.Bad } {
+        at = std.json.skip_ws(bytes, at)
+        if at < bytes.len && bytes[at] == 91 {
+            return .Custom(std.Json.from_json_at<Vec<str>>(bytes, mut at, depth)?)
+        }
+        .Enabled(std.Json.from_json_at<bool>(bytes, mut at, depth)?)
+    }
+    fn absent() -> Self fails { std.json.Bad } { .Enabled(true) }
+}
+
+@derive(Copy, std.Eq, std.Json)
+pub enum NotificationMethod {
+    @std.Json(rename: "auto") Auto,
+    @std.Json(rename: "osc9") Osc9,
+    @std.Json(rename: "osc777") Osc777,
+    @std.Json(rename: "bel") Bel,
+}
+impl std.Default for NotificationMethod { fn default() -> Self { .Auto } }
+impl std.Show for NotificationMethod {
+    fn show(m: Self, mut out: str) {
+        out.push(match m { .Auto => "auto", .Osc9 => "osc9", .Osc777 => "osc777", .Bel => "bel" })
+    }
+}
+
+@derive(Copy, std.Eq, std.Json)
+pub enum NotificationCondition {
+    @std.Json(rename: "unfocused") Unfocused,
+    @std.Json(rename: "always") Always,
+}
+impl std.Default for NotificationCondition { fn default() -> Self { .Unfocused } }
+impl std.Show for NotificationCondition {
+    fn show(c: Self, mut out: str) {
+        out.push(match c { .Unfocused => "unfocused", .Always => "always" })
+    }
+}
+
+@derive(Copy, std.Eq, std.Json)
+pub enum TuiPetAnchor {
+    @std.Json(rename: "composer") Composer,
+    @std.Json(rename: "screen-bottom") ScreenBottom,
+}
+impl std.Default for TuiPetAnchor { fn default() -> Self { .Composer } }
+
+@derive(Copy, std.Eq, std.Json)
+pub enum RightClickPaste {
+    @std.Json(rename: "auto") Auto,
+    @std.Json(rename: "on") On,
+    @std.Json(rename: "off") Off,
+}
+impl std.Default for RightClickPaste { fn default() -> Self { .Auto } }
+
+@derive(Copy, std.Eq, std.Json)
+pub enum CopyOnSelect {
+    @std.Json(rename: "auto") Auto,
+    @std.Json(rename: "always") Always,
+    @std.Json(rename: "never") Never,
+}
+impl std.Default for CopyOnSelect { fn default() -> Self { .Auto } }
+
+@derive(std.Eq, std.Json)
+pub struct TuiNotificationSettings {
+    pub notifications: Notifications = .Enabled(true)
+    @std.Json(rename: "notification_method") pub method: NotificationMethod = .Auto
+    @std.Json(rename: "notification_condition") pub condition: NotificationCondition = .Unfocused
+}
+impl std.Default for TuiNotificationSettings { fn default() -> Self { TuiNotificationSettings {} } }
+
+@derive(std.Eq)
+pub struct ModelAvailabilityNuxConfig {
+    pub shown_count: Map<str, u32>
+}
+impl std.Default for ModelAvailabilityNuxConfig {
+    fn default() -> Self { ModelAvailabilityNuxConfig { shown_count: Map.new<str, u32>() } }
+}
+impl std.Json for ModelAvailabilityNuxConfig {
+    fn to_json(x: Self, mut out: [u8], mut at: u64) { x.shown_count.to_json(mut out, mut at) }
+    fn from_json(bytes: [u8], mut at: u64) -> Self fails { std.json.Bad } {
+        ModelAvailabilityNuxConfig { shown_count: std.Json.from_json<Map<str, u32>>(bytes, mut at)? }
+    }
+    fn from_json_at(bytes: [u8], mut at: u64, depth: u64) -> Self fails { std.json.Bad } {
+        ModelAvailabilityNuxConfig { shown_count: std.Json.from_json_at<Map<str, u32>>(bytes, mut at, depth)? }
+    }
+    fn absent() -> Self fails { std.json.Bad } { ModelAvailabilityNuxConfig.default() }
+}
+
+@derive(std.Eq, std.Json)
+pub struct QuickDial {
+    pub input: str
+    pub label: Option<str> = .None
+}
+
+pub fn QuickDial.validate(q: QuickDial) fails { TomlError } {
+    if q.input.trim().is_empty() {
+        fail TomlError.new("Preset input cannot be empty.")
+    }
+    if q.input.trim_start().starts_with("!") {
+        fail TomlError.new("Presets support prompts and slash commands, not shell commands.")
+    }
+    if q.input.len() > 8000 {
+        fail TomlError.new("Preset input cannot exceed 8,000 UTF-8 bytes.")
+    }
+}
+
+@derive(std.Eq, std.Json)
+@std.Json(deny_unknown_fields)
+pub struct StatusLineProviderId {
+    pub server: str
+    pub tool: str
+}
+
+@derive(Copy, std.Eq, std.Json)
+pub enum BuiltinStatusLine {
+    @std.Json(rename: "default") Default,
+}
+
+@derive(std.Eq)
+pub enum StatusLineSelection {
+    Builtin(BuiltinStatusLine),
+    Mcp(StatusLineProviderId),
+}
+
+pub fn parse_status_line_selection_toml(v: TomlValue) -> StatusLineSelection fails { TomlError } {
+    match v {
+        .String(s) => {
+            if s == "default" { return .Builtin(.Default) }
+            fail TomlError.new("invalid status_line_provider: `$s`")
+        },
+        .Table(_) => {
+            let id = toml_deserialize<StatusLineProviderId>(v)?
+            .Mcp(move id)
+        },
+        _ => fail TomlError.new("invalid status_line_provider"),
+    }
+}
+
+impl std.Json for StatusLineSelection {
+    fn to_json(x: Self, mut out: [u8], mut at: u64) {
+        match x {
+            .Builtin(b) => b.to_json(mut out, mut at),
+            .Mcp(id) => id.to_json(mut out, mut at),
+        }
+    }
+    fn from_json(bytes: [u8], mut at: u64) -> Self fails { std.json.Bad } {
+        StatusLineSelection.from_json_at(bytes, mut at, 0)?
+    }
+    fn from_json_at(bytes: [u8], mut at: u64, depth: u64) -> Self fails { std.json.Bad } {
+        at = std.json.skip_ws(bytes, at)
+        if at < bytes.len && bytes[at] == 34 {
+            let b = BuiltinStatusLine.from_json_at(bytes, mut at, depth)?
+            return .Builtin(b)
+        }
+        let id = StatusLineProviderId.from_json_at(bytes, mut at, depth)?
+        .Mcp(move id)
+    }
+    fn absent() -> Self fails { std.json.Bad } {
+        fail std.json.Bad { at: 0, expected: "StatusLineSelection", found: .Missing }
+    }
+}
+
+@derive(std.Eq)
+pub struct Tui {
+    pub default_hosts: Map<str, Map<str, str>> = Map.new<str, Map<str, str>>()
+    pub default_cloud_environments: Map<str, Map<str, str>> = Map.new<str, Map<str, str>>()
+    pub notification_settings: TuiNotificationSettings = TuiNotificationSettings {}
+    pub animations: bool = true
+    pub screen_reader_detection_done: Option<bool> = .None
+    pub effects: TuiEffects = TuiEffects {}
+    pub rendering: TuiRendering = TuiRendering {}
+    pub show_tooltips: bool = true
+    pub show_server_version_notice: bool = true
+    pub auto_recap: bool = true
+    pub recap_2026_seen: bool = false
+    pub disable_paste_burst: Option<bool> = .None
+    pub vim_mode_default: bool = false
+    pub question_esc_back: bool = true
+    pub raw_output_mode: bool = false
+    pub fullscreen_transcript: bool = true
+    pub collapse_turn_details: bool = true
+    pub max_conversation_width: Option<u16> = .None
+    pub sidebar_width_percent: Option<u8> = .None
+    pub mouse_scroll_speed: Option<f64> = .None
+    pub copy_on_select: CopyOnSelect = .Auto
+    pub copy_on_select_clear_selection: bool = false
+    pub right_click_paste: RightClickPaste = .Auto
+    pub alternate_screen: @codex-protocol@.AltScreenMode = .Auto
+    pub status_line: Option<Vec<str>> = .None
+    pub status_line_provider: Option<StatusLineSelection> = .None
+    pub status_line_use_colors: bool = true
+    pub terminal_title: Option<Vec<str>> = .None
+    pub theme: Option<str> = .None
+    pub pet: Option<str> = .None
+    pub pet_anchor: TuiPetAnchor = .Composer
+    pub session_picker_view: Option<SessionPickerViewMode> = .None
+    pub agents_overview_grouping: AgentsOverviewGrouping = .Project
+    pub close_command_center_on_chat_switch: bool = false
+    pub resume_cwd: Option<ResumeCwdMode> = .None
+    pub keymap: TuiKeymap = TuiKeymap {}
+    pub quick_dials: Map<str, QuickDial> = Map.new<str, QuickDial>()
+    pub model_availability_nux: ModelAvailabilityNuxConfig = ModelAvailabilityNuxConfig { shown_count: Map.new<str, u32>() }
+    pub terminal_resize_reflow_max_rows: Option<u64> = .None
+}
+impl std.Default for Tui { fn default() -> Self { Tui {} } }
+
+@derive(std.Json)
+priv struct WireTui {
+    default_hosts: Map<str, Map<str, str>> = Map.new<str, Map<str, str>>()
+    default_cloud_environments: Map<str, Map<str, str>> = Map.new<str, Map<str, str>>()
+    notifications: Notifications = .Enabled(true)
+    notification_method: NotificationMethod = .Auto
+    notification_condition: NotificationCondition = .Unfocused
+    animations: bool = true
+    screen_reader_detection_done: Option<bool> = .None
+    effects: TuiEffects = TuiEffects {}
+    rendering: TuiRendering = TuiRendering {}
+    show_tooltips: bool = true
+    show_server_version_notice: bool = true
+    auto_recap: bool = true
+    recap_2026_seen: bool = false
+    disable_paste_burst: Option<bool> = .None
+    vim_mode_default: bool = false
+    question_esc_back: bool = true
+    raw_output_mode: bool = false
+    fullscreen_transcript: bool = true
+    collapse_turn_details: bool = true
+    max_conversation_width: Option<u16> = .None
+    sidebar_width_percent: Option<u8> = .None
+    mouse_scroll_speed: Option<f64> = .None
+    copy_on_select: CopyOnSelect = .Auto
+    copy_on_select_clear_selection: bool = false
+    right_click_paste: RightClickPaste = .Auto
+    alternate_screen: @codex-protocol@.AltScreenMode = .Auto
+    status_line: Option<Vec<str>> = .None
+    status_line_provider: Option<StatusLineSelection> = .None
+    status_line_use_colors: bool = true
+    terminal_title: Option<Vec<str>> = .None
+    theme: Option<str> = .None
+    pet: Option<str> = .None
+    pet_anchor: TuiPetAnchor = .Composer
+    session_picker_view: Option<SessionPickerViewMode> = .None
+    agents_overview_grouping: AgentsOverviewGrouping = .Project
+    close_command_center_on_chat_switch: bool = false
+    resume_cwd: Option<ResumeCwdMode> = .None
+    keymap: TuiKeymap = TuiKeymap {}
+    presets: Map<str, QuickDial> = Map.new<str, QuickDial>()
+    model_availability_nux: ModelAvailabilityNuxConfig = ModelAvailabilityNuxConfig { shown_count: Map.new<str, u32>() }
+    terminal_resize_reflow_max_rows: Option<u64> = .None
+}
+
+pub fn validate_tui_mouse_scroll_speed(speed: Option<f64>) fails { TomlError } {
+    if speed is .Some(s) {
+        if s != s || s <= 0.0 || s == (1.0 / 0.0) || s == (-1.0 / 0.0) {
+            fail TomlError.new("tui.mouse_scroll_speed must be a finite positive number")
+        }
+    }
+}
+
+pub fn validate_tui_max_conversation_width(width: Option<u16>) fails { TomlError } {
+    if width is .Some(w) {
+        if w < 20 {
+            fail TomlError.new("tui.max_conversation_width must be at least 20 columns")
+        }
+    }
+}
+
+impl std.Json for Tui {
+    fn to_json(x: Self, mut out: [u8], mut at: u64) {
+        let w = WireTui {
+            default_hosts: x.default_hosts.clone(),
+            default_cloud_environments: x.default_cloud_environments.clone(),
+            notifications: x.notification_settings.notifications.clone(),
+            notification_method: x.notification_settings.method,
+            notification_condition: x.notification_settings.condition,
+            animations: x.animations,
+            screen_reader_detection_done: x.screen_reader_detection_done,
+            effects: x.effects,
+            rendering: x.rendering,
+            show_tooltips: x.show_tooltips,
+            show_server_version_notice: x.show_server_version_notice,
+            auto_recap: x.auto_recap,
+            recap_2026_seen: x.recap_2026_seen,
+            disable_paste_burst: x.disable_paste_burst,
+            vim_mode_default: x.vim_mode_default,
+            question_esc_back: x.question_esc_back,
+            raw_output_mode: x.raw_output_mode,
+            fullscreen_transcript: x.fullscreen_transcript,
+            collapse_turn_details: x.collapse_turn_details,
+            max_conversation_width: x.max_conversation_width,
+            sidebar_width_percent: x.sidebar_width_percent,
+            mouse_scroll_speed: x.mouse_scroll_speed,
+            copy_on_select: x.copy_on_select,
+            copy_on_select_clear_selection: x.copy_on_select_clear_selection,
+            right_click_paste: x.right_click_paste,
+            alternate_screen: x.alternate_screen,
+            status_line: x.status_line.clone(),
+            status_line_provider: x.status_line_provider.clone(),
+            status_line_use_colors: x.status_line_use_colors,
+            terminal_title: x.terminal_title.clone(),
+            theme: x.theme.clone(),
+            pet: x.pet.clone(),
+            pet_anchor: x.pet_anchor,
+            session_picker_view: x.session_picker_view,
+            agents_overview_grouping: x.agents_overview_grouping,
+            close_command_center_on_chat_switch: x.close_command_center_on_chat_switch,
+            resume_cwd: x.resume_cwd,
+            keymap: x.keymap.clone(),
+            presets: x.quick_dials.clone(),
+            model_availability_nux: x.model_availability_nux.clone(),
+            terminal_resize_reflow_max_rows: x.terminal_resize_reflow_max_rows,
+        }
+        w.to_json(mut out, mut at)
+    }
+    fn from_json(bytes: [u8], mut at: u64) -> Self fails { std.json.Bad } {
+        Tui.from_json_at(bytes, mut at, 0)?
+    }
+    fn from_json_at(bytes: [u8], mut at: u64, depth: u64) -> Self fails { std.json.Bad } {
+        let w = WireTui.from_json_at(bytes, mut at, depth)?
+        validate_tui_max_conversation_width(w.max_conversation_width) catch {
+            err => fail std.json.Bad { at, expected: err.message, found: .Other }
+        }
+        validate_tui_mouse_scroll_speed(w.mouse_scroll_speed) catch {
+            err => fail std.json.Bad { at, expected: err.message, found: .Other }
+        }
+        Tui {
+            default_hosts: move w.default_hosts,
+            default_cloud_environments: move w.default_cloud_environments,
+            notification_settings: TuiNotificationSettings {
+                notifications: move w.notifications,
+                method: w.notification_method,
+                condition: w.notification_condition,
+            },
+            animations: w.animations,
+            screen_reader_detection_done: w.screen_reader_detection_done,
+            effects: w.effects,
+            rendering: w.rendering,
+            show_tooltips: w.show_tooltips,
+            show_server_version_notice: w.show_server_version_notice,
+            auto_recap: w.auto_recap,
+            recap_2026_seen: w.recap_2026_seen,
+            disable_paste_burst: w.disable_paste_burst,
+            vim_mode_default: w.vim_mode_default,
+            question_esc_back: w.question_esc_back,
+            raw_output_mode: w.raw_output_mode,
+            fullscreen_transcript: w.fullscreen_transcript,
+            collapse_turn_details: w.collapse_turn_details,
+            max_conversation_width: w.max_conversation_width,
+            sidebar_width_percent: w.sidebar_width_percent,
+            mouse_scroll_speed: w.mouse_scroll_speed,
+            copy_on_select: w.copy_on_select,
+            copy_on_select_clear_selection: w.copy_on_select_clear_selection,
+            right_click_paste: w.right_click_paste,
+            alternate_screen: w.alternate_screen,
+            status_line: move w.status_line,
+            status_line_provider: move w.status_line_provider,
+            status_line_use_colors: w.status_line_use_colors,
+            terminal_title: move w.terminal_title,
+            theme: move w.theme,
+            pet: move w.pet,
+            pet_anchor: w.pet_anchor,
+            session_picker_view: w.session_picker_view,
+            agents_overview_grouping: w.agents_overview_grouping,
+            close_command_center_on_chat_switch: w.close_command_center_on_chat_switch,
+            resume_cwd: w.resume_cwd,
+            keymap: move w.keymap,
+            quick_dials: move w.presets,
+            model_availability_nux: move w.model_availability_nux,
+            terminal_resize_reflow_max_rows: w.terminal_resize_reflow_max_rows,
+        }
+    }
+    fn absent() -> Self fails { std.json.Bad } { Tui.default() }
+}
+
+pub fn is_known_tui_field(key: str) -> bool {
+    key == "default_hosts" || key == "default_cloud_environments" || key == "notifications"
+        || key == "notification_method" || key == "notification_condition" || key == "animations"
+        || key == "screen_reader_detection_done" || key == "effects" || key == "rendering"
+        || key == "show_tooltips" || key == "show_server_version_notice" || key == "auto_recap"
+        || key == "recap_2026_seen" || key == "disable_paste_burst" || key == "vim_mode_default"
+        || key == "question_esc_back" || key == "raw_output_mode" || key == "fullscreen_transcript"
+        || key == "collapse_turn_details" || key == "max_conversation_width"
+        || key == "sidebar_width_percent" || key == "mouse_scroll_speed" || key == "copy_on_select"
+        || key == "copy_on_select_clear_selection" || key == "right_click_paste"
+        || key == "alternate_screen" || key == "status_line" || key == "status_line_provider"
+        || key == "status_line_use_colors" || key == "terminal_title" || key == "theme"
+        || key == "pet" || key == "pet_anchor" || key == "session_picker_view"
+        || key == "agents_overview_grouping" || key == "close_command_center_on_chat_switch"
+        || key == "resume_cwd" || key == "keymap" || key == "presets"
+        || key == "model_availability_nux" || key == "terminal_resize_reflow_max_rows"
+}
+
+@derive(std.Eq, std.Json)
+pub struct ExternalConfigMigrationPrompts {
+    pub home: Option<bool> = .None
+    pub home_last_prompted_at: Option<i64> = .None
+    pub projects: Map<str, bool> = Map.new<str, bool>()
+    pub project_last_prompted_at: Map<str, i64> = Map.new<str, i64>()
+}
+impl std.Default for ExternalConfigMigrationPrompts { fn default() -> Self { ExternalConfigMigrationPrompts {} } }
+
+@derive(std.Eq, std.Json)
+pub struct Notice {
+    pub hide_gov_cloud_guidance: Option<bool> = .None
+    pub hide_full_access_warning: Option<bool> = .None
+    pub hide_world_writable_warning: Option<bool> = .None
+    pub fast_default_opt_out: Option<bool> = .None
+    pub hide_rate_limit_model_nudge: Option<bool> = .None
+    pub hide_gpt5_1_migration_prompt: Option<bool> = .None
+    @std.Json(rename: "hide_gpt-5.1-codex-max_migration_prompt") pub hide_gpt_5_1_codex_max_migration_prompt: Option<bool> = .None
+    pub model_migrations: Map<str, str> = Map.new<str, str>()
+    pub external_config_migration_prompts: ExternalConfigMigrationPrompts = ExternalConfigMigrationPrompts {}
+}
+impl std.Default for Notice { fn default() -> Self { Notice {} } }
+
+// ============ Plugins, Marketplaces, SandboxWorkspaceWrite ============
+
+@derive(std.Eq, std.Json)
+pub struct McpServerToolConfig {
+    pub approval_mode: Option<AppToolApproval> = .None
+    pub output_token_limit: Option<u64> = .None
+}
+impl std.Default for McpServerToolConfig { fn default() -> Self { McpServerToolConfig {} } }
+
+pub fn McpServerToolConfig.restrict_output_token_limit(mut c: McpServerToolConfig, limit: Option<u64>) {
+    match (c.output_token_limit, limit) {
+        (.Some(a), .Some(b)) => { c.output_token_limit = .Some(if a < b { a } else { b }) },
+        (.None, .Some(b)) => { c.output_token_limit = .Some(b) },
+        _ => {},
+    }
+}
+
+@derive(std.Eq)
+pub struct PluginMcpServerConfig {
+    pub enabled: Option<bool> = .None
+    pub has_unsupported_ema_auth: bool = false
+    pub default_tools_approval_mode: Option<AppToolApproval> = .None
+    pub enabled_tools: Option<Vec<str>> = .None
+    pub disabled_tools: Option<Vec<str>> = .None
+    pub tools: Map<str, McpServerToolConfig> = Map.new<str, McpServerToolConfig>()
+}
+impl std.Default for PluginMcpServerConfig { fn default() -> Self { PluginMcpServerConfig {} } }
+
+impl std.Json for PluginMcpServerConfig {
+    fn to_json(x: Self, mut out: [u8], mut at: u64) {
+        std.json.put(mut out, mut at, "{")
+        let comma = false
+        if x.enabled is .Some(v) {
+            std.json.put(mut out, mut at, "\"enabled\":")
+            v.to_json(mut out, mut at)
+            comma = true
+        }
+        if x.has_unsupported_ema_auth {
+            if comma { std.json.put(mut out, mut at, ",") }
+            comma = true
+            std.json.put(mut out, mut at, "\"ema_auth\":true")
+        }
+        if x.default_tools_approval_mode is .Some(v) {
+            if comma { std.json.put(mut out, mut at, ",") }
+            comma = true
+            std.json.put(mut out, mut at, "\"default_tools_approval_mode\":")
+            v.to_json(mut out, mut at)
+        }
+        if x.enabled_tools is .Some(v) {
+            if comma { std.json.put(mut out, mut at, ",") }
+            comma = true
+            std.json.put(mut out, mut at, "\"enabled_tools\":")
+            v.to_json(mut out, mut at)
+        }
+        if x.disabled_tools is .Some(v) {
+            if comma { std.json.put(mut out, mut at, ",") }
+            comma = true
+            std.json.put(mut out, mut at, "\"disabled_tools\":")
+            v.to_json(mut out, mut at)
+        }
+        if !x.tools.is_empty() {
+            if comma { std.json.put(mut out, mut at, ",") }
+            std.json.put(mut out, mut at, "\"tools\":")
+            x.tools.to_json(mut out, mut at)
+        }
+        std.json.put(mut out, mut at, "}")
+    }
+    fn from_json(bytes: [u8], mut at: u64) -> Self fails { std.json.Bad } {
+        PluginMcpServerConfig.from_json_at(bytes, mut at, 0)?
+    }
+    fn from_json_at(bytes: [u8], mut at: u64, depth: u64) -> Self fails { std.json.Bad } {
+        let jv = std.Json.from_json_at<std.json.Value>(bytes, mut at, depth)?
+        let .Object { keys, values } = jv else {
+            fail std.json.Bad { at, expected: "PluginMcpServerConfig", found: .Other }
+        }
+        let cfg = PluginMcpServerConfig.default()
+        for i in 0u64..keys.len() {
+            let k = keys[i]
+            let raw = std.json.encode(values[i])
+            if k == "enabled" { cfg.enabled = std.json.decode<Option<bool>>(raw)? }
+            else if k == "ema_auth" { cfg.has_unsupported_ema_auth = true }
+            else if k == "default_tools_approval_mode" { cfg.default_tools_approval_mode = std.json.decode<Option<AppToolApproval>>(raw)? }
+            else if k == "enabled_tools" { cfg.enabled_tools = std.json.decode<Option<Vec<str>>>(raw)? }
+            else if k == "disabled_tools" { cfg.disabled_tools = std.json.decode<Option<Vec<str>>>(raw)? }
+            else if k == "tools" { cfg.tools = std.json.decode<Map<str, McpServerToolConfig>>(raw)? }
+        }
+        move cfg
+    }
+    fn absent() -> Self fails { std.json.Bad } { PluginMcpServerConfig.default() }
+}
+
+@derive(std.Eq, std.Json)
+pub struct PluginConfig {
+    pub enabled: Option<bool> = .None
+    pub remote_plugin_id: Option<str> = .None
+    pub release_id: Option<str> = .None
+    pub auto_provision: Option<bool> = .None
+    pub mcp_servers: Map<str, PluginMcpServerConfig> = Map.new<str, PluginMcpServerConfig>()
+    pub apps: Map<str, AppConfig> = Map.new<str, AppConfig>()
+}
+impl std.Default for PluginConfig { fn default() -> Self { PluginConfig {} } }
+
+@derive(std.Eq)
+pub struct PluginsConfigToml {
+    pub default_config: Option<@codex-protocol@.PluginsDefaultConfig> = .None
+    pub plugins: Map<str, PluginConfig> = Map.new<str, PluginConfig>()
+}
+impl std.Default for PluginsConfigToml { fn default() -> Self { PluginsConfigToml {} } }
+
+pub fn PluginsConfigToml.allows_plugin(c: PluginsConfigToml, plugin_id: str) -> bool {
+    if c.plugins.lookup(plugin_id) is .Some(p) {
+        if p.enabled is .Some(e) { return e }
+    }
+    if c.default_config is .Some(d) { return d.enabled }
+    true
+}
+
+impl std.Json for PluginsConfigToml {
+    fn to_json(x: Self, mut out: [u8], mut at: u64) {
+        std.json.put(mut out, mut at, "{")
+        let comma = false
+        if x.default_config is .Some(d) {
+            std.json.put(mut out, mut at, "\"_default\":")
+            d.to_json(mut out, mut at)
+            comma = true
+        }
+        let keys = x.plugins.keys()
+        keys.sort()
+        for k in keys {
+            if x.plugins.lookup(k) is .Some(v) {
+                if comma { std.json.put(mut out, mut at, ",") }
+                comma = true
+                std.json.put_str(mut out, mut at, k)
+                std.json.put(mut out, mut at, ":")
+                v.to_json(mut out, mut at)
+            }
+        }
+        std.json.put(mut out, mut at, "}")
+    }
+    fn from_json(bytes: [u8], mut at: u64) -> Self fails { std.json.Bad } {
+        PluginsConfigToml.from_json_at(bytes, mut at, 0)?
+    }
+    fn from_json_at(bytes: [u8], mut at: u64, depth: u64) -> Self fails { std.json.Bad } {
+        let jv = std.Json.from_json_at<std.json.Value>(bytes, mut at, depth)?
+        let .Object { keys, values } = jv else {
+            fail std.json.Bad { at, expected: "PluginsConfigToml", found: .Other }
+        }
+        let out = PluginsConfigToml.default()
+        for i in 0u64..keys.len() {
+            let k = keys[i]
+            let raw = std.json.encode(values[i])
+            if k == "_default" {
+                out.default_config = .Some(std.json.decode<@codex-protocol@.PluginsDefaultConfig>(raw)?)
+            } else {
+                out.plugins.insert(k.clone(), std.json.decode<PluginConfig>(raw)?)
+            }
+        }
+        move out
+    }
+    fn absent() -> Self fails { std.json.Bad } { PluginsConfigToml.default() }
+}
+
+@derive(Copy, std.Eq, std.Json)
+pub enum MarketplaceSourceType {
+    @std.Json(rename: "git") Git,
+    @std.Json(rename: "local") Local,
+}
+
+@derive(std.Eq, std.Json)
+pub struct MarketplaceConfig {
+    pub auto_update: bool = false
+    pub last_updated: Option<str> = .None
+    pub last_revision: Option<str> = .None
+    pub source_type: Option<MarketplaceSourceType> = .None
+    pub source: Option<str> = .None
+    @std.Json(rename: "ref") pub ref_name: Option<str> = .None
+    pub sparse_paths: Option<Vec<str>> = .None
+}
+impl std.Default for MarketplaceConfig { fn default() -> Self { MarketplaceConfig {} } }
+
+@derive(std.Eq, std.Json)
+pub struct SandboxWorkspaceWrite {
+    pub writable_roots: Vec<@codex-utils-absolute-path@.AbsolutePathBuf> = []
+    pub network_access: bool = false
+    pub exclude_tmpdir_env_var: bool = false
+    pub exclude_slash_tmp: bool = false
+}
+impl std.Default for SandboxWorkspaceWrite { fn default() -> Self { SandboxWorkspaceWrite {} } }
+
+// ============ ShellEnvironmentPolicyToml ============
+
+@derive(std.Eq)
+pub struct ShellEnvironmentPolicyToml {
+    pub inherit: Option<@codex-protocol@.ShellEnvironmentPolicyInherit> = .None
+    pub ignore_default_excludes: Option<bool> = .None
+    pub exclude: Option<Vec<str>> = .None
+    pub set_vars: Option<Map<str, str>> = .None
+    pub include_only: Option<Vec<str>> = .None
+    pub filters: Option<Map<str, @codex-protocol@.ShellEnvironmentPolicyFilter>> = .None
+    pub experimental_use_profile: Option<bool> = .None
+}
+impl std.Default for ShellEnvironmentPolicyToml { fn default() -> Self { ShellEnvironmentPolicyToml {} } }
+
+@derive(std.Json)
+priv struct WireShellEnvironmentPolicyToml {
+    inherit: Option<@codex-protocol@.ShellEnvironmentPolicyInherit> = .None
+    ignore_default_excludes: Option<bool> = .None
+    exclude: Option<Vec<str>> = .None
+    @std.Json(rename: "set") set_vars: Option<Map<str, str>> = .None
+    include_only: Option<Vec<str>> = .None
+    filters: Option<Map<str, @codex-protocol@.ShellEnvironmentPolicyFilter>> = .None
+    experimental_use_profile: Option<bool> = .None
+}
+
+pub fn validate_shell_env_policy_fields(
+    exclude: Option<Vec<str>>,
+    include_only: Option<Vec<str>>,
+    filters: Option<Map<str, @codex-protocol@.ShellEnvironmentPolicyFilter>>,
+) fails { TomlError } {
+    if filters is .Some(fmap) {
+        if exclude is .Some(_) || include_only is .Some(_) {
+            fail TomlError.new("cannot mix `filters` with legacy `exclude` or `include_only`")
+        }
+        let seen = Map.new<str, bool>()
+        for pat in fmap.keys() {
+            let lower = std.text.ascii_lower_str(pat)
+            if seen.contains(lower) {
+                fail TomlError.new("duplicate shell environment filter `$pat` ignoring case")
+            }
+            seen.insert(move lower, true)
+        }
+    }
+}
+
+pub fn validate_shell_environment_policy_filter_config(value: TomlValue) fails { TomlError } {
+    let .Some(policy_val) = value.get("shell_environment_policy") else { return }
+    let .Table(ptbl) = policy_val else { return }
+    let sub = TomlTable.new()
+    for field in ["exclude", "include_only", "filters"] {
+        if ptbl.get(field) is .Some(v) {
+            let _ = sub.insert(field.clone(), v)
+        }
+    }
+    // Check raw table for case-insensitive duplicate keys inside `filters` BEFORE map collapse!
+    if sub.get("filters") is .Some(.Table(ftbl)) {
+        if sub.contains_key("exclude") || sub.contains_key("include_only") {
+            fail TomlError.new("cannot mix `filters` with legacy `exclude` or `include_only`")
+        }
+        let seen = Map.new<str, bool>()
+        for i in 0u64..ftbl.entries.len() {
+            let pat = ftbl.entries[i].0
+            let lower = std.text.ascii_lower_str(pat)
+            if seen.contains(lower) {
+                fail TomlError.new("duplicate shell environment filter `$pat` ignoring case")
+            }
+            seen.insert(move lower, true)
+        }
+    }
+    let _ = toml_deserialize<ShellEnvironmentPolicyToml>(.Table(move sub))?
+}
+
+impl std.Json for ShellEnvironmentPolicyToml {
+    fn to_json(x: Self, mut out: [u8], mut at: u64) {
+        let w = WireShellEnvironmentPolicyToml {
+            inherit: x.inherit,
+            ignore_default_excludes: x.ignore_default_excludes,
+            exclude: x.exclude.clone(),
+            set_vars: x.set_vars.clone(),
+            include_only: x.include_only.clone(),
+            filters: x.filters.clone(),
+            experimental_use_profile: x.experimental_use_profile,
+        }
+        w.to_json(mut out, mut at)
+    }
+    fn from_json(bytes: [u8], mut at: u64) -> Self fails { std.json.Bad } {
+        ShellEnvironmentPolicyToml.from_json_at(bytes, mut at, 0)?
+    }
+    fn from_json_at(bytes: [u8], mut at: u64, depth: u64) -> Self fails { std.json.Bad } {
+        let w = WireShellEnvironmentPolicyToml.from_json_at(bytes, mut at, depth)?
+        validate_shell_env_policy_fields(w.exclude, w.include_only, w.filters) catch {
+            err => fail std.json.Bad { at, expected: err.message, found: .Other }
+        }
+        ShellEnvironmentPolicyToml {
+            inherit: w.inherit,
+            ignore_default_excludes: w.ignore_default_excludes,
+            exclude: move w.exclude,
+            set_vars: move w.set_vars,
+            include_only: move w.include_only,
+            filters: move w.filters,
+            experimental_use_profile: w.experimental_use_profile,
+        }
+    }
+    fn absent() -> Self fails { std.json.Bad } { ShellEnvironmentPolicyToml.default() }
+}
+
+pub fn ShellEnvironmentPolicyToml.into_policy(t: ShellEnvironmentPolicyToml) -> @codex-protocol@.ShellEnvironmentPolicy {
+    let inherit: @codex-protocol@.ShellEnvironmentPolicyInherit = match t.inherit { .Some(v) => v, .None => .All }
+    let ignore_default_excludes = match t.ignore_default_excludes { .Some(v) => v, .None => true }
+    let excl = Vec.new<@codex-protocol@.EnvironmentVariablePattern>()
+    let incl = Vec.new<@codex-protocol@.EnvironmentVariablePattern>()
+    match t.filters {
+        .Some(fmap) => {
+            let keys = fmap.keys()
+            keys.sort()
+            for k in keys {
+                if fmap.lookup(k) is .Some(f) {
+                    let pat = @codex-protocol@.EnvironmentVariablePattern { pattern: k.clone(), case_insensitive: true }
+                    match f {
+                        .Include => incl.push(move pat),
+                        .Exclude => excl.push(move pat),
+                    }
+                }
+            }
+        },
+        .None => {
+            if t.exclude is .Some(list) {
+                for p in list { excl.push(@codex-protocol@.EnvironmentVariablePattern { pattern: p.clone(), case_insensitive: true }) }
+            }
+            if t.include_only is .Some(list) {
+                for p in list { incl.push(@codex-protocol@.EnvironmentVariablePattern { pattern: p.clone(), case_insensitive: true }) }
+            }
+        },
+    }
+    @codex-protocol@.ShellEnvironmentPolicy {
+        inherit,
+        ignore_default_excludes,
+        exclude: move excl,
+        set_vars: match t.set_vars { .Some(m) => m.clone(), .None => Map.new<str, str>() },
+        include_only: move incl,
+        use_profile: match t.experimental_use_profile { .Some(v) => v, .None => false },
+    }
+}
+
+// ============ Skills Configuration ============
+
+@derive(std.Eq, std.Json)
+pub struct SkillConfig {
+    pub path: Option<@codex-utils-absolute-path@.AbsolutePathBuf> = .None
+    pub name: Option<str> = .None
+    pub enabled: bool
+}
+
+@derive(std.Eq, std.Json)
+@std.Json(deny_unknown_fields)
+pub struct ScopedSkillsConfig {
+    pub required: Vec<str> = []
+}
+impl std.Default for ScopedSkillsConfig { fn default() -> Self { ScopedSkillsConfig {} } }
+
+@derive(std.Eq, std.Json)
+pub struct BundledSkillsConfig {
+    pub enabled: bool = true
+}
+impl std.Default for BundledSkillsConfig { fn default() -> Self { BundledSkillsConfig {} } }
+
+@derive(std.Eq, std.Json)
+pub struct SkillsConfig {
+    pub catalog_layout: Option<@codex-protocol@.SkillCatalogLayout> = .None
+    pub bundled: Option<BundledSkillsConfig> = .None
+    pub include_instructions: Option<bool> = .None
+    pub max_context_tokens: Option<u64> = .None
+    pub config: Vec<SkillConfig> = []
+}
+impl std.Default for SkillsConfig { fn default() -> Self { SkillsConfig {} } }
+
+@derive(std.Eq, std.Hash)
+pub enum SkillConfigRuleSelector {
+    Name(str),
+    Path(@codex-utils-path-uri@.PathUri),
+}
+
+@derive(std.Eq, std.Hash)
+pub struct SkillConfigRule {
+    pub selector: SkillConfigRuleSelector
+    pub enabled: bool
+}
+
+@derive(std.Eq)
+pub struct SkillConfigRules {
+    pub entries: Vec<SkillConfigRule>
+}
+impl std.Default for SkillConfigRules {
+    fn default() -> Self { SkillConfigRules { entries: Vec.new<SkillConfigRule>() } }
+}
+
+pub fn SkillConfigRules.resolve_disabled_paths(
+    r: SkillConfigRules,
+    skills: [(str, @codex-utils-path-uri@.PathUri)],
+) -> Vec<@codex-utils-path-uri@.PathUri> {
+    let disabled = Vec.new<@codex-utils-path-uri@.PathUri>()
+    for entry in r.entries {
+        match entry.selector {
+            .Path(path) => {
+                if entry.enabled {
+                    remove_path_uri(mut disabled, path)
+                } else {
+                    add_unique_path_uri(mut disabled, path)
+                }
+            },
+            .Name(name) => {
+                for i in 0u64..skills.len {
+                    if skills[i].0 != name { continue }
+                    if entry.enabled {
+                        remove_path_uri(mut disabled, skills[i].1)
+                    } else {
+                        add_unique_path_uri(mut disabled, skills[i].1)
+                    }
+                }
+            },
+        }
+    }
+    move disabled
+}
+
+priv fn remove_path_uri(mut list: Vec<@codex-utils-path-uri@.PathUri>, target: @codex-utils-path-uri@.PathUri) {
+    let next = Vec.new<@codex-utils-path-uri@.PathUri>()
+    for item in list {
+        if item != target { next.push(item.clone()) }
+    }
+    list = move next
+}
+
+priv fn add_unique_path_uri(mut list: Vec<@codex-utils-path-uri@.PathUri>, target: @codex-utils-path-uri@.PathUri) {
+    for item in list {
+        if item == target { return }
+    }
+    list.push(target.clone())
+}
+
+// ============ Hooks Configuration ============
+
+@derive(std.Eq, std.Json)
+@std.Json(deny_unknown_fields)
+pub struct HooksFile {
+    pub description: Option<str> = .None
+    pub hooks: @codex-protocol@.HookEventsToml = empty_hook_events()
+}
+
+pub fn empty_hook_events() -> @codex-protocol@.HookEventsToml {
+    @codex-protocol@.HookEventsToml {
+        pre_model_request: [],
+        post_model_request: [],
+        pre_tool_use: [],
+        permission_request: [],
+        post_tool_use: [],
+        pre_compact: [],
+        post_compact: [],
+        session_start: [],
+        session_end: [],
+        user_prompt_submit: [],
+        subagent_start: [],
+        subagent_stop: [],
+        stop: [],
+        interrupt: [],
+    }
+}
+
+@derive(std.Eq, std.Json)
+pub struct HookStateToml {
+    pub enabled: Option<bool> = .None
+    pub trusted_hash: Option<str> = .None
+    pub trusted_content_hash: Option<str> = .None
+}
+impl std.Default for HookStateToml { fn default() -> Self { HookStateToml {} } }
+
+@derive(std.Eq)
+pub struct HooksToml {
+    pub events: @codex-protocol@.HookEventsToml = empty_hook_events()
+    pub state: Map<str, HookStateToml> = Map.new<str, HookStateToml>()
+}
+impl std.Default for HooksToml { fn default() -> Self { HooksToml {} } }
+
+impl std.Json for HooksToml {
+    fn to_json(x: Self, mut out: [u8], mut at: u64) {
+        let ev_str = std.json.encode(x.events)
+        if x.state.is_empty() {
+            std.json.put(mut out, mut at, ev_str)
+            return
+        }
+        if ev_str.len() >= 2 && ev_str.byte(ev_str.len() - 1) == 125 {
+            std.json.put(mut out, mut at, ev_str[0..(ev_str.len() - 1)])
+            if ev_str.len() > 2 { std.json.put(mut out, mut at, ",") }
+            std.json.put(mut out, mut at, "\"state\":")
+            x.state.to_json(mut out, mut at)
+            std.json.put(mut out, mut at, "}")
+        } else {
+            std.json.put(mut out, mut at, "{}")
+        }
+    }
+    fn from_json(bytes: [u8], mut at: u64) -> Self fails { std.json.Bad } {
+        HooksToml.from_json_at(bytes, mut at, 0)?
+    }
+    fn from_json_at(bytes: [u8], mut at: u64, depth: u64) -> Self fails { std.json.Bad } {
+        let jv = std.Json.from_json_at<std.json.Value>(bytes, mut at, depth)?
+        let raw = std.json.encode(jv)
+        let events = std.json.decode<@codex-protocol@.HookEventsToml>(raw)?
+        let state = Map.new<str, HookStateToml>()
+        if jv is .Object { keys, values } {
+            for i in 0u64..keys.len() {
+                if keys[i] == "state" {
+                    state = std.json.decode<Map<str, HookStateToml>>(std.json.encode(values[i]))?
+                }
+            }
+        }
+        HooksToml { events: move events, state: move state }
+    }
+    fn absent() -> Self fails { std.json.Bad } { HooksToml.default() }
+}
+
+@derive(std.Eq)
+pub struct ManagedHooksRequirementsToml {
+    pub managed_dir: Option<str> = .None
+    pub windows_managed_dir: Option<str> = .None
+    pub hooks: @codex-protocol@.HookEventsToml = empty_hook_events()
+}
+impl std.Default for ManagedHooksRequirementsToml { fn default() -> Self { ManagedHooksRequirementsToml {} } }
+
+pub fn ManagedHooksRequirementsToml.is_empty(m: ManagedHooksRequirementsToml) -> bool {
+    m.managed_dir is .None && m.windows_managed_dir is .None && m.hooks.is_empty()
+}
+
+pub fn ManagedHooksRequirementsToml.handler_count(m: ManagedHooksRequirementsToml) -> u64 {
+    m.hooks.handler_count()
+}
+
+pub fn ManagedHooksRequirementsToml.managed_dir_for_current_platform(m: ManagedHooksRequirementsToml) -> Option<str> {
+    m.managed_dir.clone()
+}
+
+impl std.Json for ManagedHooksRequirementsToml {
+    fn to_json(x: Self, mut out: [u8], mut at: u64) {
+        std.json.put(mut out, mut at, "{")
+        let comma = false
+        if x.managed_dir is .Some(d) {
+            std.json.put(mut out, mut at, "\"managed_dir\":")
+            d.to_json(mut out, mut at)
+            comma = true
+        }
+        if x.windows_managed_dir is .Some(d) {
+            if comma { std.json.put(mut out, mut at, ",") }
+            comma = true
+            std.json.put(mut out, mut at, "\"windows_managed_dir\":")
+            d.to_json(mut out, mut at)
+        }
+        let ev_str = std.json.encode(x.hooks)
+        if ev_str.len() > 2 {
+            if comma { std.json.put(mut out, mut at, ",") }
+            std.json.put(mut out, mut at, ev_str[1..(ev_str.len() - 1)])
+        }
+        std.json.put(mut out, mut at, "}")
+    }
+    fn from_json(bytes: [u8], mut at: u64) -> Self fails { std.json.Bad } {
+        ManagedHooksRequirementsToml.from_json_at(bytes, mut at, 0)?
+    }
+    fn from_json_at(bytes: [u8], mut at: u64, depth: u64) -> Self fails { std.json.Bad } {
+        let jv = std.Json.from_json_at<std.json.Value>(bytes, mut at, depth)?
+        let raw = std.json.encode(jv)
+        let hooks = std.json.decode<@codex-protocol@.HookEventsToml>(raw)?
+        let managed_dir: Option<str> = .None
+        let windows_managed_dir: Option<str> = .None
+        if jv is .Object { keys, values } {
+            for i in 0u64..keys.len() {
+                if keys[i] == "managed_dir" {
+                    managed_dir = std.json.decode<Option<str>>(std.json.encode(values[i]))?
+                } else if keys[i] == "windows_managed_dir" {
+                    windows_managed_dir = std.json.decode<Option<str>>(std.json.encode(values[i]))?
+                }
+            }
+        }
+        ManagedHooksRequirementsToml { managed_dir: move managed_dir, windows_managed_dir: move windows_managed_dir, hooks: move hooks }
+    }
+    fn absent() -> Self fails { std.json.Bad } { ManagedHooksRequirementsToml.default() }
+}
+
+// ============ Browser & Computer Use Config Types ============
+
+@derive(Copy, std.Eq, std.Json)
+pub enum AllowDenyRequirementToml {
+    @std.Json(rename: "allow") Allow,
+    @std.Json(rename: "deny") Deny,
+}
+
+@derive(std.Eq, std.Json)
+pub struct BrowserUseOriginPolicyConfigToml {
+    pub access: Option<AllowDenyRequirementToml> = .None
+    pub downloads: Option<AllowDenyRequirementToml> = .None
+    pub uploads: Option<AllowDenyRequirementToml> = .None
+    pub full_cdp_access: Option<AllowDenyRequirementToml> = .None
+}
+impl std.Default for BrowserUseOriginPolicyConfigToml { fn default() -> Self { BrowserUseOriginPolicyConfigToml {} } }
+
+@derive(std.Eq, std.Json)
+pub struct BrowserUseConfigToml {
+    pub allow_history_access: Option<bool> = .None
+    pub default_origin_policy: Option<BrowserUseOriginPolicyConfigToml> = .None
+    pub origins: Option<Map<str, BrowserUseOriginPolicyConfigToml>> = .None
+}
+impl std.Default for BrowserUseConfigToml { fn default() -> Self { BrowserUseConfigToml {} } }
+
+@derive(std.Eq, std.Json)
+pub struct ComputerUseMacosConfigToml {
+    pub bundle_ids: Option<Map<str, AllowDenyRequirementToml>> = .None
+}
+impl std.Default for ComputerUseMacosConfigToml { fn default() -> Self { ComputerUseMacosConfigToml {} } }
+
+@derive(std.Eq, std.Json)
+pub struct ComputerUseWindowsExeConfigToml {
+    pub publisher_name: str
+    pub product_name: str
+    pub binary_name: Option<str> = .None
+    pub access: AllowDenyRequirementToml
+}
+
+@derive(std.Eq, std.Json)
+pub struct ComputerUseWindowsConfigToml {
+    pub aumids: Option<Map<str, AllowDenyRequirementToml>> = .None
+    pub exes: Option<Vec<ComputerUseWindowsExeConfigToml>> = .None
+}
+impl std.Default for ComputerUseWindowsConfigToml { fn default() -> Self { ComputerUseWindowsConfigToml {} } }
+
+@derive(std.Eq, std.Json)
+pub struct ComputerUseConfigToml {
+    pub default_app_access: Option<AllowDenyRequirementToml> = .None
+    pub macos: Option<ComputerUseMacosConfigToml> = .None
+    pub windows: Option<ComputerUseWindowsConfigToml> = .None
+}
+impl std.Default for ComputerUseConfigToml { fn default() -> Self { ComputerUseConfigToml {} } }

@@ -1,0 +1,569 @@
+// Key alias normalization, TOML value merging, CLI overrides, project root markers,
+// feature policy filtering, and ConfigPathContext.
+
+// ============ Key Alias Normalization ============
+
+priv struct KeyAlias {
+    table_path: Vec<str>
+    legacy_key: str
+    canonical_parents: Vec<str>
+    canonical_key: str
+}
+
+priv fn config_key_aliases() -> Vec<KeyAlias> {
+    [
+        KeyAlias {
+            table_path: ["tui"],
+            legacy_key: "whimsy",
+            canonical_parents: ["effects"],
+            canonical_key: "starfield",
+        },
+        KeyAlias {
+            table_path: ["memories"],
+            legacy_key: "no_memories_if_mcp_or_web_search",
+            canonical_parents: [],
+            canonical_key: "disable_on_external_context",
+        },
+        KeyAlias {
+            table_path: ["agents"],
+            legacy_key: "max_threads",
+            canonical_parents: [],
+            canonical_key: "max_concurrent_threads_per_session",
+        },
+    ]
+}
+
+priv fn path_eq(a: [str], b: [str]) -> bool {
+    if a.len != b.len { return false }
+    for i in 0u64..a.len {
+        if a[i] != b[i] { return false }
+    }
+    true
+}
+
+priv fn path_is_prefix_of_alias(path: [str], alias: KeyAlias) -> bool {
+    // Full legacy path is table_path + [legacy_key].
+    let full_len = alias.table_path.len() + 1
+    if path.len > full_len { return false }
+    for i in 0u64..path.len {
+        let target = if i < alias.table_path.len() { alias.table_path[i] } else { alias.legacy_key }
+        if path[i] != target { return false }
+    }
+    true
+}
+
+priv fn insert_if_absent_nested(mut tbl: TomlTable, parents: [str], depth: u64, key: str, val: TomlValue) {
+    if depth == parents.len {
+        if !tbl.contains_key(key) {
+            let _ = tbl.insert(key, val)
+        }
+        return
+    }
+    let parent = parents[depth]
+    if tbl.find_index(parent) is .Some(idx) {
+        let existing = tbl.entries[idx].1.clone()
+        if existing is .Table(sub) {
+            insert_if_absent_nested(mut sub, parents, depth + 1, key, val)
+            tbl.entries[idx] = (parent.clone(), .Table(move sub))
+        }
+        // Non-table parent: skip alias destination per Rust continue 'aliases.
+        return
+    }
+    let sub = TomlTable.new()
+    insert_if_absent_nested(mut sub, parents, depth + 1, key, val)
+    let _ = tbl.insert(parent.clone(), .Table(move sub))
+}
+
+priv fn normalize_table_key_aliases(path: [str], mut tbl: TomlTable) {
+    let aliases = config_key_aliases()
+    for alias in aliases {
+        if path_eq(path, alias.table_path) {
+            if tbl.remove(alias.legacy_key) is .Some(val) {
+                insert_if_absent_nested(mut tbl, alias.canonical_parents, 0, alias.canonical_key, val)
+            }
+        }
+    }
+}
+
+pub fn normalize_key_aliases(value: TomlValue) -> TomlValue {
+    let empty = Vec.new<str>()
+    normalize_key_aliases_at_path(value, empty)
+}
+
+priv fn normalize_key_aliases_at_path(value: TomlValue, path: [str]) -> TomlValue {
+    let aliases = config_key_aliases()
+    let relevant = false
+    for alias in aliases {
+        if path_is_prefix_of_alias(path, alias) {
+            relevant = true
+            break
+        }
+    }
+    if !relevant { return value.clone() }
+    match value {
+        .Table(tbl) => {
+            let out = TomlTable.new()
+            for i in 0u64..tbl.entries.len() {
+                let pair = tbl.entries[i]
+                let child_path = Vec.with_capacity<str>(path.len + 1)
+                for s in path { child_path.push(s.clone()) }
+                child_path.push(pair.0.clone())
+                let norm_child = normalize_key_aliases_at_path(pair.1, child_path)
+                let _ = out.insert(pair.0.clone(), norm_child)
+            }
+            normalize_table_key_aliases(path, mut out)
+            .Table(move out)
+        },
+        .Array(items) => {
+            let out = Vec.with_capacity<TomlValue>(items.len())
+            for i in 0u64..items.len() {
+                out.push(normalize_key_aliases_at_path(items[i], path))
+            }
+            .Array(move out)
+        },
+        other => other.clone(),
+    }
+}
+
+pub fn normalize_base_key_aliases(mut base: TomlValue, overlay: TomlValue, mut path: Vec<str>) {
+    if !(base is .Table(_)) || !(overlay is .Table(_)) { return }
+    let .Table(btbl_ref) = base else { return }
+    let .Table(otbl) = overlay else { return }
+    let btbl = btbl_ref.clone()
+    normalize_table_key_aliases(path, mut btbl)
+    for i in 0u64..otbl.entries.len() {
+        let opair = otbl.entries[i]
+        if btbl.find_index(opair.0) is .Some(bidx) {
+            let existing = btbl.entries[bidx].1.clone()
+            path.push(opair.0.clone())
+            normalize_base_key_aliases(mut existing, opair.1, mut path)
+            let _ = try path.pop()
+            btbl.entries[bidx] = (opair.0.clone(), move existing)
+        }
+    }
+    base = .Table(move btbl)
+}
+
+// ============ ShellEnvironmentPolicyFilterRepresentation ============
+
+@derive(Copy, std.Eq)
+pub enum ShellEnvironmentPolicyFilterRepresentation {
+    Filters,
+    Legacy,
+}
+
+pub fn ShellEnvironmentPolicyFilterRepresentation.from_policy(policy: TomlValue) -> Option<ShellEnvironmentPolicyFilterRepresentation> {
+    let .Table(tbl) = policy else { return .None }
+    if tbl.contains_key("filters") { return .Some(.Filters) }
+    if tbl.contains_key("exclude") || tbl.contains_key("include_only") { return .Some(.Legacy) }
+    .None
+}
+
+pub fn ShellEnvironmentPolicyFilterRepresentation.from_path(path: [str]) -> Option<ShellEnvironmentPolicyFilterRepresentation> {
+    if path.len >= 2 && path[0] == "shell_environment_policy" {
+        if path[1] == "filters" { return .Some(.Filters) }
+        if path[1] == "exclude" || path[1] == "include_only" { return .Some(.Legacy) }
+    }
+    .None
+}
+
+pub fn ShellEnvironmentPolicyFilterRepresentation.from_edit(path: [str], value: TomlValue) -> Option<ShellEnvironmentPolicyFilterRepresentation> {
+    if path.len == 1 && path[0] == "shell_environment_policy" {
+        return ShellEnvironmentPolicyFilterRepresentation.from_policy(value)
+    }
+    ShellEnvironmentPolicyFilterRepresentation.from_path(path)
+}
+
+pub fn ShellEnvironmentPolicyFilterRepresentation.displaced_fields(rep: ShellEnvironmentPolicyFilterRepresentation) -> Vec<str> {
+    match rep {
+        .Filters => ["exclude", "include_only"],
+        .Legacy => ["filters"],
+    }
+}
+
+// ============ Structured Feature Paths & TOML Merging ============
+
+pub fn is_structured_feature_path(path: [str]) -> bool {
+    let features = ""
+    let feature = ""
+    if path.len == 4 && path[0] == "profiles" {
+        features = path[2]
+        feature = path[3]
+    } else if path.len == 2 {
+        features = path[0]
+        feature = path[1]
+    } else {
+        return false
+    }
+    if features != "features" { return false }
+    feature == "code_mode"
+        || feature == "guardianv2"
+        || feature == "guardianv3"
+        || feature == "multi_agent_v2"
+        || feature == "network_proxy"
+        || feature == "send_message_to_user_async"
+        || feature == "sleep_tool"
+        || feature == "runtime_agent_instances"
+}
+
+pub fn structured_feature_toggle_field(path: [str]) -> Option<str> {
+    if path.len == 0 { return .None }
+    if !is_structured_feature_path(path) { return .None }
+    .Some(@codex-features@.feature_toggle_field(path[path.len - 1]))
+}
+
+pub fn merge_toml_values(mut base: TomlValue, overlay: TomlValue) {
+    let norm = normalize_key_aliases(overlay)
+    merge_normalized_toml_values(mut base, norm)
+}
+
+pub fn merge_normalized_toml_values(mut base: TomlValue, overlay: TomlValue) {
+    let path = Vec.new<str>()
+    normalize_base_key_aliases(mut base, overlay, mut path)
+    let path2 = Vec.new<str>()
+    merge_toml_values_at_path(mut base, overlay, mut path2)
+}
+
+priv fn is_shell_environment_filters_path(path: [str]) -> bool {
+    path.len == 2 && path[0] == "shell_environment_policy" && path[1] == "filters"
+}
+
+priv fn is_network_domains_path(path: [str]) -> bool {
+    if path.len == 4 && path[0] == "permissions" && path[2] == "network" && path[3] == "domains" {
+        return true
+    }
+    if path.len == 3 && path[0] == "application" && path[1] == "network" && path[2] == "domains" {
+        return true
+    }
+    false
+}
+
+priv fn is_structured_credentials_path(path: [str]) -> bool {
+    if path.len < 3 { return false }
+    if path[path.len - 1] != "credentials" { return false }
+    let parent = Vec.with_capacity<str>(path.len - 1)
+    for i in 0u64..(path.len - 1) { parent.push(path[i].clone()) }
+    is_structured_feature_path(parent)
+}
+
+priv fn normalize_network_domain_keys(mut tbl: TomlTable) {
+    let prev = tbl.entries.clone()
+    tbl.clear()
+    for i in 0u64..prev.len() {
+        let pair = prev[i]
+        let _ = tbl.insert(@codex-network-proxy@.normalize_host(pair.0), pair.1.clone())
+    }
+}
+
+priv fn normalize_case_insensitive_keys(mut tbl: TomlTable) {
+    let prev = tbl.entries.clone()
+    tbl.clear()
+    for i in 0u64..prev.len() {
+        let pair = prev[i]
+        let _ = tbl.insert(std.text.ascii_lower_str(pair.0), pair.1.clone())
+    }
+}
+
+priv fn array_has_shared_str(a: TomlValue, b: TomlValue) -> bool {
+    let .Array(aa) = a else { return false }
+    let .Array(ba) = b else { return false }
+    for i in 0u64..aa.len() {
+        if aa[i] is .String(sa) {
+            for j in 0u64..ba.len() {
+                if ba[j] is .String(sb) && sa == sb { return true }
+            }
+        }
+    }
+    false
+}
+
+priv fn merge_toml_values_at_path(mut base: TomlValue, overlay: TomlValue, mut path: Vec<str>) {
+    if path.len() == 2 && path[0] == "tui" && path[1] == "status_line_provider" {
+        let copy = overlay.clone()
+        base = move copy
+        return
+    }
+    if path.len() == 1 && path[0] == "shell_environment_policy" {
+        if ShellEnvironmentPolicyFilterRepresentation.from_policy(overlay) is .Some(rep) {
+            if base is .Table(btbl) {
+                let nb = btbl.clone()
+                for field in rep.displaced_fields() {
+                    let _ = nb.remove(field)
+                }
+                base = .Table(move nb)
+            }
+        }
+    }
+    if structured_feature_toggle_field(path) is .Some(toggle_field) {
+        if base is .Boolean(enabled) && overlay.is_table() {
+            let tbl = TomlTable.new()
+            let _ = tbl.insert(toggle_field.clone(), .Boolean(enabled))
+            base = .Table(move tbl)
+        } else if base is .Table(btbl) && overlay is .Boolean(enabled) {
+            let nb = btbl.clone()
+            let _ = nb.insert(toggle_field.clone(), .Boolean(enabled))
+            base = .Table(move nb)
+            return
+        }
+    }
+    if base is .Table(btbl) && overlay is .Table(otbl) {
+        let nb = btbl.clone()
+        let no = otbl.clone()
+        if is_network_domains_path(path) {
+            normalize_network_domain_keys(mut nb)
+            normalize_network_domain_keys(mut no)
+        }
+        if is_shell_environment_filters_path(path) {
+            normalize_case_insensitive_keys(mut nb)
+            normalize_case_insensitive_keys(mut no)
+        }
+        if is_structured_credentials_path(path) {
+            for oi in 0u64..no.entries.len() {
+                let opair = no.entries[oi]
+                let .Some(overlay_sources) = opair.1.get("env") else { continue }
+                if !(overlay_sources is .Array(_)) { continue }
+                let keep = Vec.new<(str, TomlValue)>()
+                for bi in 0u64..nb.entries.len() {
+                    let bpair = nb.entries[bi]
+                    if bpair.0 == opair.0 {
+                        keep.push(bpair.clone())
+                        continue
+                    }
+                    let existing_env: Option<TomlValue> = match no.get(bpair.0) {
+                        .Some(ov_same) => match ov_same.get("env") {
+                            .Some(ev) => .Some(ev.clone()),
+                            .None => match bpair.1.get("env") { .Some(v) => .Some(v.clone()), .None => .None },
+                        },
+                        .None => match bpair.1.get("env") { .Some(v) => .Some(v.clone()), .None => .None },
+                    }
+                    let conflicts = match existing_env {
+                        .Some(ev) => array_has_shared_str(ev, overlay_sources),
+                        .None => false,
+                    }
+                    if !conflicts {
+                        keep.push(bpair.clone())
+                    }
+                }
+                nb.entries = move keep
+            }
+        }
+        for i in 0u64..no.entries.len() {
+            let opair = no.entries[i]
+            path.push(opair.0.clone())
+            if nb.find_index(opair.0) is .Some(bidx) {
+                let existing = nb.entries[bidx].1.clone()
+                merge_toml_values_at_path(mut existing, opair.1, mut path)
+                nb.entries[bidx] = (opair.0.clone(), move existing)
+            } else {
+                let _ = nb.insert(opair.0.clone(), opair.1.clone())
+            }
+            let _ = try path.pop()
+        }
+        base = .Table(move nb)
+        return
+    }
+    let copy = overlay.clone()
+    base = move copy
+}
+
+pub fn shell_environment_filter_entry(root: TomlValue, path: [str]) -> Option<(str, TomlValue)> {
+    if path.len != 3 || path[0] != "shell_environment_policy" || path[1] != "filters" {
+        return .None
+    }
+    let .Some(policy_val) = root.get("shell_environment_policy") else { return .None }
+    let .Some(filters_val) = policy_val.get("filters") else { return .None }
+    let .Table(ftbl) = filters_val else { return .None }
+    let needle = std.text.ascii_lower_str(path[2])
+    for i in 0u64..ftbl.entries.len() {
+        let pair = ftbl.entries[i]
+        if std.text.ascii_lower_str(pair.0) == needle {
+            return .Some((pair.0.clone(), pair.1.clone()))
+        }
+    }
+    .None
+}
+
+// ============ CLI Overrides Layer ============
+
+pub fn build_cli_overrides_layer(cli_overrides: [(str, TomlValue)]) -> TomlValue {
+    let root = TomlValue.empty_table()
+    for i in 0u64..cli_overrides.len {
+        let pair = cli_overrides[i]
+        apply_toml_override(mut root, pair.0, pair.1.clone())
+    }
+    move root
+}
+
+priv fn split_dots(path: str) -> Vec<str> {
+    let out = Vec.new<str>()
+    let start: u64 = 0
+    for i in 0u64..path.len() {
+        if path.byte(i) == 46 {
+            out.push(path[start..i].clone())
+            start = i + 1
+        }
+    }
+    out.push(path[start..path.len()].clone())
+    move out
+}
+
+priv fn apply_toml_override(mut root: TomlValue, path: str, value: TomlValue) {
+    let segs = split_dots(path)
+    let traversed = Vec.new<str>()
+    apply_toml_override_rec(mut root, segs, 0, value, mut traversed)
+}
+
+priv fn apply_toml_override_rec(mut cur: TomlValue, segs: [str], depth: u64, value: TomlValue, mut traversed: Vec<str>) {
+    let seg = segs[depth]
+    traversed.push(seg.clone())
+    let is_last = depth + 1 == segs.len
+    if is_last {
+        if cur is .Table(tbl) {
+            let nt = tbl.clone()
+            if structured_feature_toggle_field(traversed) is .Some(toggle_field) {
+                if nt.find_index(seg) is .Some(idx) {
+                    let existing = nt.entries[idx].1.clone()
+                    if existing is .Table(ftbl) && value is .Boolean(enabled) {
+                        let nft = ftbl.clone()
+                        let _ = nft.insert(toggle_field.clone(), .Boolean(enabled))
+                        nt.entries[idx] = (seg.clone(), .Table(move nft))
+                        cur = .Table(move nt)
+                        let _ = try traversed.pop()
+                        return
+                    }
+                    if existing is .Boolean(enabled) && value.is_table() {
+                        let nft = TomlTable.new()
+                        let _ = nft.insert(toggle_field.clone(), .Boolean(enabled))
+                        let next_v = TomlValue.Table(move nft)
+                        merge_toml_values(mut next_v, value)
+                        nt.entries[idx] = (seg.clone(), move next_v)
+                        cur = .Table(move nt)
+                        let _ = try traversed.pop()
+                        return
+                    }
+                    if existing.is_table() && value.is_table() {
+                        merge_toml_values(mut existing, value)
+                        nt.entries[idx] = (seg.clone(), move existing)
+                        cur = .Table(move nt)
+                        let _ = try traversed.pop()
+                        return
+                    }
+                }
+            }
+            let _ = nt.insert(seg.clone(), value)
+            cur = .Table(move nt)
+        } else {
+            let nt = TomlTable.new()
+            let _ = nt.insert(seg.clone(), value)
+            cur = .Table(move nt)
+        }
+        let _ = try traversed.pop()
+        return
+    }
+    let nt = if cur is .Table(tbl) { tbl.clone() } else { TomlTable.new() }
+    let child = match nt.get(seg) {
+        .Some(v) => v,
+        .None => TomlValue.empty_table(),
+    }
+    if structured_feature_toggle_field(traversed) is .Some(toggle_field) {
+        if child is .Boolean(enabled) {
+            let ft = TomlTable.new()
+            let _ = ft.insert(toggle_field.clone(), .Boolean(enabled))
+            child = .Table(move ft)
+        }
+    }
+    apply_toml_override_rec(mut child, segs, depth + 1, value, mut traversed)
+    let _ = nt.insert(seg.clone(), child)
+    cur = .Table(move nt)
+    let _ = try traversed.pop()
+}
+
+// ============ Project Root Markers ============
+
+pub fn default_project_root_markers() -> Vec<str> {
+    [".git"]
+}
+
+pub fn project_root_markers_from_config(config: TomlValue) -> Option<Vec<str>> fails { std.sys.IoError } {
+    let .Table(tbl) = config else { return .None }
+    let .Some(markers_val) = tbl.get("project_root_markers") else { return .None }
+    let .Array(entries) = markers_val else {
+        fail std.sys.io(.Invalid, "project_root_markers must be an array of strings")
+    }
+    let markers = Vec.with_capacity<str>(entries.len())
+    for i in 0u64..entries.len() {
+        let .String(s) = entries[i] else {
+            fail std.sys.io(.Invalid, "project_root_markers must be an array of strings")
+        }
+        markers.push(s.clone())
+    }
+    .Some(move markers)
+}
+
+// ============ Feature Policy Filtering ============
+
+pub fn blocked_feature_request(policy: @codex-features@.FeaturePolicy, key: str, value: TomlValue) -> Option<@codex-features@.Feature> {
+    if value is .Boolean(false) { return .None }
+    if @codex-features@.feature_for_key(key) is .Some(f) {
+        if !policy.allows(f) { return .Some(f) }
+    }
+    .None
+}
+
+pub fn ignored_feature_warning(key: str) -> str {
+    "Ignoring `features.$key` because the host does not allow it."
+}
+
+pub fn filter_feature_settings(mut config: TomlValue, policy: @codex-features@.FeaturePolicy) -> Vec<str> {
+    let removed = Vec.new<str>()
+    let .Table(tbl) = config else { return move removed }
+    let .Some(fval) = tbl.get("features") else { return move removed }
+    let .Table(ftbl) = fval else { return move removed }
+    let nt = tbl.clone()
+    let kept = TomlTable.new()
+    for i in 0u64..ftbl.entries.len() {
+        let pair = ftbl.entries[i]
+        if blocked_feature_request(policy, pair.0, pair.1) is .Some(_) {
+            removed.push(pair.0.clone())
+        } else {
+            let _ = kept.insert(pair.0.clone(), pair.1.clone())
+        }
+    }
+    let _ = nt.insert("features", .Table(move kept))
+    config = .Table(move nt)
+    move removed
+}
+
+// ============ ConfigPathContext ============
+
+@derive(std.Eq)
+pub struct ConfigPathContext {
+    pub convention: @codex-utils-path-uri@.PathConvention
+    pub base_dir: Option<@codex-utils-path-uri@.PathUri> = .None
+    pub user_home_dir: Option<@codex-utils-path-uri@.PathUri> = .None
+}
+
+pub fn ConfigPathContext.new(
+    convention: @codex-utils-path-uri@.PathConvention,
+    base_dir: Option<@codex-utils-path-uri@.PathUri>,
+    user_home_dir: Option<@codex-utils-path-uri@.PathUri>,
+) -> ConfigPathContext {
+    ConfigPathContext { convention, base_dir: base_dir.clone(), user_home_dir: user_home_dir.clone() }
+}
+
+pub fn ConfigPathContext.convention(ctx: ConfigPathContext) -> @codex-utils-path-uri@.PathConvention {
+    ctx.convention
+}
+
+pub fn ConfigPathContext.resolve_path(ctx: ConfigPathContext, input: str) -> @codex-utils-path-uri@.PathUri fails { @codex-utils-path-uri@.PathUriParseError } {
+    @codex-utils-path-uri@.PathUri.resolve_config_path_uri(input, ctx.convention, ctx.base_dir, ctx.user_home_dir)?
+}
+
+pub fn ConfigPathContext.resolve_against(ctx: ConfigPathContext, input: str, base: @codex-utils-path-uri@.PathUri) -> @codex-utils-path-uri@.PathUri fails { @codex-utils-path-uri@.PathUriParseError } {
+    @codex-utils-path-uri@.PathUri.resolve_config_path_uri(input, ctx.convention, .Some(base.clone()), ctx.user_home_dir)?
+}
+
+pub fn ConfigPathContext.resolve_to_string(ctx: ConfigPathContext, input: str) -> str fails { @codex-utils-path-uri@.PathUriParseError } {
+    let uri = ctx.resolve_path(input)?
+    uri.to_config_path_string(ctx.convention)?
+}

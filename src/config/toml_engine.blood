@@ -1,0 +1,2045 @@
+// High-performance native Blood TOML parser, ordered-table AST, span lookup,
+// canonical JSON bridge, TOML serializer, and format-preserving editor.
+
+// ============ Public TOML Error & AST ============
+
+@derive(std.Eq)
+pub struct TomlError {
+    pub message: str
+    pub span_start: Option<u64> = .None
+    pub span_end: Option<u64> = .None
+}
+
+impl std.Show for TomlError {
+    fn show(e: Self, mut out: str) {
+        out.push(e.message)
+    }
+}
+
+pub fn TomlError.new(message: str) -> TomlError {
+    TomlError { message: message.clone(), span_start: .None, span_end: .None }
+}
+
+pub fn TomlError.at(message: str, start: u64, end: u64) -> TomlError {
+    TomlError { message: message.clone(), span_start: .Some(start), span_end: .Some(end) }
+}
+
+pub struct TomlTable {
+    pub entries: Vec<(str, TomlValue)>
+}
+
+impl std.Default for TomlTable {
+    fn default() -> Self {
+        TomlTable { entries: Vec.new<(str, TomlValue)>() }
+    }
+}
+
+impl std.Eq for TomlTable {
+    fn eq(a: Self, b: Self) -> bool {
+        if a.entries.len() != b.entries.len() { return false }
+        for i in 0u64..a.entries.len() {
+            let pair = a.entries[i]
+            let .Some(bv) = b.get(pair.0) else { return false }
+            if pair.1 != bv { return false }
+        }
+        true
+    }
+}
+
+pub fn TomlTable.new() -> TomlTable {
+    TomlTable { entries: Vec.new<(str, TomlValue)>() }
+}
+
+pub fn TomlTable.is_empty(t: TomlTable) -> bool {
+    t.entries.is_empty()
+}
+
+pub fn TomlTable.len(t: TomlTable) -> u64 {
+    t.entries.len()
+}
+
+pub fn TomlTable.find_index(t: TomlTable, key: str) -> Option<u64> {
+    for i in 0u64..t.entries.len() {
+        if t.entries[i].0 == key { return .Some(i) }
+    }
+    .None
+}
+
+pub fn TomlTable.contains_key(t: TomlTable, key: str) -> bool {
+    t.find_index(key) is .Some(_)
+}
+
+pub fn TomlTable.get(t: TomlTable, key: str) -> Option<TomlValue> {
+    if t.find_index(key) is .Some(idx) {
+        return .Some(t.entries[idx].1.clone())
+    }
+    .None
+}
+
+pub fn TomlTable.insert(mut t: TomlTable, key: str, value: TomlValue) -> Option<TomlValue> {
+    if t.find_index(key) is .Some(idx) {
+        let prev = t.entries[idx].1.clone()
+        t.entries[idx] = (key.clone(), value.clone())
+        return .Some(move prev)
+    }
+    t.entries.push((key.clone(), value.clone()))
+    .None
+}
+
+pub fn TomlTable.remove(mut t: TomlTable, key: str) -> Option<TomlValue> {
+    let .Some(idx) = t.find_index(key) else { return .None }
+    let removed = t.entries[idx].1.clone()
+    let next = Vec.with_capacity<(str, TomlValue)>(t.entries.len() - 1)
+    for i in 0u64..t.entries.len() {
+        if i != idx {
+            next.push(t.entries[i].clone())
+        }
+    }
+    t.entries = move next
+    .Some(move removed)
+}
+
+pub fn TomlTable.keys(t: TomlTable) -> Vec<str> {
+    let out = Vec.with_capacity<str>(t.entries.len())
+    for i in 0u64..t.entries.len() {
+        out.push(t.entries[i].0.clone())
+    }
+    move out
+}
+
+pub fn TomlTable.clear(mut t: TomlTable) {
+    t.entries = Vec.new<(str, TomlValue)>()
+}
+
+pub enum TomlValue {
+    String(str),
+    Integer(i64),
+    Float(f64),
+    Boolean(bool),
+    Datetime(str),
+    Array(Vec<TomlValue>),
+    Table(TomlTable),
+}
+
+impl std.Eq for TomlValue {
+    fn eq(a: Self, b: Self) -> bool {
+        match a {
+            .String(sa) => if b is .String(sb) { sa == sb } else { false },
+            .Integer(ia) => if b is .Integer(ib) { ia == ib } else { false },
+            .Float(fa) => if b is .Float(fb) { fa == fb } else { false },
+            .Boolean(ba) => if b is .Boolean(bb) { ba == bb } else { false },
+            .Datetime(da) => if b is .Datetime(db) { da == db } else { false },
+            .Array(aa) => {
+                if b is .Array(ab) {
+                    if aa.len() != ab.len() { return false }
+                    for i in 0u64..aa.len() {
+                        if aa[i] != ab[i] { return false }
+                    }
+                    return true
+                }
+                false
+            },
+            .Table(ta) => if b is .Table(tb) { ta == tb } else { false },
+        }
+    }
+}
+
+pub fn TomlValue.empty_table() -> TomlValue {
+    .Table(TomlTable.new())
+}
+
+pub fn TomlValue.is_table(v: TomlValue) -> bool { v is .Table(_) }
+pub fn TomlValue.is_array(v: TomlValue) -> bool { v is .Array(_) }
+pub fn TomlValue.is_bool(v: TomlValue) -> bool { v is .Boolean(_) }
+pub fn TomlValue.is_str(v: TomlValue) -> bool { v is .String(_) }
+
+pub fn TomlValue.as_str(v: TomlValue) -> Option<str> {
+    if v is .String(s) { return .Some(s.clone()) }
+    .None
+}
+
+pub fn TomlValue.as_bool(v: TomlValue) -> Option<bool> {
+    if v is .Boolean(b) { return .Some(b) }
+    .None
+}
+
+pub fn TomlValue.as_integer(v: TomlValue) -> Option<i64> {
+    if v is .Integer(n) { return .Some(n) }
+    .None
+}
+
+pub fn TomlValue.as_float(v: TomlValue) -> Option<f64> {
+    if v is .Float(f) { return .Some(f) }
+    .None
+}
+
+pub fn TomlValue.as_array(v: TomlValue) -> Option<Vec<TomlValue>> {
+    if v is .Array(items) { return .Some(items.clone()) }
+    .None
+}
+
+pub fn TomlValue.as_table(v: TomlValue) -> Option<TomlTable> {
+    if v is .Table(tbl) { return .Some(tbl.clone()) }
+    .None
+}
+
+pub fn TomlValue.get(v: TomlValue, key: str) -> Option<TomlValue> {
+    if v is .Table(tbl) {
+        return tbl.get(key)
+    }
+    .None
+}
+
+pub fn TomlValue.get_path(v: TomlValue, path: [str]) -> Option<TomlValue> {
+    let cur = v.clone()
+    for i in 0u64..path.len {
+        let .Some(next) = cur.get(path[i]) else { return .None }
+        cur = move next
+    }
+    .Some(move cur)
+}
+
+pub fn TomlValue.parse(input: str) -> TomlValue fails { TomlError } {
+    parse_toml_str(input)?
+}
+
+pub fn TomlValue.to_toml_string(v: TomlValue) -> str {
+    encode_toml_value(v)
+}
+
+pub fn TomlValue.to_json_string(v: TomlValue) -> str {
+    toml_to_json_string(v, false)
+}
+
+pub fn TomlValue.to_sorted_json_string(v: TomlValue) -> str {
+    toml_to_json_string(v, true)
+}
+
+pub fn TomlValue.from_json_value(v: std.json.Value) -> TomlValue {
+    json_value_to_toml(v)
+}
+
+pub fn TomlValue.from_json_str(raw: str) -> TomlValue fails { TomlError } {
+    let jv = std.json.decode<std.json.Value>(raw) catch {
+        err => fail TomlError.new("invalid json: ${err.expected}")
+    }
+    json_value_to_toml(jv)
+}
+
+pub fn TomlValue.to_json_value(v: TomlValue) -> std.json.Value {
+    let raw = toml_to_json_string(v, false)
+    std.json.decode<std.json.Value>(raw) catch { _ => .Null }
+}
+
+impl std.Json for TomlValue {
+    fn to_json(x: Self, mut out: [u8], mut at: u64) {
+        let s = toml_to_json_string(x, false)
+        std.json.put(mut out, mut at, s)
+    }
+    fn from_json(bytes: [u8], mut at: u64) -> Self fails { std.json.Bad } {
+        let jv = std.Json.from_json<std.json.Value>(bytes, mut at)?
+        json_value_to_toml(jv)
+    }
+    fn from_json_at(bytes: [u8], mut at: u64, depth: u64) -> Self fails { std.json.Bad } {
+        let jv = std.Json.from_json_at<std.json.Value>(bytes, mut at, depth)?
+        json_value_to_toml(jv)
+    }
+    fn absent() -> Self fails { std.json.Bad } {
+        fail std.json.Bad { at: 0, expected: "TomlValue", found: .Missing }
+    }
+}
+
+// ============ Generic Bridges: TomlValue <-> std.Json Types ============
+
+pub fn toml_deserialize<T: std.Json>(value: TomlValue) -> T fails { TomlError } {
+    let raw = toml_to_json_string(value, false)
+    std.json.decode<T>(raw) catch {
+        err => fail TomlError.new("expected ${err.expected} at byte ${err.at}")
+    }
+}
+
+pub fn toml_serialize<T: std.Json>(value: T) -> TomlValue fails { TomlError } {
+    let raw = std.json.encode(value)
+    let jv = std.json.decode<std.json.Value>(raw) catch {
+        err => fail TomlError.new("failed to serialize to TOML: ${err.expected}")
+    }
+    json_value_to_toml(jv)
+}
+
+pub fn toml_parse_typed<T: std.Json>(input: str) -> T fails { TomlError } {
+    let v = parse_toml_str(input)?
+    toml_deserialize<T>(v)?
+}
+
+// ============ JSON <-> TOML Conversion & Canonical Serialization ============
+
+pub fn json_value_to_toml(v: std.json.Value) -> TomlValue {
+    match v {
+        .Null => .String(""),
+        .Str { value: s } => .String(s.clone()),
+        .Bool { value: b } => .Boolean(b),
+        .Number { value: n } => {
+            if n.text == "-0" { return .Float(-0.0) }
+            if v.as_i64() is .Some(i) { return .Integer(i) }
+            if v.as_f64() is .Some(f) { return .Float(f) }
+            .String(n.text.clone())
+        },
+        .List { items } => {
+            let out = Vec.with_capacity<TomlValue>(items.len())
+            for i in 0u64..items.len() {
+                out.push(json_value_to_toml(items[i]))
+            }
+            .Array(move out)
+        },
+        .Object { keys, values } => {
+            let tbl = TomlTable.new()
+            for i in 0u64..keys.len() {
+                if values[i] is .Null { continue }
+                tbl.insert(keys[i].clone(), json_value_to_toml(values[i]))
+            }
+            .Table(move tbl)
+        },
+    }
+}
+
+priv fn push_json_escaped_str(mut out: str, s: str) {
+    out.push("\"")
+    for i in 0u64..s.len() {
+        let b = s.byte(i)
+        if b == 34 { out.push("\\\"") }
+        else if b == 92 { out.push("\\\\") }
+        else if b == 8 { out.push("\\b") }
+        else if b == 12 { out.push("\\f") }
+        else if b == 10 { out.push("\\n") }
+        else if b == 13 { out.push("\\r") }
+        else if b == 9 { out.push("\\t") }
+        else if b < 32 {
+            let hi = (b >> 4) & 15
+            let lo = b & 15
+            let h1 = if hi < 10 { 48 + hi } else { 87 + hi }
+            let h2 = if lo < 10 { 48 + lo } else { 87 + lo }
+            out.push("\\u00")
+            out.push(std.text.from_utf8_lossy([h1, h2]))
+        } else {
+            out.push(s[i..(i + 1)])
+        }
+    }
+    out.push("\"")
+}
+
+// Fast O(n log n) merge-sort for index vectors by key string (lexicographical UTF-8 byte order).
+fn sort_table_indices(entries: [(str, TomlValue)]) -> Vec<u64> {
+    let n = entries.len
+    let idx = Vec.with_capacity<u64>(n)
+    for i in 0u64..n { idx.push(i) }
+    if n <= 1 { return move idx }
+    let tmp = Vec.with_capacity<u64>(n)
+    for _ in 0u64..n { tmp.push(0) }
+    let width: u64 = 1
+    while width < n {
+        let left: u64 = 0
+        while left < n {
+            let mid = if left + width < n { left + width } else { n }
+            let right = if left + 2 * width < n { left + 2 * width } else { n }
+            let i = left
+            let j = mid
+            let k = left
+            while i < mid && j < right {
+                if std.text.cmp(entries[idx[i]].0, entries[idx[j]].0) != .Greater {
+                    tmp[k] = idx[i]
+                    i += 1
+                } else {
+                    tmp[k] = idx[j]
+                    j += 1
+                }
+                k += 1
+            }
+            while i < mid { tmp[k] = idx[i]; i += 1; k += 1 }
+            while j < right { tmp[k] = idx[j]; j += 1; k += 1 }
+            for p in left..right { idx[p] = tmp[p] }
+            left += 2 * width
+        }
+        width = width * 2
+    }
+    move idx
+}
+
+priv fn format_json_float(f: f64) -> str {
+    if f != f { return "null" }
+    let s = std.json.encode(f)
+    if s == "null" { return "null" }
+    // Ensure serde_json style float representation (has '.' or 'e'/'E').
+    let has_dot = false
+    for i in 0u64..s.len() {
+        let b = s.byte(i)
+        if b == 46 || b == 101 || b == 69 { has_dot = true; break }
+    }
+    if !has_dot { return "$s.0" }
+    move s
+}
+
+priv fn write_toml_as_json(v: TomlValue, sorted: bool, mut out: str) {
+    match v {
+        .String(s) => push_json_escaped_str(mut out, s),
+        .Integer(n) => out.push("$n"),
+        .Float(f) => out.push(format_json_float(f)),
+        .Boolean(b) => out.push(if b { "true" } else { "false" }),
+        .Datetime(d) => {
+            // serde_json serializes toml::value::Datetime as {"$__toml_private_datetime":"..."}
+            // Wait: toml 0.8/0.9 serializes Datetime via serde_json::to_value as {"$__toml_private_datetime": "..."}
+            out.push("{\"$$__toml_private_datetime\":")
+            push_json_escaped_str(mut out, d)
+            out.push("}")
+        },
+        .Array(items) => {
+            out.push("[")
+            for i in 0u64..items.len() {
+                if i > 0 { out.push(",") }
+                write_toml_as_json(items[i], sorted, mut out)
+            }
+            out.push("]")
+        },
+        .Table(tbl) => {
+            out.push("{")
+            if sorted {
+                let order = sort_table_indices(tbl.entries)
+                for i in 0u64..order.len() {
+                    if i > 0 { out.push(",") }
+                    let pair = tbl.entries[order[i]]
+                    push_json_escaped_str(mut out, pair.0)
+                    out.push(":")
+                    write_toml_as_json(pair.1, true, mut out)
+                }
+            } else {
+                for i in 0u64..tbl.entries.len() {
+                    if i > 0 { out.push(",") }
+                    let pair = tbl.entries[i]
+                    push_json_escaped_str(mut out, pair.0)
+                    out.push(":")
+                    write_toml_as_json(pair.1, false, mut out)
+                }
+            }
+            out.push("}")
+        },
+    }
+}
+
+pub fn toml_to_json_string(v: TomlValue, sorted: bool) -> str {
+    let out = ""
+    write_toml_as_json(v, sorted, mut out)
+    move out
+}
+
+// ============ TOML Parser Implementation ============
+
+priv struct SpanEntry {
+    path: Vec<str>
+    key_start: u64
+    key_end: u64
+    val_start: u64
+    val_end: u64
+}
+
+priv struct TomlParser {
+    src: str
+    pos: u64
+    len: u64
+    spans: Vec<SpanEntry>
+    // Track explicitly defined tables (by dotted-escaped canonical path) to reject redefinitions.
+    explicit_tables: Map<str, bool>
+    // Track tables that were created as inline tables (immutable after creation).
+    inline_tables: Map<str, bool>
+    // Track array-of-tables paths so [a] cannot reopen [[a]] and vice versa.
+    array_tables: Map<str, bool>
+    // Track dotted-key-created tables (cannot be reopened as [table] headers).
+    dotted_tables: Map<str, bool>
+}
+
+priv fn TomlParser.new(src: str) -> TomlParser {
+    TomlParser {
+        src: src.clone(),
+        pos: 0,
+        len: src.len(),
+        spans: Vec.new<SpanEntry>(),
+        explicit_tables: Map.new<str, bool>(),
+        inline_tables: Map.new<str, bool>(),
+        array_tables: Map.new<str, bool>(),
+        dotted_tables: Map.new<str, bool>(),
+    }
+}
+
+priv fn is_ws(b: u8) -> bool { b == 32 || b == 9 }
+
+priv fn is_bare_key_byte(b: u8) -> bool {
+    (b >= 65 && b <= 90) || (b >= 97 && b <= 122) || (b >= 48 && b <= 57) || b == 45 || b == 95
+}
+
+priv fn is_digit(b: u8) -> bool { b >= 48 && b <= 57 }
+
+priv fn is_hex(b: u8) -> bool {
+    (b >= 48 && b <= 57) || (b >= 65 && b <= 70) || (b >= 97 && b <= 102)
+}
+
+priv fn hex_val(b: u8) -> u32 {
+    if b >= 48 && b <= 57 { return (b - 48).to_u32() }
+    if b >= 65 && b <= 70 { return (b - 55).to_u32() }
+    (b - 87).to_u32()
+}
+
+priv fn encode_utf8_scalar(cp: u32, mut out: Vec<u8>) fails { TomlError } {
+    if cp > 0x10FFFF || (cp >= 0xD800 && cp <= 0xDFFF) {
+        fail TomlError.new("invalid Unicode scalar value")
+    }
+    if cp <= 0x7F {
+        out.push(cp.to_u8())
+    } else if cp <= 0x7FF {
+        out.push((0xC0 | (cp >> 6)).to_u8())
+        out.push((0x80 | (cp & 0x3F)).to_u8())
+    } else if cp <= 0xFFFF {
+        out.push((0xE0 | (cp >> 12)).to_u8())
+        out.push((0x80 | ((cp >> 6) & 0x3F)).to_u8())
+        out.push((0x80 | (cp & 0x3F)).to_u8())
+    } else {
+        out.push((0xF0 | (cp >> 18)).to_u8())
+        out.push((0x80 | ((cp >> 12) & 0x3F)).to_u8())
+        out.push((0x80 | ((cp >> 6) & 0x3F)).to_u8())
+        out.push((0x80 | (cp & 0x3F)).to_u8())
+    }
+}
+
+priv fn TomlParser.peek(p: TomlParser) -> Option<u8> {
+    if p.pos < p.len { return .Some(p.src.byte(p.pos)) }
+    .None
+}
+
+priv fn TomlParser.peek_at(p: TomlParser, offset: u64) -> Option<u8> {
+    let idx = p.pos + offset
+    if idx < p.len { return .Some(p.src.byte(idx)) }
+    .None
+}
+
+priv fn TomlParser.skip_ws(mut p: TomlParser) {
+    while p.pos < p.len && is_ws(p.src.byte(p.pos)) {
+        p.pos += 1
+    }
+}
+
+priv fn TomlParser.skip_comment(mut p: TomlParser) fails { TomlError } {
+    if p.pos < p.len && p.src.byte(p.pos) == 35 {
+        p.pos += 1
+        while p.pos < p.len {
+            let b = p.src.byte(p.pos)
+            if b == 10 { break }
+            if b == 13 {
+                if p.pos + 1 < p.len && p.src.byte(p.pos + 1) == 10 { break }
+                fail TomlError.at("invalid carriage return in comment", p.pos, p.pos + 1)
+            }
+            if (b < 32 && b != 9) || b == 127 {
+                fail TomlError.at("control character not allowed in comment", p.pos, p.pos + 1)
+            }
+            p.pos += 1
+        }
+    }
+}
+
+priv fn TomlParser.skip_ws_and_newlines(mut p: TomlParser) fails { TomlError } {
+    loop {
+        p.skip_ws()
+        if p.pos >= p.len { break }
+        let b = p.src.byte(p.pos)
+        if b == 35 {
+            p.skip_comment()?
+        } else if b == 10 {
+            p.pos += 1
+        } else if b == 13 {
+            if p.pos + 1 < p.len && p.src.byte(p.pos + 1) == 10 {
+                p.pos += 2
+            } else {
+                fail TomlError.at("bare carriage return is not allowed", p.pos, p.pos + 1)
+            }
+        } else {
+            break
+        }
+    }
+}
+
+priv fn TomlParser.expect_eol_or_eof(mut p: TomlParser) fails { TomlError } {
+    p.skip_ws()
+    p.skip_comment()?
+    if p.pos >= p.len { return }
+    let b = p.src.byte(p.pos)
+    if b == 10 {
+        p.pos += 1
+        return
+    }
+    if b == 13 && p.pos + 1 < p.len && p.src.byte(p.pos + 1) == 10 {
+        p.pos += 2
+        return
+    }
+    fail TomlError.at("expected newline or end of input", p.pos, p.pos + 1)
+}
+
+priv fn TomlParser.parse_basic_string(mut p: TomlParser, multiline: bool) -> str fails { TomlError } {
+    let start = p.pos
+    if multiline {
+        p.pos += 3
+        // Trim immediate newline after opening delimiter.
+        if p.pos < p.len && p.src.byte(p.pos) == 10 {
+            p.pos += 1
+        } else if p.pos + 1 < p.len && p.src.byte(p.pos) == 13 && p.src.byte(p.pos + 1) == 10 {
+            p.pos += 2
+        }
+    } else {
+        p.pos += 1
+    }
+    let bytes = Vec.new<u8>()
+    loop {
+        if p.pos >= p.len {
+            fail TomlError.at("unterminated string", start, p.pos)
+        }
+        let b = p.src.byte(p.pos)
+        if b == 34 {
+            if !multiline {
+                p.pos += 1
+                return std.text.from_utf8_lossy(bytes)
+            }
+            if p.pos + 2 < p.len && p.src.byte(p.pos + 1) == 34 && p.src.byte(p.pos + 2) == 34 {
+                // Up to 2 extra quotes before the closing triple-quote are literal quotes.
+                let quotes: u64 = 0
+                while p.pos + quotes < p.len && p.src.byte(p.pos + quotes) == 34 {
+                    quotes += 1
+                }
+                if quotes > 5 {
+                    fail TomlError.at("too many consecutive quotes in multiline string", p.pos, p.pos + quotes)
+                }
+                for _ in 0u64..(quotes - 3) { bytes.push(34) }
+                p.pos += quotes
+                return std.text.from_utf8_lossy(bytes)
+            }
+            bytes.push(34)
+            p.pos += 1
+            continue
+        }
+        if b == 92 {
+            let esc_pos = p.pos
+            p.pos += 1
+            if p.pos >= p.len {
+                fail TomlError.at("unterminated escape sequence", esc_pos, p.pos)
+            }
+            let e = p.src.byte(p.pos)
+            if multiline && (e == 32 || e == 9 || e == 10 || e == 13) {
+                // Line-ending backslash: trim whitespace and newlines.
+                let saw_nl = false
+                while p.pos < p.len {
+                    let wb = p.src.byte(p.pos)
+                    if wb == 32 || wb == 9 {
+                        p.pos += 1
+                    } else if wb == 10 {
+                        saw_nl = true
+                        p.pos += 1
+                    } else if wb == 13 && p.pos + 1 < p.len && p.src.byte(p.pos + 1) == 10 {
+                        saw_nl = true
+                        p.pos += 2
+                    } else {
+                        break
+                    }
+                }
+                if !saw_nl {
+                    fail TomlError.at("invalid line-ending backslash escape", esc_pos, p.pos)
+                }
+                continue
+            }
+            p.pos += 1
+            if e == 98 { bytes.push(8) }
+            else if e == 116 { bytes.push(9) }
+            else if e == 110 { bytes.push(10) }
+            else if e == 102 { bytes.push(12) }
+            else if e == 114 { bytes.push(13) }
+            else if e == 34 { bytes.push(34) }
+            else if e == 92 { bytes.push(92) }
+            else if e == 101 { bytes.push(27) }
+            else if e == 117 || e == 85 {
+                let digits: u64 = if e == 117 { 4 } else { 8 }
+                if p.pos + digits > p.len {
+                    fail TomlError.at("incomplete unicode escape", esc_pos, p.len)
+                }
+                let cp: u32 = 0
+                for d in 0u64..digits {
+                    let hb = p.src.byte(p.pos + d)
+                    if !is_hex(hb) {
+                        fail TomlError.at("invalid hex digit in unicode escape", p.pos + d, p.pos + d + 1)
+                    }
+                    cp = (cp << 4) | hex_val(hb)
+                }
+                p.pos += digits
+                encode_utf8_scalar(cp, mut bytes)?
+            } else {
+                fail TomlError.at("invalid escape sequence", esc_pos, p.pos)
+            }
+            continue
+        }
+        if !multiline && (b == 10 || b == 13) {
+            fail TomlError.at("newline not allowed in single-line string", p.pos, p.pos + 1)
+        }
+        if b == 13 {
+            if p.pos + 1 < p.len && p.src.byte(p.pos + 1) == 10 {
+                bytes.push(13)
+                bytes.push(10)
+                p.pos += 2
+                continue
+            }
+            fail TomlError.at("bare carriage return in string", p.pos, p.pos + 1)
+        }
+        if (b < 32 && b != 9 && b != 10) || b == 127 {
+            fail TomlError.at("control character in string", p.pos, p.pos + 1)
+        }
+        bytes.push(b)
+        p.pos += 1
+    }
+}
+
+priv fn TomlParser.parse_literal_string(mut p: TomlParser, multiline: bool) -> str fails { TomlError } {
+    let start = p.pos
+    if multiline {
+        p.pos += 3
+        if p.pos < p.len && p.src.byte(p.pos) == 10 {
+            p.pos += 1
+        } else if p.pos + 1 < p.len && p.src.byte(p.pos) == 13 && p.src.byte(p.pos + 1) == 10 {
+            p.pos += 2
+        }
+    } else {
+        p.pos += 1
+    }
+    let bytes = Vec.new<u8>()
+    loop {
+        if p.pos >= p.len {
+            fail TomlError.at("unterminated literal string", start, p.pos)
+        }
+        let b = p.src.byte(p.pos)
+        if b == 39 {
+            if !multiline {
+                p.pos += 1
+                return std.text.from_utf8_lossy(bytes)
+            }
+            if p.pos + 2 < p.len && p.src.byte(p.pos + 1) == 39 && p.src.byte(p.pos + 2) == 39 {
+                let quotes: u64 = 0
+                while p.pos + quotes < p.len && p.src.byte(p.pos + quotes) == 39 {
+                    quotes += 1
+                }
+                if quotes > 5 {
+                    fail TomlError.at("too many consecutive single quotes", p.pos, p.pos + quotes)
+                }
+                for _ in 0u64..(quotes - 3) { bytes.push(39) }
+                p.pos += quotes
+                return std.text.from_utf8_lossy(bytes)
+            }
+            bytes.push(39)
+            p.pos += 1
+            continue
+        }
+        if !multiline && (b == 10 || b == 13) {
+            fail TomlError.at("newline in literal string", p.pos, p.pos + 1)
+        }
+        if b == 13 {
+            if p.pos + 1 < p.len && p.src.byte(p.pos + 1) == 10 {
+                bytes.push(13)
+                bytes.push(10)
+                p.pos += 2
+                continue
+            }
+            fail TomlError.at("bare carriage return in literal string", p.pos, p.pos + 1)
+        }
+        if (b < 32 && b != 9 && b != 10) || b == 127 {
+            fail TomlError.at("control character in literal string", p.pos, p.pos + 1)
+        }
+        bytes.push(b)
+        p.pos += 1
+    }
+}
+
+priv fn TomlParser.parse_simple_key(mut p: TomlParser) -> str fails { TomlError } {
+    p.skip_ws()
+    if p.pos >= p.len {
+        fail TomlError.at("expected key", p.pos, p.pos)
+    }
+    let b = p.src.byte(p.pos)
+    if b == 34 {
+        return p.parse_basic_string(false)?
+    }
+    if b == 39 {
+        return p.parse_literal_string(false)?
+    }
+    let start = p.pos
+    while p.pos < p.len && is_bare_key_byte(p.src.byte(p.pos)) {
+        p.pos += 1
+    }
+    if p.pos == start {
+        fail TomlError.at("invalid key character", start, start + 1)
+    }
+    p.src[start..p.pos].clone()
+}
+
+priv fn TomlParser.parse_key_path(mut p: TomlParser) -> (Vec<str>, u64, u64) fails { TomlError } {
+    p.skip_ws()
+    let start = p.pos
+    let segs = Vec.new<str>()
+    let first = p.parse_simple_key()?
+    segs.push(move first)
+    let end = p.pos
+    loop {
+        p.skip_ws()
+        if p.pos < p.len && p.src.byte(p.pos) == 46 {
+            p.pos += 1
+            let next = p.parse_simple_key()?
+            segs.push(move next)
+            end = p.pos
+        } else {
+            break
+        }
+    }
+    (move segs, start, end)
+}
+
+priv fn path_canon_key(path: [str]) -> str {
+    let out = ""
+    for i in 0u64..path.len {
+        if i > 0 { out.push("\u{0000}") }
+        out.push(path[i])
+    }
+    move out
+}
+
+priv fn TomlParser.parse_number_or_datetime(mut p: TomlParser) -> TomlValue fails { TomlError } {
+    let start = p.pos
+    while p.pos < p.len {
+        let b = p.src.byte(p.pos)
+        if b == 32 || b == 9 || b == 10 || b == 13 || b == 35 || b == 44 || b == 93 || b == 125 {
+            break
+        }
+        p.pos += 1
+    }
+    let token = p.src[start..p.pos].clone()
+    if token.is_empty() {
+        fail TomlError.at("expected value", start, p.pos)
+    }
+    // Check for datetime with space separator (e.g. 1979-05-27 07:32:00Z).
+    if looks_like_date(token) && p.pos + 1 < p.len && p.src.byte(p.pos) == 32 && is_digit(p.src.byte(p.pos + 1)) {
+        let saved = p.pos
+        p.pos += 1
+        let tstart = p.pos
+        while p.pos < p.len {
+            let b = p.src.byte(p.pos)
+            if b == 32 || b == 9 || b == 10 || b == 13 || b == 35 || b == 44 || b == 93 || b == 125 {
+                break
+            }
+            p.pos += 1
+        }
+        let time_part = p.src[tstart..p.pos].clone()
+        if looks_like_time(time_part) {
+            return .Datetime("$token $time_part")
+        }
+        p.pos = saved
+    }
+    if looks_like_datetime_or_time(token) {
+        return .Datetime(move token)
+    }
+    if token == "inf" || token == "+inf" {
+        return .Float(1.0 / 0.0)
+    }
+    if token == "-inf" {
+        return .Float(-1.0 / 0.0)
+    }
+    if token == "nan" || token == "+nan" || token == "-nan" {
+        return .Float(0.0 / 0.0)
+    }
+    // Integer with radix prefix: 0x, 0o, 0b
+    if token.len() >= 3 && token.byte(0) == 48 {
+        let prefix = token.byte(1)
+        if prefix == 120 || prefix == 111 || prefix == 98 {
+            let radix: u64 = if prefix == 120 { 16 } else if prefix == 111 { 8 } else { 2 }
+            let n = parse_radix_int(token[2..token.len()], radix, start, p.pos)?
+            return .Integer(n)
+        }
+    }
+    // Determine float vs integer.
+    let is_flt = false
+    for i in 0u64..token.len() {
+        let b = token.byte(i)
+        if b == 46 || b == 101 || b == 69 {
+            is_flt = true
+            break
+        }
+    }
+    if is_flt {
+        let f = parse_toml_float(token, start, p.pos)?
+        return .Float(f)
+    }
+    let n = parse_toml_int(token, start, p.pos)?
+    .Integer(n)
+}
+
+priv fn looks_like_date(s: str) -> bool {
+    s.len() == 10
+        && is_digit(s.byte(0)) && is_digit(s.byte(1)) && is_digit(s.byte(2)) && is_digit(s.byte(3))
+        && s.byte(4) == 45
+        && is_digit(s.byte(5)) && is_digit(s.byte(6))
+        && s.byte(7) == 45
+        && is_digit(s.byte(8)) && is_digit(s.byte(9))
+}
+
+priv fn looks_like_time(s: str) -> bool {
+    s.len() >= 5 && is_digit(s.byte(0)) && is_digit(s.byte(1)) && s.byte(2) == 58 && is_digit(s.byte(3)) && is_digit(s.byte(4))
+}
+
+priv fn looks_like_datetime_or_time(s: str) -> bool {
+    if looks_like_date(s) || looks_like_time(s) { return true }
+    if s.len() > 10 && looks_like_date(s[0..10]) && (s.byte(10) == 84 || s.byte(10) == 116) {
+        return true
+    }
+    false
+}
+
+priv fn parse_radix_int(digits: str, radix: u64, start: u64, end: u64) -> i64 fails { TomlError } {
+    if digits.is_empty() || digits.byte(0) == 95 || digits.byte(digits.len() - 1) == 95 {
+        fail TomlError.at("invalid integer literal", start, end)
+    }
+    let acc: u64 = 0
+    let prev_us = false
+    for i in 0u64..digits.len() {
+        let b = digits.byte(i)
+        if b == 95 {
+            if prev_us { fail TomlError.at("consecutive underscores in integer", start, end) }
+            prev_us = true
+            continue
+        }
+        prev_us = false
+        let d: u64 = if b >= 48 && b <= 57 { (b - 48).to_u64() }
+            else if b >= 65 && b <= 70 { (b - 55).to_u64() }
+            else if b >= 97 && b <= 102 { (b - 87).to_u64() }
+            else { fail TomlError.at("invalid digit in integer", start, end) }
+        if d >= radix { fail TomlError.at("digit out of range for radix", start, end) }
+        if acc > (9223372036854775807u64 - d) / radix {
+            fail TomlError.at("integer overflow", start, end)
+        }
+        acc = acc * radix + d
+    }
+    acc.to_i64()
+}
+
+priv fn parse_toml_int(token: str, start: u64, end: u64) -> i64 fails { TomlError } {
+    let idx: u64 = 0
+    let neg = false
+    if token.byte(0) == 45 { neg = true; idx = 1 }
+    else if token.byte(0) == 43 { idx = 1 }
+    if idx >= token.len() { fail TomlError.at("invalid integer", start, end) }
+    let body = token[idx..token.len()]
+    if body.byte(0) == 95 || body.byte(body.len() - 1) == 95 {
+        fail TomlError.at("invalid underscore in integer", start, end)
+    }
+    if body.len() > 1 && body.byte(0) == 48 {
+        fail TomlError.at("leading zeros are not allowed in integer", start, end)
+    }
+    let acc: u64 = 0
+    let prev_us = false
+    let limit: u64 = if neg { 9223372036854775808u64 } else { 9223372036854775807u64 }
+    for i in 0u64..body.len() {
+        let b = body.byte(i)
+        if b == 95 {
+            if prev_us { fail TomlError.at("consecutive underscores in integer", start, end) }
+            prev_us = true
+            continue
+        }
+        prev_us = false
+        if !is_digit(b) { fail TomlError.at("invalid integer literal", start, end) }
+        let d = (b - 48).to_u64()
+        if acc > (limit - d) / 10 {
+            fail TomlError.at("integer overflow", start, end)
+        }
+        acc = acc * 10 + d
+    }
+    if neg {
+        if acc == 9223372036854775808u64 { return -9223372036854775807i64 - 1i64 }
+        return -(acc.to_i64())
+    }
+    acc.to_i64()
+}
+
+priv fn parse_toml_float(token: str, start: u64, end: u64) -> f64 fails { TomlError } {
+    // Strip valid underscores and validate TOML float grammar.
+    let clean = Vec.with_capacity<u8>(token.len())
+    let n = token.len()
+    let i: u64 = 0
+    if i < n && (token.byte(i) == 43 || token.byte(i) == 45) {
+        if token.byte(i) == 45 { clean.push(45) }
+        i += 1
+    }
+    let int_start = i
+    let int_digits: u64 = 0
+    let prev_us = false
+    while i < n && (is_digit(token.byte(i)) || token.byte(i) == 95) {
+        let b = token.byte(i)
+        if b == 95 {
+            if int_digits == 0 || prev_us { fail TomlError.at("invalid underscore in float", start, end) }
+            prev_us = true
+        } else {
+            prev_us = false
+            int_digits += 1
+            clean.push(b)
+        }
+        i += 1
+    }
+    if int_digits == 0 || prev_us { fail TomlError.at("invalid float", start, end) }
+    if int_digits > 1 && token.byte(int_start) == 48 {
+        fail TomlError.at("leading zero in float", start, end)
+    }
+    let saw_dot = false
+    let saw_exp = false
+    if i < n && token.byte(i) == 46 {
+        saw_dot = true
+        clean.push(46)
+        i += 1
+        let frac_digits: u64 = 0
+        prev_us = false
+        while i < n && (is_digit(token.byte(i)) || token.byte(i) == 95) {
+            let b = token.byte(i)
+            if b == 95 {
+                if frac_digits == 0 || prev_us { fail TomlError.at("invalid underscore in float fraction", start, end) }
+                prev_us = true
+            } else {
+                prev_us = false
+                frac_digits += 1
+                clean.push(b)
+            }
+            i += 1
+        }
+        if frac_digits == 0 || prev_us { fail TomlError.at("invalid float fraction", start, end) }
+    }
+    if i < n && (token.byte(i) == 101 || token.byte(i) == 69) {
+        saw_exp = true
+        clean.push(101)
+        i += 1
+        if i < n && (token.byte(i) == 43 || token.byte(i) == 45) {
+            clean.push(token.byte(i))
+            i += 1
+        }
+        let exp_digits: u64 = 0
+        prev_us = false
+        while i < n && (is_digit(token.byte(i)) || token.byte(i) == 95) {
+            let b = token.byte(i)
+            if b == 95 {
+                if exp_digits == 0 || prev_us { fail TomlError.at("invalid underscore in float exponent", start, end) }
+                prev_us = true
+            } else {
+                prev_us = false
+                exp_digits += 1
+                clean.push(b)
+            }
+            i += 1
+        }
+        if exp_digits == 0 || prev_us { fail TomlError.at("invalid float exponent", start, end) }
+    }
+    if i != n || (!saw_dot && !saw_exp) {
+        fail TomlError.at("invalid float literal", start, end)
+    }
+    let clean_str = std.text.from_utf8_lossy(clean)
+    let parsed = std.json.decode<f64>(clean_str) catch {
+        _ => fail TomlError.at("invalid float value", start, end)
+    }
+    parsed
+}
+
+priv fn TomlParser.parse_value(mut p: TomlParser, cur_path: [str]) -> TomlValue fails { TomlError } {
+    p.skip_ws()
+    if p.pos >= p.len {
+        fail TomlError.at("expected value", p.pos, p.pos)
+    }
+    let b = p.src.byte(p.pos)
+    if b == 34 {
+        let multi = p.pos + 2 < p.len && p.src.byte(p.pos + 1) == 34 && p.src.byte(p.pos + 2) == 34
+        return .String(p.parse_basic_string(multi)?)
+    }
+    if b == 39 {
+        let multi = p.pos + 2 < p.len && p.src.byte(p.pos + 1) == 39 && p.src.byte(p.pos + 2) == 39
+        return .String(p.parse_literal_string(multi)?)
+    }
+    if b == 91 {
+        return p.parse_array(cur_path)?
+    }
+    if b == 123 {
+        return p.parse_inline_table(cur_path)?
+    }
+    if p.src[p.pos..p.len].starts_with("true") {
+        let end = p.pos + 4
+        if end >= p.len || is_value_delim(p.src.byte(end)) {
+            p.pos = end
+            return .Boolean(true)
+        }
+    }
+    if p.src[p.pos..p.len].starts_with("false") {
+        let end = p.pos + 5
+        if end >= p.len || is_value_delim(p.src.byte(end)) {
+            p.pos = end
+            return .Boolean(false)
+        }
+    }
+    p.parse_number_or_datetime()?
+}
+
+priv fn is_value_delim(b: u8) -> bool {
+    b == 32 || b == 9 || b == 10 || b == 13 || b == 35 || b == 44 || b == 93 || b == 125
+}
+
+priv fn TomlParser.parse_array(mut p: TomlParser, cur_path: [str]) -> TomlValue fails { TomlError } {
+    let start = p.pos
+    p.pos += 1 // '['
+    let items = Vec.new<TomlValue>()
+    let idx: u64 = 0
+    loop {
+        p.skip_ws_and_newlines()?
+        if p.pos >= p.len {
+            fail TomlError.at("unterminated array", start, p.pos)
+        }
+        if p.src.byte(p.pos) == 93 {
+            p.pos += 1
+            return .Array(move items)
+        }
+        let elem_path = Vec.with_capacity<str>(cur_path.len + 1)
+        for k in cur_path { elem_path.push(k.clone()) }
+        elem_path.push("$idx")
+        let vs = p.pos
+        let item = p.parse_value(elem_path)?
+        let ve = p.pos
+        p.spans.push(SpanEntry { path: move elem_path, key_start: vs, key_end: ve, val_start: vs, val_end: ve })
+        items.push(move item)
+        idx += 1
+        p.skip_ws_and_newlines()?
+        if p.pos >= p.len {
+            fail TomlError.at("unterminated array", start, p.pos)
+        }
+        let sep = p.src.byte(p.pos)
+        if sep == 44 {
+            p.pos += 1
+            continue
+        }
+        if sep == 93 {
+            p.pos += 1
+            return .Array(move items)
+        }
+        fail TomlError.at("expected ',' or ']' in array", p.pos, p.pos + 1)
+    }
+}
+
+priv fn TomlParser.parse_inline_table(mut p: TomlParser, cur_path: [str]) -> TomlValue fails { TomlError } {
+    let start = p.pos
+    p.pos += 1 // '{'
+    let tbl = TomlTable.new()
+    let local_dotted = Map.new<str, bool>()
+    let local_inline = Map.new<str, bool>()
+    loop {
+        p.skip_ws_and_newlines()?
+        if p.pos >= p.len {
+            fail TomlError.at("unterminated inline table", start, p.pos)
+        }
+        if p.src.byte(p.pos) == 125 {
+            p.pos += 1
+            return .Table(move tbl)
+        }
+        let (keys, ks, ke) = p.parse_key_path()?
+        p.skip_ws()
+        if p.pos >= p.len || p.src.byte(p.pos) != 61 {
+            fail TomlError.at("expected '=' in inline table", p.pos, p.pos + 1)
+        }
+        p.pos += 1
+        let full_path = Vec.with_capacity<str>(cur_path.len + keys.len())
+        for seg in cur_path { full_path.push(seg.clone()) }
+        for seg in keys { full_path.push(seg.clone()) }
+        p.skip_ws()
+        let vs = p.pos
+        let val = p.parse_value(full_path)?
+        let ve = p.pos
+        p.spans.push(SpanEntry { path: move full_path, key_start: ks, key_end: ke, val_start: vs, val_end: ve })
+        let is_inl = val is .Table(_)
+        insert_into_table(mut tbl, keys, val, ks, ke, is_inl, mut local_dotted, mut local_inline)?
+        p.skip_ws_and_newlines()?
+        if p.pos >= p.len {
+            fail TomlError.at("unterminated inline table", start, p.pos)
+        }
+        let sep = p.src.byte(p.pos)
+        if sep == 44 {
+            p.pos += 1
+            continue
+        }
+        if sep == 125 {
+            p.pos += 1
+            return .Table(move tbl)
+        }
+        fail TomlError.at("expected ',' or '}' in inline table", p.pos, p.pos + 1)
+    }
+}
+
+priv fn insert_into_table(
+    mut tbl: TomlTable,
+    keys: [str],
+    val: TomlValue,
+    ks: u64,
+    ke: u64,
+    val_is_inline: bool,
+    mut dotted: Map<str, bool>,
+    mut inlines: Map<str, bool>,
+) fails { TomlError } {
+    let prefix = Vec.new<str>()
+    insert_into_table_rec(mut tbl, keys, 0, val, ks, ke, val_is_inline, mut prefix, mut dotted, mut inlines)?
+}
+
+priv fn insert_into_table_rec(
+    mut tbl: TomlTable,
+    keys: [str],
+    depth: u64,
+    val: TomlValue,
+    ks: u64,
+    ke: u64,
+    val_is_inline: bool,
+    mut prefix: Vec<str>,
+    mut dotted: Map<str, bool>,
+    mut inlines: Map<str, bool>,
+) fails { TomlError } {
+    let key = keys[depth]
+    prefix.push(key.clone())
+    let cpath = path_canon_key(prefix)
+    if depth + 1 == keys.len {
+        if tbl.contains_key(key) {
+            fail TomlError.at("duplicate key `$key`", ks, ke)
+        }
+        if val_is_inline {
+            inlines.insert(cpath, true)
+        }
+        tbl.insert(key.clone(), val)
+        let _ = try prefix.pop()
+        return
+    }
+    if inlines.contains(cpath) {
+        fail TomlError.at("cannot extend inline table `$key`", ks, ke)
+    }
+    dotted.insert(cpath, true)
+    if tbl.find_index(key) is .Some(idx) {
+        let existing = tbl.entries[idx].1.clone()
+        if existing is .Table(sub) {
+            insert_into_table_rec(mut sub, keys, depth + 1, val, ks, ke, val_is_inline, mut prefix, mut dotted, mut inlines)?
+            tbl.entries[idx] = (key.clone(), .Table(move sub))
+            let _ = try prefix.pop()
+            return
+        }
+        fail TomlError.at("duplicate key `$key`", ks, ke)
+    }
+    let sub = TomlTable.new()
+    insert_into_table_rec(mut sub, keys, depth + 1, val, ks, ke, val_is_inline, mut prefix, mut dotted, mut inlines)?
+    tbl.insert(key.clone(), .Table(move sub))
+    let _ = try prefix.pop()
+}
+
+priv fn navigate_and_insert(
+    mut root: TomlTable,
+    table_path: [str],
+    is_array_of_tables: bool,
+    keys: [str],
+    val: TomlValue,
+    ks: u64,
+    ke: u64,
+    mut p: TomlParser,
+) fails { TomlError } {
+    let full = Vec.with_capacity<str>(table_path.len + keys.len)
+    for seg in table_path { full.push(seg.clone()) }
+    for seg in keys { full.push(seg.clone()) }
+    let val_is_inline = val is .Table(_)
+    navigate_insert_rec(mut root, table_path, 0, is_array_of_tables, keys, val, ks, ke, val_is_inline, mut p)?
+}
+
+priv fn navigate_insert_rec(
+    mut cur: TomlTable,
+    table_path: [str],
+    t_idx: u64,
+    is_aot: bool,
+    keys: [str],
+    val: TomlValue,
+    ks: u64,
+    ke: u64,
+    val_is_inline: bool,
+    mut p: TomlParser,
+) fails { TomlError } {
+    if t_idx == table_path.len {
+        let prefix = Vec.new<str>()
+        for seg in table_path { prefix.push(seg.clone()) }
+        insert_into_table_rec(mut cur, keys, 0, val, ks, ke, val_is_inline, mut prefix, mut p.dotted_tables, mut p.inline_tables)?
+        return
+    }
+    let seg = table_path[t_idx]
+    let .Some(idx) = cur.find_index(seg) else {
+        fail TomlError.at("internal table navigation error for `$seg`", ks, ke)
+    }
+    let node = cur.entries[idx].1.clone()
+    match node {
+        .Table(sub) => {
+            navigate_insert_rec(mut sub, table_path, t_idx + 1, is_aot, keys, val, ks, ke, val_is_inline, mut p)?
+            cur.entries[idx] = (seg.clone(), .Table(move sub))
+        },
+        .Array(arr) => {
+            if arr.is_empty() {
+                fail TomlError.at("empty array of tables for `$seg`", ks, ke)
+            }
+            let last_idx = arr.len() - 1
+            let last_val = arr[last_idx].clone()
+            if last_val is .Table(sub) {
+                navigate_insert_rec(mut sub, table_path, t_idx + 1, is_aot, keys, val, ks, ke, val_is_inline, mut p)?
+                arr[last_idx] = .Table(move sub)
+                cur.entries[idx] = (seg.clone(), .Array(move arr))
+            } else {
+                fail TomlError.at("expected table in array `$seg`", ks, ke)
+            }
+        },
+        _ => fail TomlError.at("expected table at `$seg`", ks, ke),
+    }
+}
+
+priv fn ensure_table_header(
+    mut root: TomlTable,
+    path: [str],
+    is_aot: bool,
+    hs: u64,
+    he: u64,
+    mut p: TomlParser,
+) fails { TomlError } {
+    let cpath = path_canon_key(path)
+    if !is_aot {
+        if p.explicit_tables.contains(cpath) {
+            fail TomlError.at("duplicate table header", hs, he)
+        }
+        if p.dotted_tables.contains(cpath) {
+            fail TomlError.at("cannot reopen table defined via dotted keys", hs, he)
+        }
+        if p.inline_tables.contains(cpath) {
+            fail TomlError.at("cannot reopen inline table", hs, he)
+        }
+        if p.array_tables.contains(cpath) {
+            fail TomlError.at("table conflicts with array of tables", hs, he)
+        }
+        p.explicit_tables.insert(cpath, true)
+    } else {
+        if p.explicit_tables.contains(cpath) || p.dotted_tables.contains(cpath) || p.inline_tables.contains(cpath) {
+            fail TomlError.at("array of tables conflicts with existing table", hs, he)
+        }
+        p.array_tables.insert(cpath.clone(), true)
+        // Clear nested explicit/dotted markers under this array element so subsequent
+        // elements in [[a]] can define [a.b] cleanly.
+        let prefix = "$cpath\u{0000}"
+        let clear_keys = Vec.new<str>()
+        for k in p.explicit_tables.keys() {
+            if k.starts_with(prefix) { clear_keys.push(k.clone()) }
+        }
+        for k in clear_keys { let _ = p.explicit_tables.remove(k) }
+        let clear_d = Vec.new<str>()
+        for k in p.dotted_tables.keys() {
+            if k.starts_with(prefix) { clear_d.push(k.clone()) }
+        }
+        for k in clear_d { let _ = p.dotted_tables.remove(k) }
+    }
+    ensure_header_rec(mut root, path, 0, is_aot, hs, he)?
+}
+
+priv fn ensure_header_rec(
+    mut cur: TomlTable,
+    path: [str],
+    depth: u64,
+    is_aot: bool,
+    hs: u64,
+    he: u64,
+) fails { TomlError } {
+    let seg = path[depth]
+    let is_last = depth + 1 == path.len
+    if is_last {
+        if is_aot {
+            if cur.find_index(seg) is .Some(idx) {
+                let existing = cur.entries[idx].1.clone()
+                if existing is .Array(arr) {
+                    arr.push(.Table(TomlTable.new()))
+                    cur.entries[idx] = (seg.clone(), .Array(move arr))
+                    return
+                }
+                fail TomlError.at("cannot redefine `$seg` as array of tables", hs, he)
+            }
+            let arr = Vec.new<TomlValue>()
+            arr.push(.Table(TomlTable.new()))
+            cur.insert(seg.clone(), .Array(move arr))
+            return
+        }
+        if cur.find_index(seg) is .Some(idx) {
+            if cur.entries[idx].1 is .Table(_) { return }
+            fail TomlError.at("cannot redefine `$seg` as table", hs, he)
+        }
+        cur.insert(seg.clone(), .Table(TomlTable.new()))
+        return
+    }
+    if cur.find_index(seg) is .Some(idx) {
+        let existing = cur.entries[idx].1.clone()
+        match existing {
+            .Table(sub) => {
+                ensure_header_rec(mut sub, path, depth + 1, is_aot, hs, he)?
+                cur.entries[idx] = (seg.clone(), .Table(move sub))
+                return
+            },
+            .Array(arr) => {
+                if arr.is_empty() {
+                    fail TomlError.at("empty array of tables at `$seg`", hs, he)
+                }
+                let last_idx = arr.len() - 1
+                let last_val = arr[last_idx].clone()
+                if last_val is .Table(sub) {
+                    ensure_header_rec(mut sub, path, depth + 1, is_aot, hs, he)?
+                    arr[last_idx] = .Table(move sub)
+                    cur.entries[idx] = (seg.clone(), .Array(move arr))
+                    return
+                }
+                fail TomlError.at("cannot traverse non-table array element `$seg`", hs, he)
+            },
+            _ => fail TomlError.at("cannot traverse non-table `$seg`", hs, he),
+        }
+    }
+    let sub = TomlTable.new()
+    ensure_header_rec(mut sub, path, depth + 1, is_aot, hs, he)?
+    let _ = cur.insert(seg.clone(), .Table(move sub))
+}
+
+priv fn parse_toml_with_spans(src: str) -> (TomlValue, Vec<SpanEntry>) fails { TomlError } {
+    let p = TomlParser.new(src)
+    let root = TomlTable.new()
+    let cur_table = Vec.new<str>()
+    let cur_is_aot = false
+
+    loop {
+        p.skip_ws_and_newlines()?
+        if p.pos >= p.len { break }
+        let b = p.src.byte(p.pos)
+        if b == 91 {
+            let hs = p.pos
+            let is_aot = p.pos + 1 < p.len && p.src.byte(p.pos + 1) == 91
+            p.pos += if is_aot { 2 } else { 1 }
+            let (tpath, ks, ke) = p.parse_key_path()?
+            p.skip_ws()
+            if is_aot {
+                if p.pos + 1 >= p.len || p.src.byte(p.pos) != 93 || p.src.byte(p.pos + 1) != 93 {
+                    fail TomlError.at("expected ']]' closing array-of-tables header", p.pos, p.pos + 1)
+                }
+                p.pos += 2
+            } else {
+                if p.pos >= p.len || p.src.byte(p.pos) != 93 {
+                    fail TomlError.at("expected ']' closing table header", p.pos, p.pos + 1)
+                }
+                p.pos += 1
+            }
+            let he = p.pos
+            p.expect_eol_or_eof()?
+            ensure_table_header(mut root, tpath, is_aot, hs, he, mut p)?
+            p.spans.push(SpanEntry { path: tpath.clone(), key_start: ks, key_end: ke, val_start: hs, val_end: he })
+            cur_table = move tpath
+            cur_is_aot = is_aot
+            continue
+        }
+        let (keys, ks, ke) = p.parse_key_path()?
+        p.skip_ws()
+        if p.pos >= p.len || p.src.byte(p.pos) != 61 {
+            fail TomlError.at("expected '=' after key", p.pos, if p.pos < p.len { p.pos + 1 } else { p.pos })
+        }
+        p.pos += 1
+        let full_path = Vec.with_capacity<str>(cur_table.len() + keys.len())
+        for seg in cur_table { full_path.push(seg.clone()) }
+        for seg in keys { full_path.push(seg.clone()) }
+        p.skip_ws()
+        let vs = p.pos
+        let val = p.parse_value(full_path)?
+        let ve = p.pos
+        p.expect_eol_or_eof()?
+        p.spans.push(SpanEntry { path: move full_path, key_start: ks, key_end: ke, val_start: vs, val_end: ve })
+        navigate_and_insert(mut root, cur_table, cur_is_aot, keys, val, ks, ke, mut p)?
+    }
+    (.Table(move root), move p.spans)
+}
+
+pub fn parse_toml_str(src: str) -> TomlValue fails { TomlError } {
+    let pair = parse_toml_with_spans(src)?
+    move pair.0
+}
+
+pub fn toml_span_for_key_path(contents: str, path: [str]) -> Option<(u64, u64)> {
+    let pair = parse_toml_with_spans(contents) catch { _ => return .None }
+    let spans = pair.1
+    for i in 0u64..spans.len() {
+        let sp = spans[i]
+        if sp.path.len() == path.len {
+            let matched = true
+            for j in 0u64..path.len {
+                if sp.path[j] != path[j] { matched = false; break }
+            }
+            if matched { return .Some((sp.key_start, sp.key_end)) }
+        }
+    }
+    .None
+}
+
+pub fn toml_value_span_for_key_path(contents: str, path: [str]) -> Option<(u64, u64)> {
+    let pair = parse_toml_with_spans(contents) catch { _ => return .None }
+    let spans = pair.1
+    for i in 0u64..spans.len() {
+        let sp = spans[i]
+        if sp.path.len() == path.len {
+            let matched = true
+            for j in 0u64..path.len {
+                if sp.path[j] != path[j] { matched = false; break }
+            }
+            if matched { return .Some((sp.val_start, sp.val_end)) }
+        }
+    }
+    .None
+}
+
+// ============ TOML Serializer ============
+
+pub fn toml_format_key(key: str) -> str {
+    if !key.is_empty() {
+        let bare = true
+        for i in 0u64..key.len() {
+            if !is_bare_key_byte(key.byte(i)) { bare = false; break }
+        }
+        if bare { return key.clone() }
+    }
+    let out = ""
+    push_json_escaped_str(mut out, key)
+    move out
+}
+
+priv fn write_toml_inline_value(v: TomlValue, mut out: str) {
+    match v {
+        .String(s) => push_json_escaped_str(mut out, s),
+        .Integer(n) => out.push("$n"),
+        .Float(f) => {
+            if f != f { out.push("nan") }
+            else { out.push(format_json_float(f)) }
+        },
+        .Boolean(b) => out.push(if b { "true" } else { "false" }),
+        .Datetime(d) => out.push(d),
+        .Array(items) => {
+            out.push("[")
+            for i in 0u64..items.len() {
+                if i > 0 { out.push(", ") }
+                write_toml_inline_value(items[i], mut out)
+            }
+            out.push("]")
+        },
+        .Table(tbl) => {
+            out.push("{ ")
+            for i in 0u64..tbl.entries.len() {
+                if i > 0 { out.push(", ") }
+                let pair = tbl.entries[i]
+                out.push(toml_format_key(pair.0))
+                out.push(" = ")
+                write_toml_inline_value(pair.1, mut out)
+            }
+            out.push(" }")
+        },
+    }
+}
+
+priv fn is_array_of_tables(items: [TomlValue]) -> bool {
+    if items.len == 0 { return false }
+    for i in 0u64..items.len {
+        if !(items[i] is .Table(_)) { return false }
+    }
+    true
+}
+
+priv fn write_toml_table_body(tbl: TomlTable, prefix: [str], mut out: str) {
+    // Emit scalar / non-table-array entries first.
+    for i in 0u64..tbl.entries.len() {
+        let pair = tbl.entries[i]
+        match pair.1 {
+            .Table(_) => {},
+            .Array(items) => {
+                if !is_array_of_tables(items) {
+                    out.push(toml_format_key(pair.0))
+                    out.push(" = ")
+                    write_toml_inline_value(.Array(items.clone()), mut out)
+                    out.push("\n")
+                }
+            },
+            _ => {
+                out.push(toml_format_key(pair.0))
+                out.push(" = ")
+                write_toml_inline_value(pair.1, mut out)
+                out.push("\n")
+            },
+        }
+    }
+    // Emit subtables and arrays of tables.
+    for i in 0u64..tbl.entries.len() {
+        let pair = tbl.entries[i]
+        match pair.1 {
+            .Table(sub) => {
+                let next_prefix = Vec.with_capacity<str>(prefix.len + 1)
+                for seg in prefix { next_prefix.push(seg.clone()) }
+                next_prefix.push(pair.0.clone())
+                if should_emit_table_header(sub) {
+                    if !out.is_empty() && !out.ends_with("\n\n") { out.push("\n") }
+                    out.push("[")
+                    for j in 0u64..next_prefix.len() {
+                        if j > 0 { out.push(".") }
+                        out.push(toml_format_key(next_prefix[j]))
+                    }
+                    out.push("]\n")
+                }
+                write_toml_table_body(sub, next_prefix, mut out)
+            },
+            .Array(items) => {
+                if is_array_of_tables(items) {
+                    let next_prefix = Vec.with_capacity<str>(prefix.len + 1)
+                    for seg in prefix { next_prefix.push(seg.clone()) }
+                    next_prefix.push(pair.0.clone())
+                    for j in 0u64..items.len() {
+                        if items[j] is .Table(sub) {
+                            if !out.is_empty() && !out.ends_with("\n\n") { out.push("\n") }
+                            out.push("[[")
+                            for k in 0u64..next_prefix.len() {
+                                if k > 0 { out.push(".") }
+                                out.push(toml_format_key(next_prefix[k]))
+                            }
+                            out.push("]]\n")
+                            write_toml_table_body(sub, next_prefix, mut out)
+                        }
+                    }
+                }
+            },
+            _ => {},
+        }
+    }
+}
+
+priv fn should_emit_table_header(tbl: TomlTable) -> bool {
+    if tbl.is_empty() { return true }
+    for i in 0u64..tbl.entries.len() {
+        let v = tbl.entries[i].1
+        match v {
+            .Table(_) => {},
+            .Array(items) => { if !is_array_of_tables(items) { return true } },
+            _ => return true,
+        }
+    }
+    false
+}
+
+pub fn encode_toml_value(v: TomlValue) -> str {
+    let out = ""
+    if v is .Table(tbl) {
+        let empty = Vec.new<str>()
+        write_toml_table_body(tbl, empty, mut out)
+        return move out
+    }
+    write_toml_inline_value(v, mut out)
+    move out
+}
+
+// ============ Wildmatch & Regex Helpers (used by requirements & MCP matching) ============
+
+// Case-insensitive wildmatch with '*' (0+ chars) and '?' (1 char).
+pub fn wildmatch_ci(pattern: str, text: str) -> bool {
+    let p = std.text.ascii_lower_str(pattern)
+    let t = std.text.ascii_lower_str(text)
+    wildmatch_bytes(std.bytes.of_str(p).view_of(), std.bytes.of_str(t).view_of())
+}
+
+priv fn wildmatch_bytes(pat: [u8], txt: [u8]) -> bool {
+    let pi: u64 = 0
+    let ti: u64 = 0
+    let star_pi: Option<u64> = .None
+    let star_ti: u64 = 0
+    while ti < txt.len {
+        if pi < pat.len && (pat[pi] == 63 || pat[pi] == txt[ti]) {
+            pi += 1
+            ti += 1
+        } else if pi < pat.len && pat[pi] == 42 {
+            star_pi = .Some(pi)
+            star_ti = ti
+            pi += 1
+        } else if star_pi is .Some(sp) {
+            pi = sp + 1
+            star_ti += 1
+            ti = star_ti
+        } else {
+            return false
+        }
+    }
+    while pi < pat.len && pat[pi] == 42 { pi += 1 }
+    pi == pat.len
+}
+
+// ============ Lightweight Thompson NFA Regex Engine (for MCP ValueMatcher::Regex) ============
+
+priv enum ReOp {
+    Lit(u8),
+    Any,
+    Class { ranges: Vec<(u8, u8)>, negated: bool },
+    Split(u64, u64),
+    Jmp(u64),
+    AnchorStart,
+    AnchorEnd,
+    Match,
+}
+
+priv struct ReProg {
+    ops: Vec<ReOp>
+}
+
+priv struct ReParser {
+    src: str
+    pos: u64
+    len: u64
+}
+
+priv fn ReParser.compile(expr: str) -> ReProg fails { TomlError } {
+    let p = ReParser { src: expr.clone(), pos: 0, len: expr.len() }
+    let ops = Vec.new<ReOp>()
+    ops.push(.AnchorStart)
+    p.parse_alt(mut ops)?
+    if p.pos != p.len {
+        fail TomlError.new("unexpected trailing characters in regex `$expr`")
+    }
+    ops.push(.AnchorEnd)
+    ops.push(.Match)
+    ReProg { ops: move ops }
+}
+
+priv fn ReParser.parse_alt(mut p: ReParser, mut ops: Vec<ReOp>) fails { TomlError } {
+    let start = ops.len()
+    let branches = Vec.new<(u64, u64)>()
+    let b0_ops = Vec.new<ReOp>()
+    p.parse_concat(mut b0_ops)?
+    if p.pos >= p.len || p.src.byte(p.pos) != 124 {
+        for op in b0_ops { ops.push(shift_op(op, start)) }
+        return
+    }
+    // Collect all '|'-separated branches.
+    let all = Vec.new<Vec<ReOp>>()
+    all.push(move b0_ops)
+    while p.pos < p.len && p.src.byte(p.pos) == 124 {
+        p.pos += 1
+        let bn = Vec.new<ReOp>()
+        p.parse_concat(mut bn)?
+        all.push(move bn)
+    }
+    // Emit chained splits + jumps to end.
+    let jmp_positions = Vec.new<u64>()
+    let count = all.len()
+    for i in 0u64..count {
+        if i + 1 < count {
+            let split_idx = ops.len()
+            ops.push(.Split(0, 0))
+            let branch_start = ops.len()
+            for op in all[i] { ops.push(shift_op(op, branch_start)) }
+            let jmp_idx = ops.len()
+            ops.push(.Jmp(0))
+            jmp_positions.push(jmp_idx)
+            let next_start = ops.len()
+            ops[split_idx] = .Split(branch_start, next_start)
+        } else {
+            let branch_start = ops.len()
+            for op in all[i] { ops.push(shift_op(op, branch_start)) }
+        }
+    }
+    let end_pc = ops.len()
+    for jp in jmp_positions { ops[jp] = .Jmp(end_pc) }
+    let _ = start
+    let _ = branches
+}
+
+priv fn shift_op(op: ReOp, delta: u64) -> ReOp {
+    match op {
+        .Split(a, b) => .Split(a + delta, b + delta),
+        .Jmp(a) => .Jmp(a + delta),
+        other => other.clone(),
+    }
+}
+
+priv fn ReParser.parse_concat(mut p: ReParser, mut ops: Vec<ReOp>) fails { TomlError } {
+    while p.pos < p.len {
+        let b = p.src.byte(p.pos)
+        if b == 41 || b == 124 { break }
+        let atom = Vec.new<ReOp>()
+        p.parse_atom(mut atom)?
+        if p.pos < p.len {
+            let q = p.src.byte(p.pos)
+            if q == 42 || q == 43 || q == 63 {
+                p.pos += 1
+                let lazy = p.pos < p.len && p.src.byte(p.pos) == 63
+                if lazy { p.pos += 1 }
+                if q == 42 {
+                    let s_idx = ops.len()
+                    let body_start = s_idx + 1
+                    let after = body_start + atom.len() + 1
+                    ops.push(if lazy { .Split(after, body_start) } else { .Split(body_start, after) })
+                    for op in atom { ops.push(shift_op(op, body_start)) }
+                    ops.push(.Jmp(s_idx))
+                    continue
+                }
+                if q == 43 {
+                    let body_start = ops.len()
+                    for op in atom { ops.push(shift_op(op, body_start)) }
+                    let after = ops.len() + 1
+                    ops.push(if lazy { .Split(after, body_start) } else { .Split(body_start, after) })
+                    continue
+                }
+                // '?'
+                let s_idx = ops.len()
+                let body_start = s_idx + 1
+                let after = body_start + atom.len()
+                ops.push(if lazy { .Split(after, body_start) } else { .Split(body_start, after) })
+                for op in atom { ops.push(shift_op(op, body_start)) }
+                continue
+            }
+            if q == 123 {
+                let (min_r, max_r) = p.parse_repetition()?
+                let _ = max_r
+                for _ in 0u64..min_r {
+                    let bs = ops.len()
+                    for op in atom { ops.push(shift_op(op.clone(), bs)) }
+                }
+                match max_r {
+                    .None => {
+                        let s_idx = ops.len()
+                        let bs = s_idx + 1
+                        let after = bs + atom.len() + 1
+                        ops.push(.Split(bs, after))
+                        for op in atom { ops.push(shift_op(op.clone(), bs)) }
+                        ops.push(.Jmp(s_idx))
+                    },
+                    .Some(mx) => {
+                        if mx < min_r { fail TomlError.new("invalid regex repetition range") }
+                        for _ in min_r..mx {
+                            let s_idx = ops.len()
+                            let bs = s_idx + 1
+                            let after = bs + atom.len()
+                            ops.push(.Split(bs, after))
+                            for op in atom { ops.push(shift_op(op.clone(), bs)) }
+                        }
+                    },
+                }
+                continue
+            }
+        }
+        let bs = ops.len()
+        for op in atom { ops.push(shift_op(op, bs)) }
+    }
+}
+
+priv fn ReParser.parse_repetition(mut p: ReParser) -> (u64, Option<u64>) fails { TomlError } {
+    p.pos += 1 // '{'
+    let min_val: u64 = 0
+    let digits: u64 = 0
+    while p.pos < p.len && is_digit(p.src.byte(p.pos)) {
+        min_val = min_val * 10 + (p.src.byte(p.pos) - 48).to_u64()
+        digits += 1
+        p.pos += 1
+    }
+    if digits == 0 || p.pos >= p.len { fail TomlError.new("invalid regex repetition") }
+    if p.src.byte(p.pos) == 125 {
+        p.pos += 1
+        return (min_val, .Some(min_val))
+    }
+    if p.src.byte(p.pos) != 44 { fail TomlError.new("expected ',' or '}' in regex repetition") }
+    p.pos += 1
+    if p.pos < p.len && p.src.byte(p.pos) == 125 {
+        p.pos += 1
+        return (min_val, .None)
+    }
+    let max_val: u64 = 0
+    let m_digits: u64 = 0
+    while p.pos < p.len && is_digit(p.src.byte(p.pos)) {
+        max_val = max_val * 10 + (p.src.byte(p.pos) - 48).to_u64()
+        m_digits += 1
+        p.pos += 1
+    }
+    if m_digits == 0 || p.pos >= p.len || p.src.byte(p.pos) != 125 {
+        fail TomlError.new("unterminated regex repetition")
+    }
+    p.pos += 1
+    (min_val, .Some(max_val))
+}
+
+priv fn ReParser.parse_atom(mut p: ReParser, mut ops: Vec<ReOp>) fails { TomlError } {
+    let b = p.src.byte(p.pos)
+    if b == 40 {
+        p.pos += 1
+        if p.pos + 1 < p.len && p.src.byte(p.pos) == 63 && p.src.byte(p.pos + 1) == 58 {
+            p.pos += 2 // non-capturing (?:...)
+        }
+        p.parse_alt(mut ops)?
+        if p.pos >= p.len || p.src.byte(p.pos) != 41 {
+            fail TomlError.new("unclosed '(' in regex")
+        }
+        p.pos += 1
+        return
+    }
+    if b == 91 {
+        ops.push(p.parse_class()?)
+        return
+    }
+    if b == 46 {
+        p.pos += 1
+        ops.push(.Any)
+        return
+    }
+    if b == 94 {
+        p.pos += 1
+        ops.push(.AnchorStart)
+        return
+    }
+    if b == 36 {
+        p.pos += 1
+        ops.push(.AnchorEnd)
+        return
+    }
+    if b == 42 || b == 43 || b == 63 {
+        fail TomlError.new("dangling quantifier in regex")
+    }
+    if b == 92 {
+        p.pos += 1
+        if p.pos >= p.len { fail TomlError.new("trailing backslash in regex") }
+        let e = p.src.byte(p.pos)
+        p.pos += 1
+        if e == 100 { ops.push(.Class { ranges: [(48u8, 57u8)], negated: false }); return }
+        if e == 68 { ops.push(.Class { ranges: [(48u8, 57u8)], negated: true }); return }
+        if e == 119 { ops.push(.Class { ranges: [(48u8, 57u8), (65u8, 90u8), (97u8, 122u8), (95u8, 95u8)], negated: false }); return }
+        if e == 87 { ops.push(.Class { ranges: [(48u8, 57u8), (65u8, 90u8), (97u8, 122u8), (95u8, 95u8)], negated: true }); return }
+        if e == 115 { ops.push(.Class { ranges: [(9u8, 13u8), (32u8, 32u8)], negated: false }); return }
+        if e == 83 { ops.push(.Class { ranges: [(9u8, 13u8), (32u8, 32u8)], negated: true }); return }
+        if e == 65 { ops.push(.AnchorStart); return }
+        if e == 122 { ops.push(.AnchorEnd); return }
+        if e == 110 { ops.push(.Lit(10)); return }
+        if e == 114 { ops.push(.Lit(13)); return }
+        if e == 116 { ops.push(.Lit(9)); return }
+        ops.push(.Lit(e))
+        return
+    }
+    p.pos += 1
+    ops.push(.Lit(b))
+}
+
+priv fn ReParser.parse_class(mut p: ReParser) -> ReOp fails { TomlError } {
+    p.pos += 1 // '['
+    let negated = false
+    if p.pos < p.len && p.src.byte(p.pos) == 94 {
+        negated = true
+        p.pos += 1
+    }
+    let ranges = Vec.new<(u8, u8)>()
+    let first = true
+    while p.pos < p.len {
+        let b = p.src.byte(p.pos)
+        if b == 93 && !first {
+            p.pos += 1
+            return .Class { ranges: move ranges, negated }
+        }
+        first = false
+        let lo = p.read_class_byte()?
+        if p.pos + 1 < p.len && p.src.byte(p.pos) == 45 && p.src.byte(p.pos + 1) != 93 {
+            p.pos += 1
+            let hi = p.read_class_byte()?
+            if hi < lo { fail TomlError.new("invalid regex character range") }
+            ranges.push((lo, hi))
+        } else {
+            ranges.push((lo, lo))
+        }
+    }
+    fail TomlError.new("unclosed '[' in regex")
+}
+
+priv fn ReParser.read_class_byte(mut p: ReParser) -> u8 fails { TomlError } {
+    let b = p.src.byte(p.pos)
+    p.pos += 1
+    if b == 92 {
+        if p.pos >= p.len { fail TomlError.new("trailing backslash in character class") }
+        let e = p.src.byte(p.pos)
+        p.pos += 1
+        if e == 110 { return 10 }
+        if e == 114 { return 13 }
+        if e == 116 { return 9 }
+        return e
+    }
+    b
+}
+
+priv fn add_nfa_state(ops: [ReOp], pc: u64, pos: u64, total: u64, mut seen: Vec<bool>, mut out: Vec<u64>) {
+    if pc >= ops.len || seen[pc] { return }
+    seen[pc] = true
+    match ops[pc] {
+        .Split(a, b) => {
+            add_nfa_state(ops, a, pos, total, mut seen, mut out)
+            add_nfa_state(ops, b, pos, total, mut seen, mut out)
+        },
+        .Jmp(a) => {
+            add_nfa_state(ops, a, pos, total, mut seen, mut out)
+        },
+        .AnchorStart => {
+            if pos == 0 {
+                add_nfa_state(ops, pc + 1, pos, total, mut seen, mut out)
+            }
+        },
+        .AnchorEnd => {
+            if pos == total {
+                add_nfa_state(ops, pc + 1, pos, total, mut seen, mut out)
+            }
+        },
+        _ => out.push(pc),
+    }
+}
+
+priv fn byte_matches_op(op: ReOp, b: u8) -> bool {
+    match op {
+        .Lit(c) => b == c,
+        .Any => b != 10,
+        .Class { ranges, negated } => {
+            let hit = false
+            for r in ranges {
+                if b >= r.0 && b <= r.1 { hit = true; break }
+            }
+            if negated { !hit } else { hit }
+        },
+        _ => false,
+    }
+}
+
+pub fn regex_validate(expr: str) fails { TomlError } {
+    let _ = ReParser.compile(expr)?
+}
+
+pub fn regex_full_match(expr: str, candidate: str) -> bool {
+    let prog = ReParser.compile(expr) catch { _ => return false }
+    let ops = prog.ops
+    let nops = ops.len()
+    let total = candidate.len()
+    let cur = Vec.new<u64>()
+    let seen = Vec.with_capacity<bool>(nops)
+    for _ in 0u64..nops { seen.push(false) }
+    add_nfa_state(ops, 0, 0, total, mut seen, mut cur)
+    for pos in 0u64..total {
+        let b = candidate.byte(pos)
+        let next = Vec.new<u64>()
+        for i in 0u64..nops { seen[i] = false }
+        for pc in cur {
+            if byte_matches_op(ops[pc], b) {
+                add_nfa_state(ops, pc + 1, pos + 1, total, mut seen, mut next)
+            }
+        }
+        cur = move next
+        if cur.is_empty() { return false }
+    }
+    for pc in cur {
+        if ops[pc] is .Match { return true }
+    }
+    false
+}

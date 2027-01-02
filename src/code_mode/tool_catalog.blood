@@ -1,0 +1,131 @@
+// Negotiates a per-session tool catalog at cell admission. Concurrent admissions
+// can always send a self-contained request without changing the shared catalog.
+
+priv struct CatalogInner {
+    locked: bool
+    revision: u64
+    tools: Option<Vec<@codex-code-mode-protocol@.ToolDefinition>>
+    namespace_instructions: Map<str, str>
+}
+
+pub struct CatalogCache {
+    priv inner: std.sync.Shared<std.sync.Mutex<CatalogInner>>
+}
+
+pub fn CatalogCache.default() -> CatalogCache {
+    CatalogCache {
+        inner: std.sync.Shared.new_mutex(CatalogInner {
+            locked: false,
+            revision: 0,
+            tools: .None,
+            namespace_instructions: Map.new<str, str>(),
+        }),
+    }
+}
+
+pub fn CatalogCache.share(c: CatalogCache) -> CatalogCache {
+    CatalogCache { inner: c.inner.share() }
+}
+
+pub fn CatalogCache.close(move c: CatalogCache) {
+    std.sync.Shared.release_mutex(move c.inner)
+}
+
+pub struct CatalogAdmission {
+    priv cache: CatalogCache
+    priv revision_val: u64
+    priv replacement: Option<Vec<@codex-code-mode-protocol@.ToolDefinition>>
+}
+
+priv fn maps_eq_str(a: Map<str, str>, b: Map<str, str>) -> bool {
+    if a.len() != b.len() { return false }
+    for k in a.keys_view() {
+        let av = a.lookup(k)
+        let bv = b.lookup(k)
+        if av != bv { return false }
+    }
+    true
+}
+
+priv fn tools_slice_eq(
+    a: Vec<@codex-code-mode-protocol@.ToolDefinition>,
+    b: [@codex-code-mode-protocol@.ToolDefinition],
+) -> bool {
+    if a.len() != b.len { return false }
+    for i in 0..b.len {
+        if a[i] != b[i] { return false }
+    }
+    true
+}
+
+/// Takes ownership of a new snapshot until the host acknowledges admission.
+/// Clearing the old snapshot first keeps cancellation from reusing a stale revision.
+pub fn CatalogAdmission.prepare(
+    cache: CatalogCache,
+    tools: [@codex-code-mode-protocol@.ToolDefinition],
+    namespace_instructions: Map<str, str>,
+) -> Option<CatalogAdmission> {
+    if tools.len == 0 {
+        return .None
+    }
+    let prepared: Option<(u64, Option<Vec<@codex-code-mode-protocol@.ToolDefinition>>)> = cache.inner.with_mutex { mut st =>
+        if st.locked {
+            return .None
+        }
+        let matches = match st.tools {
+            .Some(cached) => maps_eq_str(st.namespace_instructions, namespace_instructions) && tools_slice_eq(cached, tools),
+            .None => false,
+        }
+        if matches {
+            st.locked = true
+            .Some((st.revision, .None))
+        } else {
+            if st.revision == std.u64.MAX {
+                return .None
+            }
+            st.revision = st.revision + 1u64
+            st.tools = .None
+            st.namespace_instructions = namespace_instructions.clone()
+            let snap = Vec.with_capacity<@codex-code-mode-protocol@.ToolDefinition>(tools.len)
+            for t in tools {
+                snap.push(t.clone())
+            }
+            st.locked = true
+            .Some((st.revision, .Some(move snap)))
+        }
+    }
+    match move prepared {
+        .Some(pair) => .Some(CatalogAdmission {
+            cache: cache.share(),
+            revision_val: pair.0,
+            replacement: move pair.1,
+        }),
+        .None => .None,
+    }
+}
+
+pub fn CatalogAdmission.revision(adm: CatalogAdmission) -> u64 {
+    adm.revision_val
+}
+
+pub fn CatalogAdmission.reuses_catalog(adm: CatalogAdmission) -> bool {
+    adm.replacement is .None
+}
+
+pub fn CatalogAdmission.accepted(move adm: CatalogAdmission) {
+    let rep = move adm.replacement
+    adm.cache.inner.with_mutex { mut st =>
+        if move rep is .Some(tools) {
+            st.tools = .Some(move tools)
+        }
+        st.locked = false
+    }
+    CatalogCache.close(move adm.cache)
+}
+
+pub fn CatalogAdmission.abort(move adm: CatalogAdmission) {
+    adm.cache.inner.with_mutex { mut st =>
+        st.locked = false
+    }
+    CatalogCache.close(move adm.cache)
+}

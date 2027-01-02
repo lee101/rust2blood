@@ -1,0 +1,857 @@
+// Device stream config bounds, output rendering, runtime validation, WebRTC/SDP transport,
+// inbound TCP stream admission, control session state machine, and CLI binary entry point.
+
+// ============ Device Stream Configuration & Output Rendering ============
+
+@derive(std.Eq, Copy)
+pub struct StreamConfigSpec {
+    pub channels: u16,
+    pub sample_rate: u32,
+    pub buffer_frames: u32,
+}
+
+@derive(std.Eq)
+pub struct RawAudioDevice {
+    pub name: str,
+    pub channels: u16,
+    pub sample_rate: u32,
+    pub min_frames: u32,
+    pub max_frames: u32,
+    pub is_default: bool = false,
+}
+
+/// Exact port of devices.rs::bounded_stream_config.
+pub fn bounded_stream_config(
+    channels: u16,
+    sample_rate: u32,
+    min_frames: u32,
+    max_frames: u32,
+    is_linux: bool,
+) -> StreamConfigSpec fails { VoiceHostError } {
+    if channels == 0 || channels > 32 || sample_rate < 8_000 || sample_rate > 384_000 {
+        fail vh_err("unsupported audio device configuration")
+    }
+    let min = if min_frames > 1 { min_frames } else { 1 }
+    let cap_max = MAX_CALLBACK_FRAMES.to_u32()
+    let max = if max_frames < cap_max { max_frames } else { cap_max }
+    if min > max {
+        fail vh_err("unsupported audio callback size range")
+    }
+    let periods_per_second: u32 = if is_linux { 20 } else { 100 }
+    let target: u32 = if is_linux && sample_rate == 48_000 {
+        LINUX_48K_PERIOD
+    } else {
+        sample_rate / periods_per_second
+    }
+    let frames = if target < min { min } else if target > max { max } else { target }
+    let callback_duration = frames.to_f64() / sample_rate.to_f64()
+    let packing_duration = BLOCK.to_f64() / sample_rate.to_f64()
+    let queue_duration = packing_duration * QUEUE_CAPACITY.to_f64()
+    let service_secs = DEVICE_SERVICE_INTERVAL_NS.to_f64() / 1_000_000_000.0
+    let max_age_secs = MAX_CAPTURE_AGE_NS.to_f64() / 1_000_000_000.0
+    if callback_duration + packing_duration + service_secs >= max_age_secs || queue_duration <= service_secs {
+        fail vh_err("unsupported audio callback timing")
+    }
+    StreamConfigSpec {
+        channels,
+        sample_rate,
+        buffer_frames: frames,
+    }
+}
+
+priv fn count_utf8_chars(s: str) -> u64 {
+    let bytes = std.bytes.of_str(s)
+    let count: u64 = 0
+    let i: u64 = 0
+    while i < bytes.len() {
+        // Count leading UTF-8 bytes (not 10xxxxxx continuation bytes)
+        if (bytes[i] & 0xC0u8) != 0x80u8 {
+            count += 1
+        }
+        i += 1
+    }
+    count
+}
+
+/// Listing and named startup agree on which endpoints can be selected (max 64, name <= 256 chars).
+pub fn eligible_devices(
+    devices: Vec<RawAudioDevice>,
+    is_linux: bool,
+) -> Vec<@codex-realtime-webrtc@.AudioDevice> {
+    let out = Vec.new<@codex-realtime-webrtc@.AudioDevice>()
+    let limit = if devices.len() < 64 { devices.len() } else { 64 }
+    let i: u64 = 0
+    while i < limit {
+        let d = devices[i].clone()
+        if (try bounded_stream_config(d.channels, d.sample_rate, d.min_frames, d.max_frames, is_linux)) is .Ok(_) {
+            if count_utf8_chars(d.name) <= 256 {
+                out.push(@codex-realtime-webrtc@.AudioDevice {
+                    name: move d.name,
+                    channels: d.channels,
+                    is_default: d.is_default,
+                })
+            }
+        }
+        i += 1
+    }
+    move out
+}
+
+/// Render state for output audio callbacks.
+pub struct OutputState {
+    pub playback: Playback,
+    pub reference: FramePacker,
+}
+
+pub fn OutputState.new() -> OutputState {
+    OutputState {
+        playback: Playback.new(),
+        reference: FramePacker.new(),
+    }
+}
+
+/// Exact port of devices.rs::render_output for f32 interleaved output buffers.
+pub fn render_output_f32(
+    input_data: Vec<f32>,
+    channels: u64,
+    rate: f64,
+    start_ns: u64,
+    mut buffers: Buffers,
+    mut output: OutputState,
+) -> Vec<f32> {
+    let data = input_data.clone()
+    if !buffers.serviced || channels == 0 {
+        let i: u64 = 0
+        while i < data.len() {
+            data[i] = 0.0f32
+            i += 1
+        }
+        return move data
+    }
+    let chunk_size = BLOCK * channels
+    let chunk_index: u64 = 0
+    let offset: u64 = 0
+    while offset < data.len() {
+        let end = if offset + chunk_size < data.len() { offset + chunk_size } else { data.len() }
+        let frame_count = (end - offset) / channels
+        let at_ns = start_ns + vh_secs_to_ns((chunk_index * BLOCK).to_f64() / rate)
+        let reference = Frame.empty(at_ns, buffers.speaker)
+        reference.len = frame_count
+        let f: u64 = 0
+        while f < frame_count {
+            let rendered = output.playback.next(mut buffers) ?? 0.0f32
+            let c: u64 = 0
+            while c < channels {
+                data[offset + f * channels + c] = rendered
+                c += 1
+            }
+            reference.samples[f] = rendered
+            buffers.speaker_peak = record_peak(buffers.speaker_peak, rendered)
+            f += 1
+        }
+        if !output.reference.push(reference, rate, mut buffers.rendered) {
+            output.reference.reset()
+            buffers.render_dropped = true
+        }
+        offset = end
+        chunk_index += 1
+    }
+    move data
+}
+
+// ============ Runtime Environment & Package Layout Validation ============
+
+pub fn required_gstreamer_plugins() -> Vec<str> {
+    [
+        "app",
+        "audioconvert",
+        "audioresample",
+        "coreelements",
+        "opus",
+        "rtp",
+        "rtpmanager",
+    ]
+}
+
+pub fn validate_runtime_environment(env: Map<str, str>) fails { VoiceHostError } {
+    let required = @codex-realtime-webrtc@.runtime_environment()
+    let i: u64 = 0
+    while i < required.len() {
+        let (key, expected) = required[i]
+        match (try env.get(key)) {
+            .Ok(actual) => {
+                if actual != expected {
+                    fail vh_err("private runtime environment is required")
+                }
+            },
+            .Err(_) => fail vh_err("private runtime environment is required"),
+        }
+        i += 1
+    }
+}
+
+pub fn validate_runtime_environment_live() needs { std.sys.Env } fails { VoiceHostError } {
+    let required = @codex-realtime-webrtc@.runtime_environment()
+    let i: u64 = 0
+    while i < required.len() {
+        let (key, expected) = required[i]
+        match std.sys.Env.var(key) {
+            .Some(actual) => {
+                if actual != expected {
+                    fail vh_err("private runtime environment is required")
+                }
+            },
+            .None => fail vh_err("private runtime environment is required"),
+        }
+        i += 1
+    }
+}
+
+/// Validates .../codex-resources/voice/bin/<exe> layout and required GStreamer files.
+pub fn validate_runtime_layout(exe_path: str) -> Vec<str> needs { std.sys.Fs } fails { VoiceHostError } {
+    let canonical_exe = std.sys.Fs.resolve(exe_path) catch {
+        _ => fail vh_err("private audio runtime initialization failed")
+    }
+    let bin = std.path.parent(canonical_exe) ?? ""
+    let root = std.path.parent(bin) ?? ""
+    let resources = std.path.parent(root) ?? ""
+    if (std.path.file_name(bin) ?? "") != "bin"
+        || (std.path.file_name(root) ?? "") != "voice"
+        || (std.path.file_name(resources) ?? "") != "codex-resources"
+    {
+        fail vh_err("private audio runtime initialization failed")
+    }
+    let (core_rel, plugin_dir, prefix, suffix) = match std.os.target() {
+        .MacOs => ("lib/libgstreamer-1.0.0.dylib", "plugins", "libgst", ".dylib"),
+        .Linux => ("lib/libgstreamer-1.0.so.0", "lib/gstreamer-1.0", "libgst", ".so"),
+        .Windows => ("bin/gstreamer-1.0-0.dll", "bin", "gst", ".dll"),
+        .Wasm => fail vh_err("unsupported native runtime platform"),
+    }
+    let out = Vec.new<str>()
+    let core_path = verify_private_file(root, core_rel)?
+    out.push(move core_path)
+    let plugins = required_gstreamer_plugins()
+    let i: u64 = 0
+    while i < plugins.len() {
+        let rel = "$plugin_dir/$prefix${plugins[i]}$suffix"
+        let p = verify_private_file(root, rel)?
+        out.push(move p)
+        i += 1
+    }
+    move out
+}
+
+priv fn verify_private_file(root: str, relative: str) -> str needs { std.sys.Fs } fails { VoiceHostError } {
+    let path = std.path.join(root, relative)
+    let resolved = std.sys.Fs.resolve(path) catch {
+        _ => fail vh_err("private audio runtime initialization failed")
+    }
+    if resolved != path {
+        fail vh_err("private audio runtime initialization failed")
+    }
+    let meta = std.sys.Fs.stat_follow_os(std.path.OsPath.from_str(path)) catch {
+        _ => fail vh_err("private audio runtime initialization failed")
+    }
+    if !(meta.kind is .File) {
+        fail vh_err("private audio runtime initialization failed")
+    }
+    move path
+}
+
+// ============ WebRTC SDP / ICE Validation & Transport ============
+
+@derive(std.Eq, Copy)
+pub enum AnswerOutcome {
+    Ready,
+    TimedOut,
+}
+
+@derive(std.Eq)
+pub struct ParsedIceCandidate {
+    pub foundation: str,
+    pub component: u16,
+    pub transport: str,
+    pub priority: u32,
+    pub address: str,
+    pub port: u16,
+    pub candidate_type: str,
+    pub raw: str,
+}
+
+/// Validates RFC 5245 ICE candidate attribute value (without leading "candidate:").
+pub fn parse_ice_candidate(value: str) -> ParsedIceCandidate fails { VoiceHostError } {
+    let parts = Vec.new<str>()
+    for tok in value.split(" ") {
+        if !tok.is_empty() {
+            parts.push(tok.clone())
+        }
+    }
+    // Minimum RFC 5245: foundation component transport priority addr port "typ" type
+    if parts.len() < 8 || parts[6] != "typ" {
+        fail vh_err("invalid voice candidate")
+    }
+    let comp_u64 = std.num.parse_u64(parts[1]) catch {
+        _ => fail vh_err("invalid voice candidate")
+    }
+    if comp_u64 == 0 || comp_u64 > 256 {
+        fail vh_err("invalid voice candidate")
+    }
+    let prio_u64 = std.num.parse_u64(parts[3]) catch {
+        _ => fail vh_err("invalid voice candidate")
+    }
+    if prio_u64 > 4_294_967_295 {
+        fail vh_err("invalid voice candidate")
+    }
+    let port_u64 = std.num.parse_u64(parts[5]) catch {
+        _ => fail vh_err("invalid voice candidate")
+    }
+    if port_u64 > 65535 {
+        fail vh_err("invalid voice candidate")
+    }
+    let transport_upper = std.text.upper(parts[2])
+    if transport_upper != "UDP" && transport_upper != "TCP" {
+        fail vh_err("invalid voice candidate")
+    }
+    let ctype = parts[7]
+    if ctype != "host" && ctype != "srflx" && ctype != "prflx" && ctype != "relay" {
+        fail vh_err("invalid voice candidate")
+    }
+    ParsedIceCandidate {
+        foundation: parts[0].clone(),
+        component: comp_u64.to_u16(),
+        transport: parts[2].clone(),
+        priority: prio_u64.to_u32(),
+        address: parts[4].clone(),
+        port: port_u64.to_u16(),
+        candidate_type: ctype.clone(),
+        raw: value.clone(),
+    }
+}
+
+/// Validates an SDP answer and extracts unique component-1 candidates, enforcing
+/// MAX_REMOTE_CANDIDATES (32) across all media sections and duplicates.
+pub fn validate_answer_sdp(sdp: str) -> Vec<str> fails { VoiceHostError } {
+    if sdp.is_empty() {
+        fail vh_err("invalid voice answer")
+    }
+    let has_v = false
+    let has_o = false
+    let has_s = false
+    let in_media = false
+    let total_candidates: u64 = 0
+    let seen = Set.new<str>()
+    let out = Vec.new<str>()
+    for raw_line in sdp.split("\n") {
+        let line = if raw_line.ends_with("\r") {
+            raw_line[0..raw_line.len() - 1].clone()
+        } else {
+            raw_line.clone()
+        }
+        if line.is_empty() {
+            continue
+        }
+        if line.len() < 2 || line.byte(1) != 61 {
+            fail vh_err("invalid voice answer")
+        }
+        let kind = line.byte(0)
+        if kind == 118 { has_v = true }
+        else if kind == 111 { has_o = true }
+        else if kind == 115 { has_s = true }
+        else if kind == 109 { in_media = true }
+        else if kind == 97 && in_media {
+            let attr = line[2..line.len()].clone()
+            if attr == "candidate" {
+                if total_candidates >= MAX_REMOTE_CANDIDATES {
+                    fail vh_err("too many voice candidates")
+                }
+                fail vh_err("invalid voice candidate")
+            }
+            if attr.starts_with("candidate:") {
+                if total_candidates >= MAX_REMOTE_CANDIDATES {
+                    fail vh_err("too many voice candidates")
+                }
+                total_candidates += 1
+                let val = attr[10..attr.len()].clone()
+                let parsed = parse_ice_candidate(val)?
+                if parsed.component == 1 && !seen.contains(val) {
+                    seen.insert(val.clone())
+                    out.push("candidate:$val")
+                }
+            }
+        }
+    }
+    if !has_v || !has_o || !has_s {
+        fail vh_err("invalid voice answer")
+    }
+    move out
+}
+
+/// Bounds retained inbound TCP streams across one peer's listeners before authentication.
+pub struct InboundStreamLimiter {
+    priv active_ids: Vec<u64> = [],
+    priv next_id: u64 = 1,
+}
+
+pub fn InboundStreamLimiter.new() -> InboundStreamLimiter {
+    InboundStreamLimiter {}
+}
+
+pub fn InboundStreamLimiter.active_count(lim: InboundStreamLimiter) -> u64 {
+    lim.active_ids.len()
+}
+
+pub fn InboundStreamLimiter.admit(mut lim: InboundStreamLimiter) -> u64 fails { VoiceHostError } {
+    if lim.active_ids.len() >= MAX_INBOUND_STREAMS {
+        fail vh_err("voice TCP connection limit reached")
+    }
+    let id = lim.next_id
+    lim.next_id += 1
+    lim.active_ids.push(id)
+    id
+}
+
+pub fn InboundStreamLimiter.release_stream(mut lim: InboundStreamLimiter, id: u64) -> bool {
+    let i: u64 = 0
+    while i < lim.active_ids.len() {
+        if lim.active_ids[i] == id {
+            let last = lim.active_ids.len() - 1
+            lim.active_ids[i] = lim.active_ids[last]
+            let _ = try lim.active_ids.pop()
+            return true
+        }
+        i += 1
+    }
+    false
+}
+
+/// Voice transport state owning incoming RTP, outbound AudioTrack, event channel, and peer state.
+pub struct Transport {
+    pub incoming: IncomingQueue,
+    pub audio: AudioTrack,
+    pub ready: bool = false,
+    pub closed: bool = false,
+    pub remote_channels_opened: u64 = 0,
+    pub sent_bootstrap_events: Vec<str> = [],
+    pub applied_candidates: Vec<str> = [],
+    pub inbound_limiter: InboundStreamLimiter,
+}
+
+pub fn Transport.new(ssrc: u32) -> Transport {
+    Transport {
+        incoming: IncomingQueue.new(),
+        audio: AudioTrack.new(ssrc),
+        inbound_limiter: InboundStreamLimiter.new(),
+    }
+}
+
+pub fn Transport.on_remote_data_channel(mut t: Transport) -> bool {
+    let prev = t.remote_channels_opened
+    t.remote_channels_opened += 1
+    if prev >= MAX_REMOTE_CHANNELS {
+        t.ready = false
+        t.closed = true
+        return true
+    }
+    false
+}
+
+pub fn Transport.offer(t: Transport) -> str {
+    let ssrc = t.audio.ssrc
+    "v=0\r\no=- $ssrc 2 IN IP4 127.0.0.1\r\ns=-\r\nt=0 0\r\na=group:BUNDLE 0 1\r\nm=audio 9 UDP/TLS/RTP/SAVPF 111\r\nc=IN IP4 0.0.0.0\r\na=mid:0\r\na=sendrecv\r\na=rtpmap:111 opus/48000/2\r\na=fmtp:111 minptime=10;useinbandfec=1\r\na=ssrc:$ssrc cname:microphone\r\nm=application 9 UDP/DTLS/SCTP webrtc-datachannel\r\nc=IN IP4 0.0.0.0\r\na=mid:1\r\na=sctp-port:5000\r\n"
+}
+
+pub fn Transport.apply_answer_with_bootstrap(
+    mut t: Transport,
+    sdp: str,
+    bootstrap: Option<@codex-realtime-webrtc@.CallBootstrap>,
+) -> AnswerOutcome fails { VoiceHostError } {
+    let candidates = validate_answer_sdp(sdp)?
+    t.applied_candidates = move candidates
+    t.ready = true
+    if bootstrap is .Some(b) {
+        t.sent_bootstrap_events.push(b.event())
+    }
+    .Ready
+}
+
+pub fn Transport.close(mut t: Transport) {
+    t.ready = false
+    t.closed = true
+}
+
+// ============ Control Session State Machine ============
+
+pub struct ControlSession {
+    pub phase: @codex-realtime-webrtc@.HelperExitStage = .ControlSequence,
+    pub build_commit: str = BUILD_COMMIT,
+    pub hello_done: bool = false,
+    pub runtime_initialized: bool = false,
+    pub voice_lock_claimed: bool = false,
+    pub answered: bool = false,
+    pub devices_open: bool = false,
+    pub closed: bool = false,
+    pub transport: Option<Transport> = .None,
+    pub worker: Option<CaptureWorker> = .None,
+    pub playout: Option<Playout> = .None,
+    pub available_inputs: Vec<RawAudioDevice> = [],
+    pub available_outputs: Vec<RawAudioDevice> = [],
+}
+
+pub fn ControlSession.new(build_commit: str) -> ControlSession {
+    ControlSession { build_commit: build_commit.clone() }
+}
+
+/// Process a single control protocol message, returning the reply message and updating exit stage.
+pub fn ControlSession.handle_message(
+    mut s: ControlSession,
+    message: @codex-realtime-webrtc@.Message,
+    now_ns: u64,
+    is_linux: bool,
+) -> @codex-realtime-webrtc@.Message fails { VoiceHostError } {
+    s.phase = .ControlSequence
+    if !s.hello_done {
+        match message {
+            .Hello { protocol, build_commit } => {
+                if protocol != 1 || build_commit != s.build_commit {
+                    fail vh_err("incompatible voice helper")
+                }
+                s.hello_done = true
+                s.phase = .Reply
+                return .Ready
+            },
+            _ => fail vh_err("incompatible voice helper"),
+        }
+    }
+    match message {
+        .InspectAudio => {
+            s.phase = .InspectAudio
+            if s.answered {
+                let is_ready = match s.transport {
+                    .Some(t) => t.ready,
+                    .None => false,
+                }
+                if !is_ready {
+                    fail vh_err("voice connection closed")
+                }
+            }
+            let state = match s.worker {
+                .Some(w_ref) => {
+                    let w = w_ref.clone()
+                    let st = w.buffers.take_state() catch { e => {
+                        s.phase = .Device
+                        fail move e
+                    } }
+                    s.worker = .Some(move w)
+                    move st
+                },
+                .None => @codex-realtime-webrtc@.AudioState {
+                    microphone_peak: 0,
+                    speaker_peak: 0,
+                },
+            }
+            s.phase = .Reply
+            .AudioState { state: move state }
+        },
+        .ListDevices { kind } => {
+            let raw = match kind {
+                .Input => s.available_inputs.clone(),
+                .Output => s.available_outputs.clone(),
+            }
+            s.phase = .Reply
+            .DeviceList { devices: eligible_devices(raw, is_linux) }
+        },
+        .OpenDevices { selection } => {
+            if s.devices_open || !s.runtime_initialized || !s.answered {
+                fail vh_err("invalid voice control sequence")
+            }
+            s.phase = .OpenDevices
+            // Validate explicit channel selection if provided against default 2-ch or selected device.
+            let channels: u16 = 2
+            let in_rate: u32 = 48_000
+            let out_rate: u32 = 48_000
+            if selection.microphone is .Some(mic_name) {
+                let found = false
+                let i: u64 = 0
+                while i < s.available_inputs.len() {
+                    if s.available_inputs[i].name == mic_name {
+                        channels = s.available_inputs[i].channels
+                        in_rate = s.available_inputs[i].sample_rate
+                        found = true
+                        break
+                    }
+                    i += 1
+                }
+                if !found {
+                    fail vh_err("selected audio device unavailable")
+                }
+            }
+            let _ch = InputChannel.new(selection.channel, channels)?
+            let worker = CaptureWorker.new(in_rate, out_rate, now_ns)?
+            s.worker = .Some(move worker)
+            s.devices_open = true
+            s.phase = .Reply
+            .DevicesOpened
+        },
+        .SetAudioControls { controls } => {
+            s.phase = .AudioControls
+            let .Some(t_ref) = s.transport else {
+                fail vh_err("voice peer not started")
+            }
+            let .Some(w_ref) = s.worker else {
+                fail vh_err("audio devices not open")
+            }
+            let t = t_ref.clone()
+            let w = w_ref.clone()
+            if controls.speaker_suppressed {
+                t.incoming.set_suppressed(true)?
+            }
+            let prev_speaker = w.buffers.speaker
+            w.set_controls(controls, now_ns)?
+            if prev_speaker != w.buffers.speaker {
+                w.buffers.playback.clear()
+                w.buffers.rendered.clear()
+                w.buffers.queued = 0
+                if controls.speaker_suppressed {
+                    s.playout = .None
+                } else {
+                    let writer = PlaybackWriter.new(w.processor.render.rate, w.buffers.speaker)
+                    s.playout = .Some(Playout.new(writer, now_ns)?)
+                }
+            }
+            if !controls.speaker_suppressed {
+                t.incoming.set_suppressed(false)?
+            }
+            s.transport = .Some(move t)
+            s.worker = .Some(move w)
+            s.phase = .Reply
+            .AudioControlsApplied
+        },
+        .ClaimVoice { lock_path: _ } => {
+            if s.voice_lock_claimed {
+                fail vh_err("invalid voice control sequence")
+            }
+            s.phase = .Transport
+            s.voice_lock_claimed = true
+            s.phase = .Reply
+            .VoiceClaimed
+        },
+        .StartTransport => {
+            if !s.voice_lock_claimed || s.transport is .Some(_) {
+                fail vh_err("invalid voice control sequence")
+            }
+            s.phase = .Transport
+            let t = Transport.new(1001u32)
+            let sdp_text = t.offer()
+            let sdp = @codex-realtime-webrtc@.SessionDescription.new(sdp_text) catch {
+                _ => fail vh_err("invalid voice offer")
+            }
+            s.transport = .Some(move t)
+            s.phase = .Reply
+            .Offer { sdp: move sdp }
+        },
+        .ApplyAnswer { sdp, bootstrap } => {
+            if s.answered {
+                fail vh_err("invalid voice control sequence")
+            }
+            s.phase = .Transport
+            let .Some(t_ref) = s.transport else {
+                fail vh_err("voice transport not started")
+            }
+            let t = t_ref.clone()
+            let outcome = t.apply_answer_with_bootstrap(sdp.clone().into_sdp(), bootstrap)?
+            s.transport = .Some(move t)
+            if outcome is .TimedOut {
+                s.phase = .Reply
+                return .TransportTimedOut
+            }
+            s.answered = true
+            s.phase = .Reply
+            .TransportReady
+        },
+        .InitializeRuntime => {
+            s.phase = .Runtime
+            if s.runtime_initialized {
+                fail vh_err("runtime already initialized")
+            }
+            s.runtime_initialized = true
+            s.phase = .Reply
+            .RuntimeReady
+        },
+        .Close => {
+            s.phase = .Shutdown
+            s.devices_open = false
+            s.playout = .None
+            s.worker = .None
+            if s.transport is .Some(t_ref) {
+                let t = t_ref.clone()
+                t.close()
+                s.transport = .None
+            }
+            s.closed = true
+            s.phase = .Reply
+            .Closed
+        },
+        _ => fail vh_err("invalid voice control sequence"),
+    }
+}
+
+/// Service one pass of incoming RTP ingress -> playout -> capture worker -> outbound AudioTrack.
+pub fn ControlSession.service_audio(mut s: ControlSession, now_ns: u64) -> u64 fails { VoiceHostError } {
+    if !s.devices_open {
+        return 0
+    }
+    let .Some(t_ref) = s.transport else {
+        fail vh_err("voice peer not started")
+    }
+    let .Some(w_ref) = s.worker else {
+        fail vh_err("audio devices not open")
+    }
+    let t = t_ref.clone()
+    let w = w_ref.clone()
+    let i: u64 = 0
+    while i < INCOMING_MAX_PACKETS {
+        s.phase = .AudioIngress
+        let pkt = t.incoming.take(now_ns) catch { e => {
+            s.transport = .Some(move t)
+            s.worker = .Some(move w)
+            fail move e
+        } }
+        let .Some(packet) = pkt else { break }
+        s.phase = .Playout
+        if s.playout is .Some(pl_ref) {
+            let pl = pl_ref.clone()
+            pl.push(packet) catch { e => {
+                s.playout = .Some(move pl)
+                s.transport = .Some(move t)
+                s.worker = .Some(move w)
+                fail move e
+            } }
+            s.playout = .Some(move pl)
+        }
+        i += 1
+    }
+    s.phase = .AudioService
+    if s.playout is .Some(pl_ref) {
+        let pl = pl_ref.clone()
+        pl.check() catch { _ => {
+            s.phase = .Playout
+            s.playout = .Some(move pl)
+            s.transport = .Some(move t)
+            s.worker = .Some(move w)
+            fail vh_service_err(.Playout)
+        } }
+        s.playout = .Some(move pl)
+    }
+    let sent = w.service(mut t.audio, now_ns) catch { e => {
+        if e.service_failure is .Some(sf) {
+            s.phase = sf.exit_stage()
+        }
+        s.transport = .Some(move t)
+        s.worker = .Some(move w)
+        fail move e
+    } }
+    s.transport = .Some(move t)
+    s.worker = .Some(move w)
+    sent
+}
+
+// ============ Standalone Binary CLI Entrypoint (src/main.rs) ============
+
+priv fn release_optional_lock(move lock: Option<std.os.Fd>) needs { std.sys.Fs } {
+    match move lock {
+        .Some(fd) => std.sys.Fs.close_quiet(move fd),
+        .None => {},
+    }
+}
+
+/// CLI entrypoint matching codex-voice-host binary (src/main.rs).
+/// Supports `--build-commit`, framed control stdin/stdout protocol, and exit code 2 for invalid args.
+pub fn voice_host_main(args: Vec<str>) -> u8
+    needs { std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Stdio, @codex-process-hardening@.HardeningPlatform }
+    fails { std.sys.IoError }
+{
+    @codex-process-hardening@.pre_main_hardening()
+    // std.os.args() in Blood contains only user arguments (no argv[0]).
+    if args.len() == 1 && args[0] == "--build-commit" {
+        std.sys.Stdio.write_out(std.bytes.of_str("$BUILD_COMMIT\n"))?
+        return 0u8
+    }
+    if !args.is_empty() {
+        return 2u8
+    }
+    let session = ControlSession.new(BUILD_COMMIT)
+    let is_linux = std.os.target() is .Linux
+    let lock_fd: Option<std.os.Fd> = .None
+    let reader = @codex-realtime-webrtc@.MessageReader.new()
+    let chunk = std.bytes.Bytes.new()
+    loop {
+        let next_msg = reader.next() catch { _ => {
+            release_optional_lock(move lock_fd)
+            return @codex-realtime-webrtc@.HelperExitStage.ControlRead.code().to_u8()
+        } }
+        let msg = match next_msg {
+            .Some(m) => move m,
+            .None => {
+                chunk.clear()
+                let n = std.sys.Stdio.read_in_max(mut chunk, 4096) catch { _ => {
+                    release_optional_lock(move lock_fd)
+                    return @codex-realtime-webrtc@.HelperExitStage.ControlRead.code().to_u8()
+                } }
+                if n == 0 {
+                    release_optional_lock(move lock_fd)
+                    return 0u8
+                }
+                reader.push(chunk.view_of()) catch { _ => {
+                    release_optional_lock(move lock_fd)
+                    return @codex-realtime-webrtc@.HelperExitStage.ControlRead.code().to_u8()
+                } }
+                continue
+            },
+        }
+        // Handle ClaimVoice real lock file open + lock before passing into session state machine.
+        if msg is .ClaimVoice { lock_path } {
+            if session.voice_lock_claimed {
+                release_optional_lock(move lock_fd)
+                return @codex-realtime-webrtc@.HelperExitStage.ControlSequence.code().to_u8()
+            }
+            let path_str = std.text.from_utf8(lock_path.bytes) catch { _ => {
+                release_optional_lock(move lock_fd)
+                return @codex-realtime-webrtc@.HelperExitStage.Transport.code().to_u8()
+            } }
+            let fd = @codex-realtime-webrtc@.open_voice_lock(path_str) catch { _ => {
+                release_optional_lock(move lock_fd)
+                return @codex-realtime-webrtc@.HelperExitStage.Transport.code().to_u8()
+            } }
+            std.sys.Fs.lock(fd, .Exclusive) catch { _ => {
+                std.sys.Fs.close_quiet(move fd)
+                release_optional_lock(move lock_fd)
+                return @codex-realtime-webrtc@.HelperExitStage.Transport.code().to_u8()
+            } }
+            release_optional_lock(move lock_fd)
+            lock_fd = .Some(move fd)
+        }
+        if msg is .InitializeRuntime {
+            if (try validate_runtime_environment_live()) is .Err(_) {
+                release_optional_lock(move lock_fd)
+                return @codex-realtime-webrtc@.HelperExitStage.Runtime.code().to_u8()
+            }
+        }
+        let now_ns = std.sys.Clock.now()
+        let reply = session.handle_message(msg, now_ns, is_linux) catch { _ => {
+            release_optional_lock(move lock_fd)
+            return session.phase.code().to_u8()
+        } }
+        let frame = @codex-realtime-webrtc@.encode_frame(reply) catch { _ => {
+            release_optional_lock(move lock_fd)
+            return @codex-realtime-webrtc@.HelperExitStage.Reply.code().to_u8()
+        } }
+        std.sys.Stdio.write_out(frame) catch { _ => {
+            release_optional_lock(move lock_fd)
+            return @codex-realtime-webrtc@.HelperExitStage.Reply.code().to_u8()
+        } }
+        if session.closed || reply is .TransportTimedOut {
+            release_optional_lock(move lock_fd)
+            return 0u8
+        }
+    }
+}

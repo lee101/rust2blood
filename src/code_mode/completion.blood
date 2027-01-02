@@ -1,0 +1,57 @@
+// Tool-call completion envelope construction with exact protobuf frame-size enforcement.
+
+pub fn build_completion_request(
+    session_id: str,
+    invocation_id: str,
+    result: Result<@codex-code-mode-protocol@.CodeModeToolResult, str>,
+) -> @codex-code-mode-protocol@.CompleteToolCallRequest {
+    build_completion_request_with_maximum(
+        session_id,
+        invocation_id,
+        result,
+        @codex-code-mode-protocol@.MAX_FRAME_BYTES,
+    )
+}
+
+pub fn build_completion_request_with_maximum(
+    session_id: str,
+    invocation_id: str,
+    result: Result<@codex-code-mode-protocol@.CodeModeToolResult, str>,
+    maximum_message_bytes: u64,
+) -> @codex-code-mode-protocol@.CompleteToolCallRequest {
+    let outcome: @codex-code-mode-protocol@.CompleteToolCallOutcome = match result {
+        .Ok(tool_result) => {
+            let (value_json, format_i32) = match tool_result {
+                .Json(v) => (
+                    std.json.encode<std.json.Value>(v),
+                    @codex-code-mode-protocol@.GrpcToolResultFormat.JsonOrUnspecified.to_i32(),
+                ),
+                .McpCallToolResult(v) => (
+                    std.json.encode<std.json.Value>(v),
+                    @codex-code-mode-protocol@.GrpcToolResultFormat.McpCallToolResult.to_i32(),
+                ),
+            }
+            .Succeeded(@codex-code-mode-protocol@.ToolCallSucceeded {
+                output_json: std.bytes.of_str(value_json),
+                result_format: format_i32,
+            })
+        },
+        .Err(message) => {
+            .Failed(@codex-code-mode-protocol@.ToolCallFailed {
+                message: message.clone(),
+            })
+        },
+    }
+    let req = @codex-code-mode-protocol@.CompleteToolCallRequest {
+        session_id: session_id.clone(),
+        invocation_id: invocation_id.clone(),
+        outcome: .Some(move outcome),
+    }
+    let encoded_bytes = req.encode().len()
+    if encoded_bytes > maximum_message_bytes {
+        req.outcome = .Some(.Failed(@codex-code-mode-protocol@.ToolCallFailed {
+            message: "code-mode tool result of ${encoded_bytes} encoded bytes exceeds the gRPC message limit of ${maximum_message_bytes} bytes",
+        }))
+    }
+    move req
+}

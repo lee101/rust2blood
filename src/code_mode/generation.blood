@@ -1,0 +1,94 @@
+// Reconnection generation prefixing and remapping for cell IDs, responses, and callbacks.
+
+pub const STALE_GENERATION_ERROR: str = "cell belongs to a stale code-mode host generation"
+
+pub fn public_cell_id(
+    generation: u64,
+    cell_id: @codex-code-mode-protocol@.CellId,
+) -> @codex-code-mode-protocol@.CellId {
+    if generation == 1 {
+        cell_id.clone()
+    } else {
+        @codex-code-mode-protocol@.CellId.new("g${generation}:${cell_id.as_str()}")
+    }
+}
+
+pub fn remote_cell_id(
+    generation: u64,
+    cell_id: @codex-code-mode-protocol@.CellId,
+) -> Result<@codex-code-mode-protocol@.CellId, str> {
+    if generation == 1 {
+        return .Ok(cell_id.clone())
+    }
+    let prefix = "g${generation}:"
+    let raw = cell_id.as_str()
+    if raw.len() >= prefix.len() && raw[0..prefix.len()] == prefix {
+        .Ok(@codex-code-mode-protocol@.CellId.new(raw[prefix.len()..raw.len()].clone()))
+    } else {
+        .Err(STALE_GENERATION_ERROR.clone())
+    }
+}
+
+pub fn public_runtime_response(
+    generation: u64,
+    move response: @codex-code-mode-protocol@.RuntimeResponse,
+) -> @codex-code-mode-protocol@.RuntimeResponse {
+    match move response {
+        .Yielded { cell_id, content_items, code_mode_host_duration } => .Yielded {
+            cell_id: public_cell_id(generation, cell_id),
+            content_items: move content_items,
+            code_mode_host_duration,
+        },
+        .Terminated { cell_id, content_items, code_mode_host_duration } => .Terminated {
+            cell_id: public_cell_id(generation, cell_id),
+            content_items: move content_items,
+            code_mode_host_duration,
+        },
+        .Result { cell_id, content_items, result_buffered_for, error_text, code_mode_host_duration } => .Result {
+            cell_id: public_cell_id(generation, cell_id),
+            content_items: move content_items,
+            result_buffered_for,
+            error_text: move error_text,
+            code_mode_host_duration,
+        },
+    }
+}
+
+pub fn public_wait_outcome(
+    generation: u64,
+    move outcome: @codex-code-mode-protocol@.WaitOutcome,
+) -> @codex-code-mode-protocol@.WaitOutcome {
+    match move outcome {
+        .LiveCell(resp) => .LiveCell(public_runtime_response(generation, move resp)),
+        .MissingCell(resp) => .MissingCell(public_runtime_response(generation, move resp)),
+    }
+}
+
+pub fn public_started_cell(
+    generation: u64,
+    move started: @codex-code-mode-protocol@.StartedCell,
+) -> @codex-code-mode-protocol@.StartedCell {
+    if generation == 1 {
+        return move started
+    }
+    let mapped_id = public_cell_id(generation, started.cell_id)
+    let res = started.initial_response()
+    match move res {
+        .Ok(resp) => @codex-code-mode-protocol@.StartedCell.from_response(
+            move mapped_id,
+            public_runtime_response(generation, move resp),
+        ),
+        .Err(err) => @codex-code-mode-protocol@.StartedCell.from_result(
+            move mapped_id,
+            .Err(move err),
+        ),
+    }
+}
+
+pub fn generation_invoke_tool(
+    generation: u64,
+    move invocation: @codex-code-mode-protocol@.CodeModeNestedToolCall,
+) -> @codex-code-mode-protocol@.CodeModeNestedToolCall {
+    invocation.cell_id = public_cell_id(generation, invocation.cell_id)
+    move invocation
+}

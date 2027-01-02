@@ -1,0 +1,149 @@
+// Core constants, errors, and service failure classification for codex-voice-host.
+
+pub const BUILD_COMMIT: str = "dev"
+pub const DEVICE_SERVICE_INTERVAL_MS: u64 = 5
+pub const DEVICE_SERVICE_INTERVAL_NS: u64 = 5_000_000
+pub const OPUS_PAYLOAD_TYPE: u8 = 111
+pub const SEND_TIMEOUT_MS: u64 = 100
+pub const SEND_TIMEOUT_NS: u64 = 100_000_000
+pub const MAX_CAPTURE_AGE_NS: u64 = 1_000_000_000
+pub const LINUX_48K_PERIOD: u32 = 3840
+pub const BLOCK: u64 = 256
+pub const QUEUE_CAPACITY: u64 = 32
+pub const MAX_CALLBACK_FRAMES: u64 = 8192
+pub const CAPTURE_GAP_TOLERANCE_NS: u64 = 20_000_000
+pub const LINUX_48K_LIMIT: u32 = 7935
+pub const PROCESSING_BLOCK: u64 = 480
+pub const OPUS_FRAME_SAMPLES: u64 = 960
+pub const MAX_PROCESSING_DELAY_MS: u64 = 500
+pub const MAX_PROCESSING_DELAY_NS: u64 = 500_000_000
+pub const PROCESSING_LATE: str = "voice processing fell behind"
+pub const MAX_REMOTE_CHANNELS: u64 = 32
+pub const MAX_REMOTE_CANDIDATES: u64 = 32
+pub const MAX_INBOUND_STREAMS: u64 = 32
+pub const INCOMING_MAX_PACKETS: u64 = 64
+pub const INCOMING_MAX_BYTES: u64 = 2 * 1024 * 1024
+pub const INCOMING_MAX_PACKET_BYTES: u64 = 64 * 1024
+
+/// Fixed local media service failures for diagnostics without native error text.
+@derive(std.Eq, Copy)
+pub enum ServiceFailure {
+    Playout,
+    Render,
+    Capture,
+    Device,
+    Send,
+}
+
+pub fn ServiceFailure.display(f: ServiceFailure) -> str {
+    match f {
+        .Playout => "audio playout failed",
+        .Render => "audio rendering failed",
+        .Capture => "audio capture processing failed",
+        .Device => "audio device failed",
+        .Send => "voice audio send failed",
+    }
+}
+
+pub fn ServiceFailure.exit_stage(f: ServiceFailure) -> @codex-realtime-webrtc@.HelperExitStage {
+    match f {
+        .Playout => .Playout,
+        .Render => .Render,
+        .Capture => .Capture,
+        .Device => .Device,
+        .Send => .Send,
+    }
+}
+
+impl std.Show for ServiceFailure {
+    fn show(x: Self, mut out: str) {
+        out.push(x.display())
+    }
+}
+
+@derive(std.Eq)
+pub struct VoiceHostError {
+    pub message: str,
+    pub service_failure: Option<ServiceFailure> = .None,
+}
+
+pub fn vh_err(message: str) -> VoiceHostError {
+    VoiceHostError { message: message.clone(), service_failure: .None }
+}
+
+pub fn vh_service_err(failure: ServiceFailure) -> VoiceHostError {
+    VoiceHostError { message: failure.display(), service_failure: .Some(failure) }
+}
+
+fn vh_is_finite_f32(x: f32) -> bool {
+    let bits = std.f32.to_bits(x)
+    ((bits >> 23) & 0xFFu32) != 0xFFu32
+}
+
+fn vh_abs_f32(x: f32) -> f32 {
+    if x < 0.0f32 { -x } else { x }
+}
+
+fn vh_clamp_f32(x: f32, lo: f32, hi: f32) -> f32 {
+    if x < lo { return lo }
+    if x > hi { return hi }
+    x
+}
+
+fn vh_secs_to_ns(secs: f64) -> u64 {
+    if secs <= 0.0 { return 0 }
+    let ns = secs * 1_000_000_000.0
+    ns.to_u64()
+}
+
+fn vh_sat_sub_u64(a: u64, b: u64) -> u64 {
+    if a > b { a - b } else { 0 }
+}
+
+fn vh_div_ceil_u64(n: u64, d: u64) -> u64 {
+    if n == 0 { return 0 }
+    (n - 1) / d + 1
+}
+
+/// Merge sort for Vec<u64>, O(n log n), zero O(n^2) loops.
+fn vh_sort_u64(xs: Vec<u64>) -> Vec<u64> {
+    let n = xs.len()
+    if n <= 1 {
+        return xs.clone()
+    }
+    let mid = n / 2
+    let left = Vec.with_capacity<u64>(mid)
+    let right = Vec.with_capacity<u64>(n - mid)
+    let i: u64 = 0
+    while i < mid {
+        left.push(xs[i])
+        i += 1
+    }
+    while i < n {
+        right.push(xs[i])
+        i += 1
+    }
+    let sl = vh_sort_u64(left)
+    let sr = vh_sort_u64(right)
+    let out = Vec.with_capacity<u64>(n)
+    let a: u64 = 0
+    let b: u64 = 0
+    while a < sl.len() && b < sr.len() {
+        if sl[a] <= sr[b] {
+            out.push(sl[a])
+            a += 1
+        } else {
+            out.push(sr[b])
+            b += 1
+        }
+    }
+    while a < sl.len() {
+        out.push(sl[a])
+        a += 1
+    }
+    while b < sr.len() {
+        out.push(sr[b])
+        b += 1
+    }
+    move out
+}

@@ -1,0 +1,583 @@
+namespace codex_config
+
+test "toml 1.0 parser handles tables, inline tables, arrays of tables, literals and errors" {
+    let raw = r#"
+# Top comment
+model = "gpt-5.4"
+count = 0x2a
+ratio = 3.5
+enabled = true
+tags = ["alpha", 'beta\nlit']
+inline = { a = 1, b = "two", }
+
+[section.sub]
+multiline = """
+hello
+world"""
+
+[[items]]
+name = "first"
+
+[[items]]
+name = "second"
+"#
+    let val = parse_toml_str(raw)?
+    assert val.get("model") == .Some(.String("gpt-5.4"))
+    assert val.get("count") == .Some(.Integer(42))
+    assert val.get("enabled") == .Some(.Boolean(true))
+    assert opt_get(val.get("inline"), "a") == .Some(.Integer(1))
+    assert opt_get(opt_get(val.get("section"), "sub"), "multiline") == .Some(.String("hello\nworld"))
+    assert val.get("items") is .Some(.Array(_))
+    if val.get("items") is .Some(.Array(items)) {
+        assert items.len() == 2
+        assert items[0].get("name") == .Some(.String("first"))
+        assert items[1].get("name") == .Some(.String("second"))
+    }
+
+    // Duplicate key must be rejected
+    assert (try parse_toml_str("a = 1\na = 2\n")) is .Err(_)
+    // Extending inline table must be rejected
+    assert (try parse_toml_str("a = { b = 1 }\na.c = 2\n")) is .Err(_)
+}
+
+priv fn opt_get(opt: Option<TomlValue>, key: str) -> Option<TomlValue> {
+    let .Some(v) = opt else { return .None }
+    match v.get(key) {
+        .Some(child) => .Some(child.clone()),
+        .None => .None,
+    }
+}
+
+test "toml spans and formatted config errors pinpoint exact line and column" {
+    let raw = "model = \"gpt-5\"\n[tui]\nmax_conversation_width = 10\n"
+    let span = toml_span_for_key_path(raw, ["tui", "max_conversation_width"])
+    assert span is .Some(_)
+    if span is .Some(s) {
+        let range = text_range_from_span(raw, s.0, s.1)
+        assert range.start.line == 3
+        assert range.start.column == 1
+    }
+    let err = config_error_from_toml("/tmp/config.toml", raw, TomlError.at("too narrow", 22, 49))
+    let formatted = format_config_error(err, raw)
+    assert formatted.contains("/tmp/config.toml")
+    assert formatted.contains("too narrow")
+}
+
+test "version_for_toml is canonical and independent of table key order" {
+    let a = parse_toml_str("b = 2\na = 1\n[nested]\nz = true\ny = [1, 2, 3]\n")?
+    let b = parse_toml_str("[nested]\ny = [1, 2, 3]\nz = true\n")?
+    let c = parse_toml_str("a = 1\nb = 2\n[nested]\ny = [1, 2, 3]\nz = true\n")?
+    let va = version_for_toml(a)
+    let vb = version_for_toml(b)
+    let vc = version_for_toml(c)
+    assert va == vc
+    assert va != vb
+    assert va.len() == 71
+    assert va.starts_with("sha256:")
+}
+
+test "merge_toml_values normalizes key aliases across base and overlay" {
+    let base = parse_toml_str("[tui]\nwhimsy = true\n[memories]\nno_memories_if_mcp_or_web_search = true\n[agents]\nmax_threads = 4\n")?
+    let overlay = parse_toml_str("[tui.effects]\nstarfield = false\n[memories]\nmax_unused_days = 15\n[agents]\nmax_concurrent_threads_per_session = 8\n")?
+    merge_toml_values(mut base, overlay)
+    assert opt_get(opt_get(base.get("tui"), "effects"), "starfield") == .Some(.Boolean(false))
+    assert opt_get(base.get("tui"), "whimsy") is .None
+    assert opt_get(base.get("memories"), "disable_on_external_context") == .Some(.Boolean(true))
+    assert opt_get(base.get("memories"), "no_memories_if_mcp_or_web_search") is .None
+    assert opt_get(base.get("agents"), "max_concurrent_threads_per_session") == .Some(.Integer(8))
+    assert opt_get(base.get("agents"), "max_threads") is .None
+}
+
+test "merge_toml_values handles structured feature toggles and status_line_provider atomically" {
+    let base = parse_toml_str("[features.guardianv2]\nenabled = true\nmode = \"strict\"\n[tui.status_line_provider]\nserver = \"s1\"\ntool = \"t1\"\n")?
+    let overlay = parse_toml_str("[features]\nguardianv2 = false\n[tui]\nstatus_line_provider = \"default\"\n")?
+    merge_toml_values(mut base, overlay)
+    assert opt_get(opt_get(base.get("features"), "guardianv2"), "enabled") == .Some(.Boolean(false))
+    assert opt_get(opt_get(base.get("features"), "guardianv2"), "mode") == .Some(.String("strict"))
+    assert opt_get(base.get("tui"), "status_line_provider") == .Some(.String("default"))
+}
+
+test "build_cli_overrides_layer builds nested tables and structured feature toggles" {
+    let overrides: Vec<(str, TomlValue)> = [
+        ("model", TomlValue.String("gpt-5.4")),
+        ("features.code_mode", TomlValue.Boolean(true)),
+        ("tui.animations", TomlValue.Boolean(false)),
+    ]
+    let layer = build_cli_overrides_layer(overrides)
+    assert layer.get("model") == .Some(.String("gpt-5.4"))
+    assert opt_get(layer.get("features"), "code_mode") == .Some(.Boolean(true))
+    assert opt_get(layer.get("tui"), "animations") == .Some(.Boolean(false))
+}
+
+test "shell_environment_policy validation rejects mixed filters/legacy and case-insensitive duplicates" {
+    let valid = toml_parse_typed<ShellEnvironmentPolicyToml>("inherit = \"core\"\n[filters]\n\"AWS_*\" = \"exclude\"\nPATH = \"include\"\n")?
+    let pol = valid.into_policy()
+    assert pol.inherit == .Core
+    assert pol.exclude.len() == 1
+    assert pol.include_only.len() == 1
+
+    // Mixing filters with legacy exclude must fail
+    assert (try toml_parse_typed<ShellEnvironmentPolicyToml>("exclude = [\"FOO\"]\n[filters]\nBAR = \"exclude\"\n")) is .Err(_)
+    // Case-insensitive duplicate in filters must fail
+    assert (try toml_parse_typed<ShellEnvironmentPolicyToml>("[filters]\nfoo = \"include\"\nFOO = \"exclude\"\n")) is .Err(_)
+    // Layer displacement: overlay filters displaces base exclude/include_only
+    let base = parse_toml_str("[shell_environment_policy]\nexclude = [\"SECRET*\"]\n")?
+    let ov = parse_toml_str("[shell_environment_policy.filters]\nPATH = \"include\"\n")?
+    merge_toml_values(mut base, ov)
+    assert opt_get(base.get("shell_environment_policy"), "exclude") is .None
+    assert opt_get(opt_get(base.get("shell_environment_policy"), "filters"), "PATH") == .Some(.String("include"))
+}
+
+test "ConfigLayerSource precedence ordering and status_line_provider filtering" {
+    provide { std.sys.SystemEnv } {
+    let f = codex_utils_absolute_path.AbsolutePathBuf.from_absolute_path_checked("/tmp/config.toml")?
+    let pkg = ConfigLayerSource.PackagedDefaults { file: f.clone() }
+    let mdm = ConfigLayerSource.Mdm { domain: "com.openai", key: "cfg" }
+    let sys = ConfigLayerSource.System { file: f.clone() }
+    let ent = ConfigLayerSource.EnterpriseManaged { id: "e1", name: "Corp" }
+    let usr = ConfigLayerSource.User { file: f.clone(), profile: .None }
+    let usr_prof = ConfigLayerSource.User { file: f.clone(), profile: .Some("dev") }
+    let proj = ConfigLayerSource.Project { dot_codex_folder: f.clone() }
+    let sess = ConfigLayerSource.SessionFlags
+    assert pkg.precedence() < mdm.precedence()
+    assert mdm.precedence() < sys.precedence()
+    assert sys.precedence() < ent.precedence()
+    assert ent.precedence() < usr.precedence()
+    assert usr.precedence() < usr_prof.precedence()
+    assert usr_prof.precedence() < proj.precedence()
+    assert proj.precedence() < sess.precedence()
+
+    // Project layer strips tui.status_line_provider
+    let proj_cfg = parse_toml_str("[tui]\nstatus_line_provider = \"default\"\nanimations = false\n")?
+    let eff = proj.effective_values(proj_cfg)
+    assert opt_get(eff.get("tui"), "status_line_provider") is .None
+    assert opt_get(eff.get("tui"), "animations") == .Some(.Boolean(false))
+    }
+}
+
+test "ConfigToml validates forced_chatgpt_workspace_id, model_providers, tui and QuickDial" {
+    let ok = ConfigToml.from_toml_str("model = \"gpt-5.4\"\nforced_chatgpt_workspace_id = \"ws_123\"\n[tui]\nmax_conversation_width = 80\nmouse_scroll_speed = 1.5\n")?
+    assert ok.model == .Some("gpt-5.4")
+    assert ok.forced_chatgpt_workspace_id is .Some(_)
+
+    // Comma in forced_chatgpt_workspace_id must be rejected
+    assert (try ConfigToml.from_toml_str("forced_chatgpt_workspace_id = \"ws_1,ws_2\"\n")) is .Err(_)
+    // Width < 20 must be rejected
+    assert (try ConfigToml.from_toml_str("[tui]\nmax_conversation_width = 10\n")) is .Err(_)
+    // Non-positive mouse_scroll_speed must be rejected
+    assert (try ConfigToml.from_toml_str("[tui]\nmouse_scroll_speed = 0.0\n")) is .Err(_)
+    // Reserved provider id must be rejected
+    assert is_reserved_model_provider_id("openai")
+    assert !is_reserved_model_provider_id("custom-corp")
+
+    // QuickDial validation
+    let good_qd = QuickDial { input: "/review", label: .Some("Review") }
+    good_qd.validate()?
+    let shell_qd = QuickDial { input: "!rm -rf /", label: .None }
+    assert (try shell_qd.validate()) is .Err(_)
+    let empty_qd = QuickDial { input: "   ", label: .None }
+    assert (try empty_qd.validate()) is .Err(_)
+}
+
+test "MemoriesConfig clamps out-of-range values to safe bounds" {
+    let m = MemoriesToml {
+        max_rollouts_per_startup: .Some(999),
+        max_rollout_age_days: .Some(0),
+        min_rollout_idle_hours: .Some(500),
+        min_rate_limit_remaining_percent: .Some(200),
+        max_raw_memories_for_consolidation: .Some(100000),
+        max_unused_days: .Some(9999),
+    }
+    let cfg = MemoriesConfig.from_toml(m)
+    assert cfg.max_rollouts_per_startup <= 128
+    assert cfg.max_rollout_age_days >= 0
+    assert cfg.min_rollout_idle_hours <= 48
+    assert cfg.min_rate_limit_remaining_percent <= 100
+    assert cfg.max_raw_memories_for_consolidation <= 4096
+    assert cfg.max_unused_days <= 365
+}
+
+test "TuiKeymap normalizes chords, leader, aliases and rejects invalid bindings" {
+    let spec = std.json.decode<KeybindingsSpec>("[\"Ctrl-Shift-A\", \"leader c\", \"f12\"]")?
+    assert spec.specs().len() == 3
+    let k1 = std.json.decode<KeybindingSpec>("\"Ctrl-Shift-A\"")?
+    assert k1.as_str() == "ctrl-shift-a"
+    let k2 = std.json.decode<KeybindingSpec>("\"leader C\"")?
+    assert k2.as_str() == "leader c"
+    let k3 = std.json.decode<KeybindingSpec>("\"F24\"")?
+    assert k3.as_str() == "f24"
+
+    // Plus separator rejected (must use dash)
+    assert (try std.json.decode<KeybindingSpec>("\"Ctrl+Shift+A\"")) is .Err(_)
+
+    // Duplicate modifiers rejected
+    assert (try std.json.decode<KeybindingSpec>("\"ctrl-ctrl-a\"")) is .Err(_)
+    // F25 rejected
+    assert (try std.json.decode<KeybindingSpec>("\"f25\"")) is .Err(_)
+    // Unicode format character (U+200B ZWSP) rejected
+    assert (try std.json.decode<KeybindingSpec>("\"a\u{200b}\"")) is .Err(_)
+    // 3-stroke chord rejected
+    assert (try std.json.decode<KeybindingSpec>("\"ctrl-a ctrl-b ctrl-c\"")) is .Err(_)
+    let _ = spec
+}
+
+test "McpServerConfig validates stdio/http exclusivity, oauth, and requirements matching" {
+    let stdio_cfg = toml_parse_typed<McpServerConfig>("command = \"npx\"\nargs = [\"-y\", \"server\"]\nenv_vars = [\"HOME\"]\n")?
+    assert stdio_cfg.transport is .Stdio { .. }
+    assert stdio_cfg.can_defer_stdio_startup()
+
+    let http_cfg = toml_parse_typed<McpServerConfig>("url = \"https://mcp.example.com/v1\"\nauth = \"ema_auth\"\n[oauth]\nclient_id = \"cid\"\nclient_secret = \"sec\"\ntoken_endpoint_auth_method = \"client_secret_post\"\n")?
+    assert http_cfg.transport is .StreamableHttp { .. }
+    assert !http_cfg.can_defer_stdio_startup()
+
+    // Mixing command and url rejected
+    assert (try toml_parse_typed<McpServerConfig>("command = \"npx\"\nurl = \"https://mcp.example.com\"\n")) is .Err(_)
+    // client_secret without client_id rejected
+    assert (try toml_parse_typed<McpServerConfig>("url = \"https://mcp.example.com\"\n[oauth]\nclient_secret = \"sec\"\n")) is .Err(_)
+    // token_endpoint_auth_method without ema_auth rejected
+    assert (try toml_parse_typed<McpServerConfig>("url = \"https://mcp.example.com\"\n[oauth]\nclient_id = \"cid\"\nclient_secret = \"sec\"\ntoken_endpoint_auth_method = \"client_secret_post\"\n")) is .Err(_)
+
+    // Requirements matching
+    let req = codex_protocol.McpServerRequirement.Url(.Exact("https://mcp.example.com/v1"))
+    assert http_cfg.matches_requirement(req)
+}
+
+test "PermissionsToml.resolve_profile handles inheritance, normalization and cycle detection" {
+    let raw = r#"
+[base.network.domains]
+"Example.COM." = "allow"
+"blocked.example.com" = "deny"
+
+[child]
+extends = "base"
+[child.network.domains]
+"api.example.com" = "allow"
+
+[cyc_a]
+extends = "cyc_b"
+[cyc_b]
+extends = "cyc_a"
+"#
+    let perms = toml_parse_typed<PermissionsToml>(raw)?
+    let resolved = perms.resolve_profile("child")?
+    assert resolved.network is .Some(_)
+    if resolved.network is .Some(net) {
+        if net.domains is .Some(doms) {
+            let allowed = doms.allowed_domains()
+            assert allowed is .Some(_)
+            if allowed is .Some(list) {
+                assert list.len() == 2
+            }
+        }
+    }
+    // Cycle detection
+    assert (try perms.resolve_profile("cyc_a")) is .Err(_)
+    // Undefined profile
+    assert (try perms.resolve_profile("missing")) is .Err(_)
+}
+
+test "NetworkMitmToml validates version and action definitions" {
+    let ok = toml_parse_typed<NetworkMitmToml>(r#"
+version = 2
+[actions.add_hdr]
+strip_request_headers = ["X-Old"]
+inject_request_headers = [{ name = "X-Test", secret_file = "/run/secrets/tok" }]
+[hooks.inject]
+host = "api.example.com"
+action = ["add_hdr"]
+"#)?
+    ok.validate_action_definitions()?
+    assert ok.to_runtime_hooks().len() == 1
+
+    // Wrong version rejected during deserialization
+    assert (try toml_parse_typed<NetworkMitmToml>("version = 1\n")) is .Err(_)
+}
+
+test "Constrained enforces allow_only, with_allowed_set, and deny rules" {
+    let c = Constrained.allow_only<str>("strict", "mode")
+    assert c.get() == "strict"
+    assert (try c.set("relaxed", "relaxed")) is .Err(_)
+    c.set("strict", "strict")?
+
+    let s = Constrained.with_allowed_set<str>("a", ["a", "b"], "choice", "[\"a\",\"b\"]", .Unknown)?
+    s.set("b", "b")?
+    assert s.get() == "b"
+    assert (try s.set("c", "c")) is .Err(_)
+    s.set("a", "a")?
+    s.add_deny_rule("b", "choice", "blocked", .Unknown, "a")?
+    assert (try s.set("b", "b")) is .Err(_)
+}
+
+test "compose_requirements_for_hostname merges layers, filters remote sandbox, and detects conflicts" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs } {
+    let sys_file = codex_utils_absolute_path.AbsolutePathBuf.from_absolute_path_checked("/etc/codex/requirements.toml")?
+    let l1 = RequirementsLayerEntry.from_toml(
+        .SystemRequirementsToml { file: sys_file },
+        r#"
+allowed_approval_policies = ["on-request", "never"]
+[[remote_sandbox_config]]
+hostname_patterns = ["*.prod.internal"]
+allowed_sandbox_modes = ["read-only"]
+"#,
+    )
+    let l2 = RequirementsLayerEntry.from_toml(
+        .EnterpriseManaged { id: "ent1", name: "Corp" },
+        r#"
+allowed_approval_policies = ["never"]
+"#,
+    )
+    let composed = compose_requirements_for_hostname([l1, l2], .Some("box1.prod.internal"))?
+    assert composed is .Some(_)
+    if composed is .Some(ws) {
+        let reqs = ConfigRequirements.from_with_sources(ws)?
+        assert reqs.approval_policy.value.get() == .Never
+        assert (try reqs.approval_policy.value.set(.OnRequest, "on-request")) is .Err(_)
+        assert reqs.allowed_sandbox_modes_for_profile is .Some(_)
+    }
+
+    // Gateway only permitted in local managed requirements (not EnterpriseManaged)
+    let bad_gw = RequirementsLayerEntry.from_toml(
+        .EnterpriseManaged { id: "ent2", name: "Corp" },
+        "[gateway]\nbase_url = \"https://gw.example.com\"\n",
+    )
+    assert (try compose_requirements([bad_gw])) is .Err(_)
+    }
+}
+
+test "RequirementsExecPolicyToml parses rules and rejects allow decision" {
+    let ok = toml_parse_typed<RequirementsExecPolicyToml>(r#"
+[[prefix_rules]]
+pattern = [{ token = "rm" }, { token = "-rf" }]
+decision = "forbidden"
+justification = "no recursive deletes"
+"#)?
+    let pol = ok.to_policy()?
+    let _ = pol
+
+    let bad = toml_parse_typed<RequirementsExecPolicyToml>(r#"
+[[prefix_rules]]
+pattern = [{ token = "ls" }]
+decision = "allow"
+"#)?
+    assert (try bad.to_policy()) is .Err(_)
+}
+
+test "ManagedAuthPolicy enforces login methods and workspace intersection" {
+    let policy = ManagedAuthPolicy {
+        allowed_login_methods: .Some([.Chatgpt]),
+        allowed_chatgpt_workspaces: .Some(["ws_a", "ws_b"]),
+    }
+    assert policy.allows_login_method(.Chatgpt, .None, .None)
+    assert !policy.allows_login_method(.Api, .None, .None)
+    let eff = policy.effective_chatgpt_workspaces(.Some(["ws_b", "ws_c"]))
+    assert eff == .Some(["ws_b"])
+}
+
+test "exact_requirement_for_config_path and ApplicationStorageRequirementsToml" {
+    let req = toml_parse_typed<ConfigRequirementsToml>(r#"
+model_provider = "openai"
+[application.storage]
+default_project_parent = "/srv/projects"
+"#)?
+    assert req.exact_requirement_for_config_path(["model_provider"]) == .Some("model_provider")
+    assert req.exact_requirement_for_config_path(["desktop", "defaultProjectParent"]) == .Some("desktop.defaultProjectParent")
+    assert req.exact_requirement_for_config_path(["tui", "theme"]) is .None
+
+    let cfg = ConfigToml {}
+    if req.application is .Some(app) {
+        if app.storage is .Some(st) {
+            st.apply_to_config(mut cfg)
+        }
+    }
+    assert cfg.desktop is .Some(_)
+}
+
+test "ConfigLayerStack sorts by precedence, tracks origins, and rejects project network.mitm" {
+    provide { std.sys.SystemEnv } {
+    let f_user = codex_utils_absolute_path.AbsolutePathBuf.from_absolute_path_checked("/home/u/.codex/config.toml")?
+    let f_sys = codex_utils_absolute_path.AbsolutePathBuf.from_absolute_path_checked("/etc/codex/config.toml")?
+    let f_proj = codex_utils_absolute_path.AbsolutePathBuf.from_absolute_path_checked("/work/repo/.codex")?
+
+    let e_user = ConfigLayerEntry.new(.User { file: f_user.clone(), profile: .None }, parse_toml_str("model = \"user-model\"\n")?)
+    let e_sys = ConfigLayerEntry.new(.System { file: f_sys.clone() }, parse_toml_str("model = \"sys-model\"\nlog_dir = \"/var/log\"\n")?)
+    let e_sess = ConfigLayerEntry.new(.SessionFlags, parse_toml_str("model = \"cli-model\"\n")?)
+
+    // Unsorted layers must be rejected (matching Rust verify_layer_ordering)
+    assert (try ConfigLayerStack.new([e_sess.clone(), e_user.clone(), e_sys.clone()], ConfigRequirements.default(), ConfigRequirementsToml.default())) is .Err(_)
+
+    let stack = ConfigLayerStack.new([e_sys, e_user, e_sess], ConfigRequirements.default(), ConfigRequirementsToml.default())?
+    let ordered = stack.layers_low_to_high()
+    assert ordered.len() == 3
+    assert ordered[0].name is .System { .. }
+    assert ordered[1].name is .User { .. }
+    assert ordered[2].name is .SessionFlags
+
+    let eff = stack.effective_config()
+    assert eff.get("model") == .Some(.String("cli-model"))
+    assert eff.get("log_dir") == .Some(.String("/var/log"))
+
+    let origins = stack.origins()
+    assert origins.lookup("model") is .Some(_)
+    if origins.lookup("model") is .Some(m) {
+        assert m.name is .SessionFlags
+    }
+    if origins.lookup("log_dir") is .Some(m) {
+        assert m.name is .System { .. }
+    }
+
+    // Project layer defining network.mitm must be rejected
+    let bad_proj = ConfigLayerEntry.new(
+        .Project { dot_codex_folder: f_proj },
+        parse_toml_str("[permissions.dev.network.mitm]\nversion = 2\n")?,
+    )
+    assert (try ConfigLayerStack.new([bad_proj], ConfigRequirements.default(), ConfigRequirementsToml.default())) is .Err(_)
+    }
+}
+
+test "resolve_permission_config and effective_sandbox_mode" {
+    assert effective_sandbox_mode(.WorkspaceWrite, .Windows, .Disabled) == .ReadOnly
+    assert effective_sandbox_mode(.WorkspaceWrite, .Linux, .Disabled) == .WorkspaceWrite
+
+    let cfg = ConfigToml.from_toml_str("sandbox_mode = \"workspace-write\"\n")?
+    let legacy = resolve_permission_config(cfg, .None, .None)?
+    assert legacy is .Legacy { mode: .WorkspaceWrite, .. }
+
+    let named_cfg = ConfigToml.from_toml_str("default_permissions = \"dev\"\n[permissions.dev.network.domains]\n\"example.com\" = \"allow\"\n")?
+    let named = resolve_permission_config(named_cfg, .None, .None)?
+    assert named == .Named { id: "dev" }
+}
+
+test "ProjectTrustLookup resolves trusted and untrusted projects" {
+    let cfg = ConfigToml.from_toml_str("[projects.\"/work/repo\"]\ntrust_level = \"trusted\"\n[projects.\"/work/untrusted\"]\ntrust_level = \"untrusted\"\n")?
+    let lk1 = ProjectTrustLookup.from_paths(.Posix, ProjectTrustPath { original: "/work/repo", canonical: .None }, .None)
+    let p1 = cfg.get_active_project_for_lookup(lk1)
+    assert p1 is .Some(_)
+    if p1 is .Some(pc) { assert pc.is_trusted() }
+
+    let lk2 = ProjectTrustLookup.from_paths(.Posix, ProjectTrustPath { original: "/work/untrusted", canonical: .None }, .None)
+    let p2 = cfg.get_active_project_for_lookup(lk2)
+    assert p2 is .Some(_)
+    if p2 is .Some(pc) { assert pc.is_untrusted() }
+}
+
+test "skills bundled flag and SkillConfigRules resolution from ConfigLayerStack" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs } {
+    let f = codex_utils_absolute_path.AbsolutePathBuf.from_absolute_path_checked("/home/u/.codex/config.toml")?
+    let e = ConfigLayerEntry.new(
+        .User { file: f, profile: .None },
+        parse_toml_str("[skills.bundled]\nenabled = false\n[[skills.config]]\nname = \"alpha\"\nenabled = false\n")?,
+    )
+    let stack = ConfigLayerStack.new([e], ConfigRequirements.default(), ConfigRequirementsToml.default())?
+    assert !stack.bundled_skills_enabled_from_stack()
+    let rules = stack.skill_config_rules_from_stack(.None)
+    assert rules.entries.len() == 1
+    let uri = codex_utils_path_uri.PathUri.parse("file:///skills/alpha/SKILL.md")?
+    let disabled = rules.resolve_disabled_paths([("alpha", uri.clone())])
+    assert disabled.len() == 1
+    assert disabled[0] == uri
+    }
+}
+
+test "CloudConfigBundle.to_layers and ThreadConfigLoader variants" {
+    let bundle = CloudConfigBundle {
+        revision: .Some("rev-1"),
+        config: CloudConfigTomlBundle {
+            fragments: [CloudConfigFragment { id: "f1", name: .Some("Org"), contents: "model = \"gpt-5.4\"\n" }],
+        },
+        requirements: CloudRequirementsTomlBundle {
+            fragments: [CloudRequirementsFragment { id: "r1", name: .Some("Policy"), contents: "allowed_approval_policies = [\"never\"]\n" }],
+        },
+    }
+    let layers = bundle.to_layers()?
+    assert layers.config_layers.len() == 1
+    assert layers.requirements_layers.len() == 1
+
+    let ctx = ThreadConfigContext { thread_id: "t-1" }
+    let noop = ThreadConfigLoader.Noop(NoopThreadConfigLoader {})
+    assert noop.load_session(ctx)? is .None
+    let st = ThreadConfigLoader.Static(StaticThreadConfigLoader {
+        session: .Some(SessionThreadConfig { config: parse_toml_str("model = \"s\"\n")? }),
+        user: .None,
+    })
+    assert st.load_session(ctx)? is .Some(_)
+    let rem = ThreadConfigLoader.Remote(RemoteThreadConfigLoader { endpoint: "https://example.invalid" })
+    assert (try rem.load_session(ctx)) is .Err(_)
+}
+
+test "marketplace and plugin edits preserve comments and perform atomic round-trips" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs } {
+    let tmp = std.test.TempDir.with_prefix("codex-config-edits-")?
+    defer std.test.TempDir.close_quiet(move tmp)
+    let tmp_base = tmp.path()
+    let home = codex_utils_absolute_path.AbsolutePathBuf.from_absolute_path(tmp_base)?
+
+    // Seed config.toml with user comment
+    let cfg_file = "${tmp_base}/config.toml"
+    codex_utils_path.write_atomically(cfg_file, "# Keep this header comment\nmodel = \"gpt-5.4\"\n")?
+
+    record_user_marketplace(home, "corp-mp", MarketplaceConfigUpdate {
+        source_type: .Some("git"),
+        source: .Some("https://git.example.com/mp.git"),
+        ref_name: .Some("main"),
+        sparse_paths: .Some(["plugins/a"]),
+    })?
+    set_user_plugin_enabled(home, "my-plugin@corp-mp", true)?
+
+    let after = std.sys.Fs.read(cfg_file)?
+    let text = std.text.from_utf8_slice(after) catch { _ => "" }
+    assert text.contains("# Keep this header comment")
+    assert text.contains("[marketplaces.corp-mp]")
+    assert text.contains("source_type = \"git\"")
+    assert text.contains("[plugins.\"my-plugin@corp-mp\"]")
+    assert text.contains("enabled = true")
+
+    // Case-sensitive mismatch must return NameCaseMismatch, missing returns NotFound
+    assert remove_user_marketplace_config(home, "CORP-MP")? == .NameCaseMismatch { configured_name: "corp-mp" }
+    assert remove_user_marketplace_config(home, "no-such-mp")? == .NotFound
+    assert remove_user_marketplace_config(home, "corp-mp")? == .Removed
+    assert clear_user_plugin(home, "my-plugin@corp-mp")?
+    assert !clear_user_plugin(home, "my-plugin@corp-mp")?
+    }
+}
+
+test "load_config_layers_state loads user and trusted/untrusted project layers" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs } {
+    let tmp = std.test.TempDir.with_prefix("codex-config-loader-")?
+    defer std.test.TempDir.close_quiet(move tmp)
+    let tmp_base = tmp.path()
+    let home_dir = "${tmp_base}/home"
+    let repo_dir = "${tmp_base}/repo"
+    std.sys.Fs.make_dir_all(home_dir)?
+    std.sys.Fs.make_dir_all("${repo_dir}/.git")?
+    std.sys.Fs.make_dir_all("${repo_dir}/.codex")?
+    codex_utils_path.write_atomically("${home_dir}/config.toml", "model = \"user-m\"\n[projects.\"${repo_dir}\"]\ntrust_level = \"trusted\"\n")?
+    codex_utils_path.write_atomically("${repo_dir}/.codex/config.toml", "model = \"project-m\"\n")?
+
+    let home = codex_utils_absolute_path.AbsolutePathBuf.from_absolute_path(home_dir)?
+    let cwd = codex_utils_absolute_path.AbsolutePathBuf.from_absolute_path(repo_dir)?
+    let stack = load_config_layers_state(
+        home,
+        .Some(cwd),
+        [],
+        LoaderOverrides {
+            managed_config_path: .Some("${tmp_base}/nonexistent_sys.toml"),
+            managed_config_requirements_path: .Some("${tmp_base}/nonexistent_req.toml"),
+        },
+    )?
+    let eff = stack.effective_config()
+    assert eff.get("model") == .Some(.String("project-m"))
+    }
+}
+
+test "canonicalize sorts JSON object keys recursively and wildmatch/regex work" {
+    let raw = std.json.decode<std.json.Value>("{\"z\":1,\"a\":{\"d\":4,\"b\":2},\"m\":[{\"y\":1,\"x\":0}]}")?
+    let canon = canonicalize(raw)
+    assert std.json.encode(canon) == "{\"a\":{\"b\":2,\"d\":4},\"m\":[{\"x\":0,\"y\":1}],\"z\":1}"
+
+    assert wildmatch_ci("*.Example.COM", "api.example.com")
+    assert !wildmatch_ci("*.example.com", "example.org")
+    regex_validate("^https://[a-z0-9.-]+/mcp$")?
+    assert regex_full_match("^https://[a-z0-9.-]+/mcp$", "https://srv-1.example.com/mcp")
+    assert !regex_full_match("^https://[a-z0-9.-]+/mcp$", "http://srv-1.example.com/mcp")
+    assert (try regex_validate("[unclosed")) is .Err(_)
+}

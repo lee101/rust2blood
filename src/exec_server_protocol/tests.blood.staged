@@ -1,0 +1,255 @@
+namespace codex_exec_server_protocol
+
+test "process_id round-trips transparent json and display" {
+    let pid = ProcessId.new("proc-42")
+    assert pid.as_str() == "proc-42"
+    assert pid.display() == "proc-42"
+    let encoded = std.json.encode(pid)
+    assert encoded == "\"proc-42\""
+    let decoded = std.json.decode<ProcessId>(encoded)?
+    assert decoded == pid
+    assert decoded.into_inner() == "proc-42"
+}
+
+test "byte_chunk preserves base64 encoding and owned bytes" {
+    let chunk = ByteChunk.from_bytes([0u8, 255u8, 10u8])
+    let encoded = std.json.encode(chunk)
+    assert encoded == "\"AP8K\""
+    let decoded = std.json.decode<ByteChunk>(encoded)?
+    assert decoded == chunk
+    let owned = decoded.into_inner()
+    assert owned == [0u8, 255u8, 10u8]
+}
+
+test "jsonrpc_message round-trips all four variants" {
+    let req = JSONRPCMessage.Request(JSONRPCRequest {
+        id: .Integer(1),
+        method: "request",
+        params: .Some(std.json.decode<std.json.Value>("{\"items\":[1,2,3]}")?),
+        trace: .None,
+    })
+    let notif = JSONRPCMessage.Notification(JSONRPCNotification {
+        method: "notification",
+        params: .Some(std.json.decode<std.json.Value>("{\"enabled\":true}")?),
+    })
+    let resp = JSONRPCMessage.Response(JSONRPCResponse {
+        id: .String("response"),
+        result: std.json.decode<std.json.Value>("{\"value\":\"ok\"}")?,
+    })
+    let err = JSONRPCMessage.Error(JSONRPCError {
+        error: JSONRPCErrorError {
+            code: -32603,
+            data: .Some(std.json.decode<std.json.Value>("{\"retryable\":false}")?),
+            message: "failed",
+        },
+        id: .Integer(2),
+    })
+    for expected in [req, notif, resp, err] {
+        let encoded = std.json.encode(expected)
+        let actual = std.json.decode<JSONRPCMessage>(encoded)?
+        assert actual == expected
+    }
+}
+
+test "jsonrpc_message round-trips arbitrary precision numbers" {
+    let encoded = "{\"method\":\"numbers\",\"params\":{\"decimal\":1.5,\"exponent\":1e100,\"largeInteger\":18446744073709551616}}"
+    let msg = std.json.decode<JSONRPCMessage>(encoded)?
+    let reencoded = std.json.encode(msg)
+    assert reencoded == encoded
+}
+
+test "jsonrpc_message handles raw value wrapper and enforces value limit" {
+    let raw_ok = "{\"method\":\"raw\",\"params\":{\"$$serde_json::private::RawValue\":\"[0,1]\"}}"
+    let parsed = std.json.decode<JSONRPCMessage>(raw_ok)?
+    let expected = JSONRPCMessage.Notification(JSONRPCNotification {
+        method: "raw",
+        params: .Some(std.json.decode<std.json.Value>("[0,1]")?),
+    })
+    assert parsed == expected
+
+    // Build an array exceeding MAX_JSONRPC_VALUE_NODES (262144)
+    let buf = std.bytes.Bytes.with_capacity(600_000)
+    buf.push_str("{\"method\":\"probe\",\"params\":[")
+    let i: u64 = 0
+    while i < 262_150 {
+        if i != 0 { buf.push_byte(44u8) }
+        buf.push_byte(48u8)
+        i += 1
+    }
+    buf.push_str("]}")
+    let payload = buf.into_str()?
+    match parse_jsonrpc_message(payload) {
+        .Ok(_) => assert false,
+        .Err(err) => assert err.contains("exceeds the limit of 262144 JSON values"),
+    }
+}
+
+test "jsonrpc_message rejects duplicate object keys" {
+    match parse_jsonrpc_message("{\"method\":\"safe\",\"method\":\"dangerous\"}") {
+        .Ok(_) => assert false,
+        .Err(err) => assert err.contains("duplicate JSON object key `method`"),
+    }
+}
+
+test "network_policy request, response, and decision notification wire shapes" {
+    let req = NetworkPolicyRequestParams {
+        process_id: ProcessId.new("process-1"),
+        request: ExecServerNetworkPolicyRequest {
+            protocol: .HttpsConnect,
+            host: "example.com",
+            port: 443,
+        },
+    }
+    let req_json = std.json.encode(req)
+    assert req_json == "{\"processId\":\"process-1\",\"request\":{\"protocol\":\"https_connect\",\"host\":\"example.com\",\"port\":443}}"
+    assert std.json.decode<NetworkPolicyRequestParams>(req_json)? == req
+
+    let allow = NetworkPolicyRequestResponse { decision: .Allow }
+    assert std.json.encode(allow) == "{\"decision\":{\"type\":\"allow\"}}"
+    assert std.json.decode<NetworkPolicyRequestResponse>(std.json.encode(allow))? == allow
+
+    let deny = NetworkPolicyRequestResponse { decision: .Deny { reason: "not_allowed" } }
+    assert std.json.encode(deny) == "{\"decision\":{\"type\":\"deny\",\"reason\":\"not_allowed\"}}"
+    assert std.json.decode<NetworkPolicyRequestResponse>(std.json.encode(deny))? == deny
+
+    let ask = NetworkPolicyRequestResponse { decision: .Ask { reason: "confirm" } }
+    assert std.json.encode(ask) == "{\"decision\":{\"type\":\"ask\",\"reason\":\"confirm\"}}"
+    assert std.json.decode<NetworkPolicyRequestResponse>(std.json.encode(ask))? == ask
+
+    let notif = NetworkPolicyDecisionNotification {
+        process_id: ProcessId.new("process-1"),
+        timestamp: "2026-08-11T12:34:56.789Z",
+        scope: "domain",
+        decision: "deny",
+        source: "baseline_policy",
+        reason: "not_allowed",
+        protocol: .HttpsConnect,
+        host: "example.com",
+        port: 443,
+        method: .Some("CONNECT"),
+        client: .Some("127.0.0.1"),
+        policy_override: false,
+    }
+    let notif_json = std.json.encode(notif)
+    assert std.json.decode<NetworkPolicyDecisionNotification>(notif_json)? == notif
+}
+
+test "environment_capabilities legacy defaults, network_proxy mapping, and skip_serializing_if" {
+    let legacy = std.json.decode<EnvironmentCapabilities>("{}")?
+    assert !legacy.capability_discovery_v2
+    assert !legacy.fs_watch_missing
+    assert !legacy.linux_root_write_preserves_devices
+    let encoded_legacy = std.json.encode(legacy)
+    assert !encoded_legacy.contains("linuxRootWritePreservesDevices")
+    assert !encoded_legacy.contains("credentialMasking")
+    assert encoded_legacy.contains("\"networkProxyLaunch\":false")
+
+    let built_in = std.json.decode<EnvironmentCapabilities>("{\"credentialMasking\":true,\"networkProxyLaunch\":true}")?
+    let np = built_in.network_proxy()
+    assert np.launch
+    assert np.credential_masking == codex_network_proxy.RemoteCredentialMasking.BuiltInOnly
+
+    let custom = std.json.decode<EnvironmentCapabilities>("{\"credentialMasking\":true,\"credentialMaskingCustomProviders\":true}")?
+    assert custom.network_proxy().credential_masking == codex_network_proxy.RemoteCredentialMasking.WithConfiguredProviders
+
+    let disabled = std.json.decode<EnvironmentCapabilities>("{\"credentialMasking\":false,\"credentialMaskingCustomProviders\":true}")?
+    assert disabled.network_proxy().credential_masking == codex_network_proxy.RemoteCredentialMasking.Disabled
+}
+
+test "environment_info accepts legacy payload without cwd and preserves metadata" {
+    let info = std.json.decode<EnvironmentInfo>("{\"shell\":{\"name\":\"zsh\",\"path\":\"/bin/zsh\"}}")?
+    assert info.shell.name == "zsh"
+    assert info.shell.path == "/bin/zsh"
+    assert info.executor_version == "0.0.0"
+    assert info.cwd is .None
+    assert info.platform_os is .None
+    let encoded = std.json.encode(info)
+    assert encoded.contains("\"cwd\":null")
+    assert !encoded.contains("prependPathDirs")
+    assert std.json.decode<EnvironmentInfo>(encoded)? == info
+}
+
+test "environment_info local populates linux capabilities and temp dir" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs, std.sys.SystemProcess, std.sys.SystemStdio } {
+        let info = EnvironmentInfo.local()
+        assert info.executor_version == "0.0.0"
+        assert info.platform_os == .Some("linux")
+        assert info.capabilities.network_proxy_launch
+        assert info.capabilities.capability_discovery_v2
+        assert info.capabilities.linux_root_write_preserves_devices
+        assert info.capabilities.linux_approved_root_write_preserves_restrictions
+        assert !info.capabilities.plugin_reconcile
+        assert !info.capabilities.windows_mxc
+        let rt = std.json.decode<EnvironmentInfo>(std.json.encode(info))?
+        assert rt == info
+    }
+}
+
+test "discover_v2_capabilities request and response round-trip with skip_serializing_if" {
+    let cwd = codex_utils_path_uri.PathUri.parse("file:///workspace")?
+    let req = DiscoverV2CapabilitiesRequest { cwd: cwd.clone(), sandbox: .None, force_reload: false }
+    let wire = std.json.encode(req)
+    assert !wire.contains("forceReload")
+    assert std.json.decode<DiscoverV2CapabilitiesRequest>(wire)? == req
+
+    let refreshed = DiscoverV2CapabilitiesRequest { cwd: cwd.clone(), sandbox: .None, force_reload: true }
+    let wire2 = std.json.encode(refreshed)
+    assert wire2.contains("\"forceReload\":true")
+    assert std.json.decode<DiscoverV2CapabilitiesRequest>(wire2)? == refreshed
+
+    let snap1 = ExecutorCapabilityDiscoveryV2Snapshot {
+        environment_id: "env-1",
+        result: .Ok(DiscoverV2CapabilitiesResponse {}),
+        discovery_id: 1,
+    }
+    let snap2 = ExecutorCapabilityDiscoveryV2Snapshot {
+        environment_id: "env-1",
+        result: .Ok(DiscoverV2CapabilitiesResponse {}),
+        discovery_id: 2,
+    }
+    assert snap1.same_discovery(snap1.clone())
+    assert !snap1.same_discovery(snap2)
+}
+
+test "http_request_params treats omitted and null timeout as none" {
+    let omitted = std.json.decode<HttpRequestParams>("{\"method\":\"GET\",\"url\":\"https://example.test\",\"requestId\":\"req-1\"}")?
+    let null_to = std.json.decode<HttpRequestParams>("{\"method\":\"GET\",\"url\":\"https://example.test\",\"requestId\":\"req-2\",\"timeoutMs\":null}")?
+    let explicit = std.json.decode<HttpRequestParams>("{\"method\":\"GET\",\"url\":\"https://example.test\",\"requestId\":\"req-3\",\"timeoutMs\":1234}")?
+    assert omitted.timeout_ms is .None
+    assert null_to.timeout_ms is .None
+    assert explicit.timeout_ms == .Some(1234)
+    assert omitted.redirect_policy == .Follow
+}
+
+test "exec_response, exited notification, and wire_fs_open legacy compatibility" {
+    let unknown = std.json.decode<ExecResponse>("{\"processId\":\"legacy\"}")?
+    let unsandboxed = std.json.decode<ExecResponse>("{\"processId\":\"current\",\"sandboxType\":\"none\"}")?
+    assert unknown.sandbox_type is .None
+    assert unsandboxed.sandbox_type == .Some(.None)
+
+    let exited = std.json.decode<ExecExitedNotification>("{\"processId\":\"proc-1\",\"seq\":3,\"exitCode\":1}")?
+    assert exited.sandbox_denied is .None
+
+    let open_wire = std.json.decode<WireFsOpenParams>("{\"handleId\":\"legacy-handle\",\"path\":\"file:///tmp/existing.txt\"}")?
+    let resolved = open_wire.try_into_request(|w| {
+        let c = w.cwd() ?? (codex_utils_path_uri.PathUri.parse("file:///tmp") catch { _ => return .Err(JSONRPCErrorError { code: -1, message: "bad" }) })
+        .Ok(w.into_context(c))
+    })
+    assert resolved is .Ok(_)
+    if resolved is .Ok(req) {
+        assert req.mode == .Read
+        assert req.handle_id == "legacy-handle"
+    }
+}
+
+test "process_start_error_data attaches json kind tag and plugin_reconcile denies unknown fields" {
+    let base_err = JSONRPCErrorError { code: -32000, message: "spawn failed" }
+    let attached = ProcessStartErrorData.SpawnNotFound.attach_to(base_err)
+    let encoded = std.json.encode(attached)
+    assert encoded.contains("\"kind\":\"spawnNotFound\"")
+    assert std.json.decode<ProcessStartErrorData>("{\"kind\":\"sandboxUnavailable\"}")? == .SandboxUnavailable
+
+    let ok_reconcile = std.json.decode<PluginReconcileParams>("{}")?
+    assert ok_reconcile == PluginReconcileParams {}
+    assert (try std.json.decode<PluginReconcileParams>("{\"unknown\":1}")) is .Err(_)
+}

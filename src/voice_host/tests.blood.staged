@@ -1,0 +1,329 @@
+namespace codex_voice_host
+
+test "input_channel selects, mixes, deduplicates, and validates channels" {
+    let c1 = codex_realtime_webrtc.ChannelNumber.new(1)?
+    let ch = InputChannel.new(.Some([c1]), 16)?
+    let frame: Vec<f32> = [0.25f32, 0.0f32, 0.8f32, 0.7f32, 0.0f32, 0.0f32, 0.0f32, 0.0f32,
+                           0.0f32, 0.0f32, 0.0f32, 0.0f32, 0.0f32, 0.0f32, 0.0f32, 0.0f32]
+    assert ch.sample_f32(frame) == 0.25f32
+
+    let c2 = codex_realtime_webrtc.ChannelNumber.new(2)?
+    let ch_i16 = InputChannel.new(.Some([c2]), 2)?
+    assert ch_i16.sample_i16([0i16, 16384i16]) == 0.5f32
+
+    let unset = InputChannel.new(.None, 2)?
+    assert unset.sample_f32([0.25f32, 0.75f32]) == 0.5f32
+
+    let dedup = InputChannel.new(.Some([c2, c1, c2]), 4)?
+    assert dedup.indices() == [0u64, 1u64]
+    assert dedup.sample_f32([0.2f32, 0.6f32, 0.9f32, 0.9f32]) == 0.4f32
+
+    let c17 = codex_realtime_webrtc.ChannelNumber.new(17)?
+    assert (try InputChannel.new(.Some([c17]), 16)) is .Err(_)
+    assert (try InputChannel.new(.None, 0)) is .Err(_)
+    assert (try InputChannel.new(.Some([]), 4)) is .Err(_)
+}
+
+priv fn check_clock_at(
+    clock: CaptureClock,
+    origin: StreamInstant,
+    mut b: CaptureBoundary,
+    gen: u64,
+    ticks: u64,
+    cap_ns: u64,
+) -> bool {
+    let pkt = InputStreamTimestamp {
+        callback: StreamInstant.zero(),
+        capture: StreamInstant.from_nanos(cap_ns),
+    }
+    let .Some(ts) = clock.timestamp_at(pkt, ticks) else { return false }
+    let .Some(cb_off) = ts.callback.checked_duration_since(origin) else { return false }
+    let .Some(cap_off) = ts.capture.checked_duration_since(origin) else { return false }
+    b.accepts(gen, cb_off, cap_off)
+}
+
+test "windows_capture_clock normalizes stalled endpoint clock and unmute cutoff" {
+    let clock = CaptureClock.new(3_000_000)?
+    let boundary = CaptureBoundary.new()
+    let origin = StreamInstant.from_millis(990)
+
+    assert !check_clock_at(clock, origin, mut boundary, 0, 1000 * 3000, 990_000_000)
+    assert !check_clock_at(clock, origin, mut boundary, 0, 1010 * 3000, 1000_000_000)
+    assert check_clock_at(clock, origin, mut boundary, 0, 1020 * 3000, 1010_000_000)
+    assert !check_clock_at(clock, origin, mut boundary, 0, 1030 * 3000, 9000_000_000)
+    assert check_clock_at(clock, origin, mut boundary, 0, 1040 * 3000, 1030_000_000)
+
+    // Next unmuted generation initially rejects backlog
+    assert !check_clock_at(clock, origin, mut boundary, 2, 2000 * 3000, 1500_000_000)
+    assert !check_clock_at(clock, origin, mut boundary, 2, 2010 * 3000, 1600_000_000)
+    assert !check_clock_at(clock, origin, mut boundary, 2, 2020 * 3000, 2009_000_000)
+    assert check_clock_at(clock, origin, mut boundary, 2, 2030 * 3000, 2010_000_000)
+
+    // Keeps later endpoint time
+    let clock2 = CaptureClock.new(1_000)?
+    let pkt2 = InputStreamTimestamp {
+        callback: StreamInstant.from_millis(1100),
+        capture: StreamInstant.from_millis(990),
+    }
+    assert clock2.timestamp_at(pkt2, 1000) == .Some(pkt2)
+}
+
+test "device_buffers frame_packer packs blocks, discards capture gaps, and drops suppressed silence" {
+    let q = FrameQueue.new(2)
+    let packer = FramePacker.new()
+    let half = Frame.from_slice([0.5f32; 128], 1_000_000, 2)
+    assert packer.push(half, 48_000.0, mut q)
+    assert q.is_empty()
+
+    // Gap > 20 ms discards the partial block
+    packer.discard_capture_gap(30_000_000, 48_000.0)
+    let half2 = Frame.from_slice([0.25f32; 128], 30_000_000, 2)
+    assert packer.push(half2, 48_000.0, mut q)
+    assert q.is_empty()
+
+    let half3 = Frame.from_slice([0.25f32; 128], 32_666_666, 2)
+    assert packer.push(half3, 48_000.0, mut q)
+    assert q.len() == 1
+
+    // Fill second slot, then verify suppressed (odd) silent block is dropped without error
+    let full = Frame.from_slice([0.1f32; 256], 40_000_000, 2)
+    assert packer.push(full, 48_000.0, mut q)
+    assert q.is_full()
+
+    let suppressed_silence = Frame.from_slice([0.0f32; 256], 50_000_000, 3)
+    assert packer.push(suppressed_silence, 48_000.0, mut q)
+
+    let active_audio = Frame.from_slice([0.2f32; 256], 60_000_000, 2)
+    assert !packer.push(active_audio, 48_000.0, mut q)
+}
+
+test "device_buffers epochs, peaks, and playback epoch filtering" {
+    let buffers = Buffers.new(48_000, 48_000)
+    assert buffers.microphone == 1
+    assert buffers.speaker == 1
+
+    // Enable speaker -> epoch 2
+    buffers.set_speaker_disabled(false)?
+    assert buffers.speaker == 2
+    let f = Frame.from_slice([0.5f32, -2.0f32], 1000, 2)
+    assert buffers.push_playback(move f) is .Ok(_)
+    assert buffers.queued == 2
+
+    let playback = Playback.new()
+    assert playback.next(mut buffers) == .Some(0.5f32)
+    assert playback.next(mut buffers) == .Some(-1.0f32)
+    assert playback.next(mut buffers) is .None
+    assert buffers.queued == 0
+
+    // Stale epoch frames are skipped
+    let stale = Frame.from_slice([0.9f32], 2000, 2)
+    assert buffers.push_playback(move stale) is .Ok(_)
+    buffers.set_speaker_disabled(true)?
+    assert buffers.speaker == 3
+    assert playback.next(mut buffers) is .None
+    assert buffers.queued == 0
+
+    // Peak metering resets on take_state
+    buffers.microphone_peak = record_peak(0, 0.5f32)
+    buffers.speaker_peak = record_peak(0, -1.5f32)
+    let st = buffers.take_state()?
+    assert st.microphone_peak == 32767
+    assert st.speaker_peak == 65535
+    let st2 = buffers.take_state()?
+    assert st2.microphone_peak == 0
+    assert st2.speaker_peak == 0
+}
+
+test "playback_writer and audio_sink validate format, epoch, and finite samples" {
+    let buffers = Buffers.new(48_000, 48_000)
+    buffers.set_speaker_disabled(false)?
+    let writer = PlaybackWriter.new(48_000, buffers.speaker)
+    let sink = AudioSink.new(writer)
+    assert (try sink.set_caps("S16LE", "interleaved", 1, 48_000)) is .Err(_)
+    assert (try sink.set_caps("F32LE", "interleaved", 2, 48_000)) is .Err(_)
+    sink.set_caps("F32LE", "interleaved", 1, 48_000)?
+    assert sink.caps_configured
+
+    // 0.5f32 in IEEE 754 little-endian = 0x3F000000 -> [0x00, 0x00, 0x00, 0x3F]
+    sink.render([0x00u8, 0x00u8, 0x00u8, 0x3Fu8], 1000, true, mut buffers)?
+    assert buffers.queued == 1
+
+    // Non-multiple of 4 fails and marks current epoch failed
+    assert (try sink.render([1u8, 2u8, 3u8], 2000, true, mut buffers)) is .Err(_)
+    assert buffers.failed
+}
+
+test "rtp_packet marshal/unmarshal and audio_track 20ms grid pacing" {
+    let pkt = RtpPacket {
+        payload_type: OPUS_PAYLOAD_TYPE,
+        sequence_number: 7,
+        timestamp: 1920,
+        ssrc: 0x12345678u32,
+        payload: [0xF8u8, 0xFFu8, 0xFEu8],
+    }
+    let wire = pkt.marshal()
+    assert wire.len() == 15
+    assert RtpPacket.unmarshal(wire)? == pkt
+
+    let track = AudioTrack.new(42u32)
+    track.send(EncodedAudio { data: [1u8, 2u8], at_ns: 1_000_000_000 })?
+    assert track.sent_packets.len() == 1
+    assert track.rtp_timestamp == 960
+    assert track.end_ns == .Some(1_020_000_000)
+
+    // 55 ms after end -> skips 2 whole 20 ms packets (40 ms = 1920 ticks), preserves 20 ms grid
+    track.send(EncodedAudio { data: [3u8, 4u8], at_ns: 1_075_000_000 })?
+    assert track.clock_advances == 2
+    assert track.sent_packets[1].timestamp == 960 + 1920
+    assert track.end_ns == .Some(1_080_000_000)
+
+    // Muted silence before end_ns is skipped, after end_ns emits Opus silence packet
+    track.send_muted_silence(1_070_000_000)?
+    assert track.sent_packets.len() == 2
+    track.send_muted_silence(1_085_000_000)?
+    assert track.sent_packets.len() == 3
+    assert track.sent_packets[2].payload == opus_silence_packet()
+}
+
+test "incoming_queue enforces epoch, SSRC consistency, payload type, staleness, and permits" {
+    let inc = IncomingQueue.new()
+    // Starts suppressed (odd epoch 1): drops incoming packets silently
+    let p1 = RtpPacket { payload_type: OPUS_PAYLOAD_TYPE, sequence_number: 1, timestamp: 0, ssrc: 99, payload: [1u8] }
+    inc.receive(p1.clone(), 1_000_000_000, 1_000_000_000)
+    assert inc.take(1_000_000_000)? is .None
+
+    inc.set_suppressed(false)?
+    inc.receive(p1.clone(), 1_000_000_000, 1_000_000_000)
+    assert inc.packets_in_flight == 1
+    let got = inc.take(1_000_000_000)?
+    assert got is .Some(_)
+    assert inc.packets_in_flight == 0
+    assert inc.bytes_in_flight == 0
+
+    // Different SSRC marks queue failed
+    let bad_ssrc = RtpPacket { payload_type: OPUS_PAYLOAD_TYPE, sequence_number: 2, timestamp: 960, ssrc: 100, payload: [1u8] }
+    inc.receive(bad_ssrc, 1_020_000_000, 1_020_000_000)
+    assert inc.failed
+    assert (try inc.take(1_020_000_000)) is .Err(_)
+}
+
+test "bounded_stream_config and eligible_devices enforce Linux and rate bounds" {
+    let linux48 = bounded_stream_config(2, 48_000, 64, 8192, true)?
+    assert linux48.buffer_frames == LINUX_48K_PERIOD
+
+    let mac48 = bounded_stream_config(2, 48_000, 64, 8192, false)?
+    assert mac48.buffer_frames == 480
+
+    assert (try bounded_stream_config(0, 48_000, 64, 8192, true)) is .Err(_)
+    assert (try bounded_stream_config(33, 48_000, 64, 8192, true)) is .Err(_)
+    assert (try bounded_stream_config(2, 4_000, 64, 8192, true)) is .Err(_)
+    assert (try bounded_stream_config(2, 48_000, 9000, 10000, true)) is .Err(_)
+
+    let devs = eligible_devices([
+        RawAudioDevice { name: "Good Mic", channels: 2, sample_rate: 48_000, min_frames: 64, max_frames: 8192, is_default: true },
+        RawAudioDevice { name: "Bad Rate", channels: 2, sample_rate: 1_000, min_frames: 64, max_frames: 8192, is_default: false },
+    ], true)
+    assert devs.len() == 1
+    assert devs[0].name == "Good Mic"
+    assert devs[0].is_default
+}
+
+test "audio_processor and capture_worker process 48kHz capture into 20ms frames and muted silence" {
+    let now: u64 = 10_000_000_000
+    let worker = CaptureWorker.new(48_000, 48_000, now)?
+    let track = AudioTrack.new(77u32)
+
+    // While muted (odd mic epoch), service emits synthetic silence
+    let sent0 = worker.service(mut track, now)?
+    assert sent0 == 0
+    assert track.sent_packets.len() == 1
+    assert track.sent_packets[0].payload == opus_silence_packet()
+
+    // Unmute microphone -> epoch 2
+    worker.set_controls(codex_realtime_webrtc.AudioControls { microphone_muted: false, speaker_suppressed: true }, now + 20_000_000)?
+    assert worker.buffers.microphone == 2
+
+    // Push 4 * 256 = 1024 samples (>= 960 samples for one 20 ms Opus packet)
+    let k: u64 = 0
+    while k < 4 {
+        let f = Frame.from_slice([0.25f32; 256], now + 20_000_000 + k * 5_333_333, 2)
+        assert worker.buffers.capture.push(move f) is .Ok(_)
+        k += 1
+    }
+    let sent1 = worker.service(mut track, now + 45_000_000)?
+    assert sent1 == 1
+    assert track.sent_packets.len() == 2
+}
+
+test "validate_answer_sdp enforces candidate cap, syntax, and component-1 dedup" {
+    let sdp = "v=0\r\no=- 1 2 IN IP4 127.0.0.1\r\ns=-\r\nt=0 0\r\nm=audio 9 UDP/TLS/RTP/SAVPF 111\r\na=candidate:1 1 UDP 2122260223 127.0.0.1 50000 typ host\r\na=candidate:1 1 UDP 2122260223 127.0.0.1 50000 typ host\r\na=candidate:2 2 UDP 2122260222 127.0.0.1 50001 typ host\r\n"
+    let cands = validate_answer_sdp(sdp)?
+    assert cands.len() == 1
+    assert cands[0] == "candidate:1 1 UDP 2122260223 127.0.0.1 50000 typ host"
+
+    // 33 candidates must fail with too many voice candidates
+    let buf = std.bytes.Bytes.new()
+    buf.push_str("v=0\r\no=- 1 2 IN IP4 127.0.0.1\r\ns=-\r\nm=audio 9 UDP/TLS/RTP/SAVPF 111\r\n")
+    let i: u64 = 0
+    while i < 33 {
+        let port = 50000 + i
+        buf.push_str("a=candidate:1 1 UDP 100 127.0.0.1 $port typ host\r\n")
+        i += 1
+    }
+    let big_sdp = buf.into_str()?
+    match (try validate_answer_sdp(big_sdp)) {
+        .Ok(_) => assert false,
+        .Err(e) => assert e.message == "too many voice candidates",
+    }
+}
+
+test "inbound_stream_limiter caps at 32 streams and reuses released slots" {
+    let lim = InboundStreamLimiter.new()
+    let ids = Vec.new<u64>()
+    let i: u64 = 0
+    while i < MAX_INBOUND_STREAMS {
+        ids.push(lim.admit()?)
+        i += 1
+    }
+    assert lim.active_count() == MAX_INBOUND_STREAMS
+    match (try lim.admit()) {
+        .Ok(_) => assert false,
+        .Err(e) => assert e.message == "voice TCP connection limit reached",
+    }
+    assert lim.release_stream(ids[0])
+    assert lim.active_count() == MAX_INBOUND_STREAMS - 1
+    let _ = lim.admit()?
+    assert lim.active_count() == MAX_INBOUND_STREAMS
+}
+
+test "control_session full lifecycle and exit stage tracking" {
+    let session = ControlSession.new(BUILD_COMMIT)
+    let now: u64 = 1_000_000_000
+    assert session.handle_message(.Hello { protocol: 1, build_commit: BUILD_COMMIT }, now, true)? == .Ready
+    assert session.handle_message(.InitializeRuntime, now, true)? == .RuntimeReady
+    // Double runtime init fails with HelperExitStage.Runtime
+    assert (try session.handle_message(.InitializeRuntime, now, true)) is .Err(_)
+    assert session.phase == .Runtime
+
+    let lock = codex_realtime_webrtc.UnixPath { bytes: std.bytes.of_str("/tmp/test.lock") }
+    assert session.handle_message(.ClaimVoice { lock_path: move lock }, now, true)? == .VoiceClaimed
+    let offer_msg = session.handle_message(.StartTransport, now, true)?
+    assert offer_msg is .Offer { .. }
+
+    let ans_sdp = codex_realtime_webrtc.SessionDescription.new(
+        "v=0\r\no=- 1 2 IN IP4 127.0.0.1\r\ns=-\r\nt=0 0\r\nm=audio 9 UDP/TLS/RTP/SAVPF 111\r\na=candidate:1 1 UDP 2122260223 127.0.0.1 50000 typ host\r\n"
+    )?
+    let boot = codex_realtime_webrtc.CallBootstrap.new("thread-1", "gpt-realtime")
+    assert session.handle_message(.ApplyAnswer { sdp: move ans_sdp, bootstrap: .Some(move boot) }, now, true)? == .TransportReady
+
+    let sel = codex_realtime_webrtc.AudioDeviceSelection { microphone: .None, speaker: .None, channel: .None }
+    assert session.handle_message(.OpenDevices { selection: move sel }, now, true)? == .DevicesOpened
+    assert session.handle_message(.SetAudioControls {
+        controls: codex_realtime_webrtc.AudioControls { microphone_muted: false, speaker_suppressed: false },
+    }, now, true)? == .AudioControlsApplied
+
+    let st = session.handle_message(.InspectAudio, now, true)?
+    assert st is .AudioState { .. }
+    assert session.handle_message(.Close, now, true)? == .Closed
+    assert session.closed
+}

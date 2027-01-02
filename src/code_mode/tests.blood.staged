@@ -1,0 +1,611 @@
+namespace codex_code_mode
+
+priv fn sample_tool(name: str, ns: Option<str>) -> codex_code_mode_protocol.ToolDefinition {
+    let tn = match ns {
+        .Some(n) => codex_protocol.ToolName.namespaced(n, name),
+        .None => codex_protocol.ToolName.plain(name),
+    }
+    codex_code_mode_protocol.ToolDefinition {
+        name: name.clone(),
+        tool_name: move tn,
+        description: "desc ${name}",
+        kind: .Function,
+        signature: .None,
+        input_schema: .None,
+        input_schema_max_bytes: .None,
+        output_schema: .None,
+    }
+}
+
+priv fn sample_grpc_exec(exec_id: str) -> codex_code_mode_protocol.GrpcExecuteRequest {
+    codex_code_mode_protocol.GrpcExecuteRequest {
+        catalog_revision: .None,
+        session_id: "session",
+        execution_id: exec_id.clone(),
+        tool_call_id: "call",
+        source: "",
+        namespace_instructions: Map.new<str, str>(),
+        enabled_tools: [codex_code_mode_protocol.GrpcToolDefinition {
+            name: "tool",
+            tool_name: .Some(codex_code_mode_protocol.GrpcToolName { name: "tool", ns: .None }),
+            description: "",
+            kind: codex_code_mode_protocol.GrpcToolKind.Function.to_i32(),
+            signature: .None,
+            input_schema_json: .None,
+            output_schema_json: .None,
+        }],
+        yield_time_ms: .None,
+        max_output_tokens: .None,
+    }
+}
+
+priv fn sample_grpc_tool_call(exec_id: str, inv_uuid: str) -> codex_code_mode_protocol.ToolCall {
+    codex_code_mode_protocol.ToolCall {
+        heartbeat: .None,
+        session_id: "session",
+        execution_id: exec_id.clone(),
+        cell_id: "cell",
+        invocation_id: inv_uuid.clone(),
+        runtime_tool_call_id: "runtime-${inv_uuid}",
+        tool_name: .Some(codex_code_mode_protocol.GrpcToolName { name: "tool", ns: .None }),
+        tool_kind: codex_code_mode_protocol.GrpcToolKind.Function.to_i32(),
+        input_json: .None,
+        sequence: 1u64,
+        traceparent: .None,
+    }
+}
+
+priv fn sample_grpc_notification(exec_id: str, notif_uuid: str) -> codex_code_mode_protocol.Notification {
+    codex_code_mode_protocol.Notification {
+        notification_id: notif_uuid.clone(),
+        execution_id: exec_id.clone(),
+        cell_id: "cell",
+        call_id: "call",
+        text: "hello",
+    }
+}
+
+test "DisabledCodeModeSessionProvider always rejects availability and sessions" {
+    let provider = DisabledCodeModeSessionProvider.default()
+    assert(provider.availability() == .Err("code-mode host is disabled"))
+    match provider.create_session() {
+        .Ok(s) => { GrpcCodeModeSession.close_resources(move s); assert(false) },
+        .Err(e) => assert(e == "code-mode host is disabled"),
+    }
+    let limits = codex_code_mode_protocol.CodeModeSessionCellExecutionLimits.default()
+    match provider.create_session_with_limits(limits) {
+        .Ok(s) => { GrpcCodeModeSession.close_resources(move s); assert(false) },
+        .Err(e) => assert(e == "code-mode host is disabled"),
+    }
+}
+
+test "CatalogAdmission requires acknowledged matching admission and invalidates on cancel or change" {
+    let cache = CatalogCache.default()
+    defer CatalogCache.close(move cache)
+
+    let instructions = Map.new<str, str>()
+    instructions.insert("work", "First")
+    let tools = [sample_tool("echo", .Some("work"))]
+
+    // Empty tools returns None
+    let empty: [codex_code_mode_protocol.ToolDefinition; 0] = []
+    match CatalogAdmission.prepare(cache, empty, instructions) {
+        .Some(a) => { a.abort(); assert(false) },
+        .None => {},
+    }
+
+    // First prepare acquires lock; concurrent prepare returns None
+    let .Some(cancelled) = CatalogAdmission.prepare(cache, tools, instructions) else { assert(false); return }
+    assert(!cancelled.reuses_catalog())
+    match CatalogAdmission.prepare(cache, tools, instructions) {
+        .Some(a) => { a.abort(); assert(false) },
+        .None => {},
+    }
+    let abandoned_rev = cancelled.revision()
+    cancelled.abort()
+
+    // Retry after abort allocates strictly newer revision and does not reuse
+    let .Some(reg) = CatalogAdmission.prepare(cache, tools, instructions) else { assert(false); return }
+    assert(!reg.reuses_catalog())
+    assert(reg.revision() > abandoned_rev)
+    let rev = reg.revision()
+    reg.accepted()
+
+    // Matching tools + instructions reuses catalog revision
+    let .Some(hit) = CatalogAdmission.prepare(cache, tools, instructions) else { assert(false); return }
+    assert(hit.reuses_catalog())
+    assert(hit.revision() == rev)
+    hit.accepted()
+
+    // Changing instructions invalidates reuse
+    instructions.insert("work", "Revised")
+    let .Some(refresh) = CatalogAdmission.prepare(cache, tools, instructions) else { assert(false); return }
+    assert(!refresh.reuses_catalog())
+    assert(refresh.revision() == rev + 1u64)
+    refresh.accepted()
+
+    // Changing tool description invalidates reuse
+    tools[0].description = "changed"
+    let .Some(refresh2) = CatalogAdmission.prepare(cache, tools, instructions) else { assert(false); return }
+    assert(!refresh2.reuses_catalog())
+    refresh2.abort()
+}
+
+test "convert_execute_request preserves schemas and inline_namespace_instructions inlines guidance" {
+    let schema = std.json.decode<std.json.Value>("{\"type\":\"object\"}") catch { _ => .Null }
+    let out_schema = std.json.decode<std.json.Value>("{\"type\":\"string\"}") catch { _ => .Null }
+    let t = codex_code_mode_protocol.ToolDefinition {
+        name: "work__files",
+        tool_name: codex_protocol.ToolName.namespaced("work", "files"),
+        description: "Read files",
+        kind: .Freeform,
+        signature: .Some("work__files(args: {}): Promise<unknown>;"),
+        input_schema: .Some(move schema),
+        input_schema_max_bytes: .None,
+        output_schema: .Some(move out_schema),
+    }
+    let ns_map = Map.new<str, str>()
+    ns_map.insert("work", "Shared guidance.")
+    let req = codex_code_mode_protocol.ExecuteRequest {
+        tool_call_id: "outer",
+        enabled_tools: [move t],
+        namespace_instructions: move ns_map,
+        source: "text('hello')",
+        yield_time_ms: .Some(25u64),
+        max_output_tokens: .Some(128u64),
+    }
+    let res = convert_execute_request("session", "execution", req)
+    match move res {
+        .Ok(greq) => {
+            assert(greq.session_id == "session")
+            assert(greq.execution_id == "execution")
+            assert(greq.yield_time_ms == .Some(25u64))
+            assert(greq.max_output_tokens == .Some(128u64))
+            assert(greq.enabled_tools[0].kind == codex_code_mode_protocol.GrpcToolKind.Freeform.to_i32())
+            assert(greq.enabled_tools[0].input_schema_json == .Some(std.bytes.of_str("{\"type\":\"object\"}")))
+            assert(greq.enabled_tools[0].output_schema_json == .Some(std.bytes.of_str("{\"type\":\"string\"}")))
+
+            inline_namespace_instructions(mut greq)
+            assert(greq.namespace_instructions.is_empty())
+            assert(greq.enabled_tools[0].description == "Read files\n\nShared guidance.")
+        },
+        .Err(_) => assert(false),
+    }
+}
+
+test "convert_tool_call and convert_runtime_response preserve mixed content and nanosecond timing" {
+    let call = codex_code_mode_protocol.ToolCall {
+        heartbeat: .None,
+        session_id: "s",
+        execution_id: "e",
+        cell_id: "cell",
+        invocation_id: "inv",
+        runtime_tool_call_id: "rtc-1",
+        tool_name: .Some(codex_code_mode_protocol.GrpcToolName { name: "search", ns: .Some("work") }),
+        tool_kind: codex_code_mode_protocol.GrpcToolKind.Function.to_i32(),
+        input_json: .Some(std.bytes.of_str("{\"query\":\"hello\"}")),
+        sequence: 1u64,
+        traceparent: .None,
+    }
+    let tc_res = convert_tool_call(call)
+    match move tc_res {
+        .Ok(tc) => {
+            assert(tc.cell_id.as_str() == "cell")
+            assert(tc.runtime_tool_call_id == "rtc-1")
+            assert(tc.tool_name == codex_protocol.ToolName.namespaced("work", "search"))
+            assert(tc.tool_kind == .Function)
+            assert(tc.input is .Some(_))
+        },
+        .Err(_) => assert(false),
+    }
+
+    let outcome = codex_code_mode_protocol.ExecutionOutcome {
+        cell_id: "cell",
+        code_mode_host_duration_ns: 1_234_567u64,
+        content_items: [
+            codex_code_mode_protocol.GrpcContentItem { item: .Some(.Text(codex_code_mode_protocol.TextContent { text: "hello" })) },
+            codex_code_mode_protocol.GrpcContentItem { item: .Some(.Image(codex_code_mode_protocol.ImageContent { image_url: "data:image/png;base64,AA==", detail: .Some(codex_code_mode_protocol.GrpcImageDetail.Original.to_i32()) })) },
+            codex_code_mode_protocol.GrpcContentItem { item: .Some(.Audio(codex_code_mode_protocol.AudioContent { audio_url: "data:audio/wav;base64,AA==" })) },
+        ],
+        outcome: .Some(.Completed(codex_code_mode_protocol.ExecutionCompleted { error_text: .Some("warning") })),
+    }
+    let wait_resp = codex_code_mode_protocol.WaitResponse {
+        state: .Some(.LiveCell(outcome)),
+    }
+    let wo_res = convert_wait_outcome(wait_resp, .Some("42"))
+    match move wo_res {
+        .Ok(.LiveCell(.Result { cell_id, content_items, error_text, result_buffered_for, code_mode_host_duration })) => {
+            assert(cell_id.as_str() == "cell")
+            assert(content_items.len() == 3u64)
+            assert(error_text == .Some("warning"))
+            assert(result_buffered_for == codex_protocol.Duration { secs: 0u64, nanos: 42u32 })
+            assert(code_mode_host_duration == .Some(codex_protocol.Duration { secs: 0u64, nanos: 1_234_567u32 }))
+        },
+        _ => assert(false),
+    }
+
+    // Invalid ImageDetail (Unspecified = 0) and missing WaitResponse state rejected
+    let bad_outcome = codex_code_mode_protocol.ExecutionOutcome {
+        cell_id: "cell",
+        code_mode_host_duration_ns: 0u64,
+        content_items: [codex_code_mode_protocol.GrpcContentItem {
+            item: .Some(.Image(codex_code_mode_protocol.ImageContent { image_url: "x", detail: .Some(0i32) }))
+        }],
+        outcome: .Some(.Yielded(codex_code_mode_protocol.ExecutionYielded {})),
+    }
+    assert(convert_runtime_response(bad_outcome) is .Err(_))
+    assert(convert_wait_outcome(codex_code_mode_protocol.WaitResponse { state: .None }, .None) is .Err(_))
+}
+
+test "build_completion_request enforces exact protobuf encoded frame size limit" {
+    let val = std.json.decode<std.json.Value>("\"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\"") catch { _ => .Null }
+    let raw_len = std.json.encode<std.json.Value>(val).len()
+    let oversized = build_completion_request_with_maximum("session", "invocation", .Ok(.Json(val.clone())), raw_len)
+    match oversized.outcome {
+        .Some(.Failed(f)) => {
+            let found: Option<u64> = try f.message.find("encoded bytes exceeds the gRPC message limit")
+            assert(found is .Some(_))
+        },
+        _ => assert(false),
+    }
+
+    let mcp_val = std.json.decode<std.json.Value>("{\"content\":[]}") catch { _ => .Null }
+    let expected = build_completion_request("session", "invocation", .Ok(.McpCallToolResult(mcp_val.clone())))
+    let exact_len = expected.encode().len()
+    let exact = build_completion_request_with_maximum("session", "invocation", .Ok(.McpCallToolResult(mcp_val)), exact_len)
+    assert(exact == expected)
+}
+
+test "deadline format_failure truncates safely at UTF-8 char boundaries and route-lost detection" {
+    let crabs = ""
+    for _ in 0..200u64 { crabs.push("🦀") }
+    let msg = format_failure("session opening", crabs)
+    assert(msg.len() <= MAX_ERROR_BYTES)
+    assert(msg[0..39] == "gRPC code-mode session opening failed: ")
+    assert(msg[(msg.len() - 3)..msg.len()] == "...")
+
+    assert(format_timeout("termination") == "gRPC code-mode host timed out waiting for termination response")
+    assert(effective_deadline_ns(10_000_000_000u64) == 70_000_000_000u64)
+
+    let lost = GrpcStatus.new(.Unavailable, "gone").with_metadata("x-code-mode-route-lost", "true")
+    assert(is_route_lost_error(true, lost))
+    assert(!is_route_lost_error(false, lost))
+    let plain = GrpcStatus.new(.Unavailable, "transient")
+    assert(!is_route_lost_error(true, plain))
+}
+
+test "generation remapping preserves generation 1 and prefixes/strips later generations" {
+    let c42 = codex_code_mode_protocol.CellId.new("42")
+    let g2_42 = codex_code_mode_protocol.CellId.new("g2:42")
+
+    assert(public_cell_id(1u64, c42) == c42)
+    assert(remote_cell_id(1u64, c42) == .Ok(c42.clone()))
+    assert(public_cell_id(1u64, g2_42) == g2_42)
+    assert(remote_cell_id(1u64, g2_42) == .Ok(g2_42.clone()))
+
+    assert(public_cell_id(2u64, c42) == g2_42)
+    assert(remote_cell_id(2u64, g2_42) == .Ok(c42.clone()))
+    assert(remote_cell_id(2u64, c42) == .Err(STALE_GENERATION_ERROR))
+    assert(remote_cell_id(2u64, codex_code_mode_protocol.CellId.new("g3:42")) == .Err(STALE_GENERATION_ERROR))
+
+    let resp = codex_code_mode_protocol.RuntimeResponse.Yielded {
+        cell_id: c42.clone(),
+        content_items: Vec.new<codex_code_mode_protocol.FunctionCallOutputContentItem>(),
+        code_mode_host_duration: .Some(codex_protocol.Duration { secs: 0u64, nanos: 1_234_567u32 }),
+    }
+    let started = codex_code_mode_protocol.StartedCell.from_response(c42.clone(), resp.clone())
+    let mapped = public_started_cell(2u64, move started)
+    assert(mapped.cell_id == g2_42)
+    match mapped.initial_response() {
+        .Ok(.Yielded { cell_id, code_mode_host_duration, .. }) => {
+            assert(cell_id == g2_42)
+            assert(code_mode_host_duration == .Some(codex_protocol.Duration { secs: 0u64, nanos: 1_234_567u32 }))
+        },
+        _ => assert(false),
+    }
+}
+
+test "SessionState handles cell closure draining notifications and claiming started cell" {
+    let state = SessionState.default()
+    assert(state.begin_execution(sample_grpc_exec("execution"), 10u64, .None) is .Ok(()))
+
+    let inv1 = "00000000-0000-0000-0000-000000000001"
+    let inv2 = "00000000-0000-0000-0000-000000000002"
+    let not1 = "00000000-0000-0000-0000-000000000003"
+
+    assert(state.admit_invocation(sample_grpc_tool_call("execution", inv1)) is .Ok(.Active { .. }))
+    assert(state.admit_notification(sample_grpc_notification("execution", not1)) is .Ok(.Active { .. }))
+
+    // Close cell while notification is still pending and execution not started/ready -> None
+    let closed_msg = codex_code_mode_protocol.CellClosed {
+        execution_id: "execution",
+        cell_id: "cell",
+        final_tool_call_sequence: 3u64,
+    }
+    assert(state.close_cell(closed_msg) == .Ok(.None))
+    assert(!state.is_invocation_active(inv1))
+    assert(!state.is_execution_cancelled("execution"))
+
+    assert(state.admit_execution("execution", "cell") is .Ok(()))
+    assert(state.admit_invocation(sample_grpc_tool_call("execution", inv2)) == .Ok(.Closed))
+    assert(state.mark_execution_ready("execution") == .Ok(.None))
+
+    // Finishing the last notification emits the closed cell
+    assert(state.finish_notification("execution") == .Some((codex_code_mode_protocol.CellId.new("cell"), 10u64)))
+}
+
+test "SessionState enforces cell ownership, UUID validation, and out-of-order cancel" {
+    let state = SessionState.default()
+    assert(state.begin_execution(sample_grpc_exec("first"), 1u64, .None) is .Ok(()))
+    assert(state.begin_execution(sample_grpc_exec("second"), 2u64, .None) is .Ok(()))
+
+    let inv1 = "00000000-0000-0000-0000-000000000011"
+    let inv2 = "00000000-0000-0000-0000-000000000012"
+    let inv3 = "00000000-0000-0000-0000-000000000013"
+
+    // Non-UUID invocation rejected
+    assert(state.admit_invocation(sample_grpc_tool_call("first", "not-a-uuid")) is .Err(_))
+
+    // First claims "cell"; second trying to claim "cell" fails
+    assert(state.admit_invocation(sample_grpc_tool_call("first", inv1)) is .Ok(.Active { .. }))
+    assert(state.admit_invocation(sample_grpc_tool_call("second", inv2)) == .Err("code-mode host reused active cell ID cell"))
+    assert(state.admit_execution("second", "cell") == .Err("code-mode host reused active cell ID cell"))
+
+    // Duplicate invocation ID rejected
+    assert(state.admit_invocation(sample_grpc_tool_call("first", inv1)) == .Err("code-mode tool invocation ID was reused"))
+
+    // Out-of-order cancel before invoke returns Cancelled
+    assert(state.cancel_invocation(inv3) is .Ok(()))
+    assert(state.admit_invocation(sample_grpc_tool_call("first", inv3)) == .Ok(.Cancelled))
+}
+
+test "validate_grpc_endpoint and gRPC frame codec" {
+    assert(validate_grpc_endpoint("http://127.0.0.1:50051") is .Ok(.Http(_)))
+    assert(validate_grpc_endpoint("https://host.example.com/") is .Ok(.Http(_)))
+    assert(validate_grpc_endpoint("unix:///tmp/code_mode.sock") is .Ok(.Unix(_)))
+    assert(validate_grpc_endpoint("ftp://host.example.com") == .Err("gRPC code-mode host URL must use http or https"))
+    assert(validate_grpc_endpoint("http://user:pass@127.0.0.1:8080") == .Err("gRPC code-mode host URL must not include credentials"))
+    assert(validate_grpc_endpoint("http://127.0.0.1:8080/prefix") == .Err("gRPC code-mode host URL must not include a path, query, or fragment"))
+    assert(validate_grpc_endpoint("http://127.0.0.1:8080?q=1") == .Err("gRPC code-mode host URL must not include a path, query, or fragment"))
+
+    let payload = std.bytes.of_str("hello-grpc")
+    let framed = encode_grpc_frame(payload.view_of())
+    match move framed {
+        .Ok(bytes) => {
+            assert(bytes.len() == 15u64)
+            match decode_grpc_frame(bytes.view_of()) {
+                .Ok(decoded) => {
+                    assert(!decoded.0)
+                    assert(decoded.1 == payload)
+                    assert(decoded.2 == 15u64)
+                },
+                .Err(_) => assert(false),
+            }
+        },
+        .Err(_) => assert(false),
+    }
+}
+
+test "validate_process_metrics_snapshot and map_process_metrics_status" {
+    let valid = codex_code_mode_protocol.GetProcessMetricsResponse {
+        process_id: 4242u32,
+        process_start_time_seconds: 1700000000.5,
+        cpu_seconds_total: 12.25,
+        resident_memory_bytes: 104857600u64,
+    }
+    assert(validate_process_metrics_snapshot(valid) is .Ok(.Snapshot(_)))
+
+    let zero_pid = codex_code_mode_protocol.GetProcessMetricsResponse {
+        process_id: 0u32,
+        process_start_time_seconds: 1.0,
+        cpu_seconds_total: 0.0,
+        resident_memory_bytes: 0u64,
+    }
+    assert(validate_process_metrics_snapshot(zero_pid) is .Err(_))
+
+    let neg_cpu = codex_code_mode_protocol.GetProcessMetricsResponse {
+        process_id: 1u32,
+        process_start_time_seconds: 1.0,
+        cpu_seconds_total: -0.1,
+        resident_memory_bytes: 0u64,
+    }
+    assert(validate_process_metrics_snapshot(neg_cpu) is .Err(_))
+
+    assert(map_process_metrics_status(GrpcStatus.new(.Unimplemented, "nope")) == .Ok(.Unsupported))
+    assert(map_process_metrics_status(GrpcStatus.new(.Unavailable, "down")) is .Err(_))
+}
+
+test "validate_session_opened and validate_heartbeat_tool_call" {
+    let opened = codex_code_mode_protocol.SessionOpened {
+        session_id: "sess-1",
+        output_truncation: .Some(codex_code_mode_protocol.GrpcOutputTruncation.Server.to_i32()),
+        supports_catalog_revision: true,
+        supports_tool_catalog_signature: true,
+        supports_namespace_instructions: true,
+    }
+    // Requested Server, got Server -> Ok(Server)
+    assert(validate_session_opened(opened, .Server, .None, .Some("route-tok")) == .Ok(.Server))
+    // Requested Client, got Server -> Err
+    assert(validate_session_opened(opened, .Client, .None, .None) is .Err(_))
+    // Pinned Client, reconnected with Server -> Err
+    assert(validate_session_opened(opened, .Server, .Some(.Client), .None) is .Err(_))
+
+    let hb = codex_code_mode_protocol.ToolCall {
+        heartbeat: .Some(codex_code_mode_protocol.StreamHeartbeat {}),
+        session_id: "sess-1",
+        execution_id: "",
+        cell_id: "",
+        invocation_id: "",
+        runtime_tool_call_id: "",
+        tool_name: .None,
+        tool_kind: 0i32,
+        input_json: .None,
+        sequence: 0u64,
+        traceparent: .None,
+    }
+    assert(validate_heartbeat_tool_call("sess-1", hb) == .Ok(true))
+    assert(validate_heartbeat_tool_call("sess-2", hb) is .Err(_))
+
+    let bad_hb = hb.clone()
+    bad_hb.cell_id = "extra"
+    assert(validate_heartbeat_tool_call("sess-1", bad_hb) == .Err("gRPC code-mode heartbeat carried a tool invocation"))
+}
+
+layer MockCodeModeHost(): GrpcHostTransport {
+    fn open_session(
+        _req: codex_code_mode_protocol.OpenSessionRequest,
+        _metadata: Map<str, str>,
+    ) -> Result<(codex_code_mode_protocol.SessionEvent, Option<str>), GrpcStatus> {
+        .Ok((
+            codex_code_mode_protocol.SessionEvent {
+                event: .Some(.Opened(codex_code_mode_protocol.SessionOpened {
+                    session_id: "mock-sess-1",
+                    output_truncation: .Some(codex_code_mode_protocol.GrpcOutputTruncation.Server.to_i32()),
+                    supports_catalog_revision: true,
+                    supports_tool_catalog_signature: true,
+                    supports_namespace_instructions: true,
+                })),
+            },
+            .Some("worker-route-7"),
+        ))
+    }
+
+    fn close_session(
+        _req: codex_code_mode_protocol.CloseSessionRequest,
+        _route: Option<str>,
+    ) -> Result<codex_code_mode_protocol.CloseSessionResponse, GrpcStatus> {
+        .Ok(codex_code_mode_protocol.CloseSessionResponse {})
+    }
+
+    fn execute(
+        req: codex_code_mode_protocol.GrpcExecuteRequest,
+        _route: Option<str>,
+        _traceparent: Option<str>,
+    ) -> Result<(codex_code_mode_protocol.ExecutionStarted, codex_code_mode_protocol.ExecutionOutcome), GrpcStatus> {
+        .Ok((
+            codex_code_mode_protocol.ExecutionStarted {
+                execution_id: req.execution_id.clone(),
+                cell_id: "cell-99",
+            },
+            codex_code_mode_protocol.ExecutionOutcome {
+                cell_id: "cell-99",
+                content_items: [codex_code_mode_protocol.GrpcContentItem {
+                    item: .Some(.Text(codex_code_mode_protocol.TextContent { text: "ok" })),
+                }],
+                code_mode_host_duration_ns: 500u64,
+                outcome: .Some(.Yielded(codex_code_mode_protocol.ExecutionYielded {})),
+            },
+        ))
+    }
+
+    fn wait(
+        req: codex_code_mode_protocol.GrpcWaitRequest,
+        _route: Option<str>,
+    ) -> Result<(codex_code_mode_protocol.WaitResponse, Option<str>), GrpcStatus> {
+        .Ok((
+            codex_code_mode_protocol.WaitResponse {
+                state: .Some(.LiveCell(codex_code_mode_protocol.ExecutionOutcome {
+                    cell_id: req.cell_id.clone(),
+                    content_items: Vec.new<codex_code_mode_protocol.GrpcContentItem>(),
+                    code_mode_host_duration_ns: 1000u64,
+                    outcome: .Some(.Completed(codex_code_mode_protocol.ExecutionCompleted { error_text: .None })),
+                })),
+            },
+            .Some("77"),
+        ))
+    }
+
+    fn terminate(
+        req: codex_code_mode_protocol.GrpcTerminateRequest,
+        _route: Option<str>,
+    ) -> Result<(codex_code_mode_protocol.WaitResponse, Option<str>), GrpcStatus> {
+        .Ok((
+            codex_code_mode_protocol.WaitResponse {
+                state: .Some(.LiveCell(codex_code_mode_protocol.ExecutionOutcome {
+                    cell_id: req.cell_id.clone(),
+                    content_items: Vec.new<codex_code_mode_protocol.GrpcContentItem>(),
+                    code_mode_host_duration_ns: 200u64,
+                    outcome: .Some(.Terminated(codex_code_mode_protocol.ExecutionTerminated {})),
+                })),
+            },
+            .None,
+        ))
+    }
+
+    fn complete_tool_call(
+        _req: codex_code_mode_protocol.CompleteToolCallRequest,
+        _route: Option<str>,
+    ) -> Result<codex_code_mode_protocol.CompleteToolCallResponse, GrpcStatus> {
+        .Ok(codex_code_mode_protocol.CompleteToolCallResponse {})
+    }
+
+    fn get_process_metrics(
+        _req: codex_code_mode_protocol.GetProcessMetricsRequest,
+    ) -> Result<codex_code_mode_protocol.GetProcessMetricsResponse, GrpcStatus> {
+        .Ok(codex_code_mode_protocol.GetProcessMetricsResponse {
+            process_id: 9001u32,
+            process_start_time_seconds: 12345.0,
+            cpu_seconds_total: 1.5,
+            resident_memory_bytes: 8192u64,
+        })
+    }
+}
+
+test "GrpcCodeModeSessionProvider end-to-end open, execute, wait, metrics, and shutdown" {
+    provide { MockCodeModeHost() } {
+        let provider = GrpcCodeModeSessionProvider.new("http://127.0.0.1:50051")
+        defer GrpcCodeModeSessionProvider.close(move provider)
+
+        let metrics = provider.sample_process_metrics()
+        assert(metrics is .Ok(.Snapshot(_)))
+
+        let opts = codex_code_mode_protocol.CodeModeSessionOptions {
+            cell_execution_limits: codex_code_mode_protocol.CodeModeSessionCellExecutionLimits.default(),
+            output_truncation: .Server,
+            heartbeat_interval_s: 30u32,
+        }
+        let session_res = provider.open_session(opts)
+        match move session_res {
+            .Ok(session) => {
+                defer GrpcCodeModeSession.close_resources(move session)
+                assert(session.session_id == "mock-sess-1")
+                assert(session.route == .Some("worker-route-7"))
+                assert(session.output_truncation() == .Server)
+
+                let exec_req = codex_code_mode_protocol.ExecuteRequest {
+                    tool_call_id: "tc-1",
+                    enabled_tools: [sample_tool("alpha", .None)],
+                    namespace_instructions: Map.new<str, str>(),
+                    source: "text('ok')",
+                    yield_time_ms: .Some(1000u64),
+                    max_output_tokens: .Some(500u64),
+                }
+                let started = session.execute(exec_req, 1u64, .None)
+                match move started {
+                    .Ok(cell) => {
+                        assert(cell.cell_id.as_str() == "cell-99")
+                        let cid = cell.cell_id.clone()
+                        assert(cell.initial_response() is .Ok(.Yielded { .. }))
+
+                        let waited = session.wait(codex_code_mode_protocol.WaitRequest {
+                            cell_id: move cid,
+                            yield_time_ms: 5000u64,
+                            max_output_tokens: .Some(200u64),
+                        })
+                        match move waited {
+                            .Ok(wo) => {
+                                assert(wo.result_buffered_for() == .Some(codex_protocol.Duration { secs: 0u64, nanos: 77u32 }))
+                            },
+                            .Err(_) => assert(false),
+                        }
+                    },
+                    .Err(_) => assert(false),
+                }
+
+                assert(session.shutdown() is .Ok(()))
+                assert(session.require_open() is .Err(_))
+            },
+            .Err(_) => assert(false),
+        }
+    }
+}

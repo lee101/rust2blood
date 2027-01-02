@@ -1,0 +1,138 @@
+// Supplies archive-specific fields and attribution for remote plugin install analytics.
+
+priv fn write_opt_json_field<T: std.Json>(
+    name: str,
+    value: T,
+    mut comma: bool,
+    mut out: [u8],
+    mut at: u64,
+) {
+    if comma { std.json.put(mut out, mut at, ",") }
+    comma = true
+    name.to_json(mut out, mut at)
+    std.json.put(mut out, mut at, ":")
+    value.to_json(mut out, mut at)
+}
+
+/// Fields flattened into an existing plugin install or install-failed event.
+@derive(std.Eq)
+pub struct PluginInstallTelemetry {
+    pub archive_verification: Option<str> = .None
+    pub plugin_release_id: Option<PluginReleaseId> = .None
+    pub plugin_scope: Option<str> = .None
+    // Only Plugin Service can explain a missing URL. The receiver already knows
+    // transfer and verifier failures from the existing error_type.
+    pub failure_reason: Option<BundleDownloadError> = .None
+}
+
+pub fn PluginInstallTelemetry.default() -> PluginInstallTelemetry {
+    PluginInstallTelemetry {
+        archive_verification: .None,
+        plugin_release_id: .None,
+        plugin_scope: .None,
+        failure_reason: .None,
+    }
+}
+
+pub fn PluginInstallTelemetry.installed(verification: PluginArchiveVerification) -> PluginInstallTelemetry {
+    PluginInstallTelemetry {
+        archive_verification: .Some(verification.as_str()),
+        plugin_release_id: .None,
+        plugin_scope: .None,
+        failure_reason: .None,
+    }
+}
+
+pub fn PluginInstallTelemetry.remote_plugin_id(requested: str, catalog: Option<str>) -> str {
+    match catalog {
+        .Some(c) => c.clone(),
+        .None => requested.clone(),
+    }
+}
+
+pub fn PluginInstallTelemetry.with_plugin_scope(
+    move t: PluginInstallTelemetry,
+    scope: Option<str>,
+) -> PluginInstallTelemetry {
+    t.plugin_scope = scope.clone()
+    move t
+}
+
+pub fn PluginInstallTelemetry.missing_download_url(
+    reason: Option<BundleDownloadError>,
+    move plugin_release_id: Option<PluginReleaseId>,
+) -> PluginInstallTelemetry {
+    PluginInstallTelemetry {
+        archive_verification: .None,
+        plugin_release_id: move plugin_release_id,
+        plugin_scope: .None,
+        failure_reason: reason,
+    }
+}
+
+pub fn PluginInstallTelemetry.archive_failed(
+    failure: ArchiveVerificationFailure,
+    move plugin_release_id: Option<PluginReleaseId>,
+) -> (str, Option<str>, PluginInstallTelemetry) {
+    (
+        "remote_bundle_archive_verification",
+        .Some(failure.as_str()),
+        PluginInstallTelemetry {
+            archive_verification: .None,
+            plugin_release_id: move plugin_release_id,
+            plugin_scope: .None,
+            failure_reason: .None,
+        },
+    )
+}
+
+impl std.Json for PluginInstallTelemetry {
+    fn to_json(x: Self, mut out: [u8], mut at: u64) {
+        std.json.put(mut out, mut at, "{")
+        let comma = false
+        if x.archive_verification is .Some(v) {
+            write_opt_json_field("archive_verification", v, mut comma, mut out, mut at)
+        }
+        if x.plugin_release_id is .Some(id) {
+            write_opt_json_field("plugin_release_id", id, mut comma, mut out, mut at)
+        }
+        if x.plugin_scope is .Some(s) {
+            write_opt_json_field("plugin_scope", s, mut comma, mut out, mut at)
+        }
+        if x.failure_reason is .Some(r) {
+            write_opt_json_field("failure_reason", r, mut comma, mut out, mut at)
+        }
+        std.json.put(mut out, mut at, "}")
+    }
+
+    fn from_json(bytes: [u8], mut at: u64) -> Self fails { std.json.Bad } {
+        PluginInstallTelemetry.from_json_at(bytes, mut at, 0)?
+    }
+
+    fn from_json_at(bytes: [u8], mut at: u64, depth: u64) -> Self fails { std.json.Bad } {
+        let start = at
+        let val = std.Json.from_json_at<std.json.Value>(bytes, mut at, depth)?
+        let .Object { keys, values } = move val else {
+            fail pav_wire_error(start, "PluginInstallTelemetry")
+        }
+        let out = PluginInstallTelemetry.default()
+        for i in 0..keys.len() {
+            let k = keys[i]
+            let v = values[i]
+            if k == "archive_verification" {
+                if v is .Str { value } { out.archive_verification = .Some(value.clone()) }
+            } else if k == "plugin_release_id" {
+                if v is .Str { value } { out.plugin_release_id = .Some(PluginReleaseId { value: value.clone() }) }
+            } else if k == "plugin_scope" {
+                if v is .Str { value } { out.plugin_scope = .Some(value.clone()) }
+            } else if k == "failure_reason" {
+                if v is .Str { value } { out.failure_reason = BundleDownloadError.from_str(value) }
+            }
+        }
+        move out
+    }
+
+    fn absent() -> Self fails { std.json.Bad } {
+        fail pav_wire_error(0, "PluginInstallTelemetry")
+    }
+}

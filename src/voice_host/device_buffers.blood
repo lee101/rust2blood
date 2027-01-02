@@ -1,0 +1,343 @@
+// Bounded lock-free-style audio frame queues, frame packing, capture boundary, and playback cursor.
+
+@derive(std.Eq)
+pub struct Frame {
+    pub samples: Vec<f32>,
+    pub len: u64,
+    pub at_ns: u64,
+    pub generation: u64,
+}
+
+pub fn Frame.empty(at_ns: u64, generation: u64) -> Frame {
+    let samples = Vec.with_capacity<f32>(BLOCK)
+    let i: u64 = 0
+    while i < BLOCK {
+        samples.push(0.0f32)
+        i += 1
+    }
+    Frame { samples: move samples, len: 0, at_ns, generation }
+}
+
+pub fn Frame.from_slice(data: [f32], at_ns: u64, generation: u64) -> Frame {
+    let count = if data.len() < BLOCK { data.len() } else { BLOCK }
+    let samples = Vec.with_capacity<f32>(BLOCK)
+    let i: u64 = 0
+    while i < count {
+        samples.push(data[i])
+        i += 1
+    }
+    while i < BLOCK {
+        samples.push(0.0f32)
+        i += 1
+    }
+    Frame { samples: move samples, len: count, at_ns, generation }
+}
+
+/// Bounded O(1) FIFO ring buffer for Frame values.
+pub struct FrameQueue {
+    priv slots: Vec<Option<Frame>>,
+    priv head: u64 = 0,
+    priv tail: u64 = 0,
+    priv count: u64 = 0,
+    priv cap: u64,
+}
+
+pub fn FrameQueue.new(capacity: u64) -> FrameQueue {
+    let slots = Vec.with_capacity<Option<Frame>>(capacity)
+    let i: u64 = 0
+    while i < capacity {
+        slots.push(.None)
+        i += 1
+    }
+    FrameQueue { slots: move slots, head: 0, tail: 0, count: 0, cap: capacity }
+}
+
+pub fn FrameQueue.capacity(q: FrameQueue) -> u64 { q.cap }
+pub fn FrameQueue.len(q: FrameQueue) -> u64 { q.count }
+pub fn FrameQueue.is_empty(q: FrameQueue) -> bool { q.count == 0 }
+pub fn FrameQueue.is_full(q: FrameQueue) -> bool { q.count >= q.cap }
+
+pub fn FrameQueue.push(mut q: FrameQueue, move item: Frame) -> Result<(), Frame> {
+    if q.count >= q.cap || q.cap == 0 {
+        return .Err(move item)
+    }
+    q.slots[q.tail] = .Some(move item)
+    q.tail = (q.tail + 1) % q.cap
+    q.count += 1
+    .Ok(())
+}
+
+pub fn FrameQueue.pop(mut q: FrameQueue) -> Option<Frame> {
+    if q.count == 0 || q.cap == 0 {
+        return .None
+    }
+    let out = q.slots[q.head].clone()
+    q.slots[q.head] = .None
+    q.head = (q.head + 1) % q.cap
+    q.count -= 1
+    move out
+}
+
+pub fn FrameQueue.clear(mut q: FrameQueue) {
+    while q.pop() is .Some(_) {}
+}
+
+/// Packs serialized callbacks without allocating full queue slots for small blocks.
+/// Only complete 256-sample blocks enter the queue; the oldest sample keeps its timestamp.
+pub struct FramePacker {
+    priv frame: Option<Frame> = .None,
+}
+
+pub fn FramePacker.new() -> FramePacker {
+    FramePacker { frame: .None }
+}
+
+pub fn FramePacker.reset(mut p: FramePacker) {
+    p.frame = .None
+}
+
+/// Capture checks continuity before packing can hide a gap inside an old partial block.
+pub fn FramePacker.discard_capture_gap(mut p: FramePacker, start_ns: u64, rate: f64) {
+    if p.frame is .Some(partial) {
+        let partial_dur_ns = vh_secs_to_ns(partial.len.to_f64() / rate)
+        let end_ns = partial.at_ns + partial_dur_ns
+        if vh_sat_sub_u64(start_ns, end_ns) > CAPTURE_GAP_TOLERANCE_NS {
+            p.frame = .None
+        }
+    }
+}
+
+pub fn FramePacker.push(
+    mut p: FramePacker,
+    frame: Frame,
+    rate: f64,
+    mut queue: FrameQueue,
+) -> bool {
+    if p.frame is .Some(partial) {
+        if partial.generation != frame.generation {
+            p.frame = .None
+        }
+    }
+    let offset: u64 = 0
+    while offset < frame.len {
+        let partial = match p.frame {
+            .Some(existing) => existing.clone(),
+            .None => Frame.empty(
+                frame.at_ns + vh_secs_to_ns(offset.to_f64() / rate),
+                frame.generation,
+            ),
+        }
+        let avail = BLOCK - partial.len
+        let rem = frame.len - offset
+        let count = if avail < rem { avail } else { rem }
+        let i: u64 = 0
+        while i < count {
+            partial.samples[partial.len + i] = frame.samples[offset + i]
+            i += 1
+        }
+        partial.len += count
+        offset += count
+        if partial.len == BLOCK {
+            p.frame = .None
+            match queue.push(move partial) {
+                .Ok(_) => {},
+                .Err(rejected) => {
+                    // Suppressed output is known silence; dropping it cannot lose audible output.
+                    // Never discard an active generation or a block containing real audio.
+                    let has_nonzero = false
+                    let j: u64 = 0
+                    while j < BLOCK {
+                        if rejected.samples[j] != 0.0f32 {
+                            has_nonzero = true
+                            break
+                        }
+                        j += 1
+                    }
+                    if (rejected.generation % 2 == 0) || has_nonzero {
+                        return false
+                    }
+                },
+            }
+        } else {
+            p.frame = .Some(move partial)
+        }
+    }
+    true
+}
+
+pub fn record_peak(current: u16, sample: f32) -> u16 {
+    let clamped = vh_abs_f32(sample)
+    let mag = if clamped > 1.0f32 { 1.0f32 } else { clamped }
+    let scaled = (mag * 65535.0f32).to_u32().to_u16()
+    if scaled > current { scaled } else { current }
+}
+
+pub fn buffer_capacity_for_rate(rate: u32) -> u64 {
+    let budget_ns: u64 = MAX_PROCESSING_DELAY_NS + SEND_TIMEOUT_NS + 2 * DEVICE_SERVICE_INTERVAL_NS
+    let samples = vh_div_ceil_u64(rate.to_u64() * budget_ns, 1_000_000_000)
+    vh_div_ceil_u64(samples + MAX_CALLBACK_FRAMES + BLOCK, BLOCK)
+}
+
+pub struct Buffers {
+    pub capture: FrameQueue,
+    pub rendered: FrameQueue,
+    pub playback: FrameQueue,
+    pub microphone: u64 = 1,
+    pub speaker: u64 = 1,
+    pub serviced: bool = false,
+    pub failed: bool = false,
+    pub capture_dropped: bool = false,
+    pub render_dropped: bool = false,
+    pub microphone_peak: u16 = 0,
+    pub speaker_peak: u16 = 0,
+    pub queued: u32 = 0,
+}
+
+pub fn Buffers.new(input_rate: u32, output_rate: u32) -> Buffers {
+    Buffers {
+        capture: FrameQueue.new(buffer_capacity_for_rate(input_rate)),
+        rendered: FrameQueue.new(buffer_capacity_for_rate(output_rate)),
+        playback: FrameQueue.new(QUEUE_CAPACITY),
+    }
+}
+
+pub fn Buffers.take_state(mut b: Buffers) -> @codex-realtime-webrtc@.AudioState fails { VoiceHostError } {
+    if b.failed {
+        fail vh_err("audio device failed")
+    }
+    let mic = b.microphone_peak
+    let spk = b.speaker_peak
+    b.microphone_peak = 0
+    b.speaker_peak = 0
+    @codex-realtime-webrtc@.AudioState {
+        microphone_peak: mic,
+        speaker_peak: spk,
+    }
+}
+
+pub fn Buffers.push_playback(mut b: Buffers, move frame: Frame) -> Result<(), ()> {
+    let len = frame.len.to_u32()
+    b.queued += len
+    match b.playback.push(move frame) {
+        .Ok(_) => .Ok(()),
+        .Err(_) => {
+            b.queued -= len
+            .Err(())
+        },
+    }
+}
+
+/// Odd epochs are disabled; every transition advances the epoch by 1 so disable/re-enable
+/// cannot replay old audio.
+pub fn advance_epoch(current: u64, disabled: bool) -> u64 fails { VoiceHostError } {
+    if (current % 2 == 1) != disabled {
+        let max_u64: u64 = 18_446_744_073_709_551_615
+        if current == max_u64 {
+            fail vh_err("audio generation exhausted")
+        }
+        return current + 1
+    }
+    current
+}
+
+pub fn Buffers.set_speaker_disabled(mut b: Buffers, disabled: bool) fails { VoiceHostError } {
+    b.speaker = advance_epoch(b.speaker, disabled)?
+}
+
+pub fn Buffers.set_microphone_disabled(mut b: Buffers, disabled: bool) fails { VoiceHostError } {
+    b.microphone = advance_epoch(b.microphone, disabled)?
+}
+
+/// Rejects capture backlog after unmute, using offsets in the device's clock.
+@derive(std.Eq)
+pub struct CaptureBoundary {
+    priv generation: Option<u64> = .None,
+    priv cutoff_ns: Option<u64> = .None,
+    priv previous_capture_ns: Option<u64> = .None,
+}
+
+pub fn CaptureBoundary.new() -> CaptureBoundary {
+    CaptureBoundary {}
+}
+
+pub fn CaptureBoundary.accepts(
+    mut cb: CaptureBoundary,
+    generation: u64,
+    callback_ns: u64,
+    capture_ns: u64,
+) -> bool {
+    let same_gen = match cb.generation {
+        .Some(g) => g == generation,
+        .None => false,
+    }
+    if (generation % 2 == 1) || !same_gen {
+        cb.generation = .Some(generation)
+        cb.cutoff_ns = .None
+        cb.previous_capture_ns = .None
+        return false
+    }
+    let cutoff = match cb.cutoff_ns {
+        .Some(c) => c,
+        .None => {
+            cb.cutoff_ns = .Some(callback_ns)
+            callback_ns
+        },
+    }
+    let monotonic = match cb.previous_capture_ns {
+        .Some(prev) => capture_ns >= prev,
+        .None => true,
+    }
+    let accepted = capture_ns >= cutoff && monotonic
+    if accepted {
+        cb.previous_capture_ns = .Some(capture_ns)
+    }
+    accepted
+}
+
+/// Playback cursor draining valid same-epoch frames from Buffers.playback.
+pub struct Playback {
+    priv frame: Option<Frame> = .None,
+    priv offset: u64 = 0,
+}
+
+pub fn Playback.new() -> Playback {
+    Playback {}
+}
+
+pub fn Playback.next(mut p: Playback, mut buffers: Buffers) -> Option<f32> {
+    let epoch = buffers.speaker
+    if p.frame is .Some(frame) {
+        if frame.generation != epoch || p.offset == frame.len {
+            let rem = vh_sat_sub_u64(frame.len, p.offset).to_u32()
+            buffers.queued = if buffers.queued >= rem { buffers.queued - rem } else { 0 }
+            p.frame = .None
+        }
+    }
+    let cap = buffers.playback.capacity()
+    let iter: u64 = 0
+    while iter < cap {
+        if p.frame is .Some(_) {
+            break
+        }
+        let .Some(frame) = buffers.playback.pop() else { break }
+        if (epoch % 2 == 0) && frame.generation == epoch && frame.len > 0 && frame.len <= BLOCK {
+            p.frame = .Some(move frame)
+            p.offset = 0
+        } else {
+            let flen = frame.len.to_u32()
+            buffers.queued = if buffers.queued >= flen { buffers.queued - flen } else { 0 }
+        }
+        iter += 1
+    }
+    let .Some(frame) = p.frame else { return .None }
+    let sample = frame.samples[p.offset]
+    p.offset += 1
+    if buffers.queued > 0 {
+        buffers.queued -= 1
+    }
+    if (epoch % 2 == 1) || !vh_is_finite_f32(sample) {
+        .Some(0.0f32)
+    } else {
+        .Some(vh_clamp_f32(sample, -1.0f32, 1.0f32))
+    }
+}

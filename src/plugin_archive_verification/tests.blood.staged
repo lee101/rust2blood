@@ -1,0 +1,391 @@
+namespace codex_plugin_archive_verification
+
+// Real OpenSSL 3.0.13 RSA-2048 PKCS#1 v1.5 SHA-256 test vector from testdata/plugin_archive_signing_v1.json
+const FIXTURE_ARCHIVE_B64: str = "H4sIAAAAAAAC/+3Wy4rbMBQGYK/zFEbrxNHVivMGpbMbuipl0OUoVus4wXKGKUPevUo8hGHaLgqDocz5NjLy5YDRf6TKHTw8rY7daRf79TRU39OhL94PzWopr2P2dqSMidv1dZ7xmqqipMUMTmk0Qy5ffEzPpDd7IFvSxR7MQJbkEYYUD32eYhWvRJ7xkNwQj+M0ex93PfjSDK6Nj1CG+DSeBiDnRYH+P7EfYTfE8ed7h/4f8i8FfZN/WiuB+Z8n/yF2kMj26zM5mrHNAa/+tiXkVpBaw1WdH1LMq9oFwbWwxnLDBZeNdV4bYE2gXsh811lqNTPebpiTuhabRtmgN7rhnJyXt4LpR+y6tJ460Pr+86e7u2rvX1czxknHgXmtNHjlvFVAg3TGbhojLZOcMmFcCAChdpqxhjaWmsCcrymAIudvS9Ka1D6YbnfIy73dX+pOn891XAt783DrfOzjNLM///t5889+yz/TjGP+57BarRaXE8C2nJbA4tVmvy1f9vqpB5QjpLG8LpjF5bUvCcqxhTJND13vvpwGKjwMIIQQQgghhBBCCCGEEEIIIYTQzH4BZxmiTgAoAAA="
+const FIXTURE_SHA256: str = "3f0d376e6758f2379ed5696596b59e4fa3957f25d2015cffa44401fada829590"
+const FIXTURE_SIG_B64: str = "P1LLi/22J5NqCDXKJPiARSfCLHmzkyWCdT065UxE3yiojn9U1bbO1BN6KU5bk3/5/xGttr1n0kFwxeH7gW7jak1UZ5r0vDkFgA78c8QJ5ErAIKa1w9pTZ7rSFV4pnl1+ZMlew4BYAdZnuEhZNccDDrMG9Bb6USAjTs4+TDs/dyLvl9gdEFT0Bo04M9yHbp1t64VwxXjKrbB6hMpqZma2kFoM6UEG1W6jGo7ZCbvM2IDsVZM/ZNrPX28kKgnLGDDO3xnIDonp+hhkudA+KfSjKMWsQI1fU9gClCTR7bTx1mKL5PCImTfpG0a0pS+PNyZGh1JzBkdUGB6ZsdB/RfgGbQ=="
+const FIXTURE_KEY_ID: str = "codex-test-rsa-2048-v1"
+const FIXTURE_SPKI_B64: str = "MIIBIjANBgkqhkiG9w0BAQEFAAOCAQ8AMIIBCgKCAQEAzg1qvekIGyZ4p23hH9TmW/SkfkkKNxZZuhcbIbDz/TUa0NmrGGSZgVqEnzGAlX/x1gFTNwbM+jEgzyRrE/XSu7WdCuLKqAXz8PGKoIszJoaCjXj4EHLWG2w5YNdG+L+wo9/1Rw+gmg3rcQZR7V0SQw1i710CF9B5e8LpLEISSzZ9sMk3iUEj7XJbmWJyBrL4ZCePT9sYXKUU4OLKOWl2DPKyB1qzbrvN7cIG+hd+MFaqyeChPfLHWat9G7SoVYHkPQJPoay7IfWRe6OqJg8bBoobNefl0Exy4upT+0MQvRiinqV6dvjB1+YfUp31ThoDN2xqxWSIsYAUw10RCQ7G0QIDAQAB"
+
+priv fn fixture_archive() -> Vec<u8> {
+    std.enc.base64_decode_vec_with(std.bytes.of_str(FIXTURE_ARCHIVE_B64).view_of(), .Standard, .Strict) catch { _ => Vec.new<u8>() }
+}
+
+priv fn fixture_signing_key() -> SigningKey {
+    SigningKey {
+        key_id: FIXTURE_KEY_ID.clone(),
+        purpose: MARKETPLACE_ARCHIVE_PURPOSE.clone(),
+        algorithm: ARCHIVE_SIGNING_ALGORITHM.clone(),
+        public_key_spki_der_base64: FIXTURE_SPKI_B64.clone(),
+    }
+}
+
+priv fn fixture_download() -> RemotePluginArchiveDownload {
+    let raw = "{\"signing\":{\"sha256\":\"${FIXTURE_SHA256}\",\"signature\":\"${FIXTURE_SIG_B64}\",\"key_id\":\"${FIXTURE_KEY_ID}\",\"algorithm\":\"RSA_PKCS1_SHA256\"}}"
+    std.json.decode<RemotePluginArchiveDownload>(raw) catch { _ => RemotePluginArchiveDownload.default() }
+}
+
+priv fn fixture_keys_json(ttl: u64) -> Vec<u8> {
+    let raw = "{\"keys\":[{\"key_id\":\"${FIXTURE_KEY_ID}\",\"purpose\":\"PLUGIN_RELEASE_ARCHIVE_SIGNING\",\"algorithm\":\"RSA_PKCS1_SHA256\",\"public_key_spki_der_base64\":\"${FIXTURE_SPKI_B64}\"}],\"cache_ttl_seconds\":${ttl}}"
+    std.bytes.of_str(raw)
+}
+
+test "verifies real OpenSSL RSA-2048 PKCS#1 v1.5 SHA-256 fixture and rejects tampered signature" {
+    let archive = fixture_archive()
+    assert(std.enc.hex_32(std.crypto.sha256(archive.view_of())) == FIXTURE_SHA256)
+
+    let spki = std.enc.base64_decode_vec_with(std.bytes.of_str(FIXTURE_SPKI_B64).view_of(), .Standard, .Strict) catch { _ => Vec.new<u8>() }
+    let sig = std.enc.base64_decode_vec_with(std.bytes.of_str(FIXTURE_SIG_B64).view_of(), .Standard, .Strict) catch { _ => Vec.new<u8>() }
+    let digest = std.crypto.sha256(archive.view_of())
+
+    assert(verify_rsa_pkcs1_sha256_spki(spki.view_of(), digest, sig.view_of()) is .Ok(()))
+
+    // Flip 1 bit in signature -> SignatureMismatch
+    let bad_sig = sig.clone()
+    bad_sig[10] = bad_sig[10] ^ 0x01
+    assert(verify_rsa_pkcs1_sha256_spki(spki.view_of(), digest, bad_sig.view_of()) is .Err(.SignatureMismatch))
+
+    // Flip 1 bit in digest -> SignatureMismatch
+    let bad_digest = digest
+    bad_digest[0] = bad_digest[0] ^ 0x01
+    assert(verify_rsa_pkcs1_sha256_spki(spki.view_of(), bad_digest, sig.view_of()) is .Err(.SignatureMismatch))
+
+    // Truncated SPKI -> InvalidPublicKey
+    assert(verify_rsa_pkcs1_sha256_spki(spki.view_of()[0..16], digest, sig.view_of()) is .Err(.InvalidPublicKey))
+}
+
+test "RemotePluginArchiveDownload verify succeeds on valid fixture and rejects tampering" {
+    provide { std.sys.Clock.Test } {
+    let archive = fixture_archive()
+    let dl = fixture_download()
+    let expected_key = fixture_signing_key()
+    let res = dl.verify_with_key_lookup(archive.clone(), "marketplace", .None) { kid =>
+        if kid == FIXTURE_KEY_ID { .Ok(expected_key.clone()) } else { .Err(.UnknownSigningKey) }
+    }
+    match move res {
+        .Ok(pair) => {
+            assert(pair.0 == archive)
+            assert(pair.1 == .Verified)
+        },
+        .Err(_) => assert(false),
+    }
+
+    // Altered archive fails with DigestMismatch before key lookup
+    let altered = archive.clone()
+    altered[0] = altered[0] ^ 1u8
+    let called = false
+    let res2 = dl.verify_with_key_lookup(altered.clone(), "marketplace", .None) { _kid =>
+        called = true
+        .Ok(expected_key.clone())
+    }
+    assert(!called)
+    assert(res2 is .Err(.DigestMismatch))
+
+    // Recomputed digest with original signature fails with SignatureMismatch
+    let altered_hex = std.enc.hex_32(std.crypto.sha256(altered.view_of()))
+    let raw3 = "{\"signing\":{\"sha256\":\"${altered_hex}\",\"signature\":\"${FIXTURE_SIG_B64}\",\"key_id\":\"${FIXTURE_KEY_ID}\",\"algorithm\":\"RSA_PKCS1_SHA256\"}}"
+    let dl3 = std.json.decode<RemotePluginArchiveDownload>(raw3) catch { _ => RemotePluginArchiveDownload.default() }
+    let res3 = dl3.verify_with_key_lookup(altered, "marketplace", .None) { _kid => .Ok(expected_key.clone()) }
+    assert(res3 is .Err(.SignatureMismatch))
+    }
+}
+
+test "applies release signing presence at download boundary" {
+    provide { std.sys.Clock.Test } {
+    let archive = fixture_archive()
+    let dl1 = std.json.decode<RemotePluginArchiveDownload>("{}") catch { _ => RemotePluginArchiveDownload.default() }
+    let r1 = dl1.verify_with_key_lookup(archive.clone(), "marketplace", .None) { _ => .Err(.UnknownSigningKey) }
+    assert(r1 is .Ok((_, .NotRequired)))
+
+    let dl2 = std.json.decode<RemotePluginArchiveDownload>("{\"signing\":null}") catch { _ => RemotePluginArchiveDownload.default() }
+    let r2 = dl2.verify_with_key_lookup(archive.clone(), "marketplace", .None) { _ => .Err(.UnknownSigningKey) }
+    assert(r2 is .Ok((_, .NotRequired)))
+
+    let dl3 = std.json.decode<RemotePluginArchiveDownload>("{\"signing\":{}}") catch { _ => RemotePluginArchiveDownload.default() }
+    let r3 = dl3.verify_with_key_lookup(archive.clone(), "marketplace", .None) { _ => .Err(.UnknownSigningKey) }
+    assert(r3 is .Err(.MalformedMetadata))
+
+    let dl4 = std.json.decode<RemotePluginArchiveDownload>("{\"signing\":true}") catch { _ => RemotePluginArchiveDownload.default() }
+    let r4 = dl4.verify_with_key_lookup(archive, "marketplace", .None) { _ => .Err(.UnknownSigningKey) }
+    assert(r4 is .Err(.MalformedMetadata))
+    }
+}
+
+test "rejects malformed and unsupported signing metadata fields" {
+    provide { std.sys.Clock.Test } {
+    let archive = fixture_archive()
+    // Uppercase hex sha256 rejected
+    let upper = "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA"
+    let dl_upper = std.json.decode<RemotePluginArchiveDownload>(
+        "{\"signing\":{\"sha256\":\"${upper}\",\"signature\":\"${FIXTURE_SIG_B64}\",\"key_id\":\"${FIXTURE_KEY_ID}\",\"algorithm\":\"RSA_PKCS1_SHA256\"}}"
+    ) catch { _ => RemotePluginArchiveDownload.default() }
+    assert(dl_upper.verify_with_key_lookup(archive.clone(), "marketplace", .None) { _ => .Err(.UnknownSigningKey) } is .Err(.MalformedMetadata))
+
+    // Invalid base64 signature rejected
+    let dl_b64 = std.json.decode<RemotePluginArchiveDownload>(
+        "{\"signing\":{\"sha256\":\"${FIXTURE_SHA256}\",\"signature\":\"not base64\",\"key_id\":\"${FIXTURE_KEY_ID}\",\"algorithm\":\"RSA_PKCS1_SHA256\"}}"
+    ) catch { _ => RemotePluginArchiveDownload.default() }
+    assert(dl_b64.verify_with_key_lookup(archive.clone(), "marketplace", .None) { _ => .Err(.UnknownSigningKey) } is .Err(.MalformedMetadata))
+
+    // Empty key_id rejected
+    let dl_kid = std.json.decode<RemotePluginArchiveDownload>(
+        "{\"signing\":{\"sha256\":\"${FIXTURE_SHA256}\",\"signature\":\"${FIXTURE_SIG_B64}\",\"key_id\":\"\",\"algorithm\":\"RSA_PKCS1_SHA256\"}}"
+    ) catch { _ => RemotePluginArchiveDownload.default() }
+    assert(dl_kid.verify_with_key_lookup(archive.clone(), "marketplace", .None) { _ => .Err(.UnknownSigningKey) } is .Err(.MalformedMetadata))
+
+    // Unsupported algorithm rejected
+    let dl_alg = std.json.decode<RemotePluginArchiveDownload>(
+        "{\"signing\":{\"sha256\":\"${FIXTURE_SHA256}\",\"signature\":\"${FIXTURE_SIG_B64}\",\"key_id\":\"${FIXTURE_KEY_ID}\",\"algorithm\":\"RSA_PSS_SHA256\"}}"
+    ) catch { _ => RemotePluginArchiveDownload.default() }
+    assert(dl_alg.verify_with_key_lookup(archive, "marketplace", .None) { _ => .Err(.UnknownSigningKey) } is .Err(.UnsupportedArchiveAlgorithm))
+    }
+}
+
+test "rejects keys with unsupported algorithm or invalid public key material" {
+    provide { std.sys.Clock.Test } {
+    let archive = fixture_archive()
+    let dl = fixture_download()
+
+    let bad_alg_key = fixture_signing_key()
+    bad_alg_key.algorithm = "RSA_PSS_SHA256"
+    assert(dl.verify_with_key_lookup(archive.clone(), "marketplace", .None) { _ => .Ok(bad_alg_key.clone()) } is .Err(.UnsupportedKeyAlgorithm))
+
+    let bad_mat_key = fixture_signing_key()
+    bad_mat_key.public_key_spki_der_base64 = "invalid"
+    assert(dl.verify_with_key_lookup(archive, "marketplace", .None) { _ => .Ok(bad_mat_key.clone()) } is .Err(.InvalidPublicKey))
+    }
+}
+
+test "download diagnostics are bounded and omitted on serialization" {
+    let cases: [(str, Option<BundleDownloadError>); 7] = [
+        ("\"unsigned_blocked\"", .Some(.UnsignedBlocked)),
+        ("\"signature_rejected\"", .Some(.SignatureRejected)),
+        ("\"invalid_metadata\"", .Some(.InvalidMetadata)),
+        ("\"url_unavailable\"", .Some(.UrlUnavailable)),
+        ("\"new_reason\"", .None),
+        ("{\"unsigned_blocked\":null}", .None),
+        ("null", .None),
+    ]
+    for tc in cases {
+        let dl = std.json.decode<RemotePluginArchiveDownload>("{\"bundle_download_error\":${tc.0}}") catch {
+            _ => RemotePluginArchiveDownload.default()
+        }
+        assert(dl.bundle_download_error == tc.1)
+        let encoded = std.json.encode<RemotePluginArchiveDownload>(dl)
+        assert(encoded == "{\"bundle_download_url\":null}")
+    }
+}
+
+test "retains verification metadata only for download and redacts URL from Show" {
+    let url = "https://example.com/archive?token=secret"
+    let rid = "pluginrel_0123456789abcdef0123456789abcdef"
+    let raw = "{\"id\":\"${rid}\",\"bundle_download_url\":\"${url}\",\"bundle_size_bytes\":1024,\"signing\":{\"sha256\":\"digest\",\"key_id\":\"key\",\"signature\":\"signature\",\"algorithm\":\"algorithm\"}}"
+    let dl = std.json.decode<RemotePluginArchiveDownload>(raw) catch { _ => RemotePluginArchiveDownload.default() }
+    assert(dl.release_id() == .Some(PluginReleaseId.new(rid.clone())))
+    assert(dl.bundle_size_bytes == .Some(1024u64))
+    assert(dl.signing_state_label() == "present")
+    let dbg = std.text.show(dl)
+    let f1: Option<u64> = try dbg.find("secret")
+    let f2: Option<u64> = try dbg.find(url)
+    assert(f1 is .None)
+    assert(f2 is .None)
+    assert(std.json.encode<RemotePluginArchiveDownload>(dl) == "{\"bundle_download_url\":\"${url}\"}")
+
+    // Zero or negative bundle_size_bytes ignored; non-string id ignored
+    let malformed = std.json.decode<RemotePluginArchiveDownload>(
+        "{\"id\":{\"unexpected\":\"object\"},\"bundle_size_bytes\":0,\"signing\":{}}"
+    ) catch { _ => RemotePluginArchiveDownload.default() }
+    assert(malformed.release_id() == .None)
+    assert(malformed.bundle_size_bytes == .None)
+    assert(malformed.signing_state_label() == "malformed")
+}
+
+test "parse_signing_keys_response validates lists, purposes, duplicates, and limits" {
+    // Empty keys rejected
+    assert(parse_signing_keys_response(std.bytes.of_str("{\"keys\":[],\"cache_ttl_seconds\":600}").view_of()) is .Err(.InvalidSigningKeysResponse))
+
+    // Negative TTL rejected
+    assert(parse_signing_keys_response(std.bytes.of_str("{\"keys\":[{\"key_id\":\"k1\",\"purpose\":\"PLUGIN_RELEASE_ARCHIVE_SIGNING\",\"algorithm\":\"RSA_PKCS1_SHA256\",\"public_key_spki_der_base64\":\"AAAA\"}],\"cache_ttl_seconds\":-1}").view_of()) is .Err(.InvalidSigningKeysResponse))
+
+    // Duplicate key_id across keys and eval_keys rejected
+    let dup = "{\"keys\":[{\"key_id\":\"k1\",\"purpose\":\"PLUGIN_RELEASE_ARCHIVE_SIGNING\",\"algorithm\":\"RSA_PKCS1_SHA256\",\"public_key_spki_der_base64\":\"AAAA\"}],\"eval_keys\":[{\"key_id\":\"k1\",\"purpose\":\"EVAL_PLUGIN_RELEASE_ARCHIVE_SIGNING\",\"algorithm\":\"RSA_PKCS1_SHA256\",\"public_key_spki_der_base64\":\"AAAA\"}],\"cache_ttl_seconds\":600}"
+    assert(parse_signing_keys_response(std.bytes.of_str(dup).view_of()) is .Err(.InvalidSigningKeysResponse))
+
+    // Eval key placed in `keys` gets UnsupportedKeyPurpose, while in `eval_keys` succeeds with archive_kind == "eval"
+    let mixed = "{\"keys\":[{\"key_id\":\"rel\",\"purpose\":\"PLUGIN_RELEASE_ARCHIVE_SIGNING\",\"algorithm\":\"RSA_PKCS1_SHA256\",\"public_key_spki_der_base64\":\"AAAA\"},{\"key_id\":\"old-eval\",\"purpose\":\"EVAL_PLUGIN_RELEASE_ARCHIVE_SIGNING\",\"algorithm\":\"RSA_PKCS1_SHA256\",\"public_key_spki_der_base64\":\"AAAA\"}],\"eval_keys\":[{\"key_id\":\"scoped-eval\",\"purpose\":\"EVAL_PLUGIN_RELEASE_ARCHIVE_SIGNING\",\"algorithm\":\"RSA_PKCS1_SHA256\",\"public_key_spki_der_base64\":\"AAAA\"}],\"cache_ttl_seconds\":300}"
+    let parsed = parse_signing_keys_response(std.bytes.of_str(mixed).view_of())
+    match move parsed {
+        .Ok(p) => {
+            assert(p.cache_ttl_seconds == 300u64)
+            match p.keys.get_cloned("rel") {
+                .Some(.Ok(k)) => assert(k.archive_kind() == "release"),
+                _ => assert(false),
+            }
+            match p.keys.get_cloned("old-eval") {
+                .Some(.Err(e)) => assert(e == .UnsupportedKeyPurpose),
+                _ => assert(false),
+            }
+            match p.keys.get_cloned("scoped-eval") {
+                .Some(.Ok(k)) => assert(k.archive_kind() == "eval"),
+                _ => assert(false),
+            }
+        },
+        .Err(_) => assert(false),
+    }
+}
+
+test "SigningKeyCache reuses fresh keys, refetches on ttl=0, and isolates scopes by endpoint and credentials" {
+    provide { std.sys.Clock.Test } {
+    let cache = SigningKeyCache.default()
+    defer SigningKeyCache.close(move cache)
+
+    let auth1: [(str, str); 2] = [("authorization", "Bearer tok1"), ("chatgpt-account-id", "acct1")]
+    let auth2: [(str, str); 2] = [("authorization", "Bearer tok2"), ("chatgpt-account-id", "acct1")]
+    let calls: u64 = 0
+    let body_600 = fixture_keys_json(600)
+
+    // First lookup fetches, second hits cache
+    for _ in 0..2u64 {
+        let res = signing_key_cache_key_with_fetcher(cache, "https://api.example.com/backend-api/", FIXTURE_KEY_ID, auth1, .None) { url =>
+            calls += 1
+            .Ok(SigningKeyFetchResponse {
+                status: 200,
+                final_url: url.clone(),
+                content_length: .None,
+                body: body_600.clone(),
+            })
+        }
+        assert(res is .Ok(_))
+    }
+    assert(calls == 1u64)
+
+    // Different credentials trigger a separate fetch
+    let res_other = signing_key_cache_key_with_fetcher(cache, "https://api.example.com/backend-api", FIXTURE_KEY_ID, auth2, .None) { url =>
+        calls += 1
+        .Ok(SigningKeyFetchResponse {
+            status: 200,
+            final_url: url.clone(),
+            content_length: .None,
+            body: body_600.clone(),
+        })
+    }
+    assert(res_other is .Ok(_))
+    assert(calls == 2u64)
+
+    // TTL=0 always refetches
+    let calls_zero: u64 = 0
+    let body_0 = fixture_keys_json(0)
+    for _ in 0..2u64 {
+        let res = signing_key_cache_key_with_fetcher(cache, "https://zero.example.com/backend-api", FIXTURE_KEY_ID, auth1, .None) { url =>
+            calls_zero += 1
+            .Ok(SigningKeyFetchResponse {
+                status: 200,
+                final_url: url.clone(),
+                content_length: .None,
+                body: body_0.clone(),
+            })
+        }
+        assert(res is .Ok(_))
+    }
+    assert(calls_zero == 2u64)
+    }
+}
+
+test "SigningKeyCache rejects redirected responses and invalidates cache on failed refresh" {
+    provide { std.sys.Clock.Test } {
+    let cache = SigningKeyCache.default()
+    defer SigningKeyCache.close(move cache)
+    let auth: [(str, str); 1] = [("authorization", "Bearer tok")]
+    let body = fixture_keys_json(600)
+
+    // Redirect (final_url != expected) fails with SigningKeysUnavailable
+    let redir = signing_key_cache_key_with_fetcher(cache, "https://redir.example.com", FIXTURE_KEY_ID, auth, .None) { _url =>
+        .Ok(SigningKeyFetchResponse {
+            status: 200,
+            final_url: "https://other.example.com/ps/plugins/signing-keys",
+            content_length: .None,
+            body: body.clone(),
+        })
+    }
+    assert(redir is .Err(.SigningKeysUnavailable))
+
+    // Populate known key, then trigger refresh via unknown key returning 403 -> invalidates previously cached known key
+    let ok = signing_key_cache_key_with_fetcher(cache, "https://live.example.com", FIXTURE_KEY_ID, auth, .None) { url =>
+        .Ok(SigningKeyFetchResponse { status: 200, final_url: url.clone(), content_length: .None, body: body.clone() })
+    }
+    assert(ok is .Ok(_))
+
+    let denied = signing_key_cache_key_with_fetcher(cache, "https://live.example.com", "unknown-key", auth, .None) { url =>
+        .Ok(SigningKeyFetchResponse { status: 403, final_url: url.clone(), content_length: .None, body: Vec.new<u8>() })
+    }
+    assert(denied is .Err(.SigningKeysUnavailable))
+
+    let invalidated = signing_key_cache_key_with_fetcher(cache, "https://live.example.com", FIXTURE_KEY_ID, auth, .None) { url =>
+        .Ok(SigningKeyFetchResponse { status: 403, final_url: url.clone(), content_length: .None, body: Vec.new<u8>() })
+    }
+    assert(invalidated is .Err(.SigningKeysUnavailable))
+    }
+}
+
+test "PluginInstallTelemetry constructors and JSON serialization match Rust" {
+    let installed = PluginInstallTelemetry.installed(.Verified).with_plugin_scope(.Some("marketplace"))
+    assert(
+        std.json.encode<PluginInstallTelemetry>(installed)
+            == "{\"archive_verification\":\"verified\",\"plugin_scope\":\"marketplace\"}"
+    )
+
+    let missing = PluginInstallTelemetry.missing_download_url(
+        .Some(.UnsignedBlocked),
+        .Some(PluginReleaseId.new("rel_1")),
+    )
+    assert(
+        std.json.encode<PluginInstallTelemetry>(missing)
+            == "{\"plugin_release_id\":\"rel_1\",\"failure_reason\":\"unsigned_blocked\"}"
+    )
+
+    let failed = PluginInstallTelemetry.archive_failed(
+        .SignatureMismatch,
+        .Some(PluginReleaseId.new("rel_2")),
+    )
+    assert(failed.0 == "remote_bundle_archive_verification")
+    assert(failed.1 == .Some("signature_mismatch"))
+    assert(
+        std.json.encode<PluginInstallTelemetry>(failed.2)
+            == "{\"plugin_release_id\":\"rel_2\"}"
+    )
+
+    assert(PluginInstallTelemetry.remote_plugin_id("req", .Some("cat")) == "cat")
+    assert(PluginInstallTelemetry.remote_plugin_id("req", .None) == "req")
+}
+
+test "with_archive_verification_telemetry passes exact event names and returns install result" {
+    let seen_events = Vec.new<str>()
+    let out = with_archive_verification_telemetry(
+        { => 42u64 },
+        { events =>
+            for e in events { seen_events.push(e.clone()) }
+            .None
+        },
+    )
+    assert(out == 42u64)
+    assert(seen_events.len() == 2u64)
+    assert(seen_events[0] == ARCHIVE_VERIFICATION_EVENT)
+    assert(seen_events[1] == ARCHIVE_DOWNLOAD_FAILED_EVENT)
+}
+
+test "SigningKey redacts key material in Show and all ArchiveVerificationFailure labels match" {
+    let k = fixture_signing_key()
+    assert(std.text.show(k) == "SigningKey { material: redacted }")
+    assert(ArchiveVerificationFailure.MalformedMetadata.as_str() == "malformed_metadata")
+    assert(ArchiveVerificationFailure.UnsupportedArchiveAlgorithm.as_str() == "unsupported_archive_algorithm")
+    assert(ArchiveVerificationFailure.DigestMismatch.as_str() == "digest_mismatch")
+    assert(ArchiveVerificationFailure.DigestComputationFailed.as_str() == "digest_computation_failed")
+    assert(ArchiveVerificationFailure.AuthenticationRequired.as_str() == "authentication_required")
+    assert(ArchiveVerificationFailure.SigningKeysUnavailable.as_str() == "signing_keys_unavailable")
+    assert(ArchiveVerificationFailure.InvalidSigningKeysResponse.as_str() == "invalid_signing_keys_response")
+    assert(ArchiveVerificationFailure.UnknownSigningKey.as_str() == "unknown_signing_key")
+    assert(ArchiveVerificationFailure.UnsupportedKeyPurpose.as_str() == "unsupported_key_purpose")
+    assert(ArchiveVerificationFailure.UnsupportedKeyAlgorithm.as_str() == "unsupported_key_algorithm")
+    assert(ArchiveVerificationFailure.InvalidPublicKey.as_str() == "invalid_public_key")
+    assert(ArchiveVerificationFailure.SignatureMismatch.as_str() == "signature_mismatch")
+}

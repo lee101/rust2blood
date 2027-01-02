@@ -1,0 +1,35 @@
+// Bounded, non-retrying host process metrics observation.
+
+priv fn is_finite_f64(v: f64) -> bool {
+    // IEEE 754: NaN != NaN, and +/-Inf have exponent all 1s (0x7ff)
+    let bits = v.to_bits()
+    ((bits >> 52) & 0x7ffu64) != 0x7ffu64
+}
+
+pub fn validate_process_metrics_snapshot(
+    snapshot: @codex-code-mode-protocol@.GetProcessMetricsResponse,
+) -> Result<@codex-code-mode-protocol@.CodeModeProcessMetricsSample, str> {
+    if snapshot.process_id == 0u32
+        || !is_finite_f64(snapshot.process_start_time_seconds)
+        || snapshot.process_start_time_seconds <= 0.0
+        || !is_finite_f64(snapshot.cpu_seconds_total)
+        || snapshot.cpu_seconds_total < 0.0
+    {
+        return .Err("invalid code-mode process metrics snapshot")
+    }
+    .Ok(.Snapshot(@codex-code-mode-protocol@.CodeModeProcessMetrics {
+        process_id: snapshot.process_id,
+        process_start_time_seconds: snapshot.process_start_time_seconds,
+        cpu_seconds_total: snapshot.cpu_seconds_total,
+        resident_memory_bytes: snapshot.resident_memory_bytes,
+    }))
+}
+
+pub fn map_process_metrics_status(
+    status: GrpcStatus,
+) -> Result<@codex-code-mode-protocol@.CodeModeProcessMetricsSample, str> {
+    if status.code == .Unimplemented {
+        return .Ok(.Unsupported)
+    }
+    .Err("code-mode process metrics failed: ${std.text.show(status)}")
+}

@@ -1,0 +1,212 @@
+// Transport deadlines, bounded UTF-8 error diagnostics, and gRPC status types.
+
+pub const TRANSPORT_TIMEOUT_NS: u64 = 60_000_000_000
+pub const MAX_ERROR_BYTES: u64 = 512
+
+/// Standard gRPC status codes matching tonic::Code.
+@derive(Copy, std.Eq, std.Hash)
+pub enum GrpcStatusCode {
+    Ok,
+    Cancelled,
+    Unknown,
+    InvalidArgument,
+    DeadlineExceeded,
+    NotFound,
+    AlreadyExists,
+    PermissionDenied,
+    ResourceExhausted,
+    FailedPrecondition,
+    Aborted,
+    OutOfRange,
+    Unimplemented,
+    Internal,
+    Unavailable,
+    DataLoss,
+    Unauthenticated,
+}
+
+pub fn GrpcStatusCode.to_i32(c: GrpcStatusCode) -> i32 {
+    match c {
+        .Ok => 0i32,
+        .Cancelled => 1i32,
+        .Unknown => 2i32,
+        .InvalidArgument => 3i32,
+        .DeadlineExceeded => 4i32,
+        .NotFound => 5i32,
+        .AlreadyExists => 6i32,
+        .PermissionDenied => 7i32,
+        .ResourceExhausted => 8i32,
+        .FailedPrecondition => 9i32,
+        .Aborted => 10i32,
+        .OutOfRange => 11i32,
+        .Unimplemented => 12i32,
+        .Internal => 13i32,
+        .Unavailable => 14i32,
+        .DataLoss => 15i32,
+        .Unauthenticated => 16i32,
+    }
+}
+
+pub fn GrpcStatusCode.from_i32(v: i32) -> GrpcStatusCode {
+    match v {
+        0i32 => .Ok,
+        1i32 => .Cancelled,
+        2i32 => .Unknown,
+        3i32 => .InvalidArgument,
+        4i32 => .DeadlineExceeded,
+        5i32 => .NotFound,
+        6i32 => .AlreadyExists,
+        7i32 => .PermissionDenied,
+        8i32 => .ResourceExhausted,
+        9i32 => .FailedPrecondition,
+        10i32 => .Aborted,
+        11i32 => .OutOfRange,
+        12i32 => .Unimplemented,
+        13i32 => .Internal,
+        14i32 => .Unavailable,
+        15i32 => .DataLoss,
+        16i32 => .Unauthenticated,
+        _ => .Unknown,
+    }
+}
+
+pub fn GrpcStatusCode.as_str(c: GrpcStatusCode) -> str {
+    match c {
+        .Ok => "Ok",
+        .Cancelled => "Cancelled",
+        .Unknown => "Unknown",
+        .InvalidArgument => "InvalidArgument",
+        .DeadlineExceeded => "DeadlineExceeded",
+        .NotFound => "NotFound",
+        .AlreadyExists => "AlreadyExists",
+        .PermissionDenied => "PermissionDenied",
+        .ResourceExhausted => "ResourceExhausted",
+        .FailedPrecondition => "FailedPrecondition",
+        .Aborted => "Aborted",
+        .OutOfRange => "OutOfRange",
+        .Unimplemented => "Unimplemented",
+        .Internal => "Internal",
+        .Unavailable => "Unavailable",
+        .DataLoss => "DataLoss",
+        .Unauthenticated => "Unauthenticated",
+    }
+}
+
+impl std.Show for GrpcStatusCode {
+    fn show(c: Self, mut out: str) {
+        out.push(c.as_str())
+    }
+}
+
+@derive(std.Eq)
+pub struct GrpcStatus {
+    pub code: GrpcStatusCode
+    pub message: str
+    pub metadata: Map<str, str> = Map.new()
+}
+
+pub fn GrpcStatus.new(code: GrpcStatusCode, move message: str) -> GrpcStatus {
+    GrpcStatus {
+        code,
+        message: move message,
+        metadata: Map.new<str, str>(),
+    }
+}
+
+pub fn GrpcStatus.with_metadata(
+    move s: GrpcStatus,
+    move key: str,
+    move value: str,
+) -> GrpcStatus {
+    s.metadata.insert(move key, move value)
+    move s
+}
+
+impl std.Show for GrpcStatus {
+    fn show(s: Self, mut out: str) {
+        out.push("status: ")
+        out.push(s.code.as_str())
+        out.push(", message: \"")
+        out.push(s.message)
+        out.push("\"")
+    }
+}
+
+/// Terminal failure while establishing a new gRPC code-mode session.
+@derive(std.Eq)
+pub enum GrpcSessionOpenError {
+    /// Final status from OpenSession or the first read of its lease, with the bounded diagnostic.
+    AdmissionStatus { code: GrpcStatusCode, message: str },
+    /// The client deadline elapsed while waiting for admission, including retries.
+    AdmissionTimeout(str),
+    /// Setup failed outside admission, for example during transport setup or tool subscription.
+    Other(str),
+}
+
+pub fn GrpcSessionOpenError.message(e: GrpcSessionOpenError) -> str {
+    match e {
+        .AdmissionStatus { message, .. } => message.clone(),
+        .AdmissionTimeout(message) => message.clone(),
+        .Other(message) => message.clone(),
+    }
+}
+
+impl std.Show for GrpcSessionOpenError {
+    fn show(e: Self, mut out: str) {
+        match e {
+            .AdmissionStatus { message, .. } => out.push(message),
+            .AdmissionTimeout(message) => out.push(message),
+            .Other(message) => out.push(message),
+        }
+    }
+}
+
+// Find the largest valid UTF-8 character boundary <= limit in `s`.
+fn floor_utf8_boundary(s: str, limit: u64) -> u64 {
+    if limit >= s.len() {
+        return s.len()
+    }
+    let idx = limit
+    // UTF-8 continuation bytes have top two bits 10xxxxxx (0x80..=0xBF)
+    while idx > 0 && (s.byte(idx) & 0xc0) == 0x80 {
+        idx -= 1
+    }
+    idx
+}
+
+/// Format a bounded error diagnostic matching Rust `deadline::failure`.
+pub fn format_failure(operation: str, error_text: str) -> str {
+    let message = "gRPC code-mode ${operation} failed: ${error_text}"
+    if message.len() > MAX_ERROR_BYTES {
+        let boundary = floor_utf8_boundary(message, MAX_ERROR_BYTES - 3u64)
+        let truncated = message[0..boundary].clone()
+        truncated.push("...")
+        return move truncated
+    }
+    move message
+}
+
+/// Format a timeout diagnostic matching Rust `deadline::enforce`.
+pub fn format_timeout(operation: str) -> str {
+    "gRPC code-mode host timed out waiting for ${operation} response"
+}
+
+/// Compute total deadline = runtime_timeout + TRANSPORT_TIMEOUT (saturating).
+pub fn effective_deadline_ns(runtime_timeout_ns: u64) -> u64 {
+    if runtime_timeout_ns > std.u64.MAX - TRANSPORT_TIMEOUT_NS {
+        std.u64.MAX
+    } else {
+        runtime_timeout_ns + TRANSPORT_TIMEOUT_NS
+    }
+}
+
+/// Returns true iff the proxy explicitly declared a pinned route lost.
+pub fn is_route_lost_error(has_route: bool, status: GrpcStatus) -> bool {
+    if !has_route || status.code != .Unavailable {
+        return false
+    }
+    match status.metadata.lookup("x-code-mode-route-lost") {
+        .Some(v) => v == "true",
+        .None => false,
+    }
+}

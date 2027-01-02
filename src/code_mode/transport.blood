@@ -1,0 +1,145 @@
+// Endpoint validation, gRPC length-prefixed framing, and transport service abstraction.
+
+/// Request extension for calls with special host lifecycle requirements.
+/// Untagged calls need a running host and keep it active.
+@derive(Copy, std.Eq, std.Hash)
+pub enum GrpcCallKind {
+    /// Opens a session and may start or replace the host.
+    Admission,
+    /// Samples a running host without extending its lifetime.
+    Observation,
+}
+
+@derive(std.Eq)
+pub enum GrpcEndpointKind {
+    Unix(str),
+    Http(str),
+}
+
+/// Validate a gRPC code-mode host endpoint matching Rust `SharedTransport::client`.
+pub fn validate_grpc_endpoint(endpoint: str) -> Result<GrpcEndpointKind, str> {
+    if endpoint.len() >= 5 && endpoint[0..5] == "unix:" {
+        if endpoint.len() == 5 {
+            return .Err("invalid gRPC code-mode Unix socket endpoint: empty socket path")
+        }
+        return .Ok(.Unix(endpoint.clone()))
+    }
+    let parsed_res = try std.url.parse(endpoint)
+    let .Ok(target) = move parsed_res else {
+        return .Err("invalid gRPC code-mode host URL: malformed URL")
+    }
+    if target.scheme != "http" && target.scheme != "https" {
+        return .Err("gRPC code-mode host URL must use http or https")
+    }
+    if target.host.is_empty() {
+        return .Err("invalid gRPC code-mode host URL: missing host")
+    }
+    // Reject embedded credentials (userinfo before '@' in authority)
+    let scheme_end = target.scheme.len() + 3u64
+    if scheme_end <= endpoint.len() {
+        let rest = endpoint[scheme_end..endpoint.len()]
+        let auth_end = rest.len()
+        for i in 0..rest.len() {
+            let b = rest.byte(i)
+            if b == 47 || b == 63 || b == 35 {
+                auth_end = i
+                break
+            }
+        }
+        let authority = rest[0..auth_end]
+        for i in 0..authority.len() {
+            if authority.byte(i) == 64 {
+                return .Err("gRPC code-mode host URL must not include credentials")
+            }
+        }
+    }
+    if (!target.path.is_empty() && target.path != "/")
+        || target.query is .Some(_)
+        || target.fragment is .Some(_)
+    {
+        return .Err("gRPC code-mode host URL must not include a path, query, or fragment")
+    }
+    .Ok(.Http(endpoint.clone()))
+}
+
+/// Encode a single uncompressed gRPC length-prefixed message frame (1-byte flag + 4-byte BE len + payload).
+pub fn encode_grpc_frame(payload: [u8]) -> Result<Vec<u8>, str> {
+    if payload.len > @codex-code-mode-protocol@.MAX_FRAME_BYTES {
+        return .Err("gRPC frame of ${payload.len} bytes exceeds limit of ${@codex-code-mode-protocol@.MAX_FRAME_BYTES} bytes")
+    }
+    let out = Vec.with_capacity<u8>(5u64 + payload.len)
+    out.push(0u8)
+    let len = payload.len
+    out.push(((len >> 24) & 0xff).to_u8())
+    out.push(((len >> 16) & 0xff).to_u8())
+    out.push(((len >> 8) & 0xff).to_u8())
+    out.push((len & 0xff).to_u8())
+    for b in payload {
+        out.push(b)
+    }
+    .Ok(move out)
+}
+
+/// Decode a single gRPC length-prefixed frame, returning (compressed, payload, bytes_consumed).
+pub fn decode_grpc_frame(data: [u8]) -> Result<(bool, Vec<u8>, u64), str> {
+    if data.len < 5 {
+        return .Err("truncated gRPC frame header")
+    }
+    let flag = data[0]
+    if flag != 0 && flag != 1 {
+        return .Err("invalid gRPC compression flag ${flag}")
+    }
+    let len = (data[1].to_u64() << 24)
+        | (data[2].to_u64() << 16)
+        | (data[3].to_u64() << 8)
+        | data[4].to_u64()
+    if len > @codex-code-mode-protocol@.MAX_FRAME_BYTES {
+        return .Err("gRPC frame of ${len} bytes exceeds limit of ${@codex-code-mode-protocol@.MAX_FRAME_BYTES} bytes")
+    }
+    if data.len - 5 < len {
+        return .Err("truncated gRPC frame payload")
+    }
+    let payload = Vec.with_capacity<u8>(len)
+    for i in 0..len {
+        payload.push(data[5 + i])
+    }
+    .Ok((flag == 1, move payload, 5u64 + len))
+}
+
+/// Pluggable gRPC host transport service for unary and streaming RPCs.
+pub shareable service GrpcHostTransport {
+    fn open_session(
+        req: @codex-code-mode-protocol@.OpenSessionRequest,
+        metadata: Map<str, str>,
+    ) -> Result<(@codex-code-mode-protocol@.SessionEvent, Option<str>), GrpcStatus>
+
+    fn close_session(
+        req: @codex-code-mode-protocol@.CloseSessionRequest,
+        route: Option<str>,
+    ) -> Result<@codex-code-mode-protocol@.CloseSessionResponse, GrpcStatus>
+
+    fn execute(
+        req: @codex-code-mode-protocol@.GrpcExecuteRequest,
+        route: Option<str>,
+        traceparent: Option<str>,
+    ) -> Result<(@codex-code-mode-protocol@.ExecutionStarted, @codex-code-mode-protocol@.ExecutionOutcome), GrpcStatus>
+
+    fn wait(
+        req: @codex-code-mode-protocol@.GrpcWaitRequest,
+        route: Option<str>,
+    ) -> Result<(@codex-code-mode-protocol@.WaitResponse, Option<str>), GrpcStatus>
+
+    fn terminate(
+        req: @codex-code-mode-protocol@.GrpcTerminateRequest,
+        route: Option<str>,
+    ) -> Result<(@codex-code-mode-protocol@.WaitResponse, Option<str>), GrpcStatus>
+
+    fn complete_tool_call(
+        req: @codex-code-mode-protocol@.CompleteToolCallRequest,
+        route: Option<str>,
+    ) -> Result<@codex-code-mode-protocol@.CompleteToolCallResponse, GrpcStatus>
+
+    fn get_process_metrics(
+        req: @codex-code-mode-protocol@.GetProcessMetricsRequest,
+    ) -> Result<@codex-code-mode-protocol@.GetProcessMetricsResponse, GrpcStatus>
+}

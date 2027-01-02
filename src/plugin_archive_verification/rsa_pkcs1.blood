@@ -1,0 +1,399 @@
+// Pure-Blood X.509 SPKI DER parser and Montgomery-accelerated RSA-2048..8192
+// PKCS#1 v1.5 SHA-256 signature verification matching aws-lc-rs semantics.
+
+priv const RSA_MIN_MODULUS_BITS: u64 = 2048
+priv const RSA_MAX_MODULUS_BITS: u64 = 8192
+
+// OID 1.2.840.113549.1.1.1 (rsaEncryption)
+priv fn is_rsa_encryption_oid(bytes: [u8]) -> bool {
+    let expected: [u8; 9] = [0x2a, 0x86, 0x48, 0x86, 0xf7, 0x0d, 0x01, 0x01, 0x01]
+    if bytes.len != 9 { return false }
+    for i in 0..9u64 {
+        if bytes[i] != expected[i] { return false }
+    }
+    true
+}
+
+// Strict DER TLV reader: returns (content_start, content_end, next_pos)
+priv fn der_read_tlv(data: [u8], pos: u64, expected_tag: u8) -> Option<(u64, u64, u64)> {
+    if pos + 2 > data.len { return .None }
+    if data[pos] != expected_tag { return .None }
+    let len_byte = data[pos + 1]
+    let p = pos + 2
+    let length: u64 = 0
+    if (len_byte & 0x80) == 0 {
+        length = len_byte.to_u64()
+    } else {
+        let num_bytes = (len_byte & 0x7f).to_u64()
+        if num_bytes == 0 || num_bytes > 4 || p + num_bytes > data.len { return .None }
+        // DER requires minimal length encoding (no leading 0x00, value >= 128)
+        if data[p] == 0 { return .None }
+        for i in 0..num_bytes {
+            length = (length << 8) | data[p + i].to_u64()
+        }
+        if length < 128 { return .None }
+        p += num_bytes
+    }
+    if length > data.len - p { return .None }
+    .Some((p, p + length, p + length))
+}
+
+// Strict DER positive INTEGER reader returning big-endian magnitude bytes (no leading zero)
+priv fn der_read_positive_int(data: [u8], pos: u64) -> Option<(Vec<u8>, u64)> {
+    let .Some((start, end, next)) = der_read_tlv(data, pos, 0x02) else { return .None }
+    if start >= end { return .None }
+    // Negative numbers have top bit set on first byte
+    if (data[start] & 0x80) != 0 { return .None }
+    let s = start
+    if data[s] == 0 {
+        // DER requires a leading 0x00 ONLY when the next byte has bit 7 set (or integer is 0)
+        if s + 1 == end {
+            // Value is 0 (not strictly positive)
+            return .None
+        }
+        if (data[s + 1] & 0x80) == 0 {
+            // Non-minimal DER encoding
+            return .None
+        }
+        s += 1
+    }
+    let out = Vec.with_capacity<u8>(end - s)
+    for i in s..end {
+        out.push(data[i])
+    }
+    .Some((move out, next))
+}
+
+priv struct RsaPublicKey {
+    modulus: Vec<u8>
+    exponent: Vec<u8>
+}
+
+priv fn bit_length_be(bytes: [u8]) -> u64 {
+    if bytes.len == 0 { return 0 }
+    let top = bytes[0]
+    if top == 0 { return 0 }
+    let top_bits: u64 = 0
+    let v = top
+    while v > 0 {
+        top_bits += 1
+        v = v >> 1
+    }
+    (bytes.len - 1) * 8 + top_bits
+}
+
+// Parse X.509 SubjectPublicKeyInfo DER for RSA-2048..8192
+priv fn parse_rsa_spki_der(der: [u8]) -> Option<RsaPublicKey> {
+    let .Some((seq_s, seq_e, seq_next)) = der_read_tlv(der, 0, 0x30) else { return .None }
+    if seq_next != der.len { return .None }
+
+    // AlgorithmIdentifier SEQUENCE
+    let .Some((alg_s, alg_e, p)) = der_read_tlv(der, seq_s, 0x30) else { return .None }
+    let .Some((oid_s, oid_e, alg_p)) = der_read_tlv(der, alg_s, 0x06) else { return .None }
+    if !is_rsa_encryption_oid(der[oid_s..oid_e]) { return .None }
+    if alg_p < alg_e {
+        // Must be NULL (0x05 0x00)
+        let .Some((null_s, null_e, alg_end)) = der_read_tlv(der, alg_p, 0x05) else { return .None }
+        if null_s != null_e || alg_end != alg_e { return .None }
+    }
+
+    // subjectPublicKey BIT STRING
+    let .Some((bit_s, bit_e, end_p)) = der_read_tlv(der, p, 0x03) else { return .None }
+    if end_p != seq_e || bit_s >= bit_e { return .None }
+    if der[bit_s] != 0x00 { return .None }
+
+    // RSAPublicKey SEQUENCE inside BIT STRING
+    let inner = der[(bit_s + 1)..bit_e]
+    let .Some((rsa_s, rsa_e, rsa_next)) = der_read_tlv(inner, 0, 0x30) else { return .None }
+    if rsa_next != inner.len { return .None }
+
+    let .Some((modulus, p2)) = der_read_positive_int(inner, rsa_s) else { return .None }
+    let .Some((exponent, p3)) = der_read_positive_int(inner, p2) else { return .None }
+    if p3 != rsa_e { return .None }
+
+    // Validate modulus: 2048..=8192 bits, odd
+    let n_bits = bit_length_be(modulus.view_of())
+    if n_bits < RSA_MIN_MODULUS_BITS || n_bits > RSA_MAX_MODULUS_BITS { return .None }
+    if (modulus[modulus.len() - 1] & 1) == 0 { return .None }
+
+    // Validate exponent: odd, >= 3, <= 33 bits (matches aws-lc-rs/BoringSSL RSA public key check)
+    let e_bits = bit_length_be(exponent.view_of())
+    if e_bits < 2 || e_bits > 33 { return .None }
+    if (exponent[exponent.len() - 1] & 1) == 0 { return .None }
+    if exponent.len() == 1 && exponent[0] < 3 { return .None }
+
+    .Some(RsaPublicKey { modulus: move modulus, exponent: move exponent })
+}
+
+// --- Montgomery Big-Integer Arithmetic (little-endian base 2^32 limbs) ---
+
+priv fn be_bytes_to_limbs(bytes: [u8], limb_count: u64) -> Vec<u32> {
+    let limbs = Vec.with_capacity<u32>(limb_count)
+    for _ in 0..limb_count { limbs.push(0u32) }
+    let n = bytes.len
+    for i in 0..n {
+        let rev = n - 1 - i
+        let limb_idx = i / 4
+        let shift = ((i % 4) * 8).to_u32()
+        if limb_idx < limb_count {
+            limbs[limb_idx] = limbs[limb_idx] | (bytes[rev].to_u32() << shift)
+        }
+    }
+    move limbs
+}
+
+priv fn limbs_to_be_bytes(limbs: [u32], byte_len: u64) -> Vec<u8> {
+    let out = Vec.with_capacity<u8>(byte_len)
+    for i in 0..byte_len {
+        let rev = byte_len - 1 - i
+        let limb_idx = rev / 4
+        let shift = ((rev % 4) * 8).to_u32()
+        let word = if limb_idx < limbs.len { limbs[limb_idx] } else { 0u32 }
+        out.push(((word >> shift) & 0xffu32).to_u8())
+    }
+    move out
+}
+
+priv fn limbs_ge(a: [u32], b: [u32]) -> bool {
+    let i = a.len
+    while i > 0 {
+        i -= 1
+        if a[i] != b[i] {
+            return a[i] > b[i]
+        }
+    }
+    true
+}
+
+priv fn limbs_sub_in_place(mut a: Vec<u32>, b: [u32]) {
+    let borrow: u64 = 0
+    for i in 0..b.len {
+        let av = a[i].to_u64()
+        let bv = b[i].to_u64() + borrow
+        if av >= bv {
+            a[i] = (av - bv).to_u32()
+            borrow = 0
+        } else {
+            a[i] = ((1u64 << 32) + av - bv).to_u32()
+            borrow = 1
+        }
+    }
+}
+
+priv fn limbs_double_mod(mut a: Vec<u32>, n: [u32]) {
+    let carry: u64 = 0
+    for i in 0..n.len {
+        let v = (a[i].to_u64() << 1) | carry
+        a[i] = (v & 0xffff_ffffu64).to_u32()
+        carry = v >> 32
+    }
+    if carry != 0 || limbs_ge(a.view_of(), n) {
+        limbs_sub_in_place(mut a, n)
+    }
+}
+
+// Compute -n0^{-1} mod 2^32 using Newton-Raphson (requires odd n0)
+priv fn mont_n0_inv(n0: u32) -> u32 {
+    let x: u64 = 1
+    let n0_64 = n0.to_u64()
+    for _ in 0..5u64 {
+        let prod = (n0_64 * x) & 0xffff_ffffu64
+        let two_minus = (2u64 + (1u64 << 32) - prod) & 0xffff_ffffu64
+        x = (x * two_minus) & 0xffff_ffffu64
+    }
+    (((1u64 << 32) - x) & 0xffff_ffffu64).to_u32()
+}
+
+// CIOS Montgomery multiplication: out = a * b * R^{-1} mod n
+priv fn mont_mul(a: [u32], b: [u32], n: [u32], n0_inv: u32, mut t: Vec<u32>, mut out: Vec<u32>) {
+    let l = n.len
+    for i in 0..(l + 2) { t[i] = 0u32 }
+    let inv64 = n0_inv.to_u64()
+
+    for i in 0..l {
+        let ai = a[i].to_u64()
+        let c: u64 = 0
+        for j in 0..l {
+            let sum = t[j].to_u64() + ai * b[j].to_u64() + c
+            t[j] = (sum & 0xffff_ffffu64).to_u32()
+            c = sum >> 32
+        }
+        let s1 = t[l].to_u64() + c
+        t[l] = (s1 & 0xffff_ffffu64).to_u32()
+        t[l + 1] = (s1 >> 32).to_u32()
+
+        let m = (t[0].to_u64() * inv64) & 0xffff_ffffu64
+        let c2 = (t[0].to_u64() + m * n[0].to_u64()) >> 32
+        for j in 1..l {
+            let sum = t[j].to_u64() + m * n[j].to_u64() + c2
+            t[j - 1] = (sum & 0xffff_ffffu64).to_u32()
+            c2 = sum >> 32
+        }
+        let s2 = t[l].to_u64() + c2
+        t[l - 1] = (s2 & 0xffff_ffffu64).to_u32()
+        t[l] = (t[l + 1].to_u64() + (s2 >> 32)).to_u32()
+        t[l + 1] = 0u32
+    }
+
+    for i in 0..l { out[i] = t[i] }
+    if t[l] != 0 || limbs_ge(out.view_of(), n) {
+        limbs_sub_in_place(mut out, n)
+    }
+}
+
+// Compute R^2 mod n (where R = 2^(32*L)) using O(L + log L) operations.
+priv fn mont_r2_mod_n(n: [u32], n0_inv: u32, mut scratch: Vec<u32>) -> Vec<u32> {
+    let l = n.len
+    // Start with R mod n = (2^(32*L) - n) mod n: compute 1, shift left 32*L times?
+    // Even faster: R mod n = (-n) mod 2^(32*L) = 2^(32*L) - n, reduced mod n!
+    let r_mod_n = Vec.with_capacity<u32>(l)
+    for _ in 0..l { r_mod_n.push(0u32) }
+    // Compute 2^(32*L) - n
+    let borrow: u64 = 0
+    for i in 0..l {
+        let bv = n[i].to_u64() + borrow
+        if bv == 0 {
+            r_mod_n[i] = 0u32
+            borrow = 0
+        } else {
+            r_mod_n[i] = ((1u64 << 32) - bv).to_u32()
+            borrow = 1
+        }
+    }
+    while limbs_ge(r_mod_n.view_of(), n) {
+        limbs_sub_in_place(mut r_mod_n, n)
+    }
+
+    // Now compute 2*R mod n, then compute (2^(32*L)) * R mod n via binary squaring in Montgomery domain!
+    // In Montgomery domain: M(2^a * R, 2^b * R) = 2^(a+b) * R mod n.
+    let base = r_mod_n.clone()
+    limbs_double_mod(mut base, n) // base = 2^1 * R mod n
+    let acc = r_mod_n             // acc = 2^0 * R mod n = 1 in Montgomery domain
+    let tmp = Vec.with_capacity<u32>(l)
+    for _ in 0..l { tmp.push(0u32) }
+
+    let exp = 32u64 * l
+    while exp > 0 {
+        if (exp & 1) != 0 {
+            mont_mul(acc.view_of(), base.view_of(), n, n0_inv, mut scratch, mut tmp)
+            for i in 0..l { acc[i] = tmp[i] }
+        }
+        exp = exp >> 1
+        if exp > 0 {
+            mont_mul(base.view_of(), base.view_of(), n, n0_inv, mut scratch, mut tmp)
+            for i in 0..l { base[i] = tmp[i] }
+        }
+    }
+    move acc
+}
+
+// Compute base^exp mod n (big-endian bytes), returning modulus.len big-endian bytes.
+priv fn rsa_modpow_be(base_be: [u8], exp_be: [u8], mod_be: [u8]) -> Option<Vec<u8>> {
+    let k = mod_be.len
+    if base_be.len != k || k == 0 { return .None }
+    let l = (k + 3) / 4
+    let n = be_bytes_to_limbs(mod_be, l)
+    let s = be_bytes_to_limbs(base_be, l)
+    // RFC 8017: signature integer s must be strictly less than n
+    if limbs_ge(s.view_of(), n.view_of()) { return .None }
+
+    let n0_inv = mont_n0_inv(n[0])
+    let scratch = Vec.with_capacity<u32>(l + 2)
+    for _ in 0..(l + 2) { scratch.push(0u32) }
+    let r2 = mont_r2_mod_n(n.view_of(), n0_inv, mut scratch)
+
+    // Convert s into Montgomery domain: s_mont = s * R mod n = M(s, R^2)
+    let s_mont = Vec.with_capacity<u32>(l)
+    let acc = Vec.with_capacity<u32>(l)
+    let tmp = Vec.with_capacity<u32>(l)
+    let one = Vec.with_capacity<u32>(l)
+    for _ in 0..l {
+        s_mont.push(0u32)
+        acc.push(0u32)
+        tmp.push(0u32)
+        one.push(0u32)
+    }
+    one[0] = 1u32
+
+    mont_mul(s.view_of(), r2.view_of(), n.view_of(), n0_inv, mut scratch, mut s_mont)
+    // acc = 1 in Montgomery domain = M(1, R^2) = R mod n
+    mont_mul(one.view_of(), r2.view_of(), n.view_of(), n0_inv, mut scratch, mut acc)
+
+    // Left-to-right binary exponentiation over big-endian exponent bits
+    let started = false
+    for bi in 0..exp_be.len {
+        let byte = exp_be[bi]
+        let bit_idx: u64 = 8
+        while bit_idx > 0 {
+            bit_idx -= 1
+            let bit = ((byte >> bit_idx.to_u8()) & 1) != 0
+            if started {
+                mont_mul(acc.view_of(), acc.view_of(), n.view_of(), n0_inv, mut scratch, mut tmp)
+                for i in 0..l { acc[i] = tmp[i] }
+                if bit {
+                    mont_mul(acc.view_of(), s_mont.view_of(), n.view_of(), n0_inv, mut scratch, mut tmp)
+                    for i in 0..l { acc[i] = tmp[i] }
+                }
+            } else if bit {
+                for i in 0..l { acc[i] = s_mont[i] }
+                started = true
+            }
+        }
+    }
+
+    // Convert out of Montgomery domain: result = M(acc, 1)
+    mont_mul(acc.view_of(), one.view_of(), n.view_of(), n0_inv, mut scratch, mut tmp)
+    .Some(limbs_to_be_bytes(tmp.view_of(), k))
+}
+
+// Verify RSA PKCS#1 v1.5 SHA-256 signature against a DER-encoded X.509 SPKI public key.
+// Returns .Ok(()) on valid signature, .Err(InvalidPublicKey) if SPKI is malformed/unsupported,
+// or .Err(SignatureMismatch) if signature verification fails.
+pub fn verify_rsa_pkcs1_sha256_spki(
+    spki_der: [u8],
+    sha256_digest: [u8; 32],
+    signature: [u8],
+) -> Result<(), ArchiveVerificationFailure> {
+    let .Some(key) = parse_rsa_spki_der(spki_der) else {
+        return .Err(.InvalidPublicKey)
+    }
+    let k = key.modulus.len()
+    if signature.len != k {
+        return .Err(.SignatureMismatch)
+    }
+    let .Some(em) = rsa_modpow_be(signature, key.exponent.view_of(), key.modulus.view_of()) else {
+        return .Err(.SignatureMismatch)
+    }
+
+    // SHA-256 DigestInfo DER prefix (RFC 8017 Section 9.2)
+    let digest_info: [u8; 19] = [
+        0x30, 0x31, 0x30, 0x0d, 0x06, 0x09, 0x60, 0x86, 0x48, 0x01,
+        0x65, 0x03, 0x04, 0x02, 0x01, 0x05, 0x00, 0x04, 0x20,
+    ]
+    let t_len: u64 = 19 + 32
+    if k < t_len + 11 {
+        return .Err(.SignatureMismatch)
+    }
+    let ps_len = k - t_len - 3
+
+    // Constant-time comparison against 0x00 || 0x01 || 0xFF*ps_len || 0x00 || DigestInfo || digest
+    let diff: u8 = 0
+    diff |= em[0] ^ 0x00
+    diff |= em[1] ^ 0x01
+    for i in 0..ps_len {
+        diff |= em[2 + i] ^ 0xff
+    }
+    diff |= em[2 + ps_len] ^ 0x00
+    let base = 3 + ps_len
+    for i in 0..19u64 {
+        diff |= em[base + i] ^ digest_info[i]
+    }
+    for i in 0..32u64 {
+        diff |= em[base + 19 + i] ^ sha256_digest[i]
+    }
+    if diff == 0 {
+        .Ok(())
+    } else {
+        .Err(.SignatureMismatch)
+    }
+}

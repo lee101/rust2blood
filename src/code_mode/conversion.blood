@@ -1,0 +1,261 @@
+// Wire conversions between codex-code-mode-protocol runtime types and proto3 gRPC messages.
+
+pub fn validate_identifier(value: str, field: str) -> Result<(), str> {
+    validate_identifier_with_limit(value, field, @codex-code-mode-protocol@.MAX_IDENTIFIER_BYTES)
+}
+
+pub fn validate_identifier_with_limit(value: str, field: str, maximum: u64) -> Result<(), str> {
+    if value.is_empty() {
+        return .Err("gRPC code-mode host returned an empty ${field}")
+    }
+    if value.len() > maximum {
+        return .Err("gRPC code-mode host returned ${field} exceeding ${maximum} bytes")
+    }
+    .Ok(())
+}
+
+pub fn output_budget(
+    mode: @codex-code-mode-protocol@.CodeModeOutputTruncation,
+    max_output_tokens: Option<u64>,
+) -> Result<Option<u64>, str> {
+    match mode {
+        .Client => .Ok(.None),
+        .Server => .Ok(max_output_tokens),
+    }
+}
+
+priv fn convert_tool_definition(
+    def: @codex-code-mode-protocol@.ToolDefinition,
+) -> Result<@codex-code-mode-protocol@.GrpcToolDefinition, str> {
+    let kind_i32 = match def.kind {
+        .Function => @codex-code-mode-protocol@.GrpcToolKind.Function.to_i32(),
+        .Freeform => @codex-code-mode-protocol@.GrpcToolKind.Freeform.to_i32(),
+    }
+    let input_schema_json: Option<Vec<u8>> = match def.input_schema {
+        .Some(schema) => .Some(std.bytes.of_str(std.json.encode<std.json.Value>(schema))),
+        .None => .None,
+    }
+    let output_schema_json: Option<Vec<u8>> = match def.output_schema {
+        .Some(schema) => .Some(std.bytes.of_str(std.json.encode<std.json.Value>(schema))),
+        .None => .None,
+    }
+    .Ok(@codex-code-mode-protocol@.GrpcToolDefinition {
+        name: def.name.clone(),
+        tool_name: .Some(@codex-code-mode-protocol@.GrpcToolName {
+            name: def.tool_name.name.clone(),
+            ns: def.tool_name.ns.clone(),
+        }),
+        description: def.description.clone(),
+        signature: def.signature.clone(),
+        kind: kind_i32,
+        input_schema_json: move input_schema_json,
+        output_schema_json: move output_schema_json,
+    })
+}
+
+pub fn convert_execute_request(
+    session_id: str,
+    execution_id: str,
+    request: @codex-code-mode-protocol@.ExecuteRequest,
+) -> Result<@codex-code-mode-protocol@.GrpcExecuteRequest, str> {
+    let enabled = Vec.with_capacity<@codex-code-mode-protocol@.GrpcToolDefinition>(request.enabled_tools.len())
+    for def in request.enabled_tools {
+        match convert_tool_definition(def) {
+            .Ok(gdef) => enabled.push(move gdef),
+            .Err(e) => return .Err(move e),
+        }
+    }
+    .Ok(@codex-code-mode-protocol@.GrpcExecuteRequest {
+        catalog_revision: .None,
+        session_id: session_id.clone(),
+        execution_id: execution_id.clone(),
+        tool_call_id: request.tool_call_id.clone(),
+        source: request.source.clone(),
+        namespace_instructions: request.namespace_instructions.clone(),
+        enabled_tools: move enabled,
+        yield_time_ms: request.yield_time_ms,
+        max_output_tokens: request.max_output_tokens,
+    })
+}
+
+/// Keep older hosts' catalog entries self-contained, including deferred tools.
+pub fn inline_namespace_instructions(mut request: @codex-code-mode-protocol@.GrpcExecuteRequest) {
+    for i in 0..request.enabled_tools.len() {
+        let ns_opt: Option<str> = match request.enabled_tools[i].tool_name {
+            .Some(tn) => tn.ns.clone(),
+            .None => .None,
+        }
+        if ns_opt is .Some(ns) {
+            if request.namespace_instructions.lookup(ns) is .Some(instructions) {
+                let updated = @codex-code-mode-protocol@.description_with_instructions(
+                    request.enabled_tools[i].description,
+                    request.enabled_tools[i].signature,
+                    instructions,
+                )
+                request.enabled_tools[i].description = move updated
+            }
+        }
+    }
+    request.namespace_instructions = Map.new<str, str>()
+}
+
+pub fn convert_tool_call(
+    call: @codex-code-mode-protocol@.ToolCall,
+) -> Result<@codex-code-mode-protocol@.CodeModeNestedToolCall, str> {
+    let .Some(name) = call.tool_name else {
+        return .Err("code-mode tool invocation omitted its tool name")
+    }
+    let kind: @codex-code-mode-protocol@.CodeModeToolKind = match @codex-code-mode-protocol@.GrpcToolKind.from_i32(call.tool_kind) {
+        .Some(.Function) => .Function,
+        .Some(.Freeform) => .Freeform,
+        _ => return .Err("code-mode tool invocation has invalid kind ${call.tool_kind}"),
+    }
+    let input: Option<std.json.Value> = match call.input_json {
+        .Some(raw) => {
+            let decoded = try std.json.decode_bytes<std.json.Value>(raw.view_of())
+            match move decoded {
+                .Ok(val) => .Some(move val),
+                .Err(err) => return .Err("code-mode tool invocation contains invalid JSON: ${std.text.show(err)}"),
+            }
+        },
+        .None => .None,
+    }
+    let tool_name = match name.ns {
+        .Some(ns) => @codex-protocol@.ToolName.namespaced(ns, name.name),
+        .None => @codex-protocol@.ToolName.plain(name.name),
+    }
+    .Ok(@codex-code-mode-protocol@.CodeModeNestedToolCall {
+        cell_id: @codex-code-mode-protocol@.CellId.new(call.cell_id.clone()),
+        runtime_tool_call_id: call.runtime_tool_call_id.clone(),
+        tool_name: move tool_name,
+        tool_kind: kind,
+        input: move input,
+    })
+}
+
+priv fn duration_from_nanos(ns: u64) -> @codex-protocol@.Duration {
+    @codex-protocol@.Duration {
+        secs: ns / 1_000_000_000u64,
+        nanos: (ns % 1_000_000_000u64).to_u32(),
+    }
+}
+
+priv fn convert_image_detail(value: i32) -> Result<@codex-protocol@.ImageDetail, str> {
+    match @codex-code-mode-protocol@.GrpcImageDetail.from_i32(value) {
+        .Some(.Auto) => .Ok(.Auto),
+        .Some(.Low) => .Ok(.Low),
+        .Some(.High) => .Ok(.High),
+        .Some(.Original) => .Ok(.Original),
+        _ => .Err("code-mode image has invalid detail value ${value}"),
+    }
+}
+
+priv fn convert_content_item(
+    item: @codex-code-mode-protocol@.GrpcContentItem,
+) -> Result<@codex-code-mode-protocol@.FunctionCallOutputContentItem, str> {
+    let .Some(kind) = item.item else {
+        return .Err("code-mode execution returned an empty content item")
+    }
+    match kind {
+        .Text(t) => .Ok(.InputText { text: t.text.clone() }),
+        .Image(img) => {
+            let detail: Option<@codex-protocol@.ImageDetail> = match img.detail {
+                .Some(d) => match convert_image_detail(d) {
+                    .Ok(id) => .Some(id),
+                    .Err(e) => return .Err(move e),
+                },
+                .None => .None,
+            }
+            .Ok(.InputImage { image_url: img.image_url.clone(), detail })
+        },
+        .Audio(a) => .Ok(.InputAudio { audio_url: a.audio_url.clone() }),
+    }
+}
+
+pub fn convert_runtime_response(
+    outcome: @codex-code-mode-protocol@.ExecutionOutcome,
+) -> Result<@codex-code-mode-protocol@.RuntimeResponse, str> {
+    let host_duration: Option<@codex-protocol@.Duration> = .Some(duration_from_nanos(outcome.code_mode_host_duration_ns))
+    if validate_identifier(outcome.cell_id, "cell ID") is .Err(e) {
+        return .Err(move e)
+    }
+    let cell_id = @codex-code-mode-protocol@.CellId.new(outcome.cell_id.clone())
+    let items = Vec.with_capacity<@codex-code-mode-protocol@.FunctionCallOutputContentItem>(outcome.content_items.len())
+    for ci in outcome.content_items {
+        match convert_content_item(ci) {
+            .Ok(item) => items.push(move item),
+            .Err(e) => return .Err(move e),
+        }
+    }
+    let .Some(oc) = outcome.outcome else {
+        return .Err("code-mode execution omitted its outcome")
+    }
+    match oc {
+        .Yielded(_) => .Ok(.Yielded {
+            cell_id: move cell_id,
+            content_items: move items,
+            code_mode_host_duration: host_duration,
+        }),
+        .Terminated(_) => .Ok(.Terminated {
+            cell_id: move cell_id,
+            content_items: move items,
+            code_mode_host_duration: host_duration,
+        }),
+        .Completed(completed) => .Ok(.Result {
+            cell_id: move cell_id,
+            content_items: move items,
+            error_text: completed.error_text.clone(),
+            result_buffered_for: @codex-protocol@.Duration { secs: 0, nanos: 0 },
+            code_mode_host_duration: host_duration,
+        }),
+    }
+}
+
+priv fn parse_metadata_u64(s: str) -> Option<u64> {
+    if s.is_empty() { return .None }
+    for i in 0..s.len() {
+        let b = s.byte(i)
+        if b < 48 || b > 57 { return .None }
+    }
+    try std.text.parse_u64(s)
+}
+
+pub fn convert_wait_outcome(
+    response: @codex-code-mode-protocol@.WaitResponse,
+    buffered_for_ns_metadata: Option<str>,
+) -> Result<@codex-code-mode-protocol@.WaitOutcome, str> {
+    let .Some(state) = response.state else {
+        return .Err("code-mode wait omitted its outcome")
+    }
+    match state {
+        .LiveCell(oc) => {
+            let resp = match convert_runtime_response(oc) {
+                .Ok(r) => move r,
+                .Err(e) => return .Err(move e),
+            }
+            let buffered_ns: u64 = match buffered_for_ns_metadata {
+                .Some(val) => parse_metadata_u64(val) ?? 0u64,
+                .None => 0u64,
+            }
+            let updated: @codex-code-mode-protocol@.RuntimeResponse = match move resp {
+                .Result { cell_id, content_items, error_text, code_mode_host_duration, .. } => {
+                    .Result {
+                        cell_id: move cell_id,
+                        content_items: move content_items,
+                        error_text: move error_text,
+                        result_buffered_for: duration_from_nanos(buffered_ns),
+                        code_mode_host_duration,
+                    }
+                },
+                other => move other,
+            }
+            .Ok(.LiveCell(move updated))
+        },
+        .MissingCell(oc) => {
+            match convert_runtime_response(oc) {
+                .Ok(r) => .Ok(.MissingCell(move r)),
+                .Err(e) => .Err(move e),
+            }
+        },
+    }
+}

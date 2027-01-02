@@ -1,0 +1,174 @@
+// Executor-local network policy request and decision protocol types.
+
+pub const NETWORK_POLICY_REQUEST_METHOD: str = "network/policyRequest"
+pub const NETWORK_POLICY_DECISION_METHOD: str = "network/policyDecision"
+pub const MAX_NETWORK_POLICY_HOST_BYTES: u64 = 253
+pub const MAX_NETWORK_POLICY_PROCESS_ID_BYTES: u64 = 256
+pub const MAX_NETWORK_POLICY_REASON_BYTES: u64 = 1024
+
+@derive(std.Eq, Copy, std.Json)
+pub enum ExecServerNetworkProtocol {
+    @std.Json(rename: "http") Http,
+    @std.Json(rename: "https_connect") HttpsConnect,
+    @std.Json(rename: "socks5_tcp") Socks5Tcp,
+    @std.Json(rename: "socks5_udp") Socks5Udp,
+}
+
+@derive(std.Eq, std.Json)
+pub struct ExecServerNetworkPolicyRequest {
+    pub protocol: ExecServerNetworkProtocol,
+    pub host: str,
+    pub port: u16,
+}
+
+@derive(std.Eq, std.Json)
+pub struct NetworkPolicyRequestParams {
+    @std.Json(rename: "processId") pub process_id: ProcessId,
+    pub request: ExecServerNetworkPolicyRequest,
+}
+
+/// Reports an executor-local network policy decision to its authenticated controller.
+@derive(std.Eq)
+pub struct NetworkPolicyDecisionNotification {
+    pub process_id: ProcessId,
+    pub timestamp: str,
+    pub scope: str,
+    pub decision: str,
+    pub source: str,
+    pub reason: str,
+    pub protocol: ExecServerNetworkProtocol,
+    pub host: str,
+    pub port: u16,
+    pub method: Option<str> = .None,
+    pub client: Option<str> = .None,
+    pub policy_override: bool = false,
+}
+
+@derive(std.Json)
+priv struct RawNetworkPolicyDecisionNotification {
+    @std.Json(rename: "processId") process_id: ProcessId,
+    timestamp: str,
+    scope: str,
+    decision: str,
+    source: str,
+    reason: str,
+    protocol: ExecServerNetworkProtocol,
+    host: str,
+    port: u16,
+    method: Option<str> = .None,
+    client: Option<str> = .None,
+    @std.Json(rename: "policyOverride") policy_override: bool = false,
+}
+
+impl std.Json for NetworkPolicyDecisionNotification {
+    fn to_json(x: Self, mut out: [u8], mut at: u64) {
+        std.json.put(mut out, mut at, "{")
+        let comma = false
+        esp_write_field("processId", x.process_id, mut comma, mut out, mut at)
+        esp_write_field("timestamp", x.timestamp, mut comma, mut out, mut at)
+        esp_write_field("scope", x.scope, mut comma, mut out, mut at)
+        esp_write_field("decision", x.decision, mut comma, mut out, mut at)
+        esp_write_field("source", x.source, mut comma, mut out, mut at)
+        esp_write_field("reason", x.reason, mut comma, mut out, mut at)
+        esp_write_field("protocol", x.protocol, mut comma, mut out, mut at)
+        esp_write_field("host", x.host, mut comma, mut out, mut at)
+        esp_write_field("port", x.port, mut comma, mut out, mut at)
+        esp_write_opt_skip_none("method", x.method, mut comma, mut out, mut at)
+        esp_write_opt_skip_none("client", x.client, mut comma, mut out, mut at)
+        esp_write_field("policyOverride", x.policy_override, mut comma, mut out, mut at)
+        std.json.put(mut out, mut at, "}")
+    }
+
+    fn from_json(bytes: [u8], mut at: u64) -> Self fails { std.json.Bad } {
+        NetworkPolicyDecisionNotification.from_json_at(bytes, mut at, 0)?
+    }
+
+    fn from_json_at(bytes: [u8], mut at: u64, depth: u64) -> Self fails { std.json.Bad } {
+        let raw = RawNetworkPolicyDecisionNotification.from_json_at(bytes, mut at, depth)?
+        NetworkPolicyDecisionNotification {
+            process_id: move raw.process_id,
+            timestamp: move raw.timestamp,
+            scope: move raw.scope,
+            decision: move raw.decision,
+            source: move raw.source,
+            reason: move raw.reason,
+            protocol: raw.protocol,
+            host: move raw.host,
+            port: raw.port,
+            method: move raw.method,
+            client: move raw.client,
+            policy_override: raw.policy_override,
+        }
+    }
+
+    fn absent() -> Self fails { std.json.Bad } {
+        fail esp_wire_error(0, "NetworkPolicyDecisionNotification")
+    }
+}
+
+@derive(std.Eq)
+pub enum ExecServerNetworkPolicyDecision {
+    Allow,
+    Deny { reason: str },
+    Ask { reason: str },
+}
+
+@derive(std.Json)
+priv struct DecisionTag {
+    @std.Json(rename: "type") kind: str,
+}
+
+@derive(std.Json)
+priv struct DecisionWithReason {
+    reason: str,
+}
+
+impl std.Json for ExecServerNetworkPolicyDecision {
+    fn to_json(x: Self, mut out: [u8], mut at: u64) {
+        match x {
+            .Allow => std.json.put(mut out, mut at, "{\"type\":\"allow\"}"),
+            .Deny { reason } => {
+                std.json.put(mut out, mut at, "{\"type\":\"deny\",\"reason\":")
+                reason.to_json(mut out, mut at)
+                std.json.put(mut out, mut at, "}")
+            },
+            .Ask { reason } => {
+                std.json.put(mut out, mut at, "{\"type\":\"ask\",\"reason\":")
+                reason.to_json(mut out, mut at)
+                std.json.put(mut out, mut at, "}")
+            },
+        }
+    }
+
+    fn from_json(bytes: [u8], mut at: u64) -> Self fails { std.json.Bad } {
+        ExecServerNetworkPolicyDecision.from_json_at(bytes, mut at, 0)?
+    }
+
+    fn from_json_at(bytes: [u8], mut at: u64, depth: u64) -> Self fails { std.json.Bad } {
+        let start = at
+        let tag = DecisionTag.from_json_at(bytes, mut at, depth)?
+        match tag.kind {
+            "allow" => .Allow,
+            "deny" => {
+                let pos = start
+                let body = DecisionWithReason.from_json_at(bytes, mut pos, depth)?
+                .Deny { reason: move body.reason }
+            },
+            "ask" => {
+                let pos = start
+                let body = DecisionWithReason.from_json_at(bytes, mut pos, depth)?
+                .Ask { reason: move body.reason }
+            },
+            _ => fail esp_wire_error(start, "ExecServerNetworkPolicyDecision"),
+        }
+    }
+
+    fn absent() -> Self fails { std.json.Bad } {
+        fail esp_wire_error(0, "ExecServerNetworkPolicyDecision")
+    }
+}
+
+@derive(std.Eq, std.Json)
+pub struct NetworkPolicyRequestResponse {
+    pub decision: ExecServerNetworkPolicyDecision,
+}

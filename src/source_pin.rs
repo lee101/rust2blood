@@ -20,7 +20,9 @@ fn manifest(data: &str) -> Result<BTreeMap<&str, &str>, String> {
             return Err(format!("invalid source pin for {name}"));
         }
     }
-    if !map.contains_key("Cargo.toml") || !map.contains_key("src/lib.rs") {
+    if !map.contains_key("Cargo.toml")
+        || (!map.contains_key("src/lib.rs") && !map.contains_key("src/main.rs"))
+    {
         return Err("incomplete library source pin".into());
     }
     Ok(map)

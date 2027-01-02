@@ -1,0 +1,687 @@
+// Core constants, config layer provenance, requirement sources, constraints,
+// diagnostics, TOML fingerprinting, and hostname helpers.
+
+pub const CONFIG_TOML_FILE: str = "config.toml"
+pub const DEFAULT_MCP_SERVER_ENVIRONMENT_ID: str = "local"
+pub const DEFAULT_PROJECT_DOC_MAX_BYTES: u64 = 32768
+pub const DEFAULT_OTEL_ENVIRONMENT: str = "dev"
+pub const DEFAULT_MEMORIES_MAX_ROLLOUTS_PER_STARTUP: u64 = 2
+pub const DEFAULT_MEMORIES_MAX_ROLLOUT_AGE_DAYS: i64 = 10
+pub const DEFAULT_MEMORIES_MIN_ROLLOUT_IDLE_HOURS: i64 = 6
+pub const DEFAULT_MEMORIES_MIN_RATE_LIMIT_REMAINING_PERCENT: i64 = 25
+pub const DEFAULT_MEMORIES_MAX_RAW_MEMORIES_FOR_CONSOLIDATION: u64 = 256
+pub const DEFAULT_MEMORIES_MAX_UNUSED_DAYS: i64 = 30
+pub const DEFAULT_TERMINAL_RESIZE_REFLOW_FALLBACK_MAX_ROWS: u64 = 1000
+pub const MAX_FUNCTION_KEY: u8 = 24
+
+pub const DEFAULT_PACKAGED_DEFAULTS_TOML: str = r#"# Fixed defaults for packaged Codex clients.
+include_permissions_instructions = true
+include_apps_instructions = true
+include_collaboration_mode_instructions = true
+include_environment_context = true
+include_environment_context_time = true
+cli_auth_credentials_store = "file"
+mcp_oauth_credentials_store = "auto"
+project_doc_max_bytes = 32768
+project_doc_fallback_filenames = []
+background_terminal_max_timeout = 300000
+file_opener = "vscode"
+hide_agent_reasoning = false
+chatgpt_base_url = "https://chatgpt.com/backend-api/"
+project_root_markers = [".git"]
+
+[history]
+persistence = "save-all"
+"#
+
+pub const WORKLOAD_GRANT: str = r#"
+[[workload_grants]]
+connection_id = "ci-read"
+federation_rule_id = "rule-1"
+workspace_id = "workspace-1"
+wif_token_endpoint = "https://auth.example/token"
+platform_issuer = "https://platform.example"
+broker_issuer = "https://broker.example"
+broker_token_endpoint = "https://broker.example/token"
+partner_issuer = "https://partner.example"
+"#
+
+// ============ ConfigLayerSource & Layer Provenance ============
+
+@derive(std.Eq)
+pub enum ConfigLayerSource {
+    PackagedDefaults { file: @codex-utils-absolute-path@.AbsolutePathBuf },
+    Mdm { domain: str, key: str },
+    System { file: @codex-utils-absolute-path@.AbsolutePathBuf },
+    EnterpriseManaged { id: str, name: str },
+    User { file: @codex-utils-absolute-path@.AbsolutePathBuf, profile: Option<str> },
+    Project { dot_codex_folder: @codex-utils-absolute-path@.AbsolutePathBuf },
+    SessionFlags,
+    LegacyManagedConfigTomlFromFile { file: @codex-utils-absolute-path@.AbsolutePathBuf },
+    LegacyManagedConfigTomlFromMdm,
+}
+
+pub fn ConfigLayerSource.precedence(s: ConfigLayerSource) -> i16 {
+    match s {
+        .PackagedDefaults { .. } => -10,
+        .Mdm { .. } => 0,
+        .System { .. } => 10,
+        .EnterpriseManaged { .. } => 15,
+        .User { profile, .. } => if profile is .Some(_) { 21 } else { 20 },
+        .Project { .. } => 25,
+        .SessionFlags => 30,
+        .LegacyManagedConfigTomlFromFile { .. } => 40,
+        .LegacyManagedConfigTomlFromMdm => 50,
+    }
+}
+
+pub fn ConfigLayerSource.allows_status_line_provider(s: ConfigLayerSource) -> bool {
+    match s {
+        .PackagedDefaults { .. } => false,
+        .Project { .. } => false,
+        _ => true,
+    }
+}
+
+pub fn without_status_line_provider(config: TomlValue) -> TomlValue {
+    let .Table(tbl) = config else { return config.clone() }
+    let .Some(tui_val) = tbl.get("tui") else { return .Table(tbl.clone()) }
+    let .Table(tui_tbl) = tui_val else { return .Table(tbl.clone()) }
+    if !tui_tbl.contains_key("status_line_provider") { return .Table(tbl.clone()) }
+    let new_tbl = tbl.clone()
+    let new_tui = tui_tbl.clone()
+    let _ = new_tui.remove("status_line_provider")
+    if new_tui.is_empty() {
+        let _ = new_tbl.remove("tui")
+    } else {
+        let _ = new_tbl.insert("tui", .Table(move new_tui))
+    }
+    .Table(move new_tbl)
+}
+
+pub fn status_line_provider_is_valid(config: TomlValue) -> Option<bool> {
+    let .Some(tui_val) = config.get("tui") else { return .None }
+    let .Some(provider_val) = tui_val.get("status_line_provider") else { return .None }
+    if (try parse_status_line_selection_toml(provider_val)) is .Ok(_) {
+        return .Some(true)
+    }
+    .Some(false)
+}
+
+pub fn ConfigLayerSource.effective_values(s: ConfigLayerSource, config: TomlValue) -> TomlValue {
+    if !s.allows_status_line_provider() {
+        return without_status_line_provider(config)
+    }
+    if status_line_provider_is_valid(config) == .Some(false) {
+        if config is .Table(tbl) {
+            let new_tbl = tbl.clone()
+            if new_tbl.get("tui") is .Some(.Table(tui_tbl)) {
+                let new_tui = tui_tbl.clone()
+                let _ = new_tui.insert("status_line_provider", .String("default"))
+                let _ = new_tbl.insert("tui", .Table(move new_tui))
+                return .Table(move new_tbl)
+            }
+        }
+    }
+    config.clone()
+}
+
+impl std.Ord for ConfigLayerSource {
+    fn cmp(a: Self, b: Self) -> std.Ordering {
+        a.precedence().cmp(b.precedence())
+    }
+    fn unordered(_a: Self) -> bool { false }
+}
+
+@derive(std.Eq)
+pub struct ConfigLayerMetadata {
+    pub name: ConfigLayerSource
+    pub version: str
+}
+
+@derive(std.Eq)
+pub struct ConfigLayer {
+    pub name: ConfigLayerSource
+    pub version: str
+    pub config: std.json.Value
+    pub disabled_reason: Option<str> = .None
+}
+
+pub fn format_config_layer_source(source: ConfigLayerSource, config_toml_file: str) -> str {
+    match source {
+        .PackagedDefaults { file } => "packaged defaults (${file.as_path()})",
+        .Mdm { domain, key } => "MDM ($domain:$key)",
+        .System { file } => "system (${file.as_path()})",
+        .EnterpriseManaged { id, name } => "enterprise-managed ($name, $id)",
+        .User { file, .. } => "user (${file.as_path()})",
+        .Project { dot_codex_folder } => "project (${dot_codex_folder.as_path()}/$config_toml_file)",
+        .SessionFlags => "session-flags",
+        .LegacyManagedConfigTomlFromFile { file } => "legacy managed_config.toml (${file.as_path()})",
+        .LegacyManagedConfigTomlFromMdm => "legacy managed_config.toml (MDM)",
+    }
+}
+
+// ============ RequirementSource & Sourced ============
+
+@derive(std.Eq)
+pub enum RequirementSource {
+    Unknown,
+    MdmManagedPreferences { domain: str, key: str },
+    Composite { sources: Vec<RequirementSource> },
+    EnterpriseManaged { id: str, name: str },
+    SystemRequirementsToml { file: @codex-utils-absolute-path@.AbsolutePathBuf },
+    LegacyManagedConfigTomlFromFile { file: @codex-utils-absolute-path@.AbsolutePathBuf },
+    LegacyManagedConfigTomlFromMdm,
+}
+
+priv fn append_requirement_source(src: RequirementSource, mut flattened: Vec<RequirementSource>) {
+    match src {
+        .Composite { sources } => {
+            for s in sources {
+                append_requirement_source(s, mut flattened)
+            }
+        },
+        other => {
+            let exists = false
+            for i in 0u64..flattened.len() {
+                if flattened[i] == other { exists = true; break }
+            }
+            if !exists {
+                flattened.push(other.clone())
+            }
+        },
+    }
+}
+
+pub fn RequirementSource.composite(sources: [RequirementSource]) -> RequirementSource {
+    let flattened = Vec.new<RequirementSource>()
+    for i in 0u64..sources.len {
+        append_requirement_source(sources[i].clone(), mut flattened)
+    }
+    if flattened.is_empty() { return .Unknown }
+    if flattened.len() == 1 { return flattened[0].clone() }
+    .Composite { sources: move flattened }
+}
+
+pub fn requirement_source_to_string(s: RequirementSource) -> str {
+    match s {
+        .Unknown => "<unspecified>",
+        .MdmManagedPreferences { domain, key } => "MDM $domain:$key",
+        .Composite { sources } => {
+            let out = "requirements layers: "
+            for i in 0u64..sources.len() {
+                if i > 0 { out.push(", ") }
+                out.push(requirement_source_to_string(sources[i]))
+            }
+            move out
+        },
+        .EnterpriseManaged { id, name } => "enterprise-managed requirements $name ($id)",
+        .SystemRequirementsToml { file } => "${file.as_path()}",
+        .LegacyManagedConfigTomlFromFile { file } => "${file.as_path()}",
+        .LegacyManagedConfigTomlFromMdm => "MDM managed_config.toml (legacy)",
+    }
+}
+
+impl std.Show for RequirementSource {
+    fn show(s: Self, mut out: str) {
+        out.push(requirement_source_to_string(s))
+    }
+}
+
+@derive(std.Eq)
+pub struct Sourced<T> {
+    pub value: T
+    pub source: RequirementSource
+}
+
+pub fn Sourced.new<T>(move value: T, move source: RequirementSource) -> Sourced<T> {
+    Sourced { value: move value, source: move source }
+}
+
+// ============ Constraints ============
+
+@derive(std.Eq)
+pub enum ConstraintError {
+    InvalidValue {
+        field_name: str,
+        candidate: str,
+        allowed: str,
+        requirement_source: RequirementSource,
+    },
+    FeatureNotAllowed { key: str },
+    AutoReviewRequired { model: str },
+    EmptyField { field_name: str },
+    ExecPolicyParse {
+        requirement_source: RequirementSource,
+        reason: str,
+    },
+    McpServerRequirementParse {
+        server_name: str,
+        requirement_source: RequirementSource,
+        reason: str,
+    },
+}
+
+pub fn ConstraintError.empty_field(field_name: str) -> ConstraintError {
+    .EmptyField { field_name: field_name.clone() }
+}
+
+pub fn constraint_error_to_string(e: ConstraintError) -> str {
+    match e {
+        .InvalidValue { field_name, candidate, allowed, requirement_source } => {
+            let src = requirement_source_to_string(requirement_source)
+            "invalid value for `$field_name`: `$candidate` is not in the allowed set $allowed (set by $src)"
+        },
+        .FeatureNotAllowed { key } => "feature `features.$key` is not allowed by the host",
+        .AutoReviewRequired { model } => "To use model `$model`, you need to use auto review.",
+        .EmptyField { field_name } => "field `$field_name` cannot be empty",
+        .ExecPolicyParse { requirement_source, reason } => {
+            let src = requirement_source_to_string(requirement_source)
+            "invalid rules in requirements (set by $src): $reason"
+        },
+        .McpServerRequirementParse { server_name, requirement_source, reason } => {
+            let src = requirement_source_to_string(requirement_source)
+            "invalid requirement for MCP server `$server_name` (set by $src): $reason"
+        },
+    }
+}
+
+impl std.Show for ConstraintError {
+    fn show(e: Self, mut out: str) {
+        out.push(constraint_error_to_string(e))
+    }
+}
+
+pub enum ConstraintRule<T> {
+    AllowAny,
+    AllowOnly { allowed: T, field_name: str, allowed_display: str, source: RequirementSource },
+    AllowSet { allowed: Vec<T>, field_name: str, allowed_display: str, source: RequirementSource },
+    DenyValue { denied: T, field_name: str, allowed_display: str, source: RequirementSource },
+    AllowSandboxModes { modes: Vec<SandboxModeRequirement>, source: RequirementSource },
+}
+
+pub struct Constrained<T> {
+    pub value: T
+    pub rules: Vec<ConstraintRule<T>>
+}
+
+impl<T: std.Eq> std.Eq for Constrained<T> {
+    fn eq(a: Self, b: Self) -> bool {
+        a.value == b.value
+    }
+}
+
+pub fn Constrained.allow_any<T>(move initial_value: T) -> Constrained<T> {
+    Constrained { value: move initial_value, rules: Vec.new<ConstraintRule<T>>() }
+}
+
+pub fn Constrained.allow_only<T: std.Eq + std.Clone>(move only_value: T, display: str) -> Constrained<T> {
+    let rules = Vec.new<ConstraintRule<T>>()
+    rules.push(.AllowOnly {
+        allowed: only_value.clone(),
+        field_name: "<unknown>",
+        allowed_display: "[$display]",
+        source: .Unknown,
+    })
+    Constrained { value: move only_value, rules: move rules }
+}
+
+pub fn Constrained.with_allowed_set<T: std.Eq + std.Clone>(
+    move initial_value: T,
+    move allowed: Vec<T>,
+    field_name: str,
+    allowed_display: str,
+    move source: RequirementSource,
+) -> Constrained<T> fails { ConstraintError } {
+    let c = Constrained { value: initial_value.clone(), rules: Vec.new<ConstraintRule<T>>() }
+    c.rules.push(.AllowSet {
+        allowed: move allowed,
+        field_name: field_name.clone(),
+        allowed_display: allowed_display.clone(),
+        source: move source,
+    })
+    c.can_set(initial_value, "")?
+    move c
+}
+
+pub fn Constrained.get<T>(c: Constrained<T>) -> view T from { c } { c.value }
+
+pub fn Constrained.can_set<T: std.Eq>(c: Constrained<T>, candidate: T, candidate_display: str) fails { ConstraintError } {
+    for i in 0u64..c.rules.len() {
+        match c.rules[i] {
+            .AllowAny => {},
+            .AllowOnly { allowed, field_name, allowed_display, source } => {
+                if candidate != allowed {
+                    fail .InvalidValue {
+                        field_name: field_name.clone(),
+                        candidate: candidate_display.clone(),
+                        allowed: allowed_display.clone(),
+                        requirement_source: source.clone(),
+                    }
+                }
+            },
+            .AllowSet { allowed, field_name, allowed_display, source } => {
+                let found = false
+                for j in 0u64..allowed.len() {
+                    if allowed[j] == candidate { found = true; break }
+                }
+                if !found {
+                    fail .InvalidValue {
+                        field_name: field_name.clone(),
+                        candidate: candidate_display.clone(),
+                        allowed: allowed_display.clone(),
+                        requirement_source: source.clone(),
+                    }
+                }
+            },
+            .DenyValue { denied, field_name, allowed_display, source } => {
+                if candidate == denied {
+                    fail .InvalidValue {
+                        field_name: field_name.clone(),
+                        candidate: candidate_display.clone(),
+                        allowed: allowed_display.clone(),
+                        requirement_source: source.clone(),
+                    }
+                }
+            },
+            .AllowSandboxModes { .. } => {},
+        }
+    }
+}
+
+pub fn Constrained.set<T: std.Eq>(mut c: Constrained<T>, move candidate: T, candidate_display: str) fails { ConstraintError } {
+    c.can_set(candidate, candidate_display)?
+    c.value = move candidate
+}
+
+pub fn Constrained.add_deny_rule<T: std.Eq>(
+    mut c: Constrained<T>,
+    move denied: T,
+    field_name: str,
+    allowed_display: str,
+    move source: RequirementSource,
+    current_display: str,
+) fails { ConstraintError } {
+    let rule = ConstraintRule.DenyValue {
+        denied: move denied,
+        field_name: field_name.clone(),
+        allowed_display: allowed_display.clone(),
+        source: move source,
+    }
+    c.rules.push(move rule)
+    c.can_set(c.value, current_display)?
+}
+
+pub struct ConstrainedWithSource<T> {
+    pub value: Constrained<T>
+    pub source: Option<RequirementSource>
+}
+
+impl<T: std.Eq> std.Eq for ConstrainedWithSource<T> {
+    fn eq(a: Self, b: Self) -> bool {
+        a.value == b.value && a.source == b.source
+    }
+}
+
+pub fn ConstrainedWithSource.new<T>(move value: Constrained<T>, move source: Option<RequirementSource>) -> ConstrainedWithSource<T> {
+    ConstrainedWithSource { value: move value, source: move source }
+}
+
+// ============ Diagnostics ============
+
+@derive(Copy, std.Eq)
+pub struct TextPosition {
+    pub line: u64
+    pub column: u64
+}
+
+@derive(Copy, std.Eq)
+pub struct TextRange {
+    pub start: TextPosition
+    pub end: TextPosition
+}
+
+@derive(std.Eq)
+pub struct ConfigError {
+    pub path: str
+    pub range: TextRange
+    pub message: str
+}
+
+pub fn ConfigError.new(path: str, range: TextRange, message: str) -> ConfigError {
+    ConfigError { path: path.clone(), range, message: message.clone() }
+}
+
+@derive(std.Eq)
+pub struct ConfigLoadError {
+    pub error: ConfigError
+    pub source: Option<TomlError> = .None
+}
+
+pub fn ConfigLoadError.new(error: ConfigError, source: Option<TomlError>) -> ConfigLoadError {
+    ConfigLoadError { error: error.clone(), source: source.clone() }
+}
+
+pub fn ConfigLoadError.config_error(e: ConfigLoadError) -> view ConfigError from { e } { e.error }
+
+impl std.Show for ConfigLoadError {
+    fn show(e: Self, mut out: str) {
+        out.push("${e.error.path}:${e.error.range.start.line}:${e.error.range.start.column}: ${e.error.message}")
+    }
+}
+
+pub fn io_error_from_config_error(error: ConfigError) -> std.sys.IoError {
+    std.sys.io(.Invalid, "${error.path}:${error.range.start.line}:${error.range.start.column}: ${error.message}")
+}
+
+pub fn default_range() -> TextRange {
+    let pos = TextPosition { line: 1, column: 1 }
+    TextRange { start: pos, end: pos }
+}
+
+pub fn position_for_offset(contents: str, index: u64) -> TextPosition {
+    if contents.is_empty() {
+        return TextPosition { line: 1, column: 1 }
+    }
+    let last = contents.len() - 1
+    let safe_index = if index < last { index } else { last }
+    let column_offset = if index > safe_index { index - safe_index } else { 0 }
+    let line_start: u64 = 0
+    let line: u64 = 0
+    for i in 0u64..safe_index {
+        if contents.byte(i) == 10 {
+            line += 1
+            line_start = i + 1
+        }
+    }
+    // Count UTF-8 characters from line_start..=safe_index (subtract 1 for 0-based column).
+    let chars: u64 = 0
+    let p = line_start
+    while p <= safe_index {
+        let b = contents.byte(p)
+        // Count non-continuation UTF-8 bytes.
+        if (b & 0xC0) != 0x80 {
+            chars += 1
+        }
+        p += 1
+    }
+    let col = if chars > 0 { chars - 1 } else { 0 }
+    TextPosition { line: line + 1, column: col + column_offset + 1 }
+}
+
+pub fn text_range_from_span(contents: str, span_start: u64, span_end: u64) -> TextRange {
+    let start = position_for_offset(contents, span_start)
+    let end_idx = if span_end > span_start { span_end - 1 } else { span_end }
+    let end = position_for_offset(contents, end_idx)
+    TextRange { start, end }
+}
+
+pub fn config_error_from_toml(path: str, contents: str, err: TomlError) -> ConfigError {
+    let range = match (err.span_start, err.span_end) {
+        (.Some(s), .Some(e)) => text_range_from_span(contents, s, e),
+        _ => default_range(),
+    }
+    ConfigError.new(path, range, err.message)
+}
+
+pub fn format_config_error(error: ConfigError, contents: str) -> str {
+    let start = error.range.start
+    let out = "${error.path}:${start.line}:${start.column}: ${error.message}\n"
+    let target_idx = if start.line > 0 { start.line - 1 } else { 0 }
+    let cur_line: u64 = 0
+    let found_line: Option<str> = .None
+    let ls: u64 = 0
+    let n = contents.len()
+    let i: u64 = 0
+    while i <= n {
+        if i == n || contents.byte(i) == 10 {
+            if cur_line == target_idx {
+                let le = i
+                if le > ls && contents.byte(le - 1) == 13 { le -= 1 }
+                if i < n || le > ls {
+                    found_line = .Some(contents[ls..le].clone())
+                }
+                break
+            }
+            cur_line += 1
+            ls = i + 1
+        }
+        i += 1
+    }
+    let .Some(line) = found_line else {
+        return out.trim_end().clone()
+    }
+    let line_str = "${start.line}"
+    let gutter = line_str.len()
+    let pad = repeat_char(" ", gutter)
+    out.push("$pad |\n")
+    out.push("$line_str | $line\n")
+    let highlight_len: u64 = if error.range.end.line == start.line && error.range.end.column >= start.column {
+        error.range.end.column - start.column + 1
+    } else {
+        1
+    }
+    let spaces = repeat_char(" ", if start.column > 0 { start.column - 1 } else { 0 })
+    let carets = repeat_char("^", if highlight_len > 0 { highlight_len } else { 1 })
+    out.push("$pad | $spaces$carets")
+    move out
+}
+
+pub fn format_config_error_with_source(error: ConfigError) -> str needs { std.sys.Fs } {
+    let contents = std.sys.Fs.read_text(error.path) catch { _ => "" }
+    format_config_error(error, contents)
+}
+
+priv fn repeat_char(ch: str, count: u64) -> str {
+    let out = ""
+    for _ in 0u64..count { out.push(ch) }
+    move out
+}
+
+// ============ Fingerprinting & Origins ============
+
+priv fn hex_lower_32(digest: [u8; 32]) -> str {
+    let out = Vec.with_capacity<u8>(64)
+    for i in 0u64..32u64 {
+        let b = digest[i]
+        let hi = (b >> 4) & 15
+        let lo = b & 15
+        out.push(if hi < 10 { 48 + hi } else { 87 + hi })
+        out.push(if lo < 10 { 48 + lo } else { 87 + lo })
+    }
+    std.text.from_utf8_lossy(out)
+}
+
+pub fn version_for_toml(value: TomlValue) -> str {
+    let json = toml_to_json_string(value, true)
+    let digest = std.crypto.sha256(std.bytes.of_str(json).view_of())
+    let hex = hex_lower_32(digest)
+    "sha256:$hex"
+}
+
+pub fn record_origins_all(
+    value: TomlValue,
+    meta: ConfigLayerMetadata,
+    mut path: Vec<str>,
+    mut origins: Map<str, ConfigLayerMetadata>,
+) {
+    match value {
+        .Table(tbl) => {
+            for i in 0u64..tbl.entries.len() {
+                let pair = tbl.entries[i]
+                path.push(pair.0.clone())
+                record_origins_all(pair.1, meta, mut path, mut origins)
+                let _ = try path.pop()
+            }
+        },
+        .Array(items) => {
+            for i in 0u64..items.len() {
+                path.push("$i")
+                record_origins_all(items[i], meta, mut path, mut origins)
+                let _ = try path.pop()
+            }
+        },
+        _ => {
+            if !path.is_empty() {
+                if value is .Boolean(_) {
+                    if structured_feature_toggle_field(path) is .Some(toggle_field) {
+                        let last = path[path.len() - 1]
+                        if last == "guardianv2" || last == "network_proxy" || last == "send_message_to_user_async" {
+                            origins.insert(join_dotted_path(path), meta.clone())
+                        }
+                        path.push(toggle_field.clone())
+                        origins.insert(join_dotted_path(path), meta.clone())
+                        let _ = try path.pop()
+                        return
+                    }
+                }
+                origins.insert(join_dotted_path(path), meta.clone())
+            }
+        },
+    }
+}
+
+pub fn join_dotted_path(path: [str]) -> str {
+    let out = ""
+    for i in 0u64..path.len {
+        if i > 0 { out.push(".") }
+        out.push(path[i])
+    }
+    move out
+}
+
+// ============ Hostname Helpers ============
+
+pub fn normalize_host_name(hostname: str) -> Option<str> {
+    let trimmed = hostname.trim()
+    let end = trimmed.len()
+    while end > 0 && trimmed.byte(end - 1) == 46 {
+        end -= 1
+    }
+    if end == 0 { return .None }
+    let slice = "${trimmed[0..end]}"
+    .Some(std.text.ascii_lower_str(slice))
+}
+
+pub fn normalize_fqdn_candidate(hostname: str) -> Option<str> {
+    let .Some(norm) = normalize_host_name(hostname) else { return .None }
+    if (try std.text.find(norm, ".")) is .Ok(_) {
+        return .Some(move norm)
+    }
+    .None
+}
+
+pub fn os_host_name() -> Option<str> needs { std.sys.Fs, std.sys.Env } {
+    let host_res: Option<str> = try std.sys.Fs.read_text("/proc/sys/kernel/hostname")
+    if host_res is .Some(raw) {
+        if normalize_host_name(raw) is .Some(h) { return .Some(move h) }
+    }
+    if std.sys.Env.var("HOSTNAME") is .Some(env_h) {
+        if normalize_host_name(env_h) is .Some(h) { return .Some(move h) }
+    }
+    .None
+}
+
+pub fn host_name() -> Option<str> needs { std.sys.Fs, std.sys.Env } {
+    os_host_name()
+}

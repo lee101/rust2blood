@@ -1,0 +1,103 @@
+// Performance counter capture clock timestamp normalization matching windows_capture_clock.rs.
+
+@derive(std.Eq, Copy)
+pub struct StreamInstant {
+    pub nanos: u64,
+}
+
+pub fn StreamInstant.zero() -> StreamInstant {
+    StreamInstant { nanos: 0 }
+}
+
+pub fn StreamInstant.from_nanos(nanos: u64) -> StreamInstant {
+    StreamInstant { nanos }
+}
+
+pub fn StreamInstant.from_millis(millis: u64) -> StreamInstant {
+    StreamInstant { nanos: millis * 1_000_000 }
+}
+
+pub fn StreamInstant.checked_duration_since(t: StreamInstant, earlier: StreamInstant) -> Option<u64> {
+    if t.nanos >= earlier.nanos {
+        .Some(t.nanos - earlier.nanos)
+    } else {
+        .None
+    }
+}
+
+pub fn StreamInstant.max_instant(a: StreamInstant, b: StreamInstant) -> StreamInstant {
+    if a.nanos >= b.nanos { a } else { b }
+}
+
+@derive(std.Eq, Copy)
+pub struct InputStreamTimestamp {
+    pub callback: StreamInstant,
+    pub capture: StreamInstant,
+}
+
+@derive(std.Eq, Copy)
+pub struct CaptureClock {
+    pub frequency: u64,
+}
+
+pub fn CaptureClock.new(frequency: u64) -> CaptureClock fails { VoiceHostError } {
+    if frequency == 0 {
+        fail vh_err("microphone performance counter unavailable")
+    }
+    CaptureClock { frequency }
+}
+
+/// Exact floor((ticks * 1_000_000_000) / frequency) without 64-bit overflow.
+priv fn ticks_to_nanos_checked(ticks: u64, frequency: u64) -> Option<u64> {
+    if frequency == 0 {
+        return .None
+    }
+    let billion: u64 = 1_000_000_000
+    let secs = ticks / frequency
+    let rem = ticks % frequency
+    // Check secs * billion overflow against u64::MAX (18_446_744_073_709_551_615)
+    let max_secs: u64 = 18_446_744_073
+    if secs > max_secs {
+        return .None
+    }
+    let whole_ns = secs * billion
+    // Compute floor((rem * billion) / frequency) cleanly even when rem * billion > u64::MAX
+    // using Russian peasant / 128-bit-free split: rem < frequency.
+    // Split billion = 1_000_000_000 (< 2^30). Split rem into hi32 and lo32.
+    let frac_ns: u64 = if rem <= 18_446_744_073 {
+        (rem * billion) / frequency
+    } else {
+        // Divide step by step in base 1000 three times (1000^3 = 10^9)
+        let q0 = (rem * 1000) / frequency
+        let r0 = (rem * 1000) % frequency
+        let q1 = (r0 * 1000) / frequency
+        let r1 = (r0 * 1000) % frequency
+        let q2 = (r1 * 1000) / frequency
+        q0 * 1_000_000 + q1 * 1_000 + q2
+    }
+    let max_u64: u64 = 18_446_744_073_709_551_615
+    if max_u64 - whole_ns < frac_ns {
+        return .None
+    }
+    .Some(whole_ns + frac_ns)
+}
+
+pub fn CaptureClock.timestamp_at(
+    clock: CaptureClock,
+    packet: InputStreamTimestamp,
+    ticks: u64,
+) -> Option<InputStreamTimestamp> {
+    let nanos = match ticks_to_nanos_checked(ticks, clock.frequency) {
+        .Some(n) => n,
+        .None => return .None,
+    }
+    let now = StreamInstant.from_nanos(nanos)
+    // A stalled endpoint clock can predate even the first packet.
+    // Never move the unmute cutoff earlier than the endpoint reported.
+    let callback = StreamInstant.max_instant(packet.callback, now)
+    if packet.capture.nanos <= callback.nanos {
+        .Some(InputStreamTimestamp { callback, capture: packet.capture })
+    } else {
+        .None
+    }
+}

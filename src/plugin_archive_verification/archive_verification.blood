@@ -1,0 +1,665 @@
+// Verifies Plugin Service archive bytes before extraction when the release
+// includes signing metadata. Missing signing metadata preserves legacy behavior,
+// while malformed metadata fails at the download boundary. Diagnostics contain
+// no signature or key material.
+
+pub const ARCHIVE_SIGNING_ALGORITHM: str = "RSA_PKCS1_SHA256"
+pub const MAX_SIGNATURE_BASE64_BYTES: u64 = 2048
+pub const MAX_KEY_ID_BYTES: u64 = 512
+pub const ARCHIVE_VERIFICATION_EVENT: str = "codex.plugins.archive_verification"
+pub const ARCHIVE_DOWNLOAD_FAILED_EVENT: str = "codex.plugins.archive_download_failed"
+
+fn pav_wire_error(at: u64, expected: str) -> std.json.Bad {
+    std.json.Bad { at, expected: expected.clone(), found: .Other }
+}
+
+/// A service-generated Plugin Service release ID that identifies an exact plugin release.
+@derive(std.Eq, std.Hash, std.Ord, std.Json)
+@std.Json(transparent)
+pub struct PluginReleaseId {
+    pub value: str
+}
+
+pub fn PluginReleaseId.new(move value: str) -> PluginReleaseId {
+    PluginReleaseId { value: move value }
+}
+
+pub fn PluginReleaseId.as_str(id: PluginReleaseId) -> view str from { id } {
+    id.value
+}
+
+impl std.Show for PluginReleaseId {
+    fn show(id: Self, mut out: str) {
+        out.push("PluginReleaseId(\"")
+        out.push(id.value)
+        out.push("\")")
+    }
+}
+
+/// A diagnostic for a missing archive URL, never an input to verification.
+@derive(Copy, std.Eq, std.Hash)
+pub enum BundleDownloadError {
+    UnsignedBlocked,
+    SignatureRejected,
+    InvalidMetadata,
+    UrlUnavailable,
+}
+
+pub fn BundleDownloadError.as_str(e: BundleDownloadError) -> str {
+    match e {
+        .UnsignedBlocked => "unsigned_blocked",
+        .SignatureRejected => "signature_rejected",
+        .InvalidMetadata => "invalid_metadata",
+        .UrlUnavailable => "url_unavailable",
+    }
+}
+
+pub fn BundleDownloadError.from_str(s: str) -> Option<BundleDownloadError> {
+    match s {
+        "unsigned_blocked" => .Some(.UnsignedBlocked),
+        "signature_rejected" => .Some(.SignatureRejected),
+        "invalid_metadata" => .Some(.InvalidMetadata),
+        "url_unavailable" => .Some(.UrlUnavailable),
+        _ => .None,
+    }
+}
+
+impl std.Show for BundleDownloadError {
+    fn show(e: Self, mut out: str) {
+        out.push(e.as_str())
+    }
+}
+
+impl std.Json for BundleDownloadError {
+    fn to_json(x: Self, mut out: [u8], mut at: u64) {
+        x.as_str().to_json(mut out, mut at)
+    }
+
+    fn from_json(bytes: [u8], mut at: u64) -> Self fails { std.json.Bad } {
+        BundleDownloadError.from_json_at(bytes, mut at, 0)?
+    }
+
+    fn from_json_at(bytes: [u8], mut at: u64, depth: u64) -> Self fails { std.json.Bad } {
+        let start = at
+        let s = std.Json.from_json_at<str>(bytes, mut at, depth)?
+        let .Some(parsed) = BundleDownloadError.from_str(s) else {
+            fail pav_wire_error(start, "BundleDownloadError")
+        }
+        parsed
+    }
+
+    fn absent() -> Self fails { std.json.Bad } {
+        fail pav_wire_error(0, "BundleDownloadError")
+    }
+}
+
+/// Result of checking a downloaded remote plugin archive before it can be installed.
+@derive(Copy, std.Eq, std.Hash)
+pub enum PluginArchiveVerification {
+    Verified,
+    NotRequired,
+}
+
+pub fn PluginArchiveVerification.as_str(v: PluginArchiveVerification) -> str {
+    match v {
+        .Verified => "verified",
+        .NotRequired => "not_required",
+    }
+}
+
+impl std.Show for PluginArchiveVerification {
+    fn show(v: Self, mut out: str) {
+        out.push(v.as_str())
+    }
+}
+
+/// Bounded failure categories safe for install diagnostics and metrics.
+@derive(Copy, std.Eq, std.Hash)
+pub enum ArchiveVerificationFailure {
+    MalformedMetadata,
+    UnsupportedArchiveAlgorithm,
+    DigestMismatch,
+    DigestComputationFailed,
+    AuthenticationRequired,
+    SigningKeysUnavailable,
+    InvalidSigningKeysResponse,
+    UnknownSigningKey,
+    UnsupportedKeyPurpose,
+    UnsupportedKeyAlgorithm,
+    InvalidPublicKey,
+    SignatureMismatch,
+}
+
+pub fn ArchiveVerificationFailure.as_str(f: ArchiveVerificationFailure) -> str {
+    match f {
+        .MalformedMetadata => "malformed_metadata",
+        .UnsupportedArchiveAlgorithm => "unsupported_archive_algorithm",
+        .DigestMismatch => "digest_mismatch",
+        .DigestComputationFailed => "digest_computation_failed",
+        .AuthenticationRequired => "authentication_required",
+        .SigningKeysUnavailable => "signing_keys_unavailable",
+        .InvalidSigningKeysResponse => "invalid_signing_keys_response",
+        .UnknownSigningKey => "unknown_signing_key",
+        .UnsupportedKeyPurpose => "unsupported_key_purpose",
+        .UnsupportedKeyAlgorithm => "unsupported_key_algorithm",
+        .InvalidPublicKey => "invalid_public_key",
+        .SignatureMismatch => "signature_mismatch",
+    }
+}
+
+pub fn ArchiveVerificationFailure.message(f: ArchiveVerificationFailure) -> str {
+    match f {
+        .MalformedMetadata => "archive signature metadata is malformed",
+        .UnsupportedArchiveAlgorithm => "archive signature algorithm is unsupported",
+        .DigestMismatch => "archive digest does not match its signed metadata",
+        .DigestComputationFailed => "archive digest computation failed",
+        .AuthenticationRequired => "authentication is required to fetch archive signing keys",
+        .SigningKeysUnavailable => "archive signing keys are unavailable",
+        .InvalidSigningKeysResponse => "archive signing-key response is invalid",
+        .UnknownSigningKey => "archive signing key is unknown",
+        .UnsupportedKeyPurpose => "archive signing key has an unsupported purpose",
+        .UnsupportedKeyAlgorithm => "archive signing key has an unsupported algorithm",
+        .InvalidPublicKey => "archive signing public key is invalid",
+        .SignatureMismatch => "archive signature does not verify",
+    }
+}
+
+impl std.Show for ArchiveVerificationFailure {
+    fn show(f: Self, mut out: str) {
+        out.push(f.message())
+    }
+}
+
+@derive(std.Eq, std.Json)
+priv struct SigningMetadata {
+    sha256: str
+    signature: str
+    key_id: str
+    algorithm: str
+}
+
+impl std.Show for SigningMetadata {
+    fn show(_m: Self, mut out: str) {
+        out.push("SigningMetadata { .. }")
+    }
+}
+
+@derive(std.Eq)
+priv enum ArchiveVerification {
+    Absent,
+    Present(SigningMetadata),
+    Malformed,
+}
+
+impl std.Show for ArchiveVerification {
+    fn show(v: Self, mut out: str) {
+        match v {
+            .Absent => out.push("Absent"),
+            .Present(_) => out.push("Present(SigningMetadata { .. })"),
+            .Malformed => out.push("Malformed"),
+        }
+    }
+}
+
+/// Download metadata supplied with an authorized Plugin Service archive URL.
+/// Verification metadata is deliberately omitted when catalog responses are persisted.
+@derive(std.Eq)
+pub struct RemotePluginArchiveDownload {
+    pub bundle_download_url: Option<str> = .None
+    pub bundle_size_bytes: Option<u64> = .None
+    pub bundle_download_error: Option<BundleDownloadError> = .None
+    priv release_id: Option<PluginReleaseId> = .None
+    priv signing: ArchiveVerification = .Absent
+}
+
+pub fn RemotePluginArchiveDownload.default() -> RemotePluginArchiveDownload {
+    RemotePluginArchiveDownload {
+        bundle_download_url: .None,
+        bundle_size_bytes: .None,
+        bundle_download_error: .None,
+        release_id: .None,
+        signing: .Absent,
+    }
+}
+
+pub fn RemotePluginArchiveDownload.new(move bundle_download_url: Option<str>) -> RemotePluginArchiveDownload {
+    RemotePluginArchiveDownload {
+        bundle_download_url: move bundle_download_url,
+        bundle_size_bytes: .None,
+        bundle_download_error: .None,
+        release_id: .None,
+        signing: .Absent,
+    }
+}
+
+pub fn RemotePluginArchiveDownload.release_id(d: RemotePluginArchiveDownload) -> Option<PluginReleaseId> {
+    d.release_id.clone()
+}
+
+pub fn RemotePluginArchiveDownload.signing_state_label(d: RemotePluginArchiveDownload) -> str {
+    match d.signing {
+        .Absent => "absent",
+        .Present(_) => "present",
+        .Malformed => "malformed",
+    }
+}
+
+// The download URL can contain credentials. Keep it out of nested catalog debug output.
+impl std.Show for RemotePluginArchiveDownload {
+    fn show(d: Self, mut out: str) {
+        out.push("RemotePluginArchiveDownload { release_id: ")
+        match d.release_id {
+            .Some(rid) => {
+                out.push("Some(")
+                rid.show(mut out)
+                out.push(")")
+            },
+            .None => out.push("None"),
+        }
+        out.push(", signing: ")
+        d.signing.show(mut out)
+        out.push(", .. }")
+    }
+}
+
+priv fn parse_json_u64_positive(v: std.json.Value) -> Option<u64> {
+    match v {
+        .Number { value } => {
+            if value.text.is_empty() { return .None }
+            for i in 0..value.text.len() {
+                let b = value.text.byte(i)
+                if b < 48 || b > 57 { return .None }
+            }
+            let parsed: Option<u64> = try std.text.parse_u64(value.text)
+            match parsed {
+                .Some(n) => if n > 0u64 { .Some(n) } else { .None },
+                .None => .None,
+            }
+        },
+        _ => .None,
+    }
+}
+
+priv fn parse_signing_metadata_value(v: std.json.Value) -> ArchiveVerification {
+    match v {
+        .Null => .Absent,
+        .Object { keys, values } => {
+            let sha256: Option<str> = .None
+            let signature: Option<str> = .None
+            let key_id: Option<str> = .None
+            let algorithm: Option<str> = .None
+            for i in 0..keys.len() {
+                let k = keys[i]
+                let val = values[i]
+                if k == "sha256" {
+                    if val is .Str { value } {
+                        if sha256 is .Some(_) { return .Malformed }
+                        sha256 = .Some(value.clone())
+                    } else { return .Malformed }
+                } else if k == "signature" {
+                    if val is .Str { value } {
+                        if signature is .Some(_) { return .Malformed }
+                        signature = .Some(value.clone())
+                    } else { return .Malformed }
+                } else if k == "key_id" {
+                    if val is .Str { value } {
+                        if key_id is .Some(_) { return .Malformed }
+                        key_id = .Some(value.clone())
+                    } else { return .Malformed }
+                } else if k == "algorithm" {
+                    if val is .Str { value } {
+                        if algorithm is .Some(_) { return .Malformed }
+                        algorithm = .Some(value.clone())
+                    } else { return .Malformed }
+                }
+            }
+            if sha256 is .Some(sh) && signature is .Some(sg) && key_id is .Some(ki) && algorithm is .Some(al) {
+                .Present(SigningMetadata {
+                    sha256: move sh,
+                    signature: move sg,
+                    key_id: move ki,
+                    algorithm: move al,
+                })
+            } else {
+                .Malformed
+            }
+        },
+        _ => .Malformed,
+    }
+}
+
+impl std.Json for RemotePluginArchiveDownload {
+    fn to_json(x: Self, mut out: [u8], mut at: u64) {
+        std.json.put(mut out, mut at, "{\"bundle_download_url\":")
+        x.bundle_download_url.to_json(mut out, mut at)
+        std.json.put(mut out, mut at, "}")
+    }
+
+    fn from_json(bytes: [u8], mut at: u64) -> Self fails { std.json.Bad } {
+        RemotePluginArchiveDownload.from_json_at(bytes, mut at, 0)?
+    }
+
+    fn from_json_at(bytes: [u8], mut at: u64, depth: u64) -> Self fails { std.json.Bad } {
+        let start = at
+        let val = std.Json.from_json_at<std.json.Value>(bytes, mut at, depth)?
+        let .Object { keys, values } = move val else {
+            fail pav_wire_error(start, "RemotePluginArchiveDownload object")
+        }
+        let bundle_download_url: Option<str> = .None
+        let seen_url = false
+        let bundle_size_bytes: Option<u64> = .None
+        let seen_size = false
+        let bundle_download_error: Option<BundleDownloadError> = .None
+        let seen_download_error = false
+        let download_error_invalid = false
+        let release_id: Option<PluginReleaseId> = .None
+        let seen_id = false
+        let signing = ArchiveVerification.Absent
+        let seen_signing = false
+
+        for i in 0..keys.len() {
+            let k = keys[i]
+            let v = values[i]
+            if k == "bundle_download_url" {
+                if seen_url { fail pav_wire_error(start, "duplicate bundle_download_url") }
+                seen_url = true
+                match v {
+                    .Null => { bundle_download_url = .None },
+                    .Str { value } => { bundle_download_url = .Some(value.clone()) },
+                    _ => fail pav_wire_error(start, "string or null bundle_download_url"),
+                }
+            } else if k == "bundle_size_bytes" {
+                if seen_size { fail pav_wire_error(start, "duplicate bundle_size_bytes") }
+                seen_size = true
+                bundle_size_bytes = parse_json_u64_positive(v)
+            } else if k == "bundle_download_error" {
+                // Isolate duplicate-field or type errors to this diagnostic; only valid string codes apply.
+                if seen_download_error {
+                    download_error_invalid = true
+                    bundle_download_error = .None
+                } else {
+                    seen_download_error = true
+                    if !download_error_invalid {
+                        match v {
+                            .Str { value } => { bundle_download_error = BundleDownloadError.from_str(value) },
+                            _ => { bundle_download_error = .None },
+                        }
+                    }
+                }
+            } else if k == "id" {
+                if seen_id { fail pav_wire_error(start, "duplicate id") }
+                seen_id = true
+                match v {
+                    .Str { value } => {
+                        if !value.is_empty() {
+                            release_id = .Some(PluginReleaseId { value: value.clone() })
+                        } else {
+                            release_id = .None
+                        }
+                    },
+                    _ => { release_id = .None },
+                }
+            } else if k == "signing" {
+                if seen_signing { fail pav_wire_error(start, "duplicate signing") }
+                seen_signing = true
+                signing = parse_signing_metadata_value(v)
+            }
+        }
+
+        RemotePluginArchiveDownload {
+            bundle_download_url: move bundle_download_url,
+            bundle_size_bytes,
+            bundle_download_error,
+            release_id: move release_id,
+            signing: move signing,
+        }
+    }
+
+    fn absent() -> Self fails { std.json.Bad } {
+        fail pav_wire_error(0, "RemotePluginArchiveDownload")
+    }
+}
+
+priv struct DetachedSignature {
+    expected_digest: [u8; 32]
+    bytes: Vec<u8>
+    key_id: str
+}
+
+priv fn parse_detached_signature(
+    meta: SigningMetadata,
+) -> Result<DetachedSignature, ArchiveVerificationFailure> {
+    if meta.algorithm != ARCHIVE_SIGNING_ALGORITHM {
+        return .Err(.UnsupportedArchiveAlgorithm)
+    }
+    if meta.sha256.len() != 64 || !std.enc.is_lower_hex(meta.sha256) {
+        return .Err(.MalformedMetadata)
+    }
+    let expected_digest: [u8; 32] = [0u8; 32]
+    let decoded_len = try std.enc.hex_decode(meta.sha256, mut expected_digest)
+    let .Ok(n) = decoded_len else {
+        return .Err(.MalformedMetadata)
+    }
+    if n != 32 {
+        return .Err(.MalformedMetadata)
+    }
+    if meta.signature.len() > MAX_SIGNATURE_BASE64_BYTES
+        || meta.key_id.is_empty()
+        || meta.key_id.len() > MAX_KEY_ID_BYTES
+    {
+        return .Err(.MalformedMetadata)
+    }
+    // Strict standard base64 decode (matching base64::engine::general_purpose::STANDARD)
+    let sig_bytes_res = try std.enc.base64_decode_vec_with(
+        std.bytes.of_str(meta.signature).view_of(),
+        .Standard,
+        .Strict,
+    )
+    let .Ok(sig_bytes) = move sig_bytes_res else {
+        return .Err(.MalformedMetadata)
+    }
+    if sig_bytes.is_empty() {
+        return .Err(.MalformedMetadata)
+    }
+    .Ok(DetachedSignature {
+        expected_digest,
+        bytes: move sig_bytes,
+        key_id: meta.key_id.clone(),
+    })
+}
+
+priv fn record_verification_metrics(
+    metrics: Option<@codex-otel@.MetricsClient>,
+    outcome: str,
+    archive_kind: str,
+    plugin_scope: str,
+    elapsed_ns: u64,
+) {
+    if metrics is .Some(m) {
+        let tags: [(str, str); 3] = [
+            ("outcome", outcome.clone()),
+            ("archive_kind", archive_kind.clone()),
+            ("plugin_scope", plugin_scope.clone()),
+        ]
+        let _ = try m.counter(ARCHIVE_VERIFICATION_EVENT, 1i64, tags)
+        let _ = try m.record_duration(
+            "codex.plugins.archive_verification.duration_ms",
+            std.time.Duration { ns: elapsed_ns.to_i64() },
+            tags,
+        )
+    }
+}
+
+/// Remote installs that stop before verification have no verifier outcome.
+pub fn RemotePluginArchiveDownload.record_download_failure_with_metrics(
+    _d: RemotePluginArchiveDownload,
+    plugin_scope: str,
+    failure_reason: str,
+    metrics: Option<@codex-otel@.MetricsClient>,
+) {
+    if metrics is .Some(m) {
+        let tags: [(str, str); 2] = [
+            ("plugin_scope", plugin_scope.clone()),
+            ("failure_reason", failure_reason.clone()),
+        ]
+        let _ = try m.counter(ARCHIVE_DOWNLOAD_FAILED_EVENT, 1i64, tags)
+    }
+}
+
+pub fn RemotePluginArchiveDownload.record_download_failure(
+    d: RemotePluginArchiveDownload,
+    plugin_scope: str,
+    failure_reason: str,
+) needs { @codex-otel@.OtelGlobalService } {
+    let m = @codex-otel@.global()
+    d.record_download_failure_with_metrics(plugin_scope, failure_reason, m)
+    if move m is .Some(client) {
+        @codex-otel@.MetricsClient.close(move client)
+    }
+}
+
+/// Verify downloaded archive bytes using an explicit key lookup callback and optional metrics client.
+pub fn RemotePluginArchiveDownload.verify_with_key_lookup(
+    d: RemotePluginArchiveDownload,
+    move archive_bytes: Vec<u8>,
+    plugin_scope: str,
+    move metrics: Option<@codex-otel@.MetricsClient>,
+    lookup_key: |str| -> Result<SigningKey, ArchiveVerificationFailure> from {},
+) -> Result<(Vec<u8>, PluginArchiveVerification), ArchiveVerificationFailure>
+    needs { std.sys.Clock }
+{
+    defer close_opt_metrics(move metrics)
+    let started_ns = std.sys.Clock.now()
+    let archive_kind = "unknown"
+
+    let outcome_res: Result<(Vec<u8>, PluginArchiveVerification), ArchiveVerificationFailure> = match d.signing {
+        .Absent => .Ok((move archive_bytes, .NotRequired)),
+        .Malformed => .Err(.MalformedMetadata),
+        .Present(meta) => {
+            match parse_detached_signature(meta) {
+                .Err(e) => .Err(e),
+                .Ok(sig) => {
+                    let archive_digest = std.crypto.sha256(archive_bytes.view_of())
+                    if !bytes32_eq(archive_digest, sig.expected_digest) {
+                        .Err(.DigestMismatch)
+                    } else {
+                        match lookup_key(sig.key_id) {
+                            .Err(e) => .Err(e),
+                            .Ok(key) => {
+                                archive_kind = key.archive_kind()
+                                if key.algorithm != ARCHIVE_SIGNING_ALGORITHM {
+                                    .Err(.UnsupportedKeyAlgorithm)
+                                } else {
+                                    let spki_res = try std.enc.base64_decode_vec_with(
+                                        std.bytes.of_str(key.public_key_spki_der_base64).view_of(),
+                                        .Standard,
+                                        .Strict,
+                                    )
+                                    match move spki_res {
+                                        .Err(_) => .Err(.InvalidPublicKey),
+                                        .Ok(spki_der) => {
+                                            match verify_rsa_pkcs1_sha256_spki(
+                                                spki_der.view_of(),
+                                                archive_digest,
+                                                sig.bytes.view_of(),
+                                            ) {
+                                                .Ok(()) => .Ok((move archive_bytes, .Verified)),
+                                                .Err(e) => .Err(e),
+                                            }
+                                        },
+                                    }
+                                }
+                            },
+                        }
+                    }
+                },
+            }
+        },
+    }
+
+    let elapsed_ns = std.sys.Clock.now() - started_ns
+    let outcome = match outcome_res {
+        .Ok(pair) => pair.1.as_str(),
+        .Err(f) => f.as_str(),
+    }
+    record_verification_metrics(metrics, outcome, archive_kind, plugin_scope, elapsed_ns)
+    move outcome_res
+}
+
+/// Verify downloaded archive bytes using SigningKeyCache and HttpTransport.
+pub fn RemotePluginArchiveDownload.verify(
+    d: RemotePluginArchiveDownload,
+    move archive_bytes: Vec<u8>,
+    plugin_scope: str,
+    service_base_url: str,
+    signing_key_cache: SigningKeyCache,
+    headers: [(str, str)],
+) -> Result<(Vec<u8>, PluginArchiveVerification), ArchiveVerificationFailure>
+    needs { @codex-http-client@.transport.HttpTransport, @codex-otel@.OtelGlobalService, std.sys.Clock }
+{
+    let started_ns = std.sys.Clock.now()
+    let archive_kind = "unknown"
+    let metrics = @codex-otel@.global()
+
+    let outcome_res: Result<(Vec<u8>, PluginArchiveVerification), ArchiveVerificationFailure> = match d.signing {
+        .Absent => .Ok((move archive_bytes, .NotRequired)),
+        .Malformed => .Err(.MalformedMetadata),
+        .Present(meta) => {
+            match parse_detached_signature(meta) {
+                .Err(e) => .Err(e),
+                .Ok(sig) => {
+                    let archive_digest = std.crypto.sha256(archive_bytes.view_of())
+                    if !bytes32_eq(archive_digest, sig.expected_digest) {
+                        .Err(.DigestMismatch)
+                    } else {
+                        match signing_key_cache_key_http(
+                            signing_key_cache,
+                            service_base_url,
+                            sig.key_id,
+                            headers,
+                            metrics,
+                        ) {
+                            .Err(e) => .Err(e),
+                            .Ok(key) => {
+                                archive_kind = key.archive_kind()
+                                if key.algorithm != ARCHIVE_SIGNING_ALGORITHM {
+                                    .Err(.UnsupportedKeyAlgorithm)
+                                } else {
+                                    let spki_res = try std.enc.base64_decode_vec_with(
+                                        std.bytes.of_str(key.public_key_spki_der_base64).view_of(),
+                                        .Standard,
+                                        .Strict,
+                                    )
+                                    match move spki_res {
+                                        .Err(_) => .Err(.InvalidPublicKey),
+                                        .Ok(spki_der) => {
+                                            match verify_rsa_pkcs1_sha256_spki(
+                                                spki_der.view_of(),
+                                                archive_digest,
+                                                sig.bytes.view_of(),
+                                            ) {
+                                                .Ok(()) => .Ok((move archive_bytes, .Verified)),
+                                                .Err(e) => .Err(e),
+                                            }
+                                        },
+                                    }
+                                }
+                            },
+                        }
+                    }
+                },
+            }
+        },
+    }
+
+    let elapsed_ns = std.sys.Clock.now() - started_ns
+    let outcome = match outcome_res {
+        .Ok(pair) => pair.1.as_str(),
+        .Err(f) => f.as_str(),
+    }
+    record_verification_metrics(metrics, outcome, archive_kind, plugin_scope, elapsed_ns)
+    if move metrics is .Some(client) {
+        @codex-otel@.MetricsClient.close(move client)
+    }
+    move outcome_res
+}

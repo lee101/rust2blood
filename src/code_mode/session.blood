@@ -1,0 +1,561 @@
+// GrpcCodeModeSessionProvider and GrpcCodeModeSession lifecycle, admission,
+// catalog negotiation, callback dispatch, and generation-tracked reconnection.
+
+pub const SHUTDOWN_ERROR: str = "code mode session is shutting down"
+pub const ROUTE_HEADER: str = "x-code-mode-route"
+pub const MAX_IN_FLIGHT_COMPLETIONS: u64 = 64
+pub const MAX_ROUTE_TOKEN_BYTES: u64 = 256
+pub const RUNTIME_REPLACED_ERROR: str = "The exec runtime was replaced. Stored values and running cells were lost. Prior external tool operations may have completed; inspect their results before retrying. You may continue with a fresh exec call."
+
+/// Returns true iff an OpenSession failure should be retried (up to 4 retries on Unavailable/ResourceExhausted).
+pub fn should_retry_open_session(retries: u64, code: GrpcStatusCode) -> bool {
+    retries < 4 && (code == .Unavailable || code == .ResourceExhausted)
+}
+
+/// Validate SessionOpened event, route token, and output truncation negotiation/pinning.
+pub fn validate_session_opened(
+    opened: @codex-code-mode-protocol@.SessionOpened,
+    requested_mode: @codex-code-mode-protocol@.CodeModeOutputTruncation,
+    pinned_mode: Option<@codex-code-mode-protocol@.CodeModeOutputTruncation>,
+    route: Option<str>,
+) -> Result<@codex-code-mode-protocol@.CodeModeOutputTruncation, str> {
+    if route is .Some(r) && r.len() > MAX_ROUTE_TOKEN_BYTES {
+        return .Err("session routing token is too long")
+    }
+    if validate_identifier(opened.session_id, "session ID") is .Err(e) {
+        return .Err(move e)
+    }
+    let raw_mode = opened.output_truncation ?? 0i32
+    let .Some(host_mode) = @codex-code-mode-protocol@.GrpcOutputTruncation.from_i32(raw_mode) else {
+        return .Err("gRPC code-mode host returned an unknown output truncation mode")
+    }
+    let negotiated: @codex-code-mode-protocol@.CodeModeOutputTruncation = match host_mode {
+        .Unspecified => .Client,
+        .Client => .Client,
+        .Server => .Server,
+    }
+    if negotiated == .Server && requested_mode == .Client {
+        return .Err("gRPC code-mode host selected Server output truncation, requested Client")
+    }
+    if pinned_mode is .Some(prev) && prev != negotiated {
+        return .Err("gRPC code-mode host changed the session output truncation mode on reconnect")
+    }
+    .Ok(negotiated)
+}
+
+/// Validate an incoming ToolCall message on the tool subscription stream.
+/// Returns `.Ok(true)` if the message is a valid heartbeat, `.Ok(false)` if it is a tool call,
+/// or `.Err(...)` on session mismatch or malformed heartbeat.
+pub fn validate_heartbeat_tool_call(
+    session_id: str,
+    call: @codex-code-mode-protocol@.ToolCall,
+) -> Result<bool, str> {
+    if call.session_id != session_id {
+        return .Err("gRPC code-mode tool invocation belongs to session ${call.session_id} instead of ${session_id}")
+    }
+    if call.heartbeat is .Some(_) {
+        if !call.execution_id.is_empty()
+            || !call.cell_id.is_empty()
+            || !call.invocation_id.is_empty()
+            || !call.runtime_tool_call_id.is_empty()
+            || call.tool_name is .Some(_)
+            || call.tool_kind != 0i32
+            || call.input_json is .Some(_)
+            || call.sequence != 0u64
+            || call.traceparent is .Some(_)
+        {
+            return .Err("gRPC code-mode heartbeat carried a tool invocation")
+        }
+        return .Ok(true)
+    }
+    .Ok(false)
+}
+
+/// Creates code-mode sessions over a gRPC connection.
+pub struct GrpcCodeModeSessionProvider {
+    priv endpoint_str: str
+    priv http_client_factory: @codex-http-client@.factory.HttpClientFactory
+    priv next_generation: std.sync.Shared<std.sync.Atomic<u64>>
+}
+
+pub fn GrpcCodeModeSessionProvider.new(endpoint: str) -> GrpcCodeModeSessionProvider {
+    GrpcCodeModeSessionProvider.with_http_client_factory(
+        endpoint,
+        @codex-http-client@.factory.HttpClientFactory.new(.ReqwestDefault),
+    )
+}
+
+pub fn GrpcCodeModeSessionProvider.with_http_client_factory(
+    endpoint: str,
+    move http_client_factory: @codex-http-client@.factory.HttpClientFactory,
+) -> GrpcCodeModeSessionProvider {
+    GrpcCodeModeSessionProvider {
+        endpoint_str: endpoint.clone(),
+        http_client_factory: move http_client_factory,
+        next_generation: std.sync.Shared.new_atomic(1u64),
+    }
+}
+
+pub fn GrpcCodeModeSessionProvider.share(p: GrpcCodeModeSessionProvider) -> GrpcCodeModeSessionProvider {
+    GrpcCodeModeSessionProvider {
+        endpoint_str: p.endpoint_str.clone(),
+        http_client_factory: p.http_client_factory.share(),
+        next_generation: p.next_generation.share(),
+    }
+}
+
+pub fn GrpcCodeModeSessionProvider.close(move p: GrpcCodeModeSessionProvider) {
+    @codex-http-client@.factory.HttpClientFactory.close(move p.http_client_factory)
+    std.sync.Shared.release_atomic(move p.next_generation)
+}
+
+pub fn GrpcCodeModeSessionProvider.endpoint(p: GrpcCodeModeSessionProvider) -> view str from { p } {
+    p.endpoint_str
+}
+
+pub fn GrpcCodeModeSessionProvider.validate_endpoint(p: GrpcCodeModeSessionProvider) -> Result<GrpcEndpointKind, str> {
+    validate_grpc_endpoint(p.endpoint_str)
+}
+
+pub fn GrpcCodeModeSessionProvider.allocate_generation(p: GrpcCodeModeSessionProvider) -> u64 {
+    p.next_generation.with { ctr => ctr.fetch_add(1u64, .Relaxed) }
+}
+
+pub fn GrpcCodeModeSessionProvider.sample_process_metrics(
+    _p: GrpcCodeModeSessionProvider,
+) -> Result<@codex-code-mode-protocol@.CodeModeProcessMetricsSample, str>
+    needs { GrpcHostTransport }
+{
+    match GrpcHostTransport.get_process_metrics(@codex-code-mode-protocol@.GetProcessMetricsRequest {}) {
+        .Ok(snapshot) => validate_process_metrics_snapshot(snapshot),
+        .Err(status) => map_process_metrics_status(status),
+    }
+}
+
+pub fn GrpcCodeModeSessionProvider.open_session(
+    p: GrpcCodeModeSessionProvider,
+    options: @codex-code-mode-protocol@.CodeModeSessionOptions,
+) -> Result<GrpcCodeModeSession, GrpcSessionOpenError>
+    needs { GrpcHostTransport }
+{
+    if validate_grpc_endpoint(p.endpoint_str) is .Err(e) {
+        return .Err(.Other(move e))
+    }
+    let requested_mode = options.output_truncation
+    let limits = @codex-code-mode-protocol@.SessionCellExecutionLimits {
+        max_yield_time_ms: options.cell_execution_limits.max_yield_time_ms,
+        max_heap_size_bytes: options.cell_execution_limits.max_heap_size_bytes,
+    }
+    let has_limits = limits.max_yield_time_ms is .Some(_) || limits.max_heap_size_bytes is .Some(_)
+    let cell_execution_limits: Option<@codex-code-mode-protocol@.SessionCellExecutionLimits> = if has_limits {
+        .Some(move limits)
+    } else {
+        .None
+    }
+    let wire_truncation: Option<i32> = match requested_mode {
+        .Client => .None,
+        .Server => .Some(@codex-code-mode-protocol@.GrpcOutputTruncation.Server.to_i32()),
+    }
+
+    let retries: u64 = 0
+    let opened_event: Option<@codex-code-mode-protocol@.SessionEvent> = .None
+    let opened_route: Option<str> = .None
+    loop {
+        let req = @codex-code-mode-protocol@.OpenSessionRequest {
+            heartbeat_interval_s: options.heartbeat_interval_s,
+            max_pending_delegate_calls: .Some(@codex-code-mode-protocol@.MAX_PENDING_DELEGATE_CALLS.to_u32()),
+            cell_execution_limits: cell_execution_limits.clone(),
+            output_truncation: wire_truncation,
+        }
+        let meta = Map.new<str, str>()
+        match GrpcHostTransport.open_session(req, meta) {
+            .Ok(pair) => {
+                if pair.1 is .Some(r) && r.len() > MAX_ROUTE_TOKEN_BYTES {
+                    let st = GrpcStatus.new(.InvalidArgument, "session routing token is too long")
+                    return .Err(.AdmissionStatus {
+                        code: .InvalidArgument,
+                        message: format_failure("session opening", std.text.show(st)),
+                    })
+                }
+                opened_event = .Some(move pair.0)
+                opened_route = move pair.1
+                break
+            },
+            .Err(status) => {
+                if !should_retry_open_session(retries, status.code) {
+                    return .Err(.AdmissionStatus {
+                        code: status.code,
+                        message: format_failure("session opening", std.text.show(status)),
+                    })
+                }
+                retries += 1
+            },
+        }
+    }
+
+    let .Some(first) = move opened_event else {
+        return .Err(.Other("gRPC code-mode session lease omitted its opening event"))
+    }
+    let .Some(.Opened(opened)) = move first.event else {
+        return .Err(.Other("gRPC code-mode session lease omitted its opening event"))
+    }
+    let negotiated = match validate_session_opened(opened, requested_mode, .None, opened_route) {
+        .Ok(mode) => mode,
+        .Err(e) => return .Err(.Other(move e)),
+    }
+    let generation = p.allocate_generation()
+    let catalog: Option<CatalogCache> = if opened.supports_catalog_revision {
+        .Some(CatalogCache.default())
+    } else {
+        .None
+    }
+    .Ok(GrpcCodeModeSession {
+        session_id: opened.session_id.clone(),
+        generation,
+        output_truncation_mode: negotiated,
+        route: move opened_route,
+        supports_tool_catalog_signature: opened.supports_tool_catalog_signature,
+        supports_namespace_instructions: opened.supports_namespace_instructions,
+        catalog: move catalog,
+        state: SessionState.default(),
+        shutdown_requested: false,
+        next_exec_seq: 1u64,
+        options: options.clone(),
+        next_generation_ctr: p.next_generation.share(),
+    })
+}
+
+/// Active gRPC code-mode session with catalog negotiation, generation mapping, and reconnection.
+pub struct GrpcCodeModeSession {
+    pub session_id: str
+    pub generation: u64
+    priv output_truncation_mode: @codex-code-mode-protocol@.CodeModeOutputTruncation
+    pub route: Option<str>
+    pub supports_tool_catalog_signature: bool
+    pub supports_namespace_instructions: bool
+    priv catalog: Option<CatalogCache>
+    pub state: SessionState
+    priv shutdown_requested: bool
+    priv next_exec_seq: u64
+    priv options: @codex-code-mode-protocol@.CodeModeSessionOptions
+    priv next_generation_ctr: std.sync.Shared<std.sync.Atomic<u64>>
+}
+
+pub fn GrpcCodeModeSession.close_resources(move s: GrpcCodeModeSession) {
+    if move s.catalog is .Some(cat) {
+        CatalogCache.close(move cat)
+    }
+    std.sync.Shared.release_atomic(move s.next_generation_ctr)
+}
+
+pub fn GrpcCodeModeSession.output_truncation(s: GrpcCodeModeSession) -> @codex-code-mode-protocol@.CodeModeOutputTruncation {
+    s.output_truncation_mode
+}
+
+pub fn GrpcCodeModeSession.require_open(s: GrpcCodeModeSession) -> Result<(), str> {
+    if s.state.require_open() is .Err(e) {
+        return .Err(move e)
+    }
+    if s.shutdown_requested {
+        return .Err(SHUTDOWN_ERROR.clone())
+    }
+    .Ok(())
+}
+
+priv fn runtime_response_cell_id(
+    resp: @codex-code-mode-protocol@.RuntimeResponse,
+) -> @codex-code-mode-protocol@.CellId {
+    match resp {
+        .Yielded { cell_id, .. } => cell_id.clone(),
+        .Terminated { cell_id, .. } => cell_id.clone(),
+        .Result { cell_id, .. } => cell_id.clone(),
+    }
+}
+
+priv fn ensure_live_binding(mut s: GrpcCodeModeSession) -> Result<(), str>
+    needs { GrpcHostTransport }
+{
+    if s.shutdown_requested {
+        return .Err(SHUTDOWN_ERROR.clone())
+    }
+    if !s.state.is_closed() {
+        return .Ok(())
+    }
+    // Reconnect a fresh binding with a new generation, pinning output_truncation_mode,
+    // and inform the caller that prior state/cells were lost (matching Rust ReconnectableSession).
+    let limits = @codex-code-mode-protocol@.SessionCellExecutionLimits {
+        max_yield_time_ms: s.options.cell_execution_limits.max_yield_time_ms,
+        max_heap_size_bytes: s.options.cell_execution_limits.max_heap_size_bytes,
+    }
+    let has_limits = limits.max_yield_time_ms is .Some(_) || limits.max_heap_size_bytes is .Some(_)
+    let cell_execution_limits: Option<@codex-code-mode-protocol@.SessionCellExecutionLimits> = if has_limits {
+        .Some(move limits)
+    } else {
+        .None
+    }
+    let wire_truncation: Option<i32> = match s.output_truncation_mode {
+        .Client => .None,
+        .Server => .Some(@codex-code-mode-protocol@.GrpcOutputTruncation.Server.to_i32()),
+    }
+    let req = @codex-code-mode-protocol@.OpenSessionRequest {
+        heartbeat_interval_s: s.options.heartbeat_interval_s,
+        max_pending_delegate_calls: .Some(@codex-code-mode-protocol@.MAX_PENDING_DELEGATE_CALLS.to_u32()),
+        cell_execution_limits: move cell_execution_limits,
+        output_truncation: wire_truncation,
+    }
+    let meta = Map.new<str, str>()
+    let pair = match GrpcHostTransport.open_session(req, meta) {
+        .Ok(p) => move p,
+        .Err(st) => return .Err(format_failure("session opening", std.text.show(st))),
+    }
+    let .Some(.Opened(opened)) = move pair.0.event else {
+        return .Err("gRPC code-mode session lease omitted its opening event")
+    }
+    let _negotiated = match validate_session_opened(
+        opened,
+        s.output_truncation_mode,
+        .Some(s.output_truncation_mode),
+        pair.1,
+    ) {
+        .Ok(m) => m,
+        .Err(e) => return .Err(move e),
+    }
+    let new_gen = s.next_generation_ctr.with { ctr => ctr.fetch_add(1u64, .Relaxed) }
+    s.session_id = opened.session_id.clone()
+    s.generation = new_gen
+    s.route = move pair.1
+    s.supports_tool_catalog_signature = opened.supports_tool_catalog_signature
+    s.supports_namespace_instructions = opened.supports_namespace_instructions
+    let old_cat = std.mem.replace(
+        mut s.catalog,
+        if opened.supports_catalog_revision { .Some(CatalogCache.default()) } else { .None },
+    )
+    if move old_cat is .Some(cat) {
+        CatalogCache.close(move cat)
+    }
+    s.state = SessionState.default()
+    .Err(RUNTIME_REPLACED_ERROR.clone())
+}
+
+pub fn GrpcCodeModeSession.execute(
+    mut s: GrpcCodeModeSession,
+    request: @codex-code-mode-protocol@.ExecuteRequest,
+    delegate_id: u64,
+    traceparent: Option<str>,
+) -> Result<@codex-code-mode-protocol@.StartedCell, str>
+    needs { GrpcHostTransport }
+{
+    if ensure_live_binding(mut s) is .Err(e) { return .Err(move e) }
+    if !s.supports_tool_catalog_signature {
+        for t in request.enabled_tools {
+            if t.signature is .Some(_) {
+                return .Err("code-mode host does not support structured ALL_TOOLS metadata; upgrade the host or disable code_mode_all_tools_schema")
+            }
+        }
+    }
+    let exec_seq = s.next_exec_seq
+    s.next_exec_seq += 1
+    let execution_id = "exec-${s.generation}-${exec_seq}"
+
+    let admission: Option<CatalogAdmission> = match s.catalog {
+        .Some(cat) => CatalogAdmission.prepare(cat, request.enabled_tools.view_of(), request.namespace_instructions),
+        .None => .None,
+    }
+
+    let grpc_req = match convert_execute_request(s.session_id, execution_id, request) {
+        .Ok(r) => move r,
+        .Err(e) => {
+            if move admission is .Some(a) { a.abort() }
+            return .Err(move e)
+        },
+    }
+    let trace_ctx: Option<@codex-protocol@.W3cTraceContext> = match traceparent {
+        .Some(tp) => .Some(@codex-protocol@.W3cTraceContext { traceparent: .Some(tp.clone()), tracestate: .None }),
+        .None => .None,
+    }
+    if s.state.begin_execution(grpc_req, delegate_id, trace_ctx) is .Err(e) {
+        if move admission is .Some(a) { a.abort() }
+        return .Err(move e)
+    }
+    if admission is .Some(adm) {
+        grpc_req.catalog_revision = .Some(adm.revision())
+        if adm.reuses_catalog() {
+            grpc_req.enabled_tools = Vec.new<@codex-code-mode-protocol@.GrpcToolDefinition>()
+            grpc_req.namespace_instructions = Map.new<str, str>()
+        }
+    }
+    if !s.supports_namespace_instructions {
+        inline_namespace_instructions(mut grpc_req)
+    }
+    let encoded_bytes = grpc_req.encode().len()
+    if encoded_bytes > @codex-code-mode-protocol@.MAX_FRAME_BYTES {
+        let _ = s.state.remove_execution(execution_id)
+        if move admission is .Some(a) { a.abort() }
+        return .Err("code-mode execute request of ${encoded_bytes} encoded bytes exceeds the gRPC message limit of ${@codex-code-mode-protocol@.MAX_FRAME_BYTES} bytes")
+    }
+
+    let rpc_res = GrpcHostTransport.execute(grpc_req, s.route, traceparent)
+    match move rpc_res {
+        .Err(status) => {
+            let _ = s.state.remove_execution(execution_id)
+            if move admission is .Some(a) { a.abort() }
+            let reason = format_failure("execution", std.text.show(status))
+            if status.code == .NotFound || is_route_lost_error(s.route is .Some(_), status) {
+                let _ = s.state.close(.Some(reason.clone()))
+            }
+            .Err(move reason)
+        },
+        .Ok(pair) => {
+            let started_msg = move pair.0
+            let outcome_msg = move pair.1
+            if validate_identifier(started_msg.execution_id, "execution ID") is .Err(e) {
+                let _ = s.state.remove_execution(execution_id)
+                if move admission is .Some(a) { a.abort() }
+                return .Err(move e)
+            }
+            if started_msg.execution_id != execution_id {
+                let err = "gRPC code-mode execution returned ID ${started_msg.execution_id} instead of ${execution_id}"
+                let _ = s.state.close(.Some(err.clone()))
+                if move admission is .Some(a) { a.abort() }
+                return .Err(move err)
+            }
+            if s.state.admit_execution(execution_id, started_msg.cell_id) is .Err(e) {
+                let _ = s.state.close(.Some(e.clone()))
+                if move admission is .Some(a) { a.abort() }
+                return .Err(move e)
+            }
+            if move admission is .Some(a) { a.accepted() }
+            let cell_id = @codex-code-mode-protocol@.CellId.new(started_msg.cell_id.clone())
+            let runtime_resp = match convert_runtime_response(outcome_msg) {
+                .Ok(r) => move r,
+                .Err(e) => return .Err(move e),
+            }
+            let actual_cid = runtime_response_cell_id(runtime_resp)
+            if actual_cid != cell_id {
+                let err = "gRPC code-mode execution returned cell ${actual_cid.as_str()} instead of ${cell_id.as_str()}"
+                let _ = s.state.close(.Some(err.clone()))
+                return .Err(move err)
+            }
+            let _ = s.state.mark_execution_ready(execution_id)
+            let started = @codex-code-mode-protocol@.StartedCell.from_response(move cell_id, move runtime_resp)
+            .Ok(public_started_cell(s.generation, move started))
+        },
+    }
+}
+
+pub fn GrpcCodeModeSession.wait(
+    mut s: GrpcCodeModeSession,
+    request: @codex-code-mode-protocol@.WaitRequest,
+) -> Result<@codex-code-mode-protocol@.WaitOutcome, str>
+    needs { GrpcHostTransport }
+{
+    if ensure_live_binding(mut s) is .Err(e) { return .Err(move e) }
+    let wire_cell = match remote_cell_id(s.generation, request.cell_id) {
+        .Ok(c) => move c,
+        .Err(e) => return .Err(move e),
+    }
+    let budget = match output_budget(s.output_truncation_mode, request.max_output_tokens) {
+        .Ok(b) => b,
+        .Err(e) => return .Err(move e),
+    }
+    let wait_seq = s.next_exec_seq
+    s.next_exec_seq += 1
+    let grpc_req = @codex-code-mode-protocol@.GrpcWaitRequest {
+        session_id: s.session_id.clone(),
+        cell_id: wire_cell.value.clone(),
+        wait_id: "wait-${s.generation}-${wait_seq}",
+        yield_time_ms: request.yield_time_ms,
+        max_output_tokens: budget,
+    }
+    match GrpcHostTransport.wait(grpc_req, s.route) {
+        .Err(status) => {
+            let reason = format_failure("wait", std.text.show(status))
+            if status.code == .NotFound || is_route_lost_error(s.route is .Some(_), status) {
+                let _ = s.state.close(.Some(reason.clone()))
+            }
+            .Err(move reason)
+        },
+        .Ok(pair) => {
+            let outcome = match convert_wait_outcome(pair.0, pair.1) {
+                .Ok(o) => move o,
+                .Err(e) => return .Err(move e),
+            }
+            let actual = match outcome {
+                .LiveCell(r) => runtime_response_cell_id(r),
+                .MissingCell(r) => runtime_response_cell_id(r),
+            }
+            if actual != wire_cell {
+                let err = "gRPC code-mode host returned cell ${actual.as_str()} instead of ${wire_cell.as_str()}"
+                let _ = s.state.close(.Some(err.clone()))
+                return .Err(move err)
+            }
+            .Ok(public_wait_outcome(s.generation, move outcome))
+        },
+    }
+}
+
+pub fn GrpcCodeModeSession.terminate(
+    mut s: GrpcCodeModeSession,
+    request: @codex-code-mode-protocol@.TerminateRequest,
+) -> Result<@codex-code-mode-protocol@.WaitOutcome, str>
+    needs { GrpcHostTransport }
+{
+    if s.require_open() is .Err(e) { return .Err(move e) }
+    let wire_cell = match remote_cell_id(s.generation, request.cell_id) {
+        .Ok(c) => move c,
+        .Err(e) => return .Err(move e),
+    }
+    let budget = match output_budget(s.output_truncation_mode, request.max_output_tokens) {
+        .Ok(b) => b,
+        .Err(e) => return .Err(move e),
+    }
+    let grpc_req = @codex-code-mode-protocol@.GrpcTerminateRequest {
+        session_id: s.session_id.clone(),
+        cell_id: wire_cell.value.clone(),
+        max_output_tokens: budget,
+    }
+    match GrpcHostTransport.terminate(grpc_req, s.route) {
+        .Err(status) => {
+            let reason = format_failure("termination", std.text.show(status))
+            if status.code == .NotFound || is_route_lost_error(s.route is .Some(_), status) {
+                let _ = s.state.close(.Some(reason.clone()))
+            }
+            .Err(move reason)
+        },
+        .Ok(pair) => {
+            let outcome = match convert_wait_outcome(pair.0, pair.1) {
+                .Ok(o) => move o,
+                .Err(e) => return .Err(move e),
+            }
+            let actual = match outcome {
+                .LiveCell(r) => runtime_response_cell_id(r),
+                .MissingCell(r) => runtime_response_cell_id(r),
+            }
+            if actual != wire_cell {
+                let err = "gRPC code-mode host returned cell ${actual.as_str()} instead of ${wire_cell.as_str()}"
+                let _ = s.state.close(.Some(err.clone()))
+                return .Err(move err)
+            }
+            .Ok(public_wait_outcome(s.generation, move outcome))
+        },
+    }
+}
+
+pub fn GrpcCodeModeSession.shutdown(mut s: GrpcCodeModeSession) -> Result<(), str>
+    needs { GrpcHostTransport }
+{
+    s.shutdown_requested = true
+    let res: Result<(), str> = if !s.state.is_closed() {
+        let req = @codex-code-mode-protocol@.CloseSessionRequest {
+            session_id: s.session_id.clone(),
+        }
+        match GrpcHostTransport.close_session(req, s.route) {
+            .Ok(_) => .Ok(()),
+            .Err(status) => .Err(format_failure("session shutdown", std.text.show(status))),
+        }
+    } else {
+        .Ok(())
+    }
+    let _ = s.state.close(.None)
+    move res
+}
