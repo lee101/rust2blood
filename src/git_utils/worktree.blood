@@ -1,0 +1,172 @@
+/// The stable on-disk identity shared by a repository and its linked worktrees.
+@derive(std.Eq, std.Hash)
+pub struct RepositoryIdentity {
+    /// Canonical shared Git administrative directory.
+    pub common_dir: @codex-utils-absolute-path@.AbsolutePathBuf
+    /// Directory within the current checkout, preserved across linked worktrees.
+    pub relative_cwd: str
+    /// Canonical root of the repository's primary checkout.
+    pub primary_root: @codex-utils-absolute-path@.AbsolutePathBuf
+}
+
+priv fn canonicalize_native(path: str) -> Option<str> needs { std.sys.Env, std.sys.Fs } {
+    let abs = @codex-utils-absolute-path@.AbsolutePathBuf.from_absolute_path(path) catch { _ => { return .None } }
+    let canon = abs.canonicalize() catch { _ => { return .None } }
+    .Some(canon.into_path_buf())
+}
+
+priv fn strip_path_prefix(path: str, prefix: str) -> Option<str> {
+    if path == prefix { return .Some("") }
+    if prefix == "/" {
+        if path.starts_with("/") { return .Some(path[1..path.len()].clone()) }
+        return .None
+    }
+    if path.starts_with(prefix) && path.len() > prefix.len() && path.byte(prefix.len()) == 47 {
+        return .Some(path[prefix.len() + 1..path.len()].clone())
+    }
+    .None
+}
+
+priv fn path_is_under(path: str, root: str) -> bool {
+    strip_path_prefix(path, root) is .Some(_)
+}
+
+priv fn is_dir_path(path: str) -> bool needs { std.sys.Fs } {
+    match try std.sys.Fs.stat(path) {
+        .Ok(st) => st.kind is .Dir,
+        .Err(_) => false,
+    }
+}
+
+/// Identifies a checkout without executing Git or trusting unchecked administrative links.
+pub fn repository_identity(cwd: str) -> Option<RepositoryIdentity> needs { std.sys.Env, std.sys.Fs } {
+    let canonical_cwd = canonicalize_native(cwd)?
+    if !is_dir_path(canonical_cwd) { return .None }
+
+    let raw_root = get_git_repo_root(canonical_cwd)?
+    let checkout_root = canonicalize_native(raw_root)?
+    let relative_cwd = strip_path_prefix(canonical_cwd, checkout_root)?
+    let git_entry = std.path.join(checkout_root, ".git")
+    let entry_stat = std.sys.Fs.lstat(git_entry) catch { _ => { return .None } }
+    if entry_stat.kind is .Symlink { return .None }
+
+    let common_dir = if entry_stat.kind is .Dir {
+        canonicalize_native(git_entry)?
+    } else if entry_stat.kind is .File {
+        let git_dir = read_git_path(git_entry, checkout_root, "gitdir:")?
+        if !is_dir_path(git_dir) { return .None }
+        let cdir = read_git_path(std.path.join(git_dir, "commondir"), git_dir, "")?
+        if !is_dir_path(cdir) { return .None }
+        let registered_root = canonicalize_native(std.path.join(cdir, "worktrees"))?
+        let git_dir_parent = std.path.parent(git_dir) catch { _ => { return .None } }
+        if git_dir_parent != registered_root { return .None }
+        let backlink = read_git_path(std.path.join(git_dir, "gitdir"), git_dir, "")?
+        let canon_entry = canonicalize_native(git_entry)?
+        if backlink != canon_entry { return .None }
+        move cdir
+    } else {
+        return .None
+    }
+
+    let primary_root = std.path.parent(common_dir) catch { _ => { return .None } }
+    let primary_git_entry = std.path.join(primary_root, ".git")
+    let primary_stat = std.sys.Fs.lstat(primary_git_entry) catch { _ => { return .None } }
+    if !(primary_stat.kind is .Dir) { return .None }
+    let canon_primary_git = canonicalize_native(primary_git_entry)?
+    if canon_primary_git != common_dir { return .None }
+
+    let common_abs = @codex-utils-absolute-path@.AbsolutePathBuf.from_absolute_path_checked(common_dir) catch { _ => { return .None } }
+    let primary_abs = @codex-utils-absolute-path@.AbsolutePathBuf.from_absolute_path_checked(primary_root) catch { _ => { return .None } }
+
+    .Some(RepositoryIdentity {
+        common_dir: move common_abs,
+        relative_cwd,
+        primary_root: move primary_abs,
+    })
+}
+
+/// Returns corresponding existing directories in the current, primary, and linked checkouts.
+pub fn linked_worktree_cwds(cwd: str) -> Option<Vec<str>> needs { std.sys.Env, std.sys.Fs } {
+    let identity = repository_identity(cwd)?
+    let current_cwd = canonicalize_native(cwd)?
+    let result = Vec.new<str>()
+    let seen = Set.new<str>()
+    result.push(cwd.clone())
+    let _ = seen.insert(cwd.clone())
+    if seen.insert(current_cwd.clone()) {
+        result.push(move current_cwd)
+    }
+
+    append_linked_cwd(mut result, mut seen, identity.primary_root.to_path_buf(), identity)
+
+    let worktrees_path = identity.common_dir.join("worktrees").to_path_buf()
+    let wt_exists = std.sys.Fs.exists(worktrees_path) catch { _ => false }
+    if !wt_exists {
+        return .Some(move result)
+    }
+    let worktrees = canonicalize_native(worktrees_path)?
+    let entries = std.sys.Fs.list(worktrees) catch { _ => { return .None } }
+    let registered = Vec.new<str>()
+    for entry in entries {
+        if entry.kind is .Dir {
+            registered.push(entry.name.clone())
+        }
+    }
+    std.slice.sort_unstable(mut registered)
+
+    for name in registered {
+        let entry_path = std.path.join(worktrees, name)
+        let .Some(git_dir) = canonicalize_native(entry_path) else { continue }
+        let parent = std.path.parent(git_dir) catch { _ => { continue } }
+        if parent != worktrees { continue }
+        let .Some(git_file) = read_git_path(std.path.join(git_dir, "gitdir"), git_dir, "") else { continue }
+        let fname = std.path.file_name(git_file) catch { _ => { continue } }
+        if fname != ".git" { continue }
+        let checkout_root = std.path.parent(git_file) catch { _ => { continue } }
+        append_linked_cwd(mut result, mut seen, checkout_root, identity)
+    }
+
+    .Some(move result)
+}
+
+priv fn append_linked_cwd(
+    mut result: Vec<str>,
+    mut seen: Set<str>,
+    checkout_root_raw: str,
+    identity: RepositoryIdentity,
+) needs { std.sys.Env, std.sys.Fs } {
+    let .Some(checkout_root) = canonicalize_native(checkout_root_raw) else { return }
+    let joined = if identity.relative_cwd.is_empty() {
+        checkout_root.clone()
+    } else {
+        std.path.join(checkout_root, identity.relative_cwd)
+    }
+    let .Some(candidate) = canonicalize_native(joined) else { return }
+    if !is_dir_path(candidate) || !path_is_under(candidate, checkout_root) { return }
+    let .Some(candidate_identity) = repository_identity(candidate) else { return }
+    if candidate_identity.common_dir == identity.common_dir
+        && candidate_identity.relative_cwd == identity.relative_cwd
+        && seen.insert(candidate.clone()) {
+        result.push(move candidate)
+    }
+}
+
+priv fn read_git_path(path: str, relative_to: str, prefix: str) -> Option<str> needs { std.sys.Env, std.sys.Fs } {
+    let st = std.sys.Fs.lstat(path) catch { _ => { return .None } }
+    if !(st.kind is .File) { return .None }
+    let contents = std.sys.Fs.read_text(path) catch { _ => { return .None } }
+    let trimmed = contents.trim()
+    let rest = if prefix.is_empty() {
+        move trimmed
+    } else {
+        std.text.strip_prefix(trimmed, prefix) catch { _ => { return .None } }
+    }
+    let value = rest.trim()
+    if value.is_empty() || value.contains("\n") || value.contains("\r") { return .None }
+    let joined = if std.path.is_abs(value) {
+        move value
+    } else {
+        std.path.join(relative_to, value)
+    }
+    canonicalize_native(joined)
+}

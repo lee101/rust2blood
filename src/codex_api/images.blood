@@ -1,0 +1,364 @@
+
+priv const MAX_IMAGE_METADATA_BYTES: u64 = 1048576
+priv const MAX_IMAGE_METADATA_DEPTH: u64 = 24
+
+@derive(std.Eq, Copy)
+pub struct GifOptions {
+    pub frame_count: Option<u32> = .None
+    pub frame_duration_ms: Option<u32> = .None
+}
+
+impl std.Json for GifOptions {
+    fn to_json(x: Self, mut out: [u8], mut at: u64) {
+        std.json.put(mut out, mut at, "{")
+        let comma = false
+        if x.frame_count is .Some(fc) {
+            std.json.put(mut out, mut at, "\"frame_count\":")
+            fc.to_json(mut out, mut at)
+            comma = true
+        }
+        if x.frame_duration_ms is .Some(fd) {
+            if comma { std.json.put(mut out, mut at, ",") }
+            std.json.put(mut out, mut at, "\"frame_duration_ms\":")
+            fd.to_json(mut out, mut at)
+        }
+        std.json.put(mut out, mut at, "}")
+    }
+    fn from_json(bytes: [u8], mut at: u64) -> Self fails { std.json.Bad } {
+        GifOptions.from_json_at(bytes, mut at, 0)?
+    }
+    fn from_json_at(bytes: [u8], mut at: u64, depth: u64) -> Self fails { std.json.Bad } {
+        let v = std.json.Value.from_json_at(bytes, mut at, depth)?
+        let fc: Option<u32> = match json_u64_field(v, "frame_count") {
+            .Some(n) => if n <= 4294967295u64 { .Some(n.to_u32()) } else { fail json_bad(at, "frame_count") },
+            .None => .None,
+        }
+        let fd: Option<u32> = match json_u64_field(v, "frame_duration_ms") {
+            .Some(n) => if n <= 4294967295u64 { .Some(n.to_u32()) } else { fail json_bad(at, "frame_duration_ms") },
+            .None => .None,
+        }
+        GifOptions { frame_count: fc, frame_duration_ms: fd }
+    }
+    fn absent() -> Self fails { std.json.Bad } { fail json_bad(0, "GifOptions") }
+}
+
+@derive(std.Eq, Copy)
+pub enum ImageOutput {
+    Gif(GifOptions),
+}
+
+priv fn write_image_output_flattened(output: ImageOutput, mut comma: bool, mut out: [u8], mut at: u64) {
+    match output {
+        .Gif(opts) => {
+            if comma { std.json.put(mut out, mut at, ",") }
+            std.json.put(mut out, mut at, "\"output_format\":\"gif\"")
+            comma = true
+            if opts.frame_count is .Some(fc) {
+                std.json.put(mut out, mut at, ",\"frame_count\":")
+                fc.to_json(mut out, mut at)
+            }
+            if opts.frame_duration_ms is .Some(fd) {
+                std.json.put(mut out, mut at, ",\"frame_duration_ms\":")
+                fd.to_json(mut out, mut at)
+            }
+        },
+    }
+}
+
+@derive(std.Eq, Copy)
+pub enum ImageBackground {
+    Transparent,
+    Opaque,
+    Auto,
+}
+
+impl std.Json for ImageBackground {
+    fn to_json(x: Self, mut out: [u8], mut at: u64) {
+        let s: str = match x {
+            .Transparent => "transparent",
+            .Opaque => "opaque",
+            .Auto => "auto",
+        }
+        s.to_json(mut out, mut at)
+    }
+    fn from_json(bytes: [u8], mut at: u64) -> Self fails { std.json.Bad } {
+        ImageBackground.from_json_at(bytes, mut at, 0)?
+    }
+    fn from_json_at(bytes: [u8], mut at: u64, depth: u64) -> Self fails { std.json.Bad } {
+        let s = std.Json.from_json_at<str>(bytes, mut at, depth)?
+        match s {
+            "transparent" => .Transparent,
+            "opaque" => .Opaque,
+            "auto" => .Auto,
+            _ => fail json_bad(at, "ImageBackground"),
+        }
+    }
+    fn absent() -> Self fails { std.json.Bad } { fail json_bad(0, "ImageBackground") }
+}
+
+@derive(std.Eq, Copy)
+pub enum ImageQuality {
+    Low,
+    Medium,
+    High,
+    Auto,
+}
+
+impl std.Json for ImageQuality {
+    fn to_json(x: Self, mut out: [u8], mut at: u64) {
+        let s: str = match x {
+            .Low => "low",
+            .Medium => "medium",
+            .High => "high",
+            .Auto => "auto",
+        }
+        s.to_json(mut out, mut at)
+    }
+    fn from_json(bytes: [u8], mut at: u64) -> Self fails { std.json.Bad } {
+        ImageQuality.from_json_at(bytes, mut at, 0)?
+    }
+    fn from_json_at(bytes: [u8], mut at: u64, depth: u64) -> Self fails { std.json.Bad } {
+        let s = std.Json.from_json_at<str>(bytes, mut at, depth)?
+        match s {
+            "low" => .Low,
+            "medium" => .Medium,
+            "high" => .High,
+            "auto" => .Auto,
+            _ => fail json_bad(at, "ImageQuality"),
+        }
+    }
+    fn absent() -> Self fails { std.json.Bad } { fail json_bad(0, "ImageQuality") }
+}
+
+@derive(std.Eq)
+pub struct ImageGenerationRequest {
+    pub prompt: str
+    pub output: Option<ImageOutput> = .None
+    pub background: Option<ImageBackground> = .None
+    pub model: str
+    pub n: Option<u64> = .None
+    pub quality: Option<ImageQuality> = .None
+    pub size: Option<str> = .None
+}
+
+impl std.Json for ImageGenerationRequest {
+    fn to_json(x: Self, mut out: [u8], mut at: u64) {
+        std.json.put(mut out, mut at, "{\"prompt\":")
+        x.prompt.to_json(mut out, mut at)
+        let comma = true
+        if x.output is .Some(o) {
+            write_image_output_flattened(o, mut comma, mut out, mut at)
+        }
+        if x.background is .Some(bg) {
+            std.json.put(mut out, mut at, ",\"background\":")
+            bg.to_json(mut out, mut at)
+        }
+        std.json.put(mut out, mut at, ",\"model\":")
+        x.model.to_json(mut out, mut at)
+        if x.n is .Some(n) {
+            std.json.put(mut out, mut at, ",\"n\":")
+            n.to_json(mut out, mut at)
+        }
+        if x.quality is .Some(q) {
+            std.json.put(mut out, mut at, ",\"quality\":")
+            q.to_json(mut out, mut at)
+        }
+        if x.size is .Some(sz) {
+            std.json.put(mut out, mut at, ",\"size\":")
+            sz.to_json(mut out, mut at)
+        }
+        std.json.put(mut out, mut at, "}")
+    }
+    fn from_json(_bytes: [u8], mut _at: u64) -> Self fails { std.json.Bad } {
+        fail json_bad(0, "ImageGenerationRequest")
+    }
+    fn from_json_at(_bytes: [u8], mut _at: u64, _depth: u64) -> Self fails { std.json.Bad } {
+        fail json_bad(0, "ImageGenerationRequest")
+    }
+    fn absent() -> Self fails { std.json.Bad } { fail json_bad(0, "ImageGenerationRequest") }
+}
+
+@derive(std.Eq)
+pub struct ImageEditRequest {
+    pub images: Vec<@codex-protocol@.ImageReference>
+    pub prompt: str
+    pub output: Option<ImageOutput> = .None
+    pub background: Option<ImageBackground> = .None
+    pub model: str
+    pub n: Option<u64> = .None
+    pub quality: Option<ImageQuality> = .None
+    pub size: Option<str> = .None
+}
+
+impl std.Json for ImageEditRequest {
+    fn to_json(x: Self, mut out: [u8], mut at: u64) {
+        std.json.put(mut out, mut at, "{\"images\":")
+        x.images.to_json(mut out, mut at)
+        std.json.put(mut out, mut at, ",\"prompt\":")
+        x.prompt.to_json(mut out, mut at)
+        let comma = true
+        if x.output is .Some(o) {
+            write_image_output_flattened(o, mut comma, mut out, mut at)
+        }
+        if x.background is .Some(bg) {
+            std.json.put(mut out, mut at, ",\"background\":")
+            bg.to_json(mut out, mut at)
+        }
+        std.json.put(mut out, mut at, ",\"model\":")
+        x.model.to_json(mut out, mut at)
+        if x.n is .Some(n) {
+            std.json.put(mut out, mut at, ",\"n\":")
+            n.to_json(mut out, mut at)
+        }
+        if x.quality is .Some(q) {
+            std.json.put(mut out, mut at, ",\"quality\":")
+            q.to_json(mut out, mut at)
+        }
+        if x.size is .Some(sz) {
+            std.json.put(mut out, mut at, ",\"size\":")
+            sz.to_json(mut out, mut at)
+        }
+        std.json.put(mut out, mut at, "}")
+    }
+    fn from_json(_bytes: [u8], mut _at: u64) -> Self fails { std.json.Bad } {
+        fail json_bad(0, "ImageEditRequest")
+    }
+    fn from_json_at(_bytes: [u8], mut _at: u64, _depth: u64) -> Self fails { std.json.Bad } {
+        fail json_bad(0, "ImageEditRequest")
+    }
+    fn absent() -> Self fails { std.json.Bad } { fail json_bad(0, "ImageEditRequest") }
+}
+
+priv fn fits_metadata_depth(value: std.json.Value, depth: u64) -> bool {
+    if depth > MAX_IMAGE_METADATA_DEPTH { return false }
+    match value {
+        .List { items } => {
+            for item in std.buf.view_of(items) {
+                if !fits_metadata_depth(item, depth + 1) { return false }
+            }
+            true
+        },
+        .Object { values, .. } => {
+            for item in std.buf.view_of(values) {
+                if !fits_metadata_depth(item, depth + 1) { return false }
+            }
+            true
+        },
+        _ => true,
+    }
+}
+
+priv fn parse_bounded_image_metadata(raw_slice: str) -> Map<str, std.json.Value> {
+    let empty = Map.new<str, std.json.Value>()
+    if raw_slice.len() > MAX_IMAGE_METADATA_BYTES { return move empty }
+    let parsed = std.json.Value.parse(raw_slice) catch { _ => return move empty }
+    let .Object { keys, values } = move parsed else { return move empty }
+    let ks = std.buf.view_of(keys)
+    let vs = std.buf.view_of(values)
+    for i in 0..vs.len() {
+        if !fits_metadata_depth(vs[i], 1) { return move empty }
+    }
+    let out = Map.new<str, std.json.Value>()
+    for i in 0..ks.len() {
+        out.insert(ks[i].clone(), vs[i].clone())
+    }
+    move out
+}
+
+@derive(std.Eq)
+pub struct ImageData {
+    pub b64_json: str
+    pub generation_id: Option<str> = .None
+    pub image_metadata: Map<str, std.json.Value>
+}
+
+@derive(std.Eq)
+pub struct ImageResponse {
+    pub created: u64
+    pub data: Vec<ImageData>
+    pub background: Option<ImageBackground> = .None
+    pub size: Option<str> = .None
+}
+
+/// Decodes an `ImageResponse` while scanning `image_metadata` independently so deep or oversized
+/// metadata (> 1 MiB or > 24 levels) safely degrades to an empty map without failing the image.
+pub fn decode_image_response(json_text: str) -> ImageResponse fails { std.json.Bad } {
+    // Locate top-level fields using raw scanner so deeply nested image_metadata never trips JSON parser depth limit.
+    let (created_s, created_e) = scan_object_field_span(json_text, 0, json_text.len(), "created") ?? {
+        fail json_bad(0, "missing created")
+    }
+    let created = std.json.decode<u64>(json_text[created_s..created_e])?
+
+    let background: Option<ImageBackground> = match scan_object_field_span(json_text, 0, json_text.len(), "background") {
+        .Some((s, e)) => {
+            if json_text[s..e] == "null" { .None }
+            else { .Some(std.json.decode<ImageBackground>(json_text[s..e])?) }
+        },
+        .None => .None,
+    }
+    let size: Option<str> = match scan_object_field_span(json_text, 0, json_text.len(), "size") {
+        .Some((s, e)) => {
+            if json_text[s..e] == "null" { .None }
+            else { .Some(std.json.decode<str>(json_text[s..e])?) }
+        },
+        .None => .None,
+    }
+
+    let (data_s, data_e) = scan_object_field_span(json_text, 0, json_text.len(), "data") ?? {
+        fail json_bad(0, "missing data")
+    }
+    let item_spans = scan_array_spans(json_text, data_s, data_e) ?? {
+        fail json_bad(data_s, "invalid data array")
+    }
+    let items = Vec.with_capacity<ImageData>(item_spans.len())
+    for span in item_spans {
+        let (is, ie) = span
+        let (b64_s, b64_e) = scan_object_field_span(json_text, is, ie, "b64_json") ?? {
+            fail json_bad(is, "missing b64_json")
+        }
+        let b64_json = std.json.decode<str>(json_text[b64_s..b64_e])?
+        let generation_id: Option<str> = match scan_object_field_span(json_text, is, ie, "generation_id") {
+            .Some((gs, ge)) => {
+                if json_text[gs..ge] == "null" { .None }
+                else { .Some(std.json.decode<str>(json_text[gs..ge])?) }
+            },
+            .None => .None,
+        }
+        let metadata = match scan_object_field_span(json_text, is, ie, "image_metadata") {
+            .Some((ms, me)) => parse_bounded_image_metadata(json_text[ms..me]),
+            .None => Map.new<str, std.json.Value>(),
+        }
+        items.push(ImageData {
+            b64_json: move b64_json,
+            generation_id: move generation_id,
+            image_metadata: move metadata,
+        })
+    }
+    ImageResponse {
+        created,
+        data: move items,
+        background,
+        size: move size,
+    }
+}
+
+/// Image request failure with the nested ImageGen request ID, when available.
+pub struct ImageRequestError {
+    pub error: ApiError
+    pub imagegen_request_id: Option<str> = .None
+}
+
+pub fn ImageRequestError.from_api_error(move error: ApiError) -> ImageRequestError {
+    let imagegen_request_id: Option<str> = match error {
+        .Transport(.Http { headers: .Some(h), .. }) => h.imagegen_request_id(),
+        _ => .None,
+    }
+    ImageRequestError {
+        error: move error,
+        imagegen_request_id: move imagegen_request_id,
+    }
+}
+
+pub fn ImageRequestError.into_parts(move err: ImageRequestError) -> (ApiError, Option<str>) {
+    (move err.error, move err.imagegen_request_id)
+}

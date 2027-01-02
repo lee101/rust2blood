@@ -6,22 +6,48 @@ use crate::target::Target;
 use serde_json::Value;
 use std::{collections::BTreeMap, path::Path};
 
+#[path = "agent_identity/mod.rs"]
+mod agent_identity;
 #[path = "aws_auth/mod.rs"]
 mod aws_auth;
+#[path = "code_mode_protocol/mod.rs"]
+mod code_mode_protocol;
+#[path = "codex_api/mod.rs"]
+pub(crate) mod codex_api;
+#[path = "codex_execpolicy/mod.rs"]
+mod codex_execpolicy;
 #[path = "features/mod.rs"]
 mod features;
 #[path = "file_system/mod.rs"]
 mod file_system;
+#[path = "git_utils/mod.rs"]
+mod git_utils;
+#[path = "guardian_context/mod.rs"]
+mod guardian_context;
 #[path = "history/mod.rs"]
 mod history;
 #[path = "model_provider_info/mod.rs"]
 mod model_provider_info;
+#[path = "network_proxy/mod.rs"]
+pub(crate) mod network_proxy;
 #[path = "protocol/mod.rs"]
 mod protocol;
+#[path = "responses_api_proxy/mod.rs"]
+mod responses_api_proxy;
+#[path = "shell_command/mod.rs"]
+mod shell_command;
 #[path = "source_pin.rs"]
 mod source_pin;
+#[path = "state/mod.rs"]
+mod state;
+#[path = "tcp_tunnel/mod.rs"]
+mod tcp_tunnel;
 #[path = "utils_audio/mod.rs"]
 mod utils_audio;
+#[path = "v8_poc/mod.rs"]
+mod v8_poc;
+#[path = "workload_identity/mod.rs"]
+mod workload_identity;
 
 enum Source {
     Modules(&'static [(&'static str, &'static str)]),
@@ -63,12 +89,25 @@ impl Platform {
 }
 
 const PORTS: &[Port] = &[
+    agent_identity::PORT,
     aws_auth::PORT,
+    code_mode_protocol::PORT,
+    codex_api::PORT,
+    codex_execpolicy::PORT,
     features::PORT,
     file_system::PORT,
+    git_utils::PORT,
+    guardian_context::PORT,
     history::PORT,
+    responses_api_proxy::PORT,
+    shell_command::PORT,
+    state::PORT,
+    tcp_tunnel::PORT,
     utils_audio::PORT,
+    v8_poc::PORT,
+    workload_identity::PORT,
     model_provider_info::PORT,
+    network_proxy::PORT,
     protocol::PORT,
     Port {
         platform: Platform::Linux,
@@ -433,6 +472,31 @@ impl Port {
         }
         // The library source contract includes the CLI options and main.rs.
         // Refuse a changed path, additional helper or renamed entry point.
+        if self.package == "codex-execpolicy"
+            && lib.name == "codex_execpolicy"
+            && string(unit, "name")? == self.package
+            && source == dir.join("src/main.rs")
+        {
+            return Ok(binary_entry(ns, &lib.namespace, "execpolicy_main"));
+        }
+        if self.package == "codex-responses-api-proxy"
+            && lib.name == "codex_responses_api_proxy"
+            && string(unit, "name")? == self.package
+            && source == dir.join("src/main.rs")
+        {
+            return Ok(http_binary_entry(ns, &lib.namespace, "proxy_main"));
+        }
+        if self.package == "codex-network-proxy"
+            && lib.name == "codex_network_proxy"
+            && string(unit, "name")? == self.package
+            && source == dir.join("src/main.rs")
+        {
+            return Ok(network_proxy_binary_entry(
+                ns,
+                &lib.namespace,
+                "network_proxy_main",
+            ));
+        }
         if self.package != "codex-file-search"
             || lib.name != "codex_file_search"
             || string(unit, "name")? != self.package
@@ -512,6 +576,11 @@ impl Port {
         let mut code = self.code.replace("@SELF@", ns);
         for dep in entries.iter().filter(|d| d["path"].is_string()) {
             let name = string(dep, "name")?;
+            if (self.package == network_proxy::PACKAGE || self.package == codex_api::PACKAGE)
+                && name == "codex-utils-rustls-provider"
+            {
+                continue;
+            }
             let lib = libs
                 .get(string(dep, "path")?)
                 .filter(|lib| lib.name == name.replace('-', "_"))
@@ -542,6 +611,32 @@ fn plugin_entry(ns: &str, library: &str) -> String {
     };
     format!(
         "namespace {ns}\n\npub fn {entry}() -> u8 needs {{ std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio, std.sys.Clock, std.sys.Unix{extra} }} fails {{ std.sys.IoError }} {{\n    {body}\n}}\n"
+    )
+}
+
+fn network_proxy_binary_entry(ns: &str, library: &str, function: &str) -> String {
+    let call = format!("{library}.{function}(std.os.args())?");
+    let entry = if ns == "program" { "main" } else { "run_cli" };
+    format!(
+        "namespace {ns}\n\npub fn {entry}() -> u8 needs {{ std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Random, std.sys.Stdio }} fails {{ std.sys.IoError }} {{\n    {call}\n}}\n"
+    )
+}
+
+fn http_binary_entry(ns: &str, library: &str, function: &str) -> String {
+    let call = format!("{library}.{function}(std.os.args())?");
+    let (entry, service, body) = if ns == "program" {
+        (
+            "main",
+            "",
+            format!(
+                "provide {{ http.DnsLookup, http.Client.Reactor(http.ClientReactorConfig {{ allow_http: false, allow_private_ips: false }}) }} {{ {call} }}"
+            ),
+        )
+    } else {
+        ("run_cli", ", http.Client", call)
+    };
+    format!(
+        "namespace {ns}\n\npub fn {entry}() -> u8 needs {{ std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Process, std.sys.Stdio{service} }} fails {{ std.sys.IoError }} {{\n    {body}\n}}\n"
     )
 }
 

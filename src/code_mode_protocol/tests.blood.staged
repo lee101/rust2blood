@@ -1,0 +1,234 @@
+namespace codex_code_mode_protocol
+
+priv fn mcp_schema(sc: std.json.Value) -> std.json.Value fails { std.json.Bad } {
+    let sc_text = sc.encode()
+    std.json.Value.parse("{\"type\":\"object\",\"properties\":{\"content\":{\"type\":\"array\",\"items\":{\"type\":\"object\"}},\"structuredContent\":$sc_text,\"isError\":{\"type\":\"boolean\"},\"_meta\":{\"type\":\"object\"}},\"required\":[\"content\"],\"additionalProperties\":false}")?
+}
+
+test "parse_exec_source handles plain js, valid pragmas, and rejections" {
+    let plain = parse_exec_source("text('hi')")
+    assert plain == .Ok(ParsedExecSource { code: "text('hi')", yield_time_ms: .None, max_output_tokens: .None })
+
+    let with_pragma = parse_exec_source("// @exec: {\"yield_time_ms\": 10, \"max_output_tokens\": 500}\ntext('hi')")
+    assert with_pragma == .Ok(ParsedExecSource { code: "text('hi')", yield_time_ms: .Some(10), max_output_tokens: .Some(500) })
+
+    assert parse_exec_source("   \n  ") is .Err(_)
+    assert parse_exec_source("// @exec: {\"yield_time_ms\": 10}\n   ") is .Err(_)
+    assert parse_exec_source("// @exec: {\"unknown\": 1}\ntext(1)") is .Err(_)
+    assert parse_exec_source("// @exec: {\"yield_time_ms\": 9007199254740992}\ntext(1)") is .Err(_)
+    assert parse_exec_source("// @exec: {\"yield_time_ms\": -1}\ntext(1)") is .Err(_)
+    assert parse_exec_source("// @exec: []\ntext(1)") is .Err(_)
+}
+
+test "normalize_code_mode_identifier and nested tool filter" {
+    assert normalize_code_mode_identifier("mcp__ologs__get_profile") == "mcp__ologs__get_profile"
+    assert normalize_code_mode_identifier("hidden-dynamic-tool") == "hidden_dynamic_tool"
+    assert normalize_code_mode_identifier("9lives") == "_lives"
+    assert normalize_code_mode_identifier("") == "_"
+    assert normalize_code_mode_identifier("$$foo$$1") == "$$foo$$1"
+    assert !is_code_mode_nested_tool("exec")
+    assert !is_code_mode_nested_tool("wait")
+    assert is_code_mode_nested_tool("exec_command")
+}
+
+test "json schema recursive local refs with RFC6901 escapes and percent encoding" {
+    let schema = std.json.Value.parse(r##"{"type":"object","properties":{"clauses":{"type":"array","items":{"$ref":"#/$defs/Boolean~1Clause~0v1"}}},"$defs":{"Boolean/Clause~v1":{"type":"object","properties":{"query":{"$ref":"#/$defs/Query"}}},"Query":{"oneOf":[{"type":"string"},{"type":"object","properties":{"clauses":{"type":"array","items":{"$ref":"#/$defs/Boolean~1Clause~0v1"}}}}]}}}"##)?
+    let rendered = render_json_schema_to_typescript(schema)
+    assert rendered.contains("clauses?: Array<{ query?: string | { clauses?: Array<{")
+    assert rendered.contains("query?: string | { clauses?: Array<unknown>; };")
+
+    let pct = std.json.Value.parse(r##"{"$ref":"#/$defs/Foo%20Bar","$defs":{"Foo Bar":{"type":"string"}}}"##)?
+    assert render_json_schema_to_typescript(pct) == "string"
+}
+
+test "json schema IntersectSiblings composition and numeric bounds" {
+    let schema = std.json.Value.parse(r#"{"type":"object","required":["name"],"properties":{"name":{"type":"string"},"emails":{"type":"array","items":{"type":"string"}}},"anyOf":[{"properties":{"emails":{"type":"array"}},"required":["emails"]},{"properties":{"phone":{"type":"string"}},"required":["phone"]}]}"#)?
+    assert render_json_schema_to_typescript(schema) == "{ emails: unknown[]; } | { phone: string; }"
+    assert render_json_schema_to_typescript_with_budget(schema, DEFAULT_INPUT_SCHEMA_MAX_BYTES, .IntersectSiblings, true)
+        == "{ emails?: Array<string>; name: string; } & ({ emails: unknown[]; } | { phone: string; })"
+
+    let bounded = std.json.Value.parse(r#"{"type":"integer","minimum":1,"maximum":10}"#)?
+    assert render_json_schema_to_typescript_with_budget(bounded, DEFAULT_INPUT_SCHEMA_MAX_BYTES, .IntersectSiblings, true)
+        == "number /* minimum: 1, maximum: 10 */"
+}
+
+test "json schema nullable object distribution and closed empty object" {
+    let schema = std.json.Value.parse(r#"{"properties":{"name":{"type":"string"}},"anyOf":[{"type":"null"},{"type":"object"}]}"#)?
+    assert render_json_schema_to_typescript_with_budget(schema, DEFAULT_INPUT_SCHEMA_MAX_BYTES, .IntersectSiblings, true)
+        == "null | { name?: string; }"
+
+    let closed = std.json.Value.parse(r#"{"type":"object","additionalProperties":false,"anyOf":[{"type":"string"},{"type":"object"}]}"#)?
+    assert render_json_schema_to_typescript_with_budget(closed, DEFAULT_INPUT_SCHEMA_MAX_BYTES, .IntersectSiblings, true)
+        == "Record<string, never> & (string | { [key: string]: unknown } | object & { [Symbol.iterator]?: never })"
+}
+
+test "json schema nested $id resource isolation and hard byte cap" {
+    let nested = std.json.Value.parse(r##"{"$defs":{"Choice":{"type":"string"}},"type":"object","properties":{"nested":{"$id":"urn:nested","$defs":{"Choice":{"type":"number"}},"type":"object","properties":{"value":{"$ref":"#/$defs/Choice"}}}}}"##)?
+    assert render_json_schema_to_typescript(nested) == "{ nested?: { value?: unknown; }; }"
+
+    let big = std.json.Value.parse(r#"{"type":"object","properties":{"a":{"type":"string"},"b":{"type":"string"}}}"#)?
+    assert render_json_schema_to_typescript_with_budget(big, 5, .Legacy, false) == "unknown"
+}
+
+test "augment_tool_definition and MCP CallToolResult structuredContent typing" {
+    let def = ToolDefinition {
+        name: "mcp__sample__search",
+        tool_name: codex_protocol.ToolName.namespaced("mcp__sample__", "search"),
+        description: "Search",
+        kind: .Function,
+        input_schema: .Some(std.json.Value.parse(r#"{"type":"object","properties":{},"additionalProperties":false}"#)?),
+        output_schema: .Some(mcp_schema(std.json.Value.parse(r##"{"type":"object","properties":{"results":{"type":"array","items":{"$ref":"#/definitions/Result~1item~0v1"}}},"required":["results"],"additionalProperties":false,"definitions":{"Result/item~v1":{"type":"object","properties":{"id":{"type":"string"},"score":{"type":"number"}},"required":["id","score"],"additionalProperties":false}}}"##)? )?),
+    }
+    let aug = augment_tool_definition(move def, .Legacy)
+    assert aug.description.contains("mcp__sample__search(args: {}): Promise<CallToolResult<{ results: Array<{ id: string; score: number; }>; }>>;")
+}
+
+test "split_tool_declaration and description_with_instructions" {
+    let sample = render_code_mode_sample("Do work", "my-tool", "args", "string", "number")
+    let (body, decl) = split_tool_declaration(sample, .None)
+    assert body == "Do work"
+    assert decl.contains("my_tool(args: string): Promise<number>;")
+    let with_inst = description_with_instructions(sample, .None, "Extra note.")
+    assert with_inst.starts_with("Do work\n\nExtra note.\n\nexec tool declaration:")
+    let (s_body, s_decl) = split_tool_declaration(sample, .Some("sig"))
+    assert s_body == sample
+    assert s_decl == ""
+}
+
+test "build_exec_tool_description_and_definitions structured vs legacy and overrides" {
+    let ns_map = Map.new<str, ToolNamespaceDescription>()
+    ns_map.insert("mcp__sample__", ToolNamespaceDescription { name: "mcp__sample", description: "Shared guidance." })
+    let tools: Vec<ToolDefinition> = [
+        ToolDefinition {
+            name: "mcp__sample__alpha-tool",
+            tool_name: codex_protocol.ToolName.namespaced("mcp__sample__", "alpha-tool"),
+            description: "First tool",
+            kind: .Function,
+        },
+    ]
+    let (desc, defs) = build_exec_tool_description_and_definitions(
+        tools.view_of(),
+        [],
+        ns_map,
+        DEFAULT_EXEC_YIELD_TIME_MS,
+        true,
+        .Visible,
+        .Catalog,
+        true,
+        .Structured,
+        .Legacy,
+        .None,
+    )
+    assert desc.contains("## mcp__sample\nShared guidance.")
+    assert desc.contains("{ name, description, signature }")
+    assert defs.entries.len() == 2
+    assert defs.entries[0].key == "Namespace instructions: mcp__sample"
+    assert defs.entries[1].key == "Tool: tools.mcp__sample__alpha_tool"
+    assert defs.helper_signatures.ends_with("ALL_TOOLS:signature")
+    assert build_wait_tool_description().contains("Use `wait` only after `exec`")
+}
+
+test "RuntimeResponse and WaitOutcome JSON roundtrip with duration metadata" {
+    let resp = RuntimeResponse.Result {
+        cell_id: CellId.new("cell-1"),
+        content_items: [
+            .InputText { text: "hello" },
+            .InputImage { image_url: "data:image/png;base64,AA==", detail: .Some(.High) },
+            .InputAudio { audio_url: "data:audio/wav;base64,BB==" },
+        ],
+        error_text: .Some("boom"),
+        result_buffered_for: codex_protocol.Duration { secs: 1, nanos: 250000000 },
+        code_mode_host_duration: .Some(codex_protocol.Duration { secs: 0, nanos: 0 }),
+    }
+    let encoded = std.json.encode(resp)
+    let decoded = std.json.decode<RuntimeResponse>(encoded)?
+    assert decoded == resp
+
+    let outcome = WaitOutcome.LiveCell(move decoded)
+    assert outcome.result_buffered_for() == .Some(codex_protocol.Duration { secs: 1, nanos: 250000000 })
+    assert outcome.code_mode_host_duration() == .Some(codex_protocol.Duration { secs: 0, nanos: 0 })
+    let updated = outcome.with_code_mode_host_duration(codex_protocol.Duration { secs: 2, nanos: 5 })
+    assert updated.code_mode_host_duration() == .Some(codex_protocol.Duration { secs: 2, nanos: 5 })
+}
+
+test "StartedCell and CodeModeToolResult session helpers" {
+    let cell = StartedCell.from_result(CellId.new("c1"), .Err("remote failed"))
+    assert cell.cell_id.as_str() == "c1"
+    assert cell.initial_response() == .Err("remote failed")
+
+    let closed = StartedCell.from_closed(CellId.new("c2"))
+    assert closed.initial_response() == .Err("exec runtime ended unexpectedly")
+
+    let v = std.json.Value.parse("{\"ok\":true}")?
+    let res = CodeModeToolResult.McpCallToolResult(v.clone())
+    assert res.into_json() == v
+}
+
+test "gRPC proto3 wire encode and decode roundtrip across messages" {
+    let metrics = GetProcessMetricsResponse {
+        process_id: 4242,
+        process_start_time_seconds: 1700000000.5,
+        cpu_seconds_total: 12.25,
+        resident_memory_bytes: 104857600,
+    }
+    let m_bytes = metrics.encode()
+    assert GetProcessMetricsResponse.decode(m_bytes.view_of())? == metrics
+
+    let ns = Map.new<str, str>()
+    ns.insert("mcp__a__", "Use carefully.")
+    ns.insert("mcp__b__", "Read only.")
+    let req = GrpcExecuteRequest {
+        session_id: "sess-1",
+        execution_id: "exec-1",
+        tool_call_id: "tc-1",
+        source: "text('ok')",
+        enabled_tools: [
+            GrpcToolDefinition {
+                name: "alpha",
+                tool_name: .Some(GrpcToolName { name: "alpha", ns: .Some("mcp__a__") }),
+                description: "desc",
+                kind: GrpcToolKind.Function.to_i32(),
+                input_schema_json: .Some([123, 125]),
+                output_schema_json: .None,
+                signature: .Some("alpha(): Promise<unknown>;"),
+            },
+        ],
+        yield_time_ms: .Some(0),
+        max_output_tokens: .Some(10000),
+        catalog_revision: .Some(7),
+        namespace_instructions: move ns,
+    }
+    let req_bytes = req.encode()
+    assert GrpcExecuteRequest.decode(req_bytes.view_of())? == req
+
+    let out = WaitResponse {
+        state: .Some(.LiveCell(ExecutionOutcome {
+            cell_id: "cell-9",
+            content_items: [
+                GrpcContentItem { item: .Some(.Text(TextContent { text: "done" })) },
+                GrpcContentItem { item: .Some(.Image(ImageContent { image_url: "data:image/png;base64,AA", detail: .Some(GrpcImageDetail.Original.to_i32()) })) },
+            ],
+            code_mode_host_duration_ns: 987654321,
+            outcome: .Some(.Completed(ExecutionCompleted { error_text: .Some("") })),
+        })),
+    }
+    let out_bytes = out.encode()
+    assert WaitResponse.decode(out_bytes.view_of())? == out
+}
+
+test "gRPC proto3 optional presence distinguishes None vs Some(0)" {
+    let a = OpenSessionRequest {
+        cell_execution_limits: .Some(SessionCellExecutionLimits {
+            max_yield_time_ms: .Some(0),
+            max_heap_size_bytes: .None,
+        }),
+        output_truncation: .Some(GrpcOutputTruncation.Unspecified.to_i32()),
+        max_pending_delegate_calls: .Some(0),
+        heartbeat_interval_s: 30,
+    }
+    let bytes = a.encode()
+    let b = OpenSessionRequest.decode(bytes.view_of())?
+    assert b == a
+    assert b.max_pending_delegate_calls == .Some(0)
+    assert b.output_truncation == .Some(0)
+}

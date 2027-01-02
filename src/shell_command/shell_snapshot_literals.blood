@@ -1,0 +1,408 @@
+// Shell snapshot literal decoder (ANSI-C $'...', Zsh RC_QUOTES, tied arrays, heredocs, aliases).
+
+@derive(std.Eq, Copy)
+priv enum SnapshotQuoting {
+    Posix,
+    LegacyBash,
+    ZshRcQuotes,
+}
+
+priv fn hex_digit_val(b: u8) -> Option<u32> {
+    if b >= 48 && b <= 57 { return .Some((b - 48).to_u32()) }
+    if b >= 97 && b <= 102 { return .Some((b - 97 + 10).to_u32()) }
+    if b >= 65 && b <= 70 { return .Some((b - 65 + 10).to_u32()) }
+    .None
+}
+
+priv fn oct_digit_val(b: u8) -> Option<u32> {
+    if b >= 48 && b <= 55 { .Some((b - 48).to_u32()) } else { .None }
+}
+
+priv fn push_utf8_scalar(mut out: Vec<u8>, cp: u32) {
+    if cp < 0x80 {
+        out.push(cp.to_u8())
+    } else if cp < 0x800 {
+        out.push((0xC0 | (cp >> 6)).to_u8())
+        out.push((0x80 | (cp & 0x3F)).to_u8())
+    } else if cp < 0x10000 {
+        out.push((0xE0 | (cp >> 12)).to_u8())
+        out.push((0x80 | ((cp >> 6) & 0x3F)).to_u8())
+        out.push((0x80 | (cp & 0x3F)).to_u8())
+    } else if cp < 0x200000 {
+        out.push((0xF0 | (cp >> 18)).to_u8())
+        out.push((0x80 | ((cp >> 12) & 0x3F)).to_u8())
+        out.push((0x80 | ((cp >> 6) & 0x3F)).to_u8())
+        out.push((0x80 | (cp & 0x3F)).to_u8())
+    } else if cp < 0x4000000 {
+        out.push((0xF8 | (cp >> 24)).to_u8())
+        out.push((0x80 | ((cp >> 18) & 0x3F)).to_u8())
+        out.push((0x80 | ((cp >> 12) & 0x3F)).to_u8())
+        out.push((0x80 | ((cp >> 6) & 0x3F)).to_u8())
+        out.push((0x80 | (cp & 0x3F)).to_u8())
+    } else if cp < 0x80000000 {
+        out.push((0xFC | (cp >> 30)).to_u8())
+        out.push((0x80 | ((cp >> 24) & 0x3F)).to_u8())
+        out.push((0x80 | ((cp >> 18) & 0x3F)).to_u8())
+        out.push((0x80 | ((cp >> 12) & 0x3F)).to_u8())
+        out.push((0x80 | ((cp >> 6) & 0x3F)).to_u8())
+        out.push((0x80 | (cp & 0x3F)).to_u8())
+    }
+}
+
+priv fn is_valid_unicode_scalar(v: u32) -> bool {
+    v <= 0x10FFFF && !(v >= 0xD800 && v <= 0xDFFF)
+}
+
+priv fn apply_zsh_mods(byte: u8, mut control: bool, mut meta: u8) -> u8 {
+    // meta: 0 = None, 1 = BeforeControl, 2 = AfterControl
+    let out = byte
+    if meta == 1 { out |= 0x80 }
+    if control {
+        out = if out == 63 { 0x7f } else { out & 0x9f }
+    }
+    if meta == 2 { out |= 0x80 }
+    out
+}
+
+priv fn decode_ansi_c_bytes(raw: str, shell_type: ShellType, quoting: SnapshotQuoting) -> Option<Vec<u8>> {
+    if !raw.starts_with("$'") { return .None }
+    let body = if raw.ends_with("'") && raw.len() >= 3 {
+        raw[2..(raw.len() - 1)]
+    } else if shell_type == .Bash {
+        raw[2..raw.len()]
+    } else {
+        return .None
+    }
+
+    let decoded = Vec.new<u8>()
+    let len = body.len()
+    let i: u64 = 0
+    let control = false
+    let meta: u8 = 0
+
+    while i < len {
+        let b = body.byte(i)
+        if b != 92 {
+            let clen = utf8_char_len(b)
+            decoded.push(apply_zsh_mods(b, mut control, mut meta))
+            control = false
+            meta = 0
+            for k in 1..clen {
+                if i + k < len { decoded.push(body.byte(i + k)) }
+            }
+            i += clen
+            continue
+        }
+        i += 1
+        if i >= len {
+            if shell_type == .Zsh { return .None }
+            decoded.push(92)
+            break
+        }
+        let esc = body.byte(i)
+        i += 1
+        if esc == 97 { decoded.push(apply_zsh_mods(7, mut control, mut meta)); control = false; meta = 0; continue }
+        if esc == 98 { decoded.push(apply_zsh_mods(8, mut control, mut meta)); control = false; meta = 0; continue }
+        if esc == 101 || esc == 69 { decoded.push(apply_zsh_mods(27, mut control, mut meta)); control = false; meta = 0; continue }
+        if esc == 102 { decoded.push(apply_zsh_mods(12, mut control, mut meta)); control = false; meta = 0; continue }
+        if esc == 110 { decoded.push(apply_zsh_mods(10, mut control, mut meta)); control = false; meta = 0; continue }
+        if esc == 114 { decoded.push(apply_zsh_mods(13, mut control, mut meta)); control = false; meta = 0; continue }
+        if esc == 116 { decoded.push(apply_zsh_mods(9, mut control, mut meta)); control = false; meta = 0; continue }
+        if esc == 118 { decoded.push(apply_zsh_mods(11, mut control, mut meta)); control = false; meta = 0; continue }
+        if esc == 92 || esc == 39 || esc == 34 || esc == 63 {
+            decoded.push(apply_zsh_mods(esc, mut control, mut meta)); control = false; meta = 0; continue
+        }
+        if esc == 99 && shell_type != .Zsh {
+            if i >= len {
+                decoded.push(92)
+                if quoting != .LegacyBash { decoded.push(99) }
+                break
+            }
+            let ch = body.byte(i)
+            let clen = utf8_char_len(ch)
+            i += clen
+            if ch == 92 && quoting != .LegacyBash && i < len && body.byte(i) == 92 {
+                i += 1
+            }
+            decoded.push(if ch == 63 { 127 } else { ch & 31 })
+            for k in 1..clen {
+                if i - clen + k < len { decoded.push(body.byte(i - clen + k)) }
+            }
+            continue
+        }
+        if (esc == 67 || esc == 77) && shell_type == .Zsh {
+            if i < len && body.byte(i) == 45 { i += 1 }
+            if esc == 67 {
+                control = true
+            } else {
+                meta = if control { 1 } else { 2 }
+            }
+            continue
+        }
+        if (esc >= 48 && esc <= 55) || esc == 120 || esc == 117 || esc == 85 {
+            if (esc == 117 || esc == 85) && quoting == .LegacyBash {
+                decoded.push(92)
+                decoded.push(esc)
+                continue
+            }
+            let radix: u32 = if esc == 120 || esc == 117 || esc == 85 { 16 } else { 8 }
+            let max_digits: u64 = if esc == 120 { 2 } else if esc == 117 { 4 } else if esc == 85 { 8 } else { 2 }
+            let value: u32 = if esc >= 48 && esc <= 55 { (esc - 48).to_u32() } else { 0 }
+            let found = esc >= 48 && esc <= 55
+            for _ in 0..max_digits {
+                if i >= len { break }
+                let d_opt = if radix == 16 { hex_digit_val(body.byte(i)) } else { oct_digit_val(body.byte(i)) }
+                let .Some(d) = d_opt else { break }
+                i += 1
+                value = value * radix + d
+                found = true
+            }
+            if !found {
+                if shell_type == .Zsh { return .None }
+                decoded.push(92)
+                decoded.push(esc)
+                continue
+            }
+            if esc == 117 || esc == 85 {
+                if !is_valid_unicode_scalar(value) && shell_type == .Zsh { return .None }
+                if value <= 0x7FFFFFFF {
+                    push_utf8_scalar(mut decoded, value)
+                }
+                continue
+            }
+            decoded.push(apply_zsh_mods((value & 0xff).to_u8(), mut control, mut meta))
+            control = false
+            meta = 0
+            continue
+        }
+        if shell_type != .Zsh { decoded.push(92) }
+        let clen = utf8_char_len(esc)
+        decoded.push(apply_zsh_mods(esc, mut control, mut meta))
+        control = false
+        meta = 0
+        for k in 1..clen {
+            if i + k - 1 < len { decoded.push(body.byte(i + k - 1)) }
+        }
+        if clen > 1 { i += clen - 1 }
+    }
+    .Some(move decoded)
+}
+
+// Parse a Zsh tied array declaration like `typeset -xT SCALAR array=( elem1 elem2 ) sep`
+priv fn parse_zsh_tied_array_declaration(source: str) -> Option<CapturedArray> {
+    let eq = source.find("=(") catch { _ => return .None }
+    let arr_start = eq + 1
+    let len = source.len()
+    let i = arr_start + 1
+    let values = Vec.new<Vec<u8>>()
+
+    loop {
+        while i < len && (source.byte(i) == 32 || source.byte(i) == 9 || source.byte(i) == 10 || source.byte(i) == 13) {
+            i += 1
+        }
+        if i >= len { return .None }
+        if source.byte(i) == 41 {
+            let arr_end = i + 1
+            let rest = source[arr_end..len].trim()
+            let sep_bytes: Vec<u8> = if rest.is_empty() {
+                [58] // ':'
+            } else {
+                let .Some((s_bytes, _)) = decode_single_literal_word(rest, 0, .Zsh, .Posix) else {
+                    return .None
+                }
+                move s_bytes
+            }
+            return .Some(CapturedArray {
+                span_start: arr_start,
+                span_end: arr_end,
+                values: move values,
+                separator: move sep_bytes,
+            })
+        }
+        let .Some((word_bytes, next_i)) = decode_single_literal_word(source, i, .Zsh, .Posix) else {
+            return .None
+        }
+        values.push(move word_bytes)
+        i = next_i
+    }
+}
+
+priv fn decode_single_literal_word(
+    src: str,
+    start: u64,
+    shell_type: ShellType,
+    quoting: SnapshotQuoting,
+) -> Option<(Vec<u8>, u64)> {
+    let len = src.len()
+    let i = start
+    let out = Vec.new<u8>()
+    let any = false
+    let prev_raw_end: Option<u64> = .None
+
+    while i < len {
+        let b = src.byte(i)
+        if b == 32 || b == 9 || b == 10 || b == 13 || b == 41 || b == 59 || b == 124 || b == 38 {
+            break
+        }
+        any = true
+        if b == 36 && i + 1 < len && src.byte(i + 1) == 39 {
+            // ANSI-C $'...'
+            let end = i + 2
+            while end < len {
+                let c = src.byte(end)
+                if c == 92 && end + 1 < len { end += 2; continue }
+                if c == 39 { end += 1; break }
+                end += 1
+            }
+            let .Some(bs) = decode_ansi_c_bytes(src[i..end], shell_type, quoting) else { return .None }
+            for x in bs.view_of() { out.push(x) }
+            i = end
+            prev_raw_end = .None
+        } else if b == 39 {
+            if quoting == .ZshRcQuotes && prev_raw_end == .Some(i) {
+                out.push(39)
+            }
+            let s_start = i + 1
+            let end = s_start
+            while end < len && src.byte(end) != 39 { end += 1 }
+            if end >= len { return .None }
+            for k in s_start..end { out.push(src.byte(k)) }
+            i = end + 1
+            prev_raw_end = .Some(i)
+        } else if b == 34 {
+            let k = i + 1
+            let closed = false
+            while k < len {
+                let c = src.byte(k)
+                if c == 34 { k += 1; closed = true; break }
+                if c == 36 || c == 96 { return .None }
+                if c == 92 {
+                    if k + 1 >= len { return .None }
+                    let n = src.byte(k + 1)
+                    if n == 36 || n == 96 || n == 34 || n == 92 {
+                        out.push(n)
+                    } else if n != 10 {
+                        out.push(92)
+                        out.push(n)
+                    }
+                    k += 2
+                    continue
+                }
+                out.push(c)
+                k += 1
+            }
+            if !closed { return .None }
+            i = k
+            prev_raw_end = .None
+        } else if b == 92 {
+            if i + 1 >= len { return .None }
+            let n = src.byte(i + 1)
+            if n != 10 { out.push(n) }
+            i += 2
+            prev_raw_end = .None
+        } else if b == 36 || b == 96 {
+            return .None
+        } else {
+            out.push(b)
+            i += 1
+            prev_raw_end = .None
+        }
+    }
+    if !any { return .None }
+    .Some((move out, i))
+}
+
+// Extract decoded literal words from a snapshot script to verify no credential leaks through quoting/escapes.
+priv fn snapshot_literal_words(script: str, shell_type: ShellType) -> Option<Vec<str>> {
+    let effective_shell = if shell_type == .Sh && script.starts_with(BASH_SH_SNAPSHOT_HEADER) {
+        ShellType.Bash
+    } else { shell_type }
+
+    let words = Vec.new<str>()
+    let modes: Vec<SnapshotQuoting> = if effective_shell == .Bash || effective_shell == .Sh {
+        [.Posix, .LegacyBash]
+    } else {
+        [.Posix, .ZshRcQuotes]
+    }
+    for mode in modes.view_of() {
+        extract_snapshot_words_mode(script, effective_shell, mode, mut words, 0)
+    }
+    .Some(move words)
+}
+
+priv fn extract_snapshot_words_mode(
+    script: str,
+    shell_type: ShellType,
+    quoting: SnapshotQuoting,
+    mut words: Vec<str>,
+    depth: u64,
+) {
+    if depth > 4 { return }
+    let len = script.len()
+    let i: u64 = 0
+    while i < len {
+        let b = script.byte(i)
+        if b == 32 || b == 9 || b == 10 || b == 13 || b == 59 || b == 124 || b == 38 || b == 40 || b == 41 || b == 123 || b == 125 {
+            i += 1
+            continue
+        }
+        if b == 35 {
+            while i < len && script.byte(i) != 10 { i += 1 }
+            continue
+        }
+        if b == 96 {
+            // Backtick command substitution: remove one escape layer and re-scan
+            let start = i + 1
+            let k = start
+            while k < len {
+                if script.byte(k) == 92 && k + 1 < len { k += 2; continue }
+                if script.byte(k) == 96 { break }
+                k += 1
+            }
+            if k < len {
+                let raw_body = script[start..k]
+                let unescaped = Vec.new<u8>()
+                let j: u64 = 0
+                while j < raw_body.len() {
+                    let c = raw_body.byte(j)
+                    if c == 92 && j + 1 < raw_body.len() {
+                        let n = raw_body.byte(j + 1)
+                        if n == 10 { j += 2; continue }
+                        if n == 36 || n == 96 || n == 92 || n == 34 {
+                            unescaped.push(n); j += 2; continue
+                        }
+                    }
+                    unescaped.push(c)
+                    j += 1
+                }
+                let body_str = std.text.from_utf8_lossy(unescaped.view_of())
+                extract_snapshot_words_mode(body_str, shell_type, quoting, mut words, depth + 1)
+                i = k + 1
+                continue
+            }
+            i += 1
+            continue
+        }
+        if decode_single_literal_word(script, i, shell_type, quoting) is .Some((wb, next_i)) {
+            let w = std.text.from_utf8_lossy(wb.view_of())
+            if !w.is_empty() {
+                // If this looks like alias/assignment `name=body`, also inspect body as deferred shell source
+                match try w.find("=") {
+                    .Ok(eq) => {
+                        if eq + 1 < w.len() {
+                            let rhs = w[(eq + 1)..w.len()]
+                            if rhs.contains("'") || rhs.contains("\"") || rhs.contains("\\") || rhs.contains("$'") {
+                                extract_snapshot_words_mode(rhs, shell_type, quoting, mut words, depth + 1)
+                            }
+                        }
+                    },
+                    .Err(_) => {},
+                }
+                words.push(move w)
+            }
+            i = if next_i > i { next_i } else { i + 1 }
+        } else {
+            i += 1
+        }
+    }
+}

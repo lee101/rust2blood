@@ -1,0 +1,520 @@
+
+// StateRuntime core, ThreadHistoryDb, backfill, rollout_migration, remote_control,
+// external_agent_config_imports, guardian_feedback, and thread_read_state.
+
+priv struct TimestampWatermarks {
+    updated_at_ms: i64
+    recency_at_ms: i64
+}
+
+pub struct StateRuntime {
+    priv sqlite: SqliteConfig
+    priv default_provider: str
+    pub pool: SqlitePool
+    pub logs_pool: Option<SqlitePool>
+    priv diagnostic_logs_error: Option<str>
+    priv thread_goals: GoalStore
+    priv memories: MemoryStore
+    priv thread_queue: SqliteQueueStore
+    priv watermarks: std.sync.Shared<std.sync.Mutex<TimestampWatermarks>>
+}
+
+pub fn StateRuntime.init(sqlite: SqliteConfig, default_provider: str) -> StateRuntime needs { std.sys.Fs, std.sys.Process, std.sys.Clock } fails { StateError } {
+    std.sys.Fs.make_dir_all(sqlite.home().to_owned()) catch {
+        _ => fail state_err_kind(.Io, "failed to create sqlite home directory")
+    }
+    let pool = sqlite.open_and_migrate(sqlite.state_db_path(), state_migrations(), .State, true)?
+    let logs_res = try sqlite.open_and_migrate(sqlite.logs_db_path(), logs_migrations(), .Logs, true)
+    let (logs_pool, diagnostic_logs_error): (Option<SqlitePool>, Option<str>) = match logs_res {
+        .Ok(p) => (.Some(move p), .None),
+        .Err(err) => {
+            if is_sqlite_corruption_error(err) { fail move err }
+            (.None, .Some("failed to open logs db at ${sqlite.logs_db_path()}: ${err.message}"))
+        },
+    }
+    let goals_pool = sqlite.open_and_migrate(sqlite.goals_db_path(), goals_migrations(), .Goals, true)?
+    let memories_pool = sqlite.open_and_migrate(sqlite.memories_db_path(), memories_migrations(), .Memories, true)?
+    let queue_pool = sqlite.open_and_migrate(sqlite.queue_db_path(), queue_migrations(), .Queue, true)?
+
+    ensure_backfill_state_row_in_pool(pool)?
+
+    let max_row = pool.query_one(
+        "SELECT (SELECT MAX(updated_at_ms) FROM threads) AS max_u, (SELECT MAX(recency_at_ms) FROM threads) AS max_r;"
+    )?
+    let max_u = row_opt_i64(max_row, "max_u")? ?? 0i64
+    let max_r = row_opt_i64(max_row, "max_r")? ?? 0i64
+
+    let rt = StateRuntime {
+        sqlite: sqlite.share(),
+        default_provider: default_provider.clone(),
+        pool: pool.clone(),
+        logs_pool,
+        diagnostic_logs_error,
+        thread_goals: GoalStore { pool: goals_pool },
+        memories: MemoryStore { pool: memories_pool, state_pool: pool.clone() },
+        thread_queue: SqliteQueueStore { pool: queue_pool },
+        watermarks: std.sync.Shared.new_mutex(TimestampWatermarks { updated_at_ms: max_u, recency_at_ms: max_r }),
+    }
+    if path_exists(sqlite.memories_v2_db_path()) {
+        errdefer StateRuntime.close(move rt)
+        let _ = rt.memories_for_version(.V2)?
+    }
+    move rt
+}
+
+pub fn StateRuntime.share(rt: StateRuntime) -> StateRuntime {
+    StateRuntime {
+        sqlite: rt.sqlite.share(),
+        default_provider: rt.default_provider.clone(),
+        pool: rt.pool.clone(),
+        logs_pool: rt.logs_pool.clone(),
+        diagnostic_logs_error: rt.diagnostic_logs_error.clone(),
+        thread_goals: rt.thread_goals.clone(),
+        memories: rt.memories.clone(),
+        thread_queue: rt.thread_queue.clone(),
+        watermarks: rt.watermarks.share(),
+    }
+}
+
+pub fn StateRuntime.sqlite(rt: StateRuntime) -> view SqliteConfig from { rt } { rt.sqlite }
+pub fn StateRuntime.thread_goals(rt: StateRuntime) -> view GoalStore from { rt } { rt.thread_goals }
+pub fn StateRuntime.memories(rt: StateRuntime) -> view MemoryStore from { rt } { rt.memories }
+pub fn StateRuntime.thread_queue(rt: StateRuntime) -> view SqliteQueueStore from { rt } { rt.thread_queue }
+pub fn StateRuntime.diagnostic_logs_error(rt: StateRuntime) -> Option<str> { rt.diagnostic_logs_error.clone() }
+
+pub fn StateRuntime.diagnostic_logs_pool(rt: StateRuntime) -> SqlitePool fails { StateError } {
+    match rt.logs_pool {
+        .Some(p) => p.clone(),
+        .None => {
+            let reason = match rt.diagnostic_logs_error {
+                .Some(e) => e.clone(),
+                .None => "logs pool was not initialized",
+            }
+            fail state_err("diagnostic database unavailable: $reason")
+        },
+    }
+}
+
+pub fn StateRuntime.close(move rt: StateRuntime) {
+    rt.pool.close()
+    std.sync.Shared.release_mutex(move rt.watermarks)
+}
+
+pub fn StateRuntime.memories_for_version(
+    rt: StateRuntime,
+    version: @codex-protocol@.MemoryVersion,
+) -> MemoryStore needs { std.sys.Fs, std.sys.Process, std.sys.Clock } fails { StateError } {
+    match version {
+        .V1 => rt.memories.clone(),
+        .V2 => {
+            let p = rt.sqlite.open_and_migrate(rt.sqlite.memories_v2_db_path(), memories_migrations(), .Memories, true)?
+            MemoryStore { pool: p, state_pool: rt.pool.clone() }
+        },
+    }
+}
+
+pub fn StateRuntime.clear_all_memory_data(rt: StateRuntime) needs { std.sys.Fs, std.sys.Process, std.sys.Clock } fails { StateError } {
+    rt.memories.clear_memory_data()?
+    if path_exists(rt.sqlite.memories_v2_db_path()) {
+        rt.memories_for_version(.V2)?.clear_memory_data()?
+    }
+}
+
+pub fn StateRuntime.clear_memory_data_in_sqlite_home(sqlite: SqliteConfig) -> bool needs { std.sys.Fs, std.sys.Process, std.sys.Clock } fails { StateError } {
+    let cleared = false
+    let paths = [sqlite.memories_db_path(), sqlite.memories_v2_db_path()]
+    for path in paths {
+        if !path_exists(path) { continue }
+        let pool = sqlite.open_and_migrate(path, memories_migrations(), .Memories, true)?
+        clear_memory_data_in_pool(pool)?
+        cleared = true
+    }
+    cleared
+}
+
+/// Paginated thread-history database handle.
+pub struct ThreadHistoryDb {
+    pub pool: SqlitePool
+    priv dev: u64
+    priv inode: u64
+}
+
+pub fn open_thread_history_db(sqlite: SqliteConfig) -> SqlitePool needs { std.sys.Fs, std.sys.Process, std.sys.Clock } fails { StateError } {
+    ThreadHistoryDb.open(sqlite)?.pool
+}
+
+pub fn ThreadHistoryDb.open(sqlite: SqliteConfig) -> ThreadHistoryDb needs { std.sys.Fs, std.sys.Process, std.sys.Clock } fails { StateError } {
+    let path = sqlite.thread_history_db_path()
+    let pool = sqlite.open_and_migrate(path, thread_history_migrations(), .ThreadHistory, true)?
+    let info = std.sys.Fs.stat_follow_os(std.path.OsPath.from_str(path)) catch {
+        _ => fail state_err_kind(.Io, "failed to stat thread history db")
+    }
+    ThreadHistoryDb { pool, dev: info.dev, inode: info.inode }
+}
+
+pub fn ThreadHistoryDb.recover(db: ThreadHistoryDb, sqlite: SqliteConfig) -> SqlitePool needs { std.sys.Fs, std.sys.Process, std.sys.Clock } fails { StateError } {
+    let path = sqlite.thread_history_db_path()
+    let stat_res = try std.sys.Fs.stat_follow_os(std.path.OsPath.from_str(path))
+    if stat_res is .Ok(info) {
+        if info.dev == db.dev && info.inode == db.inode {
+            let _ = backup_runtime_db_for_fresh_start(path)?
+        }
+    }
+    sqlite.open_and_migrate(path, thread_history_migrations(), .ThreadHistory, true)?
+}
+
+// =========================================================================
+// Backfill State
+// =========================================================================
+
+priv fn ensure_backfill_state_row_in_pool(pool: SqlitePool) needs { std.sys.Process, std.sys.Clock } fails { StateError } {
+    let existing = pool.query_optional("SELECT 1 AS ok FROM backfill_state WHERE id = 1;")?
+    if existing is .Some(_) { return }
+    let now = now_epoch_secs()
+    let _ = pool.exec_with_busy_retry(
+        "INSERT INTO backfill_state (id, status, last_watermark, last_success_at, updated_at) VALUES (1, ${sql_str(BackfillStatus.Pending.as_str())}, NULL, NULL, $now) ON CONFLICT(id) DO NOTHING"
+    )?
+}
+
+pub fn StateRuntime.get_backfill_state(rt: StateRuntime) -> BackfillState needs { std.sys.Process, std.sys.Clock } fails { StateError } {
+    ensure_backfill_state_row_in_pool(rt.pool)?
+    let row = rt.pool.query_one("SELECT status, last_watermark, last_success_at FROM backfill_state WHERE id = 1;")?
+    BackfillState.from_json_row(row)?
+}
+
+pub fn StateRuntime.try_claim_backfill(rt: StateRuntime, lease_seconds: i64) -> bool needs { std.sys.Process, std.sys.Clock } fails { StateError } {
+    ensure_backfill_state_row_in_pool(rt.pool)?
+    let now = now_epoch_secs()
+    let lease = if lease_seconds < 0i64 { 0i64 } else { lease_seconds }
+    let cutoff = now - lease
+    let affected = rt.pool.exec_with_busy_retry(
+        "UPDATE backfill_state SET status = 'running', updated_at = $now WHERE id = 1 AND status != 'complete' AND (status != 'running' OR updated_at <= $cutoff)"
+    )?
+    affected == 1u64
+}
+
+pub fn StateRuntime.mark_backfill_running(rt: StateRuntime) needs { std.sys.Process, std.sys.Clock } fails { StateError } {
+    ensure_backfill_state_row_in_pool(rt.pool)?
+    let now = now_epoch_secs()
+    let _ = rt.pool.exec_with_busy_retry("UPDATE backfill_state SET status = 'running', updated_at = $now WHERE id = 1")?
+}
+
+pub fn StateRuntime.checkpoint_backfill(rt: StateRuntime, watermark: str) needs { std.sys.Process, std.sys.Clock } fails { StateError } {
+    ensure_backfill_state_row_in_pool(rt.pool)?
+    let now = now_epoch_secs()
+    let _ = rt.pool.exec_with_busy_retry(
+        "UPDATE backfill_state SET status = 'running', last_watermark = ${sql_str(watermark)}, updated_at = $now WHERE id = 1"
+    )?
+}
+
+pub fn StateRuntime.mark_backfill_complete(rt: StateRuntime, last_watermark: Option<str>) needs { std.sys.Process, std.sys.Clock } fails { StateError } {
+    ensure_backfill_state_row_in_pool(rt.pool)?
+    let now = now_epoch_secs()
+    let _ = rt.pool.exec_with_busy_retry(
+        "UPDATE backfill_state SET status = 'complete', last_watermark = COALESCE(${sql_opt_str(last_watermark)}, last_watermark), last_success_at = $now, updated_at = $now WHERE id = 1"
+    )?
+}
+
+// =========================================================================
+// Rollout Migration Bookkeeping
+// =========================================================================
+
+pub fn StateRuntime.get_rollout_migration_state(rt: StateRuntime, migration_id: str) -> Option<RolloutMigrationState> needs { std.sys.Process } fails { StateError } {
+    let .Some(row) = rt.pool.query_optional(
+        "SELECT last_checked_thread_created_at, last_checked_thread_id FROM rollout_migration_state WHERE migration_id = ${sql_str(migration_id)};"
+    )? else { return .None }
+    .Some(RolloutMigrationState.from_json_row(row)?)
+}
+
+pub fn StateRuntime.advance_rollout_migration_state(
+    rt: StateRuntime,
+    migration_id: str,
+    last_checked_thread: Option<RolloutMigrationCursor>,
+) needs { std.sys.Process, std.sys.Clock } fails { StateError } {
+    let now = now_epoch_secs()
+    let (ts_sql, tid_sql): (str, str) = match last_checked_thread {
+        .Some(c) => (sql_i64(c.thread_created_at), sql_str(c.thread_id)),
+        .None => ("NULL", "NULL"),
+    }
+    let _ = rt.pool.exec_with_busy_retry(
+        "INSERT INTO rollout_migration_state (migration_id, last_checked_thread_created_at, last_checked_thread_id, updated_at) VALUES (${sql_str(migration_id)}, $ts_sql, $tid_sql, $now) ON CONFLICT(migration_id) DO UPDATE SET last_checked_thread_created_at = excluded.last_checked_thread_created_at, last_checked_thread_id = excluded.last_checked_thread_id, updated_at = excluded.updated_at WHERE excluded.last_checked_thread_created_at IS NOT NULL AND (rollout_migration_state.last_checked_thread_created_at IS NULL OR excluded.last_checked_thread_created_at > rollout_migration_state.last_checked_thread_created_at OR (excluded.last_checked_thread_created_at = rollout_migration_state.last_checked_thread_created_at AND excluded.last_checked_thread_id > rollout_migration_state.last_checked_thread_id))"
+    )?
+}
+
+pub fn StateRuntime.list_rollout_migration_skipped_rollouts(rt: StateRuntime, migration_id: str) -> Vec<RolloutMigrationSkippedRollout> needs { std.sys.Process } fails { StateError } {
+    let rows = rt.pool.query_rows(
+        "SELECT rollout_path, rollout_size_bytes, rollout_modified_at_ns, skip_reason FROM rollout_migration_skipped_rollouts WHERE migration_id = ${sql_str(migration_id)};"
+    )?
+    let out = Vec.with_capacity<RolloutMigrationSkippedRollout>(rows.len())
+    for row in rows { out.push(RolloutMigrationSkippedRollout.from_json_row(row)?) }
+    move out
+}
+
+pub fn StateRuntime.record_rollout_migration_skip(
+    rt: StateRuntime,
+    migration_id: str,
+    skipped: RolloutMigrationSkippedRollout,
+) needs { std.sys.Process, std.sys.Clock } fails { StateError } {
+    let now = now_epoch_secs()
+    let _ = rt.pool.exec_with_busy_retry(
+        "INSERT INTO rollout_migration_skipped_rollouts (migration_id, rollout_path, rollout_size_bytes, rollout_modified_at_ns, skip_reason, skipped_at) VALUES (${sql_str(migration_id)}, ${sql_str(skipped.rollout_path)}, ${skipped.rollout_size_bytes}, ${skipped.rollout_modified_at_ns}, ${sql_str(skipped.skip_reason)}, $now) ON CONFLICT(migration_id, rollout_path) DO UPDATE SET rollout_size_bytes = excluded.rollout_size_bytes, rollout_modified_at_ns = excluded.rollout_modified_at_ns, skip_reason = excluded.skip_reason, skipped_at = excluded.skipped_at"
+    )?
+}
+
+pub fn StateRuntime.remove_rollout_migration_skip(rt: StateRuntime, migration_id: str, rollout_path: str) needs { std.sys.Process, std.sys.Clock } fails { StateError } {
+    let _ = rt.pool.exec_with_busy_retry(
+        "DELETE FROM rollout_migration_skipped_rollouts WHERE migration_id = ${sql_str(migration_id)} AND rollout_path = ${sql_str(rollout_path)}"
+    )?
+}
+
+// =========================================================================
+// Remote Control Enrollments
+// =========================================================================
+
+priv fn remote_control_client_key(name: Option<str>) -> str {
+    match name { .Some(s) => s.clone(), .None => "" }
+}
+
+pub fn StateRuntime.get_remote_control_enrollment(
+    rt: StateRuntime,
+    websocket_url: str,
+    account_id: str,
+    app_server_client_name: Option<str>,
+) -> Option<RemoteControlEnrollmentRecord> needs { std.sys.Process } fails { StateError } {
+    let key = remote_control_client_key(app_server_client_name)
+    let .Some(row) = rt.pool.query_optional(
+        "SELECT websocket_url, account_id, app_server_client_name, server_id, environment_id, server_name, remote_control_enabled FROM remote_control_enrollments WHERE websocket_url = ${sql_str(websocket_url)} AND account_id = ${sql_str(account_id)} AND app_server_client_name = ${sql_str(key)};"
+    )? else { return .None }
+    let raw_client = row_str(row, "app_server_client_name")?
+    let client_name: Option<str> = if raw_client.is_empty() { .None } else { .Some(move raw_client) }
+    .Some(RemoteControlEnrollmentRecord {
+        websocket_url: row_str(row, "websocket_url")?,
+        account_id: row_str(row, "account_id")?,
+        app_server_client_name: client_name,
+        server_id: row_str(row, "server_id")?,
+        environment_id: row_str(row, "environment_id")?,
+        server_name: row_str(row, "server_name")?,
+        remote_control_enabled: row_opt_bool(row, "remote_control_enabled")?,
+    })
+}
+
+pub fn StateRuntime.upsert_remote_control_enrollment(
+    rt: StateRuntime,
+    enrollment: RemoteControlEnrollmentRecord,
+) needs { std.sys.Process, std.sys.Clock } fails { StateError } {
+    let now = now_epoch_secs()
+    let key = remote_control_client_key(enrollment.app_server_client_name)
+    let _ = rt.pool.exec_with_busy_retry(
+        "INSERT INTO remote_control_enrollments (websocket_url, account_id, app_server_client_name, server_id, environment_id, server_name, remote_control_enabled, updated_at) VALUES (${sql_str(enrollment.websocket_url)}, ${sql_str(enrollment.account_id)}, ${sql_str(key)}, ${sql_str(enrollment.server_id)}, ${sql_str(enrollment.environment_id)}, ${sql_str(enrollment.server_name)}, ${sql_opt_bool(enrollment.remote_control_enabled)}, $now) ON CONFLICT(websocket_url, account_id, app_server_client_name) DO UPDATE SET server_id = excluded.server_id, environment_id = excluded.environment_id, server_name = excluded.server_name, updated_at = excluded.updated_at"
+    )?
+}
+
+pub fn StateRuntime.set_remote_control_enabled(
+    rt: StateRuntime,
+    websocket_url: str,
+    account_id: str,
+    app_server_client_name: Option<str>,
+    enabled: bool,
+) -> u64 needs { std.sys.Process, std.sys.Clock } fails { StateError } {
+    let now = now_epoch_secs()
+    let key = remote_control_client_key(app_server_client_name)
+    rt.pool.exec_with_busy_retry(
+        "UPDATE remote_control_enrollments SET remote_control_enabled = ${sql_bool(enabled)}, updated_at = $now WHERE websocket_url = ${sql_str(websocket_url)} AND account_id = ${sql_str(account_id)} AND app_server_client_name = ${sql_str(key)}"
+    )?
+}
+
+pub fn StateRuntime.delete_remote_control_enrollment(
+    rt: StateRuntime,
+    websocket_url: str,
+    account_id: str,
+    app_server_client_name: Option<str>,
+) -> u64 needs { std.sys.Process, std.sys.Clock } fails { StateError } {
+    let key = remote_control_client_key(app_server_client_name)
+    rt.pool.exec_with_busy_retry(
+        "DELETE FROM remote_control_enrollments WHERE websocket_url = ${sql_str(websocket_url)} AND account_id = ${sql_str(account_id)} AND app_server_client_name = ${sql_str(key)}"
+    )?
+}
+
+// =========================================================================
+// External Agent Config Imports
+// =========================================================================
+
+pub fn StateRuntime.record_external_agent_config_import_completed(
+    rt: StateRuntime,
+    import_id: str,
+    provider_id: Option<str>,
+    successes: [ExternalAgentConfigImportSuccessRecord],
+    failures: [ExternalAgentConfigImportFailureRecord],
+) needs { std.sys.Process, std.sys.Clock } fails { StateError } {
+    let s_vec = Vec.with_capacity<ExternalAgentConfigImportSuccessRecord>(successes.len())
+    for item in successes { s_vec.push(item.clone()) }
+    let f_vec = Vec.with_capacity<ExternalAgentConfigImportFailureRecord>(failures.len())
+    for item in failures { f_vec.push(item.clone()) }
+    let s_json = std.json.encode(s_vec)
+    let f_json = std.json.encode(f_vec)
+    let now_ms = now_epoch_millis()
+    let _ = rt.pool.exec_with_busy_retry(
+        "INSERT INTO external_agent_config_imports (import_id, provider_id, completed_at_ms, successes, failures) VALUES (${sql_str(import_id)}, ${sql_opt_str(provider_id)}, $now_ms, ${sql_str(s_json)}, ${sql_str(f_json)}) ON CONFLICT(import_id) DO UPDATE SET provider_id = excluded.provider_id, completed_at_ms = excluded.completed_at_ms, successes = excluded.successes, failures = excluded.failures"
+    )?
+}
+
+pub fn StateRuntime.external_agent_config_import_details_record(
+    rt: StateRuntime,
+    import_id: str,
+) -> Option<ExternalAgentConfigImportDetailsRecord> needs { std.sys.Process } fails { StateError } {
+    let .Some(row) = rt.pool.query_optional(
+        "SELECT successes, failures FROM external_agent_config_imports WHERE import_id = ${sql_str(import_id)};"
+    )? else { return .None }
+    let successes = std.json.decode<Vec<ExternalAgentConfigImportSuccessRecord>>(row_str(row, "successes")?) catch {
+        _ => fail state_err_kind(.Serde, "invalid import successes json")
+    }
+    let failures = std.json.decode<Vec<ExternalAgentConfigImportFailureRecord>>(row_str(row, "failures")?) catch {
+        _ => fail state_err_kind(.Serde, "invalid import failures json")
+    }
+    .Some(ExternalAgentConfigImportDetailsRecord { successes, failures })
+}
+
+pub fn StateRuntime.external_agent_config_import_history_records(
+    rt: StateRuntime,
+) -> Vec<ExternalAgentConfigImportHistoryRecord> needs { std.sys.Process } fails { StateError } {
+    let rows = rt.pool.query_rows(
+        "SELECT import_id, provider_id, completed_at_ms, successes, failures FROM external_agent_config_imports ORDER BY completed_at_ms DESC, import_id ASC;"
+    )?
+    let out = Vec.with_capacity<ExternalAgentConfigImportHistoryRecord>(rows.len())
+    for row in rows {
+        let successes = std.json.decode<Vec<ExternalAgentConfigImportSuccessRecord>>(row_str(row, "successes")?) catch {
+            _ => fail state_err_kind(.Serde, "invalid import successes json")
+        }
+        let failures = std.json.decode<Vec<ExternalAgentConfigImportFailureRecord>>(row_str(row, "failures")?) catch {
+            _ => fail state_err_kind(.Serde, "invalid import failures json")
+        }
+        out.push(ExternalAgentConfigImportHistoryRecord {
+            import_id: row_str(row, "import_id")?,
+            provider_id: row_opt_str(row, "provider_id")?,
+            completed_at_ms: row_i64(row, "completed_at_ms")?,
+            successes,
+            failures,
+        })
+    }
+    move out
+}
+
+// =========================================================================
+// Guardian Feedback
+// =========================================================================
+
+pub fn StateRuntime.record_guardian_review_failure(
+    rt: StateRuntime,
+    record: GuardianReviewRecord,
+) needs { std.sys.Process } fails { StateError } {
+    if record.record.len() >= MAX_GUARDIAN_REVIEW_BYTES {
+        fail state_err_kind(.InvalidInput, "Guardian feedback record exceeds its size limit")
+    }
+    let tid = std.text.show(record.thread_id)
+    let script =
+        "BEGIN IMMEDIATE;\nINSERT INTO guardian_review_feedback (id, thread_id, record) VALUES (${sql_str(record.id)}, ${sql_str(tid)}, ${sql_blob(record.record.view_of())});\nDELETE FROM guardian_review_feedback WHERE id IN (SELECT id FROM guardian_review_feedback WHERE thread_id = ${sql_str(tid)} ORDER BY id DESC LIMIT -1 OFFSET $MAX_GUARDIAN_REVIEW_RECORDS_PER_THREAD);\nDELETE FROM guardian_review_feedback WHERE id IN (SELECT id FROM (SELECT id, ROW_NUMBER() OVER (ORDER BY id DESC) AS n, SUM(length(record) + 1) OVER (ORDER BY id DESC) AS bytes FROM guardian_review_feedback) WHERE n > $MAX_GUARDIAN_REVIEW_RECORDS OR bytes > $MAX_GUARDIAN_REVIEW_BYTES);\nCOMMIT;\n"
+    rt.pool.exec(script)?
+}
+
+pub fn StateRuntime.list_guardian_review_records(rt: StateRuntime) -> Vec<GuardianReviewRecord> needs { std.sys.Process } fails { StateError } {
+    let rows = rt.pool.query_rows("SELECT id, thread_id, hex(record) AS record_hex FROM guardian_review_feedback ORDER BY id;")?
+    let out = Vec.with_capacity<GuardianReviewRecord>(rows.len())
+    for row in rows {
+        let hex_str = row_str(row, "record_hex")?
+        let bytes = std.enc.hex_decode_vec(hex_str) catch {
+            _ => fail state_err_kind(.Serde, "invalid guardian review hex")
+        }
+        out.push(GuardianReviewRecord {
+            id: row_str(row, "id")?,
+            thread_id: parse_thread_id(row_str(row, "thread_id")?)?,
+            record: move bytes,
+        })
+    }
+    move out
+}
+
+// =========================================================================
+// Thread Read State
+// =========================================================================
+
+pub fn StateRuntime.thread_read_states(
+    rt: StateRuntime,
+    ids: [@codex-protocol@.ThreadId],
+) -> Map<@codex-protocol@.ThreadId, ThreadReadState> needs { std.sys.Process } fails { StateError } {
+    let result = Map.new<@codex-protocol@.ThreadId, ThreadReadState>()
+    if ids.is_empty() { return move result }
+    let offset: u64 = 0
+    while offset < ids.len() {
+        let end = if offset + 998 < ids.len() { offset + 998 } else { ids.len() }
+        let in_list = ""
+        let i = offset
+        while i < end {
+            if i > offset { in_list.push(", ") }
+            in_list.push(sql_str(std.text.show(ids[i])))
+            i += 1
+        }
+        let rows = rt.pool.query_rows(
+            "SELECT t.id, r.first_unread_turn, r.revision FROM threads t LEFT JOIN thread_read_receipts r ON r.thread_id = t.id WHERE t.id IN ($in_list);"
+        )?
+        for row in rows {
+            let id_str = row_str(row, "id")?
+            let tid = parse_thread_id(id_str)?
+            let rev = match row_opt_str(row, "revision")? {
+                .Some(r) => r,
+                .None => "initial:$id_str",
+            }
+            result.insert(tid, ThreadReadState {
+                first_unread_turn: row_opt_str(row, "first_unread_turn")?,
+                revision: move rev,
+            })
+        }
+        offset = end
+    }
+    move result
+}
+
+pub fn StateRuntime.publish_thread_attention(
+    rt: StateRuntime,
+    id: @codex-protocol@.ThreadId,
+    turn_id: str,
+) -> bool needs { std.sys.Process, std.sys.Clock, std.sys.Random } fails { StateError } {
+    let rev = new_uuid_v4()?
+    let tid = std.text.show(id)
+    let affected = rt.pool.exec_with_busy_retry(
+        "INSERT INTO thread_read_receipts(thread_id, first_unread_turn, revision, last_published_turn) SELECT id, ${sql_str(turn_id)}, ${sql_str(rev)}, ${sql_str(turn_id)} FROM threads WHERE id = ${sql_str(tid)} ON CONFLICT(thread_id) DO UPDATE SET first_unread_turn = COALESCE(thread_read_receipts.first_unread_turn, excluded.first_unread_turn), revision = excluded.revision, last_published_turn = excluded.last_published_turn WHERE thread_read_receipts.last_published_turn IS NOT excluded.last_published_turn"
+    )?
+    affected != 0u64
+}
+
+pub fn StateRuntime.update_thread_read_state(
+    rt: StateRuntime,
+    id: @codex-protocol@.ThreadId,
+    expected_revision: str,
+    operation: ReadStateOperation,
+) -> ReadStateUpdate needs { std.sys.Process, std.sys.Random } fails { StateError } {
+    let tid = std.text.show(id)
+    let check_rows = rt.pool.query_rows(
+        "SELECT t.id, r.first_unread_turn, r.revision FROM threads t LEFT JOIN thread_read_receipts r ON r.thread_id = t.id WHERE t.id = ${sql_str(tid)};"
+    )?
+    if check_rows.is_empty() { return .Unavailable }
+    let before_rev = match row_opt_str(check_rows[0], "revision")? {
+        .Some(r) => r,
+        .None => "initial:$tid",
+    }
+    let before = ThreadReadState {
+        first_unread_turn: row_opt_str(check_rows[0], "first_unread_turn")?,
+        revision: before_rev.clone(),
+    }
+    if before.revision != expected_revision {
+        return .Conflict(move before)
+    }
+    let first_unread: Option<str> = match operation {
+        .Read => .None,
+        .Unread => .Some(""),
+    }
+    let new_rev = new_uuid_v4()?
+    let script =
+        "BEGIN IMMEDIATE;\nINSERT INTO thread_read_receipts(thread_id, first_unread_turn, revision) VALUES (${sql_str(tid)}, ${sql_opt_str(first_unread)}, ${sql_str(new_rev)}) ON CONFLICT(thread_id) DO UPDATE SET first_unread_turn = excluded.first_unread_turn, revision = excluded.revision;\nCOMMIT;\n"
+    rt.pool.exec(script)?
+    .Applied(ThreadReadState { first_unread_turn: first_unread, revision: move new_rev })
+}

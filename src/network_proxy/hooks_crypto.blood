@@ -1,0 +1,1541 @@
+// Body budgets, AWS SigV4 signing, bounded byte-exact body secret substitution,
+// MITM hook compilation & evaluation, JWT presentation/grants, and managed MITM CA helpers.
+
+// ============ Body Budget & Framing Helpers ============
+
+pub fn is_amazon_event_stream(headers: [(str, str)]) -> bool {
+    for h in headers {
+        if str_eq_ignore_ascii_case(h.0, "content-type") {
+            let mime = if (try std.text.split_once(h.1, ";")) is .Ok(p) { p.before } else { h.1 }
+            if str_eq_ignore_ascii_case(mime.trim().clone(), "application/vnd.amazon.eventstream") {
+                return true
+            }
+        }
+    }
+    false
+}
+
+pub fn supported_transfer_framing(headers: [(str, str)]) -> bool {
+    let te_count: u64 = 0
+    let te_val = ""
+    let has_cl = false
+    for h in headers {
+        if str_eq_ignore_ascii_case(h.0, "transfer-encoding") {
+            te_count += 1
+            te_val = h.1.clone()
+        } else if str_eq_ignore_ascii_case(h.0, "content-length") {
+            has_cl = true
+        }
+    }
+    if te_count == 0 { return true }
+    if te_count > 1 || has_cl { return false }
+    str_eq_ignore_ascii_case(te_val.trim().clone(), "chunked")
+}
+
+pub fn content_length_matches(headers: [(str, str)], size: u64) -> bool {
+    let cl_count: u64 = 0
+    let cl_val = ""
+    for h in headers {
+        if str_eq_ignore_ascii_case(h.0, "content-length") {
+            cl_count += 1
+            cl_val = h.1.clone()
+        }
+    }
+    if cl_count == 0 { return true }
+    if cl_count > 1 { return false }
+    if cl_val.is_empty() { return false }
+    for i in 0u64..cl_val.len() {
+        if !is_ascii_digit_byte(cl_val.byte(i)) { return false }
+    }
+    if parse_u64_decimal(cl_val) is .Some(parsed) {
+        return parsed == size
+    }
+    false
+}
+
+// ============ HTTP Header Validation ============
+
+pub fn is_valid_http_header_name(name: str) -> bool {
+    if name.is_empty() { return false }
+    for i in 0u64..name.len() {
+        let b = name.byte(i)
+        // RFC 7230 token characters (tchar)
+        let ok = is_ascii_alnum_byte(b)
+            || b == 33 || b == 35 || b == 36 || b == 37 || b == 38 || b == 39
+            || b == 42 || b == 43 || b == 45 || b == 46 || b == 94 || b == 95
+            || b == 96 || b == 124 || b == 126
+        if !ok { return false }
+    }
+    true
+}
+
+pub fn is_valid_http_header_value(val: str) -> bool {
+    for i in 0u64..val.len() {
+        let b = val.byte(i)
+        if b != 9 && (b < 32 || b == 127) { return false }
+    }
+    true
+}
+
+// ============ ProxySecretSource & AWS SigV4 ============
+
+@derive(std.Eq, std.Json)
+pub enum ProxySecretSource {
+    @std.Json(rename: "env_var") EnvVar(str),
+    @std.Json(rename: "file") File(str),
+}
+
+pub fn ProxySecretSource.validate(s: ProxySecretSource) fails { NetworkProxyError } {
+    match s {
+        .EnvVar(name) => {
+            if name.is_empty() || str_contains_byte(name, 61) || str_contains_byte(name, 0) {
+                fail .InvalidConfig("invalid proxy secret source")
+            }
+        },
+        .File(path) => {
+            if !std.path.is_abs(path) {
+                fail .InvalidConfig("invalid proxy secret source")
+            }
+        },
+    }
+}
+
+pub fn ProxySecretSource.resolve(
+    s: ProxySecretSource,
+    env: Map<str, str>,
+) -> str needs { std.sys.Fs } fails { NetworkProxyError } {
+    s.validate()?
+    let value = match s {
+        .EnvVar(name) => {
+            let .Some(v) = env.lookup(name) else { fail .InvalidConfig("missing proxy credential") }
+            v.clone()
+        },
+        .File(path) => {
+            let bytes = std.sys.Fs.read(path) catch { _ => fail .Io("failed to read proxy secret file") }
+            if bytes.len() > 65_536 {
+                fail .InvalidConfig("proxy credential is empty or exceeds 64 KiB")
+            }
+            let text = std.text.from_utf8(bytes) catch { _ => fail .InvalidConfig("proxy secret file is not UTF-8") }
+            text.trim().clone()
+        },
+    }
+    if value.is_empty() || value.len() > 65_536 {
+        fail .InvalidConfig("proxy credential is empty or exceeds 64 KiB")
+    }
+    move value
+}
+
+pub const AWS_CA_BUNDLE: str = "AWS_CA_BUNDLE"
+pub const AWS_DUMMY_SECRET: str = "codex-local-aws-secret"
+pub const AWS_DUMMY_TOKEN: str = "codex-local-aws-token"
+pub const DEFAULT_HTTPS_PORT: u16 = 443
+pub const DEFAULT_MAX_BODY_BYTES: u64 = 8 * 1024 * 1024
+
+@derive(std.Eq, std.Json)
+@std.Json(deny_unknown_fields)
+pub struct AwsSigV4Config {
+    pub placeholder_access_key_id: str
+    @std.Json(rename: "region") pub r#region: str
+    pub service: str
+    pub access_key_id: ProxySecretSource
+    pub secret_access_key: ProxySecretSource
+    pub session_token: Option<ProxySecretSource> = .None
+    pub port: u16 = 443
+    pub max_body_bytes: u64 = 8388608
+}
+
+pub fn AwsSigV4Config.validate(cfg: AwsSigV4Config) fails { NetworkProxyError } {
+    let pid = cfg.placeholder_access_key_id
+    if pid.is_empty() || pid.len() > 128 {
+        fail .InvalidConfig("invalid AWS placeholder access key ID")
+    }
+    for i in 0u64..pid.len() {
+        let b = pid.byte(i)
+        if !is_ascii_alnum_byte(b) && b != 95 && b != 45 {
+            fail .InvalidConfig("invalid AWS placeholder access key ID")
+        }
+    }
+    for field in [cfg.r#region.clone(), cfg.service.clone()] {
+        if field.is_empty() {
+            fail .InvalidConfig("invalid AWS signing region or service")
+        }
+        for i in 0u64..field.len() {
+            let b = field.byte(i)
+            if !is_ascii_alnum_byte(b) && b != 45 {
+                fail .InvalidConfig("invalid AWS signing region or service")
+            }
+        }
+    }
+    if cfg.port == 0 {
+        fail .InvalidConfig("invalid AWS signing port")
+    }
+    if cfg.max_body_bytes > 16 * 1024 * 1024 {
+        fail .InvalidConfig("AWS signing body limit exceeds 16 MiB")
+    }
+    cfg.access_key_id.validate()?
+    cfg.secret_access_key.validate()?
+    if cfg.session_token is .Some(tok) {
+        tok.validate()?
+    }
+}
+
+pub struct AwsSigV4Signer {
+    pub config: AwsSigV4Config
+    priv access_key_id: str
+    priv secret_access_key: str
+    priv session_token: Option<str>
+}
+
+pub fn AwsSigV4Config.compile(
+    cfg: AwsSigV4Config,
+    env: Map<str, str>,
+) -> AwsSigV4Signer needs { std.sys.Fs } fails { NetworkProxyError } {
+    cfg.validate()?
+    let ak = cfg.access_key_id.resolve(env)?
+    let sk = cfg.secret_access_key.resolve(env)?
+    let st: Option<str> = if cfg.session_token is .Some(src) {
+        .Some(src.resolve(env)?)
+    } else {
+        .None
+    }
+    AwsSigV4Signer {
+        config: cfg.clone(),
+        access_key_id: move ak,
+        secret_access_key: move sk,
+        session_token: move st,
+    }
+}
+
+pub fn validate_aws_guest_placeholders(signers: [AwsSigV4Signer]) fails { NetworkProxyError } {
+    for signer in signers {
+        let placeholders = Vec.new<str>()
+        placeholders.push(AWS_DUMMY_SECRET.clone())
+        placeholders.push(AWS_DUMMY_TOKEN.clone())
+        for other in signers {
+            placeholders.push(other.config.placeholder_access_key_id.clone())
+        }
+        for ph in placeholders {
+            if ph.contains(signer.access_key_id) || ph.contains(signer.secret_access_key) {
+                fail .InvalidConfig("AWS guest placeholders overlap a real credential")
+            }
+            if signer.session_token is .Some(st) {
+                if ph.contains(st) {
+                    fail .InvalidConfig("AWS guest placeholders overlap a real credential")
+                }
+            }
+        }
+    }
+}
+
+pub fn unsupported_aws_signing_headers(headers: [(str, str)]) -> bool {
+    if !supported_transfer_framing(headers) || is_amazon_event_stream(headers) {
+        return true
+    }
+    for h in headers {
+        let kl = std.text.ascii_lower_str(h.0)
+        if kl == "trailer" || kl == "x-amz-trailer" || kl == "x-amz-decoded-content-length" {
+            return true
+        }
+        if kl == "content-encoding" {
+            let parts = std.text.split(h.1, ",")
+            for p in parts {
+                if str_eq_ignore_ascii_case(p.trim().clone(), "aws-chunked") {
+                    return true
+                }
+            }
+        }
+        if kl == "x-amz-content-sha256" && h.1.starts_with("STREAMING-") {
+            return true
+        }
+    }
+    false
+}
+
+priv fn hmac_sha256_str(key: [u8], msg: str) -> [u8; 32] {
+    std.crypto.hmac_sha256(key, std.bytes.of_str(msg).view_of())
+}
+
+/// Computes an AWS SigV4 Authorization header over a canonicalized request.
+pub fn AwsSigV4Signer.sign_request(
+    signer: AwsSigV4Signer,
+    method: str,
+    canonical_uri: str,
+    canonical_query: str,
+    amz_date: str,
+    signed_headers: [str],
+    headers: [(str, str)],
+    payload_hash: str,
+) -> str fails { NetworkProxyError } {
+    if amz_date.len() != 16 {
+        fail .InvalidInput("invalid AWS signing date")
+    }
+    let date_stamp = amz_date[0..8].clone()
+    let sorted_names = Vec.with_capacity<str>(signed_headers.len)
+    for sh in signed_headers { sorted_names.push(std.text.ascii_lower_str(sh)) }
+    sorted_names.sort()
+    let canonical_headers = ""
+    let signed_list = ""
+    for i in 0u64..sorted_names.len() {
+        let name = sorted_names[i]
+        if i > 0 { signed_list.push(";") }
+        signed_list.push(name)
+        let vals = Vec.new<str>()
+        for h in headers {
+            if std.text.ascii_lower_str(h.0) == name {
+                vals.push(h.1.trim().clone())
+            }
+        }
+        let joined = ""
+        for j in 0u64..vals.len() {
+            if j > 0 { joined.push(",") }
+            joined.push(vals[j])
+        }
+        canonical_headers.push(name)
+        canonical_headers.push(":")
+        canonical_headers.push(joined)
+        canonical_headers.push("\n")
+    }
+    let canonical_req = "$method\n$canonical_uri\n$canonical_query\n$canonical_headers\n$signed_list\n$payload_hash"
+    let canonical_req_hash = sha256_hex_str(canonical_req)
+    let scope = "$date_stamp/${signer.config.r#region}/${signer.config.service}/aws4_request"
+    let string_to_sign = "AWS4-HMAC-SHA256\n$amz_date\n$scope\n$canonical_req_hash"
+    let k_secret = std.bytes.of_str("AWS4${signer.secret_access_key}")
+    let k_date = hmac_sha256_str(k_secret.view_of(), date_stamp)
+    let k_region = hmac_sha256_str(k_date, signer.config.r#region)
+    let k_service = hmac_sha256_str(k_region, signer.config.service)
+    let k_signing = hmac_sha256_str(k_service, "aws4_request")
+    let sig = hex_encode_lower(hmac_sha256_str(k_signing, string_to_sign))
+    "AWS4-HMAC-SHA256 Credential=${signer.access_key_id}/$scope, SignedHeaders=$signed_list, Signature=$sig"
+}
+
+// ============ Body Secret Substitution ============
+
+pub const MAX_SUBSTITUTION_SEARCH_BYTES: u64 = 256 * 1024 * 1024
+
+@derive(std.Eq, std.Json)
+@std.Json(deny_unknown_fields)
+pub struct BodySecretReplacement {
+    pub placeholder: str
+    pub secret: ProxySecretSource
+}
+
+@derive(std.Eq, std.Json)
+@std.Json(deny_unknown_fields)
+pub struct BodySecretSubstitutionConfig {
+    pub replacements: Vec<BodySecretReplacement>
+    pub port: u16 = 443
+    pub max_body_bytes: u64 = 8388608
+}
+
+pub fn BodySecretSubstitutionConfig.validate(cfg: BodySecretSubstitutionConfig) fails { NetworkProxyError } {
+    if cfg.port == 0
+        || cfg.max_body_bytes > 16 * 1024 * 1024
+        || cfg.replacements.is_empty()
+        || cfg.replacements.len() > 32 {
+        fail .InvalidConfig("invalid body substitution port, bindings, or limit (maximum 16 MiB)")
+    }
+    for i in 0u64..cfg.replacements.len() {
+        let rep = cfg.replacements[i]
+        if rep.placeholder.len() < 16 || rep.placeholder.len() > 256 {
+            fail .InvalidConfig("body placeholders must be opaque ASCII markers of 16 to 256 bytes")
+        }
+        for k in 0u64..rep.placeholder.len() {
+            if rep.placeholder.byte(k) > 127 {
+                fail .InvalidConfig("body placeholders must be opaque ASCII markers of 16 to 256 bytes")
+            }
+        }
+        rep.secret.validate()?
+        for prev_idx in 0u64..i {
+            let prev = cfg.replacements[prev_idx].placeholder
+            if prev.contains(rep.placeholder) || rep.placeholder.contains(prev) {
+                fail .InvalidConfig("body substitution bindings overlap")
+            }
+        }
+    }
+}
+
+pub fn body_substitution_headers_supported(headers: [(str, str)]) -> bool {
+    if !supported_transfer_framing(headers) || is_amazon_event_stream(headers) {
+        return false
+    }
+    for h in headers {
+        let kl = std.text.ascii_lower_str(h.0)
+        if kl == "content-encoding" {
+            let parts = std.text.split(h.1, ",")
+            for p in parts {
+                if !str_eq_ignore_ascii_case(p.trim().clone(), "identity") {
+                    return false
+                }
+            }
+        }
+        if kl == "trailer" || kl == "x-amz-trailer" || kl == "x-amz-decoded-content-length"
+            || kl == "content-md5" || kl == "digest" || kl == "content-digest"
+            || kl == "repr-digest" || kl == "x-amz-content-sha256"
+            || kl.starts_with("x-amz-checksum-") {
+            return false
+        }
+    }
+    true
+}
+
+pub struct BodySecretSubstitution {
+    pub config: BodySecretSubstitutionConfig
+    priv secrets: Vec<Vec<u8>>
+}
+
+pub fn BodySecretSubstitutionConfig.compile(
+    cfg: BodySecretSubstitutionConfig,
+    env: Map<str, str>,
+) -> BodySecretSubstitution needs { std.sys.Fs } fails { NetworkProxyError } {
+    cfg.validate()?
+    let secrets = Vec.with_capacity<Vec<u8>>(cfg.replacements.len())
+    for rep in cfg.replacements {
+        let secret = rep.secret.resolve(env)?
+        if secret.len() > cfg.max_body_bytes {
+            fail .InvalidConfig("body substitution secret exceeds limit or contains a placeholder")
+        }
+        for binding in cfg.replacements {
+            if secret.contains(binding.placeholder) {
+                fail .InvalidConfig("body substitution secret exceeds limit or contains a placeholder")
+            }
+        }
+        let sbytes = Vec.with_capacity<u8>(secret.len())
+        for i in 0u64..secret.len() { sbytes.push(secret.byte(i)) }
+        secrets.push(move sbytes)
+    }
+    BodySecretSubstitution { config: cfg.clone(), secrets: move secrets }
+}
+
+priv fn bytes_eq_at(haystack: [u8], offset: u64, needle: str) -> bool {
+    if offset + needle.len() > haystack.len { return false }
+    for i in 0u64..needle.len() {
+        if haystack[offset + i] != needle.byte(i) { return false }
+    }
+    true
+}
+
+/// Apply bounded, non-recursive byte-exact placeholder substitution.
+pub fn BodySecretSubstitution.apply_bytes(
+    sub: BodySecretSubstitution,
+    scheme: str,
+    port: u16,
+    headers: [(str, str)],
+    body: [u8],
+) -> Vec<u8> fails { NetworkProxyError } {
+    if scheme != "https" || port != sub.config.port {
+        fail .PolicyDenied("body substitution requires its configured HTTPS port")
+    }
+    if !body_substitution_headers_supported(headers) {
+        fail .PolicyDenied("body substitution does not support encoded, streaming-signed, or integrity-protected payloads")
+    }
+    if body.len > sub.config.max_body_bytes {
+        fail .PolicyDenied("body substitution exceeds limit")
+    }
+    if !content_length_matches(headers, body.len) {
+        fail .PolicyDenied("body substitution content length does not match the request body")
+    }
+    let search_work: u64 = 0
+    for binding in sub.config.replacements {
+        let plen = binding.placeholder.len()
+        let windows = if body.len >= plen { body.len - plen + 1 } else { 0u64 }
+        if plen > 0 && windows > MAX_SUBSTITUTION_SEARCH_BYTES / plen {
+            fail .PolicyDenied("body substitution search exceeds work limit")
+        }
+        let add = windows * plen
+        if search_work > MAX_SUBSTITUTION_SEARCH_BYTES - add {
+            fail .PolicyDenied("body substitution search exceeds work limit")
+        }
+        search_work += add
+    }
+    let matches = Vec.new<(u64, u64, u64)>()
+    for idx in 0u64..sub.config.replacements.len() {
+        let ph = sub.config.replacements[idx].placeholder
+        let plen = ph.len()
+        if body.len < plen { continue }
+        let limit = body.len - plen + 1
+        for off in 0u64..limit {
+            if bytes_eq_at(body, off, ph) {
+                if matches.len() >= 65_536 {
+                    fail .PolicyDenied("too many body substitution occurrences")
+                }
+                matches.push((off, off + plen, idx))
+            }
+        }
+    }
+    matches.sort_by(|a: (u64, u64, u64), b: (u64, u64, u64)| -> std.Ordering {
+        if a.0 != b.0 { return a.0.cmp(b.0) }
+        if a.1 != b.1 { return a.1.cmp(b.1) }
+        a.2.cmp(b.2)
+    })
+    let cursor: u64 = 0
+    let out_size: u64 = body.len
+    for m in matches {
+        if m.0 < cursor {
+            fail .PolicyDenied("body substitution matches overlap")
+        }
+        let removed = m.1 - m.0
+        let added = sub.secrets[m.2].len()
+        if added > removed {
+            let delta = added - removed
+            if out_size > sub.config.max_body_bytes || delta > sub.config.max_body_bytes - out_size {
+                fail .PolicyDenied("expanded body substitution exceeds limit")
+            }
+            out_size += delta
+        } else {
+            out_size -= (removed - added)
+        }
+        cursor = m.1
+    }
+    if out_size > sub.config.max_body_bytes {
+        fail .PolicyDenied("expanded body substitution exceeds limit")
+    }
+    let out = Vec.with_capacity<u8>(out_size)
+    cursor = 0
+    for m in matches {
+        for i in cursor..m.0 { out.push(body[i]) }
+        let sec = sub.secrets[m.2]
+        for i in 0u64..sec.len() { out.push(sec[i]) }
+        cursor = m.1
+    }
+    for i in cursor..body.len { out.push(body[i]) }
+    move out
+}
+
+// ============ MITM Hook Config, Glob Matcher & Evaluation ============
+
+pub const HOOK_PATTERN_PREFIX: str = "pattern:"
+pub const HOOK_LITERAL_PREFIX: str = "literal:"
+
+@derive(std.Eq, std.Json)
+@std.Json(deny_unknown_fields)
+pub struct InjectedHeaderConfig {
+    pub placeholder: Option<str> = .None
+    pub name: str = ""
+    pub secret_env_var: Option<str> = .None
+    pub secret_file: Option<str> = .None
+    pub prefix: Option<str> = .None
+}
+
+pub fn InjectedHeaderConfig.default() -> InjectedHeaderConfig { InjectedHeaderConfig {} }
+
+@derive(std.Eq, std.Json)
+@std.Json(transparent)
+pub struct MitmHookBodyConfig {
+    pub value: std.json.Value
+}
+
+@derive(std.Eq, std.Json)
+@std.Json(deny_unknown_fields)
+pub struct MitmHookMatchConfig {
+    pub schemes: Vec<str> = []
+    pub ports: Vec<u16> = []
+    pub methods: Vec<str> = []
+    pub path_prefixes: Vec<str> = []
+    pub query: Map<str, Vec<str>> = Map.new<str, Vec<str>>()
+    pub headers: Map<str, Vec<str>> = Map.new<str, Vec<str>>()
+    pub body: Option<MitmHookBodyConfig> = .None
+}
+
+pub fn MitmHookMatchConfig.default() -> MitmHookMatchConfig { MitmHookMatchConfig {} }
+
+@derive(std.Eq, std.Json)
+@std.Json(deny_unknown_fields)
+pub struct MitmHookActionsConfig {
+    pub body_secret_substitution: Option<BodySecretSubstitutionConfig> = .None
+    pub aws_sigv4: Option<AwsSigV4Config> = .None
+    pub strip_request_headers: Vec<str> = []
+    pub inject_request_headers: Vec<InjectedHeaderConfig> = []
+}
+
+pub fn MitmHookActionsConfig.default() -> MitmHookActionsConfig { MitmHookActionsConfig {} }
+
+@derive(std.Eq, std.Json)
+@std.Json(deny_unknown_fields)
+pub struct MitmHookConfig {
+    pub host: str = ""
+    @std.Json(rename: "match") pub matcher: MitmHookMatchConfig = MitmHookMatchConfig {}
+    pub actions: MitmHookActionsConfig = MitmHookActionsConfig {}
+}
+
+pub fn MitmHookConfig.default() -> MitmHookConfig { MitmHookConfig {} }
+
+/// Validates glob syntax matching `globset::GlobBuilder` with `backslash_escape(true)`.
+pub fn validate_glob_syntax(pattern: str) fails { NetworkProxyError } {
+    let i: u64 = 0
+    let len = pattern.len()
+    let brace_depth: u64 = 0
+    while i < len {
+        let b = pattern.byte(i)
+        if b == 92 { // backslash escape
+            if i + 1 >= len {
+                fail .InvalidPattern("invalid glob pattern \"$pattern\": trailing backslash")
+            }
+            i += 2
+            continue
+        }
+        if b == 91 { // '[' character class
+            i += 1
+            if i < len && (pattern.byte(i) == 33 || pattern.byte(i) == 94) { i += 1 }
+            if i < len && pattern.byte(i) == 93 { i += 1 }
+            let closed = false
+            while i < len {
+                if pattern.byte(i) == 92 && i + 1 < len {
+                    i += 2
+                    continue
+                }
+                if pattern.byte(i) == 93 {
+                    closed = true
+                    i += 1
+                    break
+                }
+                i += 1
+            }
+            if !closed {
+                fail .InvalidPattern("invalid glob pattern \"$pattern\": unclosed character class")
+            }
+            continue
+        }
+        if b == 123 { brace_depth += 1 }
+        else if b == 125 {
+            if brace_depth == 0 {
+                fail .InvalidPattern("invalid glob pattern \"$pattern\": unopened brace")
+            }
+            brace_depth -= 1
+        }
+        i += 1
+    }
+    if brace_depth != 0 {
+        fail .InvalidPattern("invalid glob pattern \"$pattern\": unclosed brace")
+    }
+}
+
+/// Glob matcher supporting `*`, `**`, `?`, `[...]` (with `!`/`^` negation & ranges), and `\` escapes.
+/// When `literal_separator` is true, `*` and `?` do not cross `/`, while `**` does.
+pub fn glob_is_match(pattern: str, text: str, literal_separator: bool) -> bool {
+    glob_match_at(pattern, 0, text, 0, literal_separator)
+}
+
+priv fn glob_match_class(pattern: str, start: u64, ch: u8) -> (bool, u64) {
+    let i = start
+    let len = pattern.len()
+    let negate = false
+    if i < len && (pattern.byte(i) == 33 || pattern.byte(i) == 94) {
+        negate = true
+        i += 1
+    }
+    let matched = false
+    let first = true
+    while i < len {
+        let c = pattern.byte(i)
+        if c == 93 && !first {
+            let ok = if negate { !matched } else { matched }
+            return (ok, i + 1)
+        }
+        first = false
+        let low = c
+        if c == 92 && i + 1 < len {
+            low = pattern.byte(i + 1)
+            i += 2
+        } else {
+            i += 1
+        }
+        if i + 1 < len && pattern.byte(i) == 45 && pattern.byte(i + 1) != 93 {
+            i += 1
+            let high = pattern.byte(i)
+            if high == 92 && i + 1 < len {
+                high = pattern.byte(i + 1)
+                i += 2
+            } else {
+                i += 1
+            }
+            if ch >= low && ch <= high { matched = true }
+        } else if ch == low {
+            matched = true
+        }
+    }
+    (false, len)
+}
+
+priv fn glob_match_at(pattern: str, pi: u64, text: str, ti: u64, lit_sep: bool) -> bool {
+    let plen = pattern.len()
+    let tlen = text.len()
+    let p = pi
+    let t = ti
+    while p < plen {
+        let c = pattern.byte(p)
+        if c == 42 {
+            // Check for `**`
+            let is_double = p + 1 < plen && pattern.byte(p + 1) == 42
+            if is_double {
+                while p < plen && pattern.byte(p) == 42 { p += 1 }
+                if p == plen { return true }
+                // `/**/` can match `/` (zero intermediate segments)
+                if p < plen && pattern.byte(p) == 47 && t < tlen && text.byte(t) == 47 {
+                    if glob_match_at(pattern, p + 1, text, t + 1, lit_sep) { return true }
+                }
+                let k = t
+                while k <= tlen {
+                    if glob_match_at(pattern, p, text, k, lit_sep) { return true }
+                    k += 1
+                }
+                return false
+            } else {
+                p += 1
+                let k = t
+                while k <= tlen {
+                    if glob_match_at(pattern, p, text, k, lit_sep) { return true }
+                    if k < tlen && lit_sep && text.byte(k) == 47 { break }
+                    k += 1
+                }
+                return false
+            }
+        } else if c == 63 {
+            if t >= tlen { return false }
+            if lit_sep && text.byte(t) == 47 { return false }
+            p += 1
+            t += 1
+        } else if c == 91 {
+            if t >= tlen { return false }
+            let ch = text.byte(t)
+            if lit_sep && ch == 47 { return false }
+            let res = glob_match_class(pattern, p + 1, ch)
+            if !res.0 { return false }
+            p = res.1
+            t += 1
+        } else if c == 92 {
+            if p + 1 >= plen || t >= tlen { return false }
+            if pattern.byte(p + 1) != text.byte(t) { return false }
+            p += 2
+            t += 1
+        } else {
+            if t >= tlen || c != text.byte(t) { return false }
+            p += 1
+            t += 1
+        }
+    }
+    t == tlen
+}
+
+@derive(std.Eq)
+pub enum PathMatcher {
+    Prefix(str),
+    Glob(str),
+}
+
+pub fn PathMatcher.matches(m: PathMatcher, candidate: str) -> bool {
+    match m {
+        .Prefix(prefix) => candidate.starts_with(prefix),
+        .Glob(pat) => glob_is_match(pat, candidate, true),
+    }
+}
+
+@derive(std.Eq)
+pub enum ValueMatcher {
+    Exact(str),
+    Glob(str),
+}
+
+pub fn ValueMatcher.matches(m: ValueMatcher, candidate: str) -> bool {
+    match m {
+        .Exact(val) => val == candidate,
+        .Glob(pat) => glob_is_match(pat, candidate, false),
+    }
+}
+
+priv fn compile_path_matcher_one(raw: str) -> PathMatcher fails { NetworkProxyError } {
+    if raw.starts_with(HOOK_LITERAL_PREFIX) {
+        let lit = raw[HOOK_LITERAL_PREFIX.len()..raw.len()].clone()
+        if lit.is_empty() { fail .InvalidConfig("path_prefixes must not contain empty entries") }
+        return .Prefix(move lit)
+    }
+    if raw.starts_with(HOOK_PATTERN_PREFIX) {
+        let pat = raw[HOOK_PATTERN_PREFIX.len()..raw.len()].clone()
+        if pat.is_empty() { fail .InvalidConfig("glob pattern must not be empty") }
+        validate_glob_syntax(pat)?
+        return .Glob(move pat)
+    }
+    if raw.is_empty() { fail .InvalidConfig("path_prefixes must not contain empty entries") }
+    .Prefix(raw.clone())
+}
+
+priv fn compile_value_matcher_one(raw: str) -> ValueMatcher fails { NetworkProxyError } {
+    if raw.starts_with(HOOK_LITERAL_PREFIX) {
+        return .Exact(raw[HOOK_LITERAL_PREFIX.len()..raw.len()].clone())
+    }
+    if raw.starts_with(HOOK_PATTERN_PREFIX) {
+        let pat = raw[HOOK_PATTERN_PREFIX.len()..raw.len()].clone()
+        if pat.is_empty() { fail .InvalidConfig("glob pattern must not be empty") }
+        validate_glob_syntax(pat)?
+        return .Glob(move pat)
+    }
+    .Exact(raw.clone())
+}
+
+priv fn normalize_hook_method(raw: str) -> str fails { NetworkProxyError } {
+    let m = raw.trim()
+    if m.is_empty() { fail .InvalidConfig("methods must not contain empty entries") }
+    for std_m in ["GET", "HEAD", "POST", "PUT", "DELETE", "CONNECT", "OPTIONS", "TRACE", "PATCH"] {
+        if str_eq_ignore_ascii_case(m.clone(), std_m) {
+            return std_m.clone()
+        }
+    }
+    m.clone()
+}
+
+pub fn validate_mitm_hook_configs(mitm: bool, hooks: [MitmHookConfig]) fails { NetworkProxyError } {
+    if hooks.is_empty() { return }
+    if !mitm {
+        fail .InvalidConfig("network.mitm_hooks requires network.mitm = true")
+    }
+    for hook in hooks {
+        let host = normalize_host(hook.host)
+        if host.is_empty() {
+            fail .InvalidConfig("host must not be empty")
+        }
+        if str_contains_byte(host, 42) {
+            fail .InvalidConfig("MITM hook hosts must be exact hosts and cannot contain wildcards")
+        }
+        for s in hook.matcher.schemes {
+            if !str_eq_ignore_ascii_case(s, "http") && !str_eq_ignore_ascii_case(s, "https") {
+                fail .InvalidConfig("MITM hook schemes must be HTTP/HTTPS and ports must be nonzero")
+            }
+        }
+        for p in hook.matcher.ports {
+            if p == 0 {
+                fail .InvalidConfig("MITM hook schemes must be HTTP/HTTPS and ports must be nonzero")
+            }
+        }
+        if hook.matcher.methods.is_empty() {
+            fail .InvalidConfig("mitm_hooks.match.methods must not be empty")
+        }
+        for m in hook.matcher.methods {
+            let _ = normalize_hook_method(m)?
+        }
+        if hook.matcher.path_prefixes.is_empty() {
+            fail .InvalidConfig("mitm_hooks.match.path_prefixes must not be empty")
+        }
+        for pp in hook.matcher.path_prefixes {
+            let _ = compile_path_matcher_one(pp)?
+        }
+        if hook.matcher.body is .Some(_) {
+            fail .InvalidConfig("mitm_hooks.match.body is reserved for a future release and is not yet supported")
+        }
+        for qk in hook.matcher.query.keys() {
+            if qk.is_empty() { fail .InvalidConfig("query keys must not be empty") }
+            let .Some(vals) = hook.matcher.query.lookup(qk) else { continue }
+            if vals.is_empty() {
+                fail .InvalidConfig("query key must list at least one allowed value")
+            }
+            for v in vals { let _ = compile_value_matcher_one(v)? }
+        }
+        for hk in hook.matcher.headers.keys() {
+            if !is_valid_http_header_name(hk) {
+                fail .InvalidConfig("invalid header name: $hk")
+            }
+            let .Some(vals) = hook.matcher.headers.lookup(hk) else { continue }
+            for v in vals { let _ = compile_value_matcher_one(v)? }
+        }
+        for sh in hook.actions.strip_request_headers {
+            if !is_valid_http_header_name(sh) {
+                fail .InvalidConfig("invalid header name: $sh")
+            }
+        }
+        if hook.actions.aws_sigv4 is .Some(sig) {
+            sig.validate()?
+        }
+        if hook.actions.body_secret_substitution is .Some(sub) {
+            sub.validate()?
+        }
+        for inj in hook.actions.inject_request_headers {
+            if !is_valid_http_header_name(inj.name) {
+                fail .InvalidConfig("invalid header name: ${inj.name}")
+            }
+            let lower_name = std.text.ascii_lower_str(inj.name)
+            if lower_name == "user-agent" {
+                fail .InvalidConfig("proxy secrets cannot be injected into User-Agent")
+            }
+            if inj.placeholder is .Some(ph) {
+                if ph.is_empty()
+                    || lower_name == "host"
+                    || lower_name == "content-length"
+                    || lower_name == "transfer-encoding"
+                    || lower_name == "connection"
+                    || lower_name == "trailer"
+                    || lower_name == "upgrade"
+                    || !is_valid_http_header_value(ph) {
+                    fail .InvalidConfig("invalid secret substitution header or placeholder")
+                }
+            }
+            let has_env = inj.secret_env_var is .Some(_)
+            let has_file = inj.secret_file is .Some(_)
+            if has_env == has_file {
+                fail .InvalidConfig("expected exactly one of secret_env_var or secret_file")
+            }
+            if inj.secret_env_var is .Some(ev) {
+                if ev.trim().is_empty() {
+                    fail .InvalidConfig("secret_env_var must not be empty")
+                }
+            }
+            if inj.secret_file is .Some(sf) {
+                if sf.trim().is_empty() || !std.path.is_abs(sf) {
+                    fail .InvalidConfig("secret_file must be an absolute path")
+                }
+            }
+        }
+    }
+}
+
+@derive(std.Eq)
+pub struct MitmHookOrigin {
+    pub scheme: str
+    pub port: u16
+}
+
+@derive(std.Eq)
+pub struct QueryConstraint {
+    pub name: str
+    pub allowed_values: Vec<ValueMatcher>
+}
+
+@derive(std.Eq)
+pub struct HeaderConstraint {
+    pub name: str
+    pub allowed_values: Vec<ValueMatcher>
+}
+
+@derive(std.Eq)
+pub struct ResolvedInjectedHeader {
+    pub placeholder: Option<str>
+    pub name: str
+    pub value: str
+}
+
+@derive(std.Eq)
+pub struct CompiledMitmHookActions {
+    pub strip_request_headers: Vec<str>
+    pub inject_request_headers: Vec<ResolvedInjectedHeader>
+}
+
+@derive(std.Eq)
+pub struct CompiledMitmHook {
+    pub host: str
+    pub schemes: Vec<str>
+    pub ports: Vec<u16>
+    pub methods: Vec<str>
+    pub path_prefixes: Vec<PathMatcher>
+    pub query: Vec<QueryConstraint>
+    pub headers: Vec<HeaderConstraint>
+    pub actions: CompiledMitmHookActions
+}
+
+@derive(std.Eq)
+pub enum HookEvaluation {
+    NoHooksForHost,
+    Matched { actions: CompiledMitmHookActions },
+    HookedHostNoMatch,
+}
+
+pub fn compile_mitm_hooks_with_env(
+    mitm: bool,
+    hooks: [MitmHookConfig],
+    env: Map<str, str>,
+) -> Map<str, Vec<CompiledMitmHook>> needs { std.sys.Fs } fails { NetworkProxyError } {
+    validate_mitm_hook_configs(mitm, hooks)?
+    let by_host = Map.new<str, Vec<CompiledMitmHook>>()
+    let aws_signers = Vec.new<AwsSigV4Signer>()
+    for hook in hooks {
+        let host = normalize_host(hook.host)
+        let schemes = Vec.new<str>()
+        for s in hook.matcher.schemes { schemes.push(std.text.ascii_lower_str(s)) }
+        let methods = Vec.new<str>()
+        for m in hook.matcher.methods { methods.push(normalize_hook_method(m)?) }
+        let paths = Vec.new<PathMatcher>()
+        for pp in hook.matcher.path_prefixes { paths.push(compile_path_matcher_one(pp)?) }
+        let qcs = Vec.new<QueryConstraint>()
+        let qkeys = hook.matcher.query.keys()
+        qkeys.sort()
+        for qk in qkeys {
+            if hook.matcher.query.lookup(qk) is .Some(vals) {
+                let vms = Vec.new<ValueMatcher>()
+                for v in vals { vms.push(compile_value_matcher_one(v)?) }
+                qcs.push(QueryConstraint { name: qk.clone(), allowed_values: move vms })
+            }
+        }
+        let hcs = Vec.new<HeaderConstraint>()
+        let hkeys = hook.matcher.headers.keys()
+        hkeys.sort()
+        for hk in hkeys {
+            if hook.matcher.headers.lookup(hk) is .Some(vals) {
+                let vms = Vec.new<ValueMatcher>()
+                for v in vals { vms.push(compile_value_matcher_one(v)?) }
+                hcs.push(HeaderConstraint { name: std.text.ascii_lower_str(hk), allowed_values: move vms })
+            }
+        }
+        let strips = Vec.new<str>()
+        for sh in hook.actions.strip_request_headers { strips.push(std.text.ascii_lower_str(sh)) }
+        let injects = Vec.new<ResolvedInjectedHeader>()
+        for inj in hook.actions.inject_request_headers {
+            let secret = if inj.secret_env_var is .Some(ev) {
+                let .Some(v) = env.lookup(ev) else { fail .InvalidConfig("missing required environment variable $ev") }
+                v.clone()
+            } else if inj.secret_file is .Some(sf) {
+                let bytes = std.sys.Fs.read(sf) catch { _ => fail .Io("failed to read proxy secret file") }
+                if bytes.len() > 65_536 { fail .InvalidConfig("proxy secret file exceeds 64 KiB") }
+                let text = std.text.from_utf8(bytes) catch { _ => fail .InvalidConfig("proxy secret file is not UTF-8") }
+                text.trim().clone()
+            } else {
+                fail .InvalidConfig("expected exactly one of secret_env_var or secret_file")
+            }
+            let prefix = inj.prefix ?? ""
+            let full_val = "$prefix$secret"
+            if !is_valid_http_header_value(full_val) {
+                fail .InvalidConfig("invalid value for injected header ${inj.name}")
+            }
+            injects.push(ResolvedInjectedHeader {
+                placeholder: inj.placeholder.clone(),
+                name: std.text.ascii_lower_str(inj.name),
+                value: move full_val,
+            })
+        }
+        if hook.actions.aws_sigv4 is .Some(sig_cfg) {
+            aws_signers.push(sig_cfg.compile(env)?)
+        }
+        if hook.actions.body_secret_substitution is .Some(sub_cfg) {
+            let _ = sub_cfg.compile(env)?
+        }
+        let compiled = CompiledMitmHook {
+            host: host.clone(),
+            schemes: move schemes,
+            ports: hook.matcher.ports.clone(),
+            methods: move methods,
+            path_prefixes: move paths,
+            query: move qcs,
+            headers: move hcs,
+            actions: CompiledMitmHookActions {
+                strip_request_headers: move strips,
+                inject_request_headers: move injects,
+            },
+        }
+        if by_host.lookup(host) is .Some(existing) {
+            let list = existing.clone()
+            list.push(move compiled)
+            by_host.insert(move host, move list)
+        } else {
+            by_host.insert(move host, [move compiled])
+        }
+    }
+    validate_aws_guest_placeholders(aws_signers)?
+    move by_host
+}
+
+priv fn parse_form_urlencoded_map(raw_query: str) -> Map<str, Vec<str>> {
+    let out = Map.new<str, Vec<str>>()
+    if raw_query.is_empty() { return move out }
+    let at: u64 = 0
+    while at < raw_query.len() {
+        let p = std.url.next_param(raw_query, mut at) catch { _ => break }
+        if out.lookup(p.key) is .Some(existing) {
+            let vals = existing.clone()
+            vals.push(p.value.clone())
+            out.insert(p.key.clone(), move vals)
+        } else {
+            out.insert(p.key.clone(), [p.value.clone()])
+        }
+    }
+    move out
+}
+
+pub fn evaluate_mitm_hooks(
+    hooks_by_host: Map<str, Vec<CompiledMitmHook>>,
+    host: str,
+    method: str,
+    path: str,
+    query: str,
+    headers: [(str, str)],
+    origin: MitmHookOrigin,
+) -> HookEvaluation {
+    let norm_host = normalize_host(host)
+    let .Some(hooks) = hooks_by_host.lookup(norm_host) else {
+        return .NoHooksForHost
+    }
+    let parsed_query = parse_form_urlencoded_map(query)
+    for hook in hooks {
+        if !hook.schemes.is_empty() {
+            let ok = false
+            for s in hook.schemes { if s == origin.scheme { ok = true; break } }
+            if !ok { continue }
+        }
+        if !hook.ports.is_empty() {
+            let ok = false
+            for p in hook.ports { if p == origin.port { ok = true; break } }
+            if !ok { continue }
+        }
+        let method_ok = false
+        for m in hook.methods { if m == method { method_ok = true; break } }
+        if !method_ok { continue }
+        if !is_safe_for_authorization(path) { continue }
+        let path_ok = false
+        for pm in hook.path_prefixes { if pm.matches(path) { path_ok = true; break } }
+        if !path_ok { continue }
+        let query_ok = true
+        for qc in hook.query {
+            let .Some(actual) = parsed_query.lookup(qc.name) else { query_ok = false; break }
+            if actual.len() != 1 { query_ok = false; break }
+            let val = actual[0]
+            let v_ok = false
+            for av in qc.allowed_values { if av.matches(val) { v_ok = true; break } }
+            if !v_ok { query_ok = false; break }
+        }
+        if !query_ok { continue }
+        let hdr_ok = true
+        for hc in hook.headers {
+            let vals = Vec.new<str>()
+            for h in headers {
+                if std.text.ascii_lower_str(h.0) == hc.name {
+                    vals.push(h.1.clone())
+                }
+            }
+            if vals.is_empty() { hdr_ok = false; break }
+            if hc.allowed_values.is_empty() { continue }
+            if vals.len() != 1 { hdr_ok = false; break }
+            let cand = vals[0]
+            let v_ok = false
+            for av in hc.allowed_values {
+                let is_exact = match av { .Exact(_) => true, .Glob(_) => false }
+                if (!str_contains_byte(cand, 44) || is_exact) && av.matches(cand) {
+                    v_ok = true
+                    break
+                }
+            }
+            if !v_ok { hdr_ok = false; break }
+        }
+        if !hdr_ok { continue }
+        return .Matched { actions: hook.actions.clone() }
+    }
+    .HookedHostNoMatch
+}
+
+// ============ JWT Presentation & JwtBearerGrant ============
+
+pub const MAX_SOURCE_JWT_BYTES: u64 = 16 * 1024
+pub const MAX_JWT_DISCLOSED_CLAIMS: u64 = 8
+pub const MAX_JWT_CLAIM_NAME_BYTES: u64 = 128
+pub const MAX_JWT_CLAIM_TEXT_BYTES: u64 = 256
+
+@derive(std.Eq)
+pub struct JwtProjection {
+    pub encoded_payload: str
+    pub authority_digest: str
+}
+
+/// Checks a raw JSON object byte slice for duplicate keys, `$serde_json::private::` keys,
+/// floats/negative-zero numbers in claims, matching `jwt_presentation.rs` strictly.
+priv fn json_skip_ws(bytes: [u8], mut at: u64) {
+    while at < bytes.len {
+        let b = bytes[at]
+        if b == 32 || b == 9 || b == 10 || b == 13 { at += 1 } else { break }
+    }
+}
+
+priv fn json_read_string(bytes: [u8], mut at: u64) -> Option<str> {
+    let start = at
+    if at >= bytes.len || bytes[at] != 34 { return .None }
+    at += 1
+    while at < bytes.len {
+        let b = bytes[at]
+        if b == 92 {
+            at += 2
+            if at > bytes.len { return .None }
+            continue
+        }
+        if b == 34 {
+            at += 1
+            let raw_s = std.text.from_utf8_slice(bytes[start..at]) catch { _ => return .None }
+            let decoded: str = std.json.decode<str>(raw_s) catch { _ => return .None }
+            return .Some(move decoded)
+        }
+        if b < 32 { return .None }
+        at += 1
+    }
+    .None
+}
+
+priv fn json_validate_value_strict(bytes: [u8], mut at: u64, allow_floats: bool, depth: u64) -> bool {
+    if depth > 64 { return false }
+    json_skip_ws(bytes, mut at)
+    if at >= bytes.len { return false }
+    let b = bytes[at]
+    if b == 34 {
+        return json_read_string(bytes, mut at) is .Some(_)
+    } else if b == 123 { // object
+        at += 1
+        json_skip_ws(bytes, mut at)
+        if at < bytes.len && bytes[at] == 125 { at += 1; return true }
+        let seen = Map.new<str, bool>()
+        loop {
+            json_skip_ws(bytes, mut at)
+            let .Some(key) = json_read_string(bytes, mut at) else { return false }
+            if key.starts_with("$$serde_json::private::") || seen.contains(key) {
+                return false
+            }
+            seen.insert(move key, true)
+            json_skip_ws(bytes, mut at)
+            if at >= bytes.len || bytes[at] != 58 { return false }
+            at += 1
+            if !json_validate_value_strict(bytes, mut at, allow_floats, depth + 1) { return false }
+            json_skip_ws(bytes, mut at)
+            if at >= bytes.len { return false }
+            if bytes[at] == 125 { at += 1; return true }
+            if bytes[at] != 44 { return false }
+            at += 1
+        }
+    } else if b == 91 { // array
+        at += 1
+        json_skip_ws(bytes, mut at)
+        if at < bytes.len && bytes[at] == 93 { at += 1; return true }
+        loop {
+            if !json_validate_value_strict(bytes, mut at, allow_floats, depth + 1) { return false }
+            json_skip_ws(bytes, mut at)
+            if at >= bytes.len { return false }
+            if bytes[at] == 93 { at += 1; return true }
+            if bytes[at] != 44 { return false }
+            at += 1
+        }
+    } else if b == 116 { // true
+        if at + 4 > bytes.len || !std.bytes.eq(bytes[at..at + 4], b"true") { return false }
+        at += 4
+        return true
+    } else if b == 102 { // false
+        if at + 5 > bytes.len || !std.bytes.eq(bytes[at..at + 5], b"false") { return false }
+        at += 5
+        return true
+    } else if b == 110 { // null
+        if at + 4 > bytes.len || !std.bytes.eq(bytes[at..at + 4], b"null") { return false }
+        at += 4
+        return true
+    } else if b == 45 || is_ascii_digit_byte(b) {
+        let start = at
+        let neg = b == 45
+        if neg { at += 1 }
+        if at >= bytes.len || !is_ascii_digit_byte(bytes[at]) { return false }
+        if bytes[at] == 48 {
+            at += 1
+        } else {
+            while at < bytes.len && is_ascii_digit_byte(bytes[at]) { at += 1 }
+        }
+        let is_float = false
+        if at < bytes.len && bytes[at] == 46 {
+            is_float = true
+            at += 1
+            if at >= bytes.len || !is_ascii_digit_byte(bytes[at]) { return false }
+            while at < bytes.len && is_ascii_digit_byte(bytes[at]) { at += 1 }
+        }
+        if at < bytes.len && (bytes[at] == 101 || bytes[at] == 69) {
+            is_float = true
+            at += 1
+            if at < bytes.len && (bytes[at] == 43 || bytes[at] == 45) { at += 1 }
+            if at >= bytes.len || !is_ascii_digit_byte(bytes[at]) { return false }
+            while at < bytes.len && is_ascii_digit_byte(bytes[at]) { at += 1 }
+        }
+        if !allow_floats {
+            if is_float { return false }
+            if neg && std.bytes.eq(bytes[start..at], b"-0") { return false }
+        }
+        return true
+    }
+    false
+}
+
+priv fn parse_strict_json_object(bytes: [u8], allow_floats: bool) -> Option<Map<str, std.json.Value>> {
+    let at: u64 = 0
+    json_skip_ws(bytes, mut at)
+    if at >= bytes.len || bytes[at] != 123 { return .None }
+    if !json_validate_value_strict(bytes, mut at, allow_floats, 0) { return .None }
+    json_skip_ws(bytes, mut at)
+    if at != bytes.len { return .None }
+    let raw_text = std.text.from_utf8_slice(bytes) catch { _ => return .None }
+    let val: std.json.Value = std.json.decode<std.json.Value>(raw_text) catch { _ => return .None }
+    match val {
+        .Object { keys, values } => {
+            let out = Map.new<str, std.json.Value>()
+            for i in 0u64..keys.len() {
+                out.insert(keys.get(i).clone(), values.get(i).clone())
+            }
+            .Some(move out)
+        },
+        _ => .None,
+    }
+}
+
+priv fn jwt_numeric_date(val: std.json.Value) -> Option<i64> {
+    match val {
+        .Number(num) => {
+            let n = std.num.parse_i64(num.text) catch { _ => return .None }
+            if n < -377705116800i64 || n > 253402300799i64 { return .None }
+            .Some(n)
+        },
+        _ => .None,
+    }
+}
+
+priv fn encode_canonical_json_value(val: std.json.Value, mut out: str) {
+    match val {
+        .Null => out.push("null"),
+        .Bool(b) => out.push(if b { "true" } else { "false" }),
+        .Number(num) => out.push(num.text),
+        .Str(s) => out.push(std.json.encode(s)),
+        .List { items } => {
+            out.push("[")
+            for i in 0u64..items.len() {
+                if i > 0 { out.push(",") }
+                encode_canonical_json_value(items.get(i), mut out)
+            }
+            out.push("]")
+        },
+        .Object { keys, values } => {
+            let map = Map.new<str, u64>()
+            for i in 0u64..keys.len() { map.insert(keys.get(i).clone(), i) }
+            let sorted = map.keys()
+            sorted.sort()
+            out.push("{")
+            for i in 0u64..sorted.len() {
+                if i > 0 { out.push(",") }
+                let k = sorted[i]
+                out.push(std.json.encode(k))
+                out.push(":")
+                if map.lookup(k) is .Some(idx) {
+                    encode_canonical_json_value(values.get(idx), mut out)
+                }
+            }
+            out.push("}")
+        },
+    }
+}
+
+priv fn encode_canonical_json_map(map: Map<str, std.json.Value>, mut out: str) {
+    let keys = map.keys()
+    keys.sort()
+    out.push("{")
+    for i in 0u64..keys.len() {
+        if i > 0 { out.push(",") }
+        let k = keys[i]
+        out.push(std.json.encode(k))
+        out.push(":")
+        if map.lookup(k) is .Some(v) {
+            encode_canonical_json_value(v, mut out)
+        }
+    }
+    out.push("}")
+}
+
+/// Parses and validates a trusted source JWT, returning `(expires_at, JwtProjection)` if valid.
+pub fn parse_source_jwt(
+    token: str,
+    disclose: [str],
+    now_unix_seconds: i64,
+) -> Option<(i64, JwtProjection)> {
+    if token.len() > MAX_SOURCE_JWT_BYTES || disclose.len > MAX_JWT_DISCLOSED_CLAIMS {
+        return .None
+    }
+    let p1 = std.text.split_once(token, ".") catch { _ => return .None }
+    let p2 = std.text.split_once(p1.after, ".") catch { _ => return .None }
+    let header_b64 = p1.before
+    let payload_b64 = p2.before
+    let sig_b64 = p2.after
+    if sig_b64.is_empty() { return .None }
+    let _ = std.enc.base64_decode_vec_with(sig_b64, .UrlNoPad, .Strict) catch { _ => return .None }
+    let header_bytes = std.enc.base64_decode_vec_with(header_b64, .UrlNoPad, .Strict) catch { _ => return .None }
+    let .Some(header) = parse_strict_json_object(header_bytes, true) else { return .None }
+    let .Some(alg_val) = header.lookup("alg") else { return .None }
+    let .Str(alg) = alg_val else { return .None }
+    if alg.is_empty() || str_eq_ignore_ascii_case(alg, "none") { return .None }
+    for i in 0u64..alg.len() {
+        if !is_ascii_graphic_byte(alg.byte(i)) { return .None }
+    }
+    if header.contains("crit") { return .None }
+    if header.lookup("b64") is .Some(b64_val) {
+        match b64_val {
+            .Bool(true) => {},
+            _ => return .None,
+        }
+    }
+    let payload_bytes = std.enc.base64_decode_vec_with(payload_b64, .UrlNoPad, .Strict) catch { _ => return .None }
+    let .Some(claims) = parse_strict_json_object(payload_bytes, false) else { return .None }
+    let .Some(exp_val) = claims.lookup("exp") else { return .None }
+    let .Some(expires_at) = jwt_numeric_date(exp_val) else { return .None }
+    if claims.lookup("nbf") is .Some(nbf_val) {
+        let .Some(not_before) = jwt_numeric_date(nbf_val) else { return .None }
+        if not_before > now_unix_seconds || not_before >= expires_at { return .None }
+    }
+    if claims.lookup("iat") is .Some(iat_val) {
+        if jwt_numeric_date(iat_val) is .None { return .None }
+    }
+    if claims.lookup("jti") is .Some(jti_val) {
+        match jti_val {
+            .Str(_) => {},
+            _ => return .None,
+        }
+    }
+    let stable = Map.new<str, std.json.Value>()
+    for k in claims.keys() {
+        if k == "exp" || k == "nbf" || k == "iat" || k == "jti" { continue }
+        if claims.lookup(k) is .Some(v) {
+            stable.insert(k.clone(), v.clone())
+        }
+    }
+    let disclosed = Map.new<str, std.json.Value>()
+    for name in disclose {
+        if name.is_empty() || name.len() > MAX_JWT_CLAIM_NAME_BYTES { return .None }
+        for i in 0u64..name.len() {
+            if !is_ascii_graphic_byte(name.byte(i)) { return .None }
+        }
+        if name == "access_token" || name == "refresh_token" || name == "id_token" || name == "client_secret" {
+            return .None
+        }
+        let .Some(val) = stable.lookup(name) else { return .None }
+        match val {
+            .Str(text) => {
+                if text.len() > MAX_JWT_CLAIM_TEXT_BYTES { return .None }
+                let enc = std.json.encode(text)
+                if enc.len() > MAX_JWT_CLAIM_TEXT_BYTES + 2 { return .None }
+                for i in 0u64..text.len() {
+                    let b = text.byte(i)
+                    if b != 32 && !is_ascii_graphic_byte(b) { return .None }
+                }
+            },
+            .Bool(_) => {},
+            .Number(_) => {},
+            _ => return .None,
+        }
+        if disclosed.contains(name) { return .None }
+        disclosed.insert(name.clone(), val.clone())
+    }
+    let disclosed_json = ""
+    encode_canonical_json_map(disclosed, mut disclosed_json)
+    let encoded_payload = std.enc.base64_str(std.bytes.of_str(disclosed_json).view_of(), .UrlNoPad)
+    let stable_json = ""
+    encode_canonical_json_map(stable, mut stable_json)
+    let authority_digest = sha256_hex_str(stable_json)
+    .Some((expires_at, JwtProjection { encoded_payload: move encoded_payload, authority_digest: move authority_digest }))
+}
+
+pub struct JwtBearerGrant {
+    priv alias: str
+    priv disclosed_claims: Vec<str>
+    priv projection: JwtProjection
+    priv generation: std.sync.Shared<std.sync.Atomic<u64>>
+    priv cached_token: std.sync.Shared<std.sync.Mutex<Option<(str, i64, u64)>>>
+}
+
+pub fn JwtBearerGrant.new(
+    initial_token: str,
+    disclosed_claims: [str],
+    now_unix_seconds: i64,
+) -> JwtBearerGrant needs { std.sys.Random } fails { NetworkProxyError } {
+    let .Some(parsed) = parse_source_jwt(initial_token, disclosed_claims, now_unix_seconds) else {
+        fail .InvalidInput("invalid host JWT or claim disclosure policy")
+    }
+    let expires_at = parsed.0
+    let projection = parsed.1
+    let header_json = "{\"typ\":\"JWT\",\"alg\":\"ES256\"}"
+    let header_b64 = std.enc.base64_str(std.bytes.of_str(header_json).view_of(), .UrlNoPad)
+    let rand_bytes = std.sys.Random.bytes(32) catch { _ => fail .Io("random entropy unavailable") }
+    let sentinel = std.enc.base64_str(rand_bytes, .UrlNoPad)
+    let alias = "$header_b64.${projection.encoded_payload}.$sentinel"
+    let cached: Option<(str, i64, u64)> = if expires_at > now_unix_seconds {
+        .Some((initial_token.clone(), expires_at, 1u64))
+    } else {
+        .None
+    }
+    let dclaims = Vec.with_capacity<str>(disclosed_claims.len)
+    for c in disclosed_claims { dclaims.push(c.clone()) }
+    JwtBearerGrant {
+        alias: move alias,
+        disclosed_claims: move dclaims,
+        projection: move projection,
+        generation: std.sync.Shared.new(std.sync.Atomic.new<u64>(1)),
+        cached_token: std.sync.Shared.new_mutex<Option<(str, i64, u64)>>(move cached),
+    }
+}
+
+pub fn JwtBearerGrant.alias(g: JwtBearerGrant) -> view str { g.alias }
+
+pub fn JwtBearerGrant.is_active(g: JwtBearerGrant) -> bool {
+    g.generation.with { a => a.load(.Acquire) } != 0
+}
+
+pub fn JwtBearerGrant.invalidate_access_token(g: JwtBearerGrant) {
+    let cur = g.generation.with { a => a.load(.Acquire) }
+    if cur != 0 {
+        let next = if cur == 18446744073709551615u64 { 0u64 } else { cur + 1 }
+        g.generation.with { a => a.store(next, .Release) }
+        g.cached_token.with_mutex { mut slot => slot = .None }
+    }
+}
+
+pub fn JwtBearerGrant.revoke(g: JwtBearerGrant) {
+    g.generation.with { a => a.store(0, .Release) }
+    g.cached_token.with_mutex { mut slot => slot = .None }
+}
+
+pub fn JwtBearerGrant.resolve_cached(g: JwtBearerGrant, now_unix_seconds: i64) -> Option<str> {
+    let gen = g.generation.with { a => a.load(.Acquire) }
+    if gen == 0 { return .None }
+    g.cached_token.with_mutex { slot =>
+        if slot is .Some(entry) {
+            if entry.2 == gen && entry.1 > now_unix_seconds {
+                return .Some("Bearer ${entry.0}")
+            }
+        }
+        .None
+    }
+}
+
+pub fn JwtBearerGrant.close(move g: JwtBearerGrant) {
+    std.sync.Shared.release_atomic(move g.generation)
+    std.sync.Shared.release_mutex(move g.cached_token)
+}
+
+// ============ Managed MITM CA Constants & Helpers ============
+
+pub const CUSTOM_CA_ENV_KEYS: [str; 11] = [
+    "CODEX_CA_CERTIFICATE",
+    "SSL_CERT_FILE",
+    "REQUESTS_CA_BUNDLE",
+    "CURL_CA_BUNDLE",
+    "NODE_EXTRA_CA_CERTS",
+    "GIT_SSL_CAINFO",
+    "CARGO_HTTP_CAINFO",
+    "PIP_CERT",
+    "BUNDLE_SSL_CA_CERT",
+    "npm_config_cafile",
+    "NPM_CONFIG_CAFILE",
+]
+
+pub const CHILD_ONLY_CA_ENV_KEYS: [str; 2] = [
+    "CLOUDSDK_CORE_CUSTOM_CA_CERTS_FILE",
+    "DENO_CERT",
+]
+
+priv fn is_generated_trust_bundle_in_dir(path: str, dir: str) -> bool needs { std.sys.Fs } {
+    let .Some(parent) = std.path.parent_view(path) else { return false }
+    if parent != dir { return false }
+    let file_name = std.path.file_name_view(path) ?? ""
+    if !file_name.starts_with("ca-bundle-") || !file_name.ends_with(".pem") {
+        return false
+    }
+    let expected_hash = file_name[10..file_name.len() - 4].clone()
+    if !is_ascii_lower_hex_64(expected_hash) { return false }
+    let bytes = std.sys.Fs.read(path) catch { _ => return false }
+    sha256_hex_bytes(bytes) == expected_hash
+}
+
+/// Returns whether `path` points at a current Codex-generated MITM CA bundle.
+pub fn is_managed_mitm_ca_trust_bundle_path(path: str) -> bool needs { std.sys.Env, std.sys.Fs, std.sys.Stdio } {
+    let home = @codex-utils-home-dir@.find_codex_home() catch { _ => return false }
+    let home_str = home.to_path_buf()
+    let proxy_dir = std.path.join(home_str, "proxy")
+    if is_generated_trust_bundle_in_dir(path, proxy_dir) { return true }
+    let ext_dir = std.path.join(proxy_dir, "external")
+    is_generated_trust_bundle_in_dir(path, ext_dir)
+}

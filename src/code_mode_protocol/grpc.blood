@@ -1,0 +1,1528 @@
+// Proto3 wire types and codecs for codex.code_mode.v1 (src/grpc/codex.code_mode.v1.proto).
+
+pub const MAX_IDENTIFIER_BYTES: u64 = 256
+pub const MAX_TOOL_CALL_ID_BYTES: u64 = 16384
+pub const RESULT_BUFFERED_FOR_NS_METADATA: str = "codex-code-mode-result-buffered-for-ns"
+
+@derive(std.Eq)
+pub struct ProtoDecodeError {
+    pub message: str
+}
+
+priv fn proto_err(msg: str) -> ProtoDecodeError {
+    ProtoDecodeError { message: msg.clone() }
+}
+
+// --- Low-level proto3 wire encoder/decoder primitives ---
+
+priv fn pb_write_varint(mut out: Vec<u8>, val: u64) {
+    let v = val
+    loop {
+        let byte = (v & 0x7f).to_u8()
+        v = v >> 7
+        if v == 0 {
+            out.push(byte)
+            break
+        }
+        out.push(byte | 0x80)
+    }
+}
+
+priv fn pb_write_tag(mut out: Vec<u8>, field_num: u64, wire_type: u64) {
+    pb_write_varint(mut out, (field_num << 3) | wire_type)
+}
+
+priv fn pb_write_fixed64_le(mut out: Vec<u8>, bits: u64) {
+    for i in 0..8u64 {
+        out.push(((bits >> (i * 8)) & 0xff).to_u8())
+    }
+}
+
+priv fn pb_write_double(mut out: Vec<u8>, field_num: u64, val: f64) {
+    let bits = val.to_bits()
+    if bits != 0 {
+        pb_write_tag(mut out, field_num, 1)
+        pb_write_fixed64_le(mut out, bits)
+    }
+}
+
+priv fn pb_write_uint64(mut out: Vec<u8>, field_num: u64, val: u64) {
+    if val != 0 {
+        pb_write_tag(mut out, field_num, 0)
+        pb_write_varint(mut out, val)
+    }
+}
+
+priv fn pb_write_opt_uint64(mut out: Vec<u8>, field_num: u64, val: Option<u64>) {
+    if val is .Some(v) {
+        pb_write_tag(mut out, field_num, 0)
+        pb_write_varint(mut out, v)
+    }
+}
+
+priv fn pb_write_uint32(mut out: Vec<u8>, field_num: u64, val: u32) {
+    if val != 0 {
+        pb_write_tag(mut out, field_num, 0)
+        pb_write_varint(mut out, val.to_u64())
+    }
+}
+
+priv fn pb_write_opt_uint32(mut out: Vec<u8>, field_num: u64, val: Option<u32>) {
+    if val is .Some(v) {
+        pb_write_tag(mut out, field_num, 0)
+        pb_write_varint(mut out, v.to_u64())
+    }
+}
+
+priv fn pb_write_i32_enum(mut out: Vec<u8>, field_num: u64, val: i32) {
+    if val != 0 {
+        pb_write_tag(mut out, field_num, 0)
+        pb_write_varint(mut out, val.to_i64().to_u64())
+    }
+}
+
+priv fn pb_write_opt_i32_enum(mut out: Vec<u8>, field_num: u64, val: Option<i32>) {
+    if val is .Some(v) {
+        pb_write_tag(mut out, field_num, 0)
+        pb_write_varint(mut out, v.to_i64().to_u64())
+    }
+}
+
+priv fn pb_write_bool(mut out: Vec<u8>, field_num: u64, val: bool) {
+    if val {
+        pb_write_tag(mut out, field_num, 0)
+        out.push(1)
+    }
+}
+
+priv fn pb_write_bytes_raw(mut out: Vec<u8>, field_num: u64, bytes: [u8]) {
+    pb_write_tag(mut out, field_num, 2)
+    pb_write_varint(mut out, bytes.len)
+    for b in bytes {
+        out.push(b)
+    }
+}
+
+priv fn pb_write_bytes(mut out: Vec<u8>, field_num: u64, bytes: [u8]) {
+    if bytes.len > 0 {
+        pb_write_bytes_raw(mut out, field_num, bytes)
+    }
+}
+
+priv fn pb_write_opt_bytes(mut out: Vec<u8>, field_num: u64, val: Option<Vec<u8>>) {
+    if val is .Some(bs) {
+        pb_write_bytes_raw(mut out, field_num, bs.view_of())
+    }
+}
+
+priv fn pb_write_str_raw(mut out: Vec<u8>, field_num: u64, s: str) {
+    pb_write_tag(mut out, field_num, 2)
+    pb_write_varint(mut out, s.len())
+    for i in 0..s.len() {
+        out.push(s.byte(i))
+    }
+}
+
+priv fn pb_write_str(mut out: Vec<u8>, field_num: u64, s: str) {
+    if !s.is_empty() {
+        pb_write_str_raw(mut out, field_num, s)
+    }
+}
+
+priv fn pb_write_opt_str(mut out: Vec<u8>, field_num: u64, val: Option<str>) {
+    if val is .Some(s) {
+        pb_write_str_raw(mut out, field_num, s)
+    }
+}
+
+priv fn pb_write_submsg(mut out: Vec<u8>, field_num: u64, encoded: [u8]) {
+    pb_write_bytes_raw(mut out, field_num, encoded)
+}
+
+priv fn pb_write_map_str_str(mut out: Vec<u8>, field_num: u64, map: Map<str, str>) {
+    let keys = Vec.new<str>()
+    for k in map.keys_view() {
+        keys.push(k.clone())
+    }
+    keys.sort()
+    for i in 0..keys.len() {
+        let k = keys[i]
+        let v = map.lookup(k) ?? ""
+        let entry = Vec.new<u8>()
+        pb_write_str(mut entry, 1, k)
+        pb_write_str(mut entry, 2, v)
+        pb_write_submsg(mut out, field_num, entry.view_of())
+    }
+}
+
+priv fn pb_read_varint(bytes: [u8], mut pos: u64) -> u64 fails { ProtoDecodeError } {
+    let result: u64 = 0
+    let shift: u64 = 0
+    loop {
+        if pos >= bytes.len {
+            fail proto_err("unexpected EOF reading varint")
+        }
+        let b = bytes[pos]
+        pos += 1
+        if shift >= 64 {
+            fail proto_err("varint overflow")
+        }
+        if shift == 63 && (b & 0x7f) > 1 {
+            fail proto_err("varint overflow")
+        }
+        result |= ((b & 0x7f).to_u64() << shift)
+        if (b & 0x80) == 0 {
+            return result
+        }
+        shift += 7
+    }
+}
+
+priv fn pb_read_tag(bytes: [u8], mut pos: u64) -> (u64, u64) fails { ProtoDecodeError } {
+    let tag = pb_read_varint(bytes, mut pos)?
+    let field_num = tag >> 3
+    let wire_type = tag & 7
+    if field_num == 0 {
+        fail proto_err("invalid field number 0")
+    }
+    (field_num, wire_type)
+}
+
+priv fn pb_read_fixed64_le(bytes: [u8], mut pos: u64) -> u64 fails { ProtoDecodeError } {
+    if pos + 8 > bytes.len {
+        fail proto_err("unexpected EOF reading fixed64")
+    }
+    let bits: u64 = 0
+    for i in 0..8u64 {
+        bits |= (bytes[pos + i].to_u64() << (i * 8))
+    }
+    pos += 8
+    bits
+}
+
+priv fn pb_read_double(bytes: [u8], mut pos: u64, wire_type: u64) -> f64 fails { ProtoDecodeError } {
+    if wire_type != 1 { fail proto_err("expected wire type 1 for double") }
+    std.f64.from_bits(pb_read_fixed64_le(bytes, mut pos)?)
+}
+
+priv fn pb_read_uint64(bytes: [u8], mut pos: u64, wire_type: u64) -> u64 fails { ProtoDecodeError } {
+    if wire_type != 0 { fail proto_err("expected wire type 0 for uint64") }
+    pb_read_varint(bytes, mut pos)?
+}
+
+priv fn pb_read_uint32(bytes: [u8], mut pos: u64, wire_type: u64) -> u32 fails { ProtoDecodeError } {
+    if wire_type != 0 { fail proto_err("expected wire type 0 for uint32") }
+    let v = pb_read_varint(bytes, mut pos)?
+    (v & 0xffffffff).to_u32()
+}
+
+priv fn pb_read_i32(bytes: [u8], mut pos: u64, wire_type: u64) -> i32 fails { ProtoDecodeError } {
+    if wire_type != 0 { fail proto_err("expected wire type 0 for enum/int32") }
+    let v = pb_read_varint(bytes, mut pos)?
+    (v & 0xffffffff).to_u32().to_i32()
+}
+
+priv fn pb_read_bool(bytes: [u8], mut pos: u64, wire_type: u64) -> bool fails { ProtoDecodeError } {
+    if wire_type != 0 { fail proto_err("expected wire type 0 for bool") }
+    pb_read_varint(bytes, mut pos)? != 0
+}
+
+priv fn pb_read_len_bytes(bytes: [u8], mut pos: u64, wire_type: u64) -> Vec<u8> fails { ProtoDecodeError } {
+    if wire_type != 2 { fail proto_err("expected wire type 2 for length-delimited field") }
+    let len = pb_read_varint(bytes, mut pos)?
+    if len > bytes.len - pos {
+        fail proto_err("length-delimited field truncated")
+    }
+    let out = Vec.with_capacity<u8>(len)
+    for i in 0..len {
+        out.push(bytes[pos + i])
+    }
+    pos += len
+    move out
+}
+
+priv fn pb_read_str(bytes: [u8], mut pos: u64, wire_type: u64) -> str fails { ProtoDecodeError } {
+    let raw = pb_read_len_bytes(bytes, mut pos, wire_type)?
+    std.text.from_utf8_slice(raw.view_of()) catch { _ => fail proto_err("invalid UTF-8 string") }
+}
+
+priv fn pb_skip_field(bytes: [u8], mut pos: u64, wire_type: u64) fails { ProtoDecodeError } {
+    match wire_type {
+        0 => { let _ = pb_read_varint(bytes, mut pos)? },
+        1 => {
+            if pos + 8 > bytes.len { fail proto_err("truncated 64-bit field") }
+            pos += 8
+        },
+        2 => {
+            let len = pb_read_varint(bytes, mut pos)?
+            if len > bytes.len - pos { fail proto_err("truncated length-delimited field") }
+            pos += len
+        },
+        5 => {
+            if pos + 4 > bytes.len { fail proto_err("truncated 32-bit field") }
+            pos += 4
+        },
+        _ => fail proto_err("unsupported wire type"),
+    }
+}
+
+priv fn pb_read_map_entry_str_str(bytes: [u8]) -> (str, str) fails { ProtoDecodeError } {
+    let pos: u64 = 0
+    let k = ""
+    let v = ""
+    while pos < bytes.len {
+        let (f, wt) = pb_read_tag(bytes, mut pos)?
+        match f {
+            1 => { k = pb_read_str(bytes, mut pos, wt)? },
+            2 => { v = pb_read_str(bytes, mut pos, wt)? },
+            _ => { pb_skip_field(bytes, mut pos, wt)? },
+        }
+    }
+    (move k, move v)
+}
+
+// --- Proto3 Enums ---
+
+@derive(std.Eq, Copy)
+pub enum GrpcOutputTruncation {
+    Unspecified,
+    Client,
+    Server,
+}
+
+pub fn GrpcOutputTruncation.to_i32(x: GrpcOutputTruncation) -> i32 {
+    match x { .Unspecified => 0, .Client => 1, .Server => 2 }
+}
+
+pub fn GrpcOutputTruncation.from_i32(v: i32) -> Option<GrpcOutputTruncation> {
+    match v {
+        0 => .Some(.Unspecified),
+        1 => .Some(.Client),
+        2 => .Some(.Server),
+        _ => .None,
+    }
+}
+
+@derive(std.Eq, Copy)
+pub enum GrpcToolResultFormat {
+    JsonOrUnspecified,
+    McpCallToolResult,
+}
+
+pub fn GrpcToolResultFormat.to_i32(x: GrpcToolResultFormat) -> i32 {
+    match x { .JsonOrUnspecified => 0, .McpCallToolResult => 1 }
+}
+
+pub fn GrpcToolResultFormat.from_i32(v: i32) -> Option<GrpcToolResultFormat> {
+    match v {
+        0 => .Some(.JsonOrUnspecified),
+        1 => .Some(.McpCallToolResult),
+        _ => .None,
+    }
+}
+
+@derive(std.Eq, Copy)
+pub enum GrpcToolKind {
+    Unspecified,
+    Function,
+    Freeform,
+}
+
+pub fn GrpcToolKind.to_i32(x: GrpcToolKind) -> i32 {
+    match x { .Unspecified => 0, .Function => 1, .Freeform => 2 }
+}
+
+pub fn GrpcToolKind.from_i32(v: i32) -> Option<GrpcToolKind> {
+    match v {
+        0 => .Some(.Unspecified),
+        1 => .Some(.Function),
+        2 => .Some(.Freeform),
+        _ => .None,
+    }
+}
+
+@derive(std.Eq, Copy)
+pub enum GrpcImageDetail {
+    Unspecified,
+    Auto,
+    Low,
+    High,
+    Original,
+}
+
+pub fn GrpcImageDetail.to_i32(x: GrpcImageDetail) -> i32 {
+    match x { .Unspecified => 0, .Auto => 1, .Low => 2, .High => 3, .Original => 4 }
+}
+
+pub fn GrpcImageDetail.from_i32(v: i32) -> Option<GrpcImageDetail> {
+    match v {
+        0 => .Some(.Unspecified),
+        1 => .Some(.Auto),
+        2 => .Some(.Low),
+        3 => .Some(.High),
+        4 => .Some(.Original),
+        _ => .None,
+    }
+}
+
+// --- Proto3 Messages ---
+
+@derive(std.Eq)
+pub struct GetProcessMetricsRequest {}
+
+pub fn GetProcessMetricsRequest.encode(_m: GetProcessMetricsRequest) -> Vec<u8> { Vec.new() }
+pub fn GetProcessMetricsRequest.decode(bytes: [u8]) -> GetProcessMetricsRequest fails { ProtoDecodeError } {
+    let pos: u64 = 0
+    while pos < bytes.len {
+        let (_, wt) = pb_read_tag(bytes, mut pos)?
+        pb_skip_field(bytes, mut pos, wt)?
+    }
+    GetProcessMetricsRequest {}
+}
+
+@derive(std.Eq)
+pub struct GetProcessMetricsResponse {
+    pub process_id: u32 = 0
+    pub process_start_time_seconds: f64 = 0.0
+    pub cpu_seconds_total: f64 = 0.0
+    pub resident_memory_bytes: u64 = 0
+}
+
+pub fn GetProcessMetricsResponse.encode(m: GetProcessMetricsResponse) -> Vec<u8> {
+    let out = Vec.new<u8>()
+    pb_write_uint32(mut out, 1, m.process_id)
+    pb_write_double(mut out, 2, m.process_start_time_seconds)
+    pb_write_double(mut out, 3, m.cpu_seconds_total)
+    pb_write_uint64(mut out, 4, m.resident_memory_bytes)
+    move out
+}
+
+pub fn GetProcessMetricsResponse.decode(bytes: [u8]) -> GetProcessMetricsResponse fails { ProtoDecodeError } {
+    let out = GetProcessMetricsResponse {}
+    let pos: u64 = 0
+    while pos < bytes.len {
+        let (f, wt) = pb_read_tag(bytes, mut pos)?
+        match f {
+            1 => { out.process_id = pb_read_uint32(bytes, mut pos, wt)? },
+            2 => { out.process_start_time_seconds = pb_read_double(bytes, mut pos, wt)? },
+            3 => { out.cpu_seconds_total = pb_read_double(bytes, mut pos, wt)? },
+            4 => { out.resident_memory_bytes = pb_read_uint64(bytes, mut pos, wt)? },
+            _ => { pb_skip_field(bytes, mut pos, wt)? },
+        }
+    }
+    move out
+}
+
+@derive(std.Eq)
+pub struct SessionCellExecutionLimits {
+    pub max_yield_time_ms: Option<u64> = .None
+    pub max_heap_size_bytes: Option<u64> = .None
+}
+
+pub fn SessionCellExecutionLimits.encode(m: SessionCellExecutionLimits) -> Vec<u8> {
+    let out = Vec.new<u8>()
+    pb_write_opt_uint64(mut out, 1, m.max_yield_time_ms)
+    pb_write_opt_uint64(mut out, 2, m.max_heap_size_bytes)
+    move out
+}
+
+pub fn SessionCellExecutionLimits.decode(bytes: [u8]) -> SessionCellExecutionLimits fails { ProtoDecodeError } {
+    let out = SessionCellExecutionLimits {}
+    let pos: u64 = 0
+    while pos < bytes.len {
+        let (f, wt) = pb_read_tag(bytes, mut pos)?
+        match f {
+            1 => { out.max_yield_time_ms = .Some(pb_read_uint64(bytes, mut pos, wt)?) },
+            2 => { out.max_heap_size_bytes = .Some(pb_read_uint64(bytes, mut pos, wt)?) },
+            _ => { pb_skip_field(bytes, mut pos, wt)? },
+        }
+    }
+    move out
+}
+
+@derive(std.Eq)
+pub struct OpenSessionRequest {
+    pub cell_execution_limits: Option<SessionCellExecutionLimits> = .None
+    pub output_truncation: Option<i32> = .None
+    pub max_pending_delegate_calls: Option<u32> = .None
+    pub heartbeat_interval_s: u32 = 0
+}
+
+pub fn OpenSessionRequest.encode(m: OpenSessionRequest) -> Vec<u8> {
+    let out = Vec.new<u8>()
+    if m.cell_execution_limits is .Some(lim) {
+        let sub = lim.encode()
+        pb_write_submsg(mut out, 1, sub.view_of())
+    }
+    pb_write_opt_i32_enum(mut out, 2, m.output_truncation)
+    pb_write_opt_uint32(mut out, 3, m.max_pending_delegate_calls)
+    pb_write_uint32(mut out, 5, m.heartbeat_interval_s)
+    move out
+}
+
+pub fn OpenSessionRequest.decode(bytes: [u8]) -> OpenSessionRequest fails { ProtoDecodeError } {
+    let out = OpenSessionRequest {}
+    let pos: u64 = 0
+    while pos < bytes.len {
+        let (f, wt) = pb_read_tag(bytes, mut pos)?
+        match f {
+            1 => {
+                let raw = pb_read_len_bytes(bytes, mut pos, wt)?
+                out.cell_execution_limits = .Some(SessionCellExecutionLimits.decode(raw.view_of())?)
+            },
+            2 => { out.output_truncation = .Some(pb_read_i32(bytes, mut pos, wt)?) },
+            3 => { out.max_pending_delegate_calls = .Some(pb_read_uint32(bytes, mut pos, wt)?) },
+            5 => { out.heartbeat_interval_s = pb_read_uint32(bytes, mut pos, wt)? },
+            _ => { pb_skip_field(bytes, mut pos, wt)? },
+        }
+    }
+    move out
+}
+
+@derive(std.Eq)
+pub struct StreamHeartbeat {}
+pub fn StreamHeartbeat.encode(_m: StreamHeartbeat) -> Vec<u8> { Vec.new() }
+pub fn StreamHeartbeat.decode(bytes: [u8]) -> StreamHeartbeat fails { ProtoDecodeError } {
+    let pos: u64 = 0
+    while pos < bytes.len {
+        let (_, wt) = pb_read_tag(bytes, mut pos)?
+        pb_skip_field(bytes, mut pos, wt)?
+    }
+    StreamHeartbeat {}
+}
+
+@derive(std.Eq)
+pub struct SessionOpened {
+    pub session_id: str = ""
+    pub output_truncation: Option<i32> = .None
+    pub supports_catalog_revision: bool = false
+    pub supports_tool_catalog_signature: bool = false
+    pub supports_namespace_instructions: bool = false
+}
+
+pub fn SessionOpened.encode(m: SessionOpened) -> Vec<u8> {
+    let out = Vec.new<u8>()
+    pb_write_str(mut out, 1, m.session_id)
+    pb_write_opt_i32_enum(mut out, 2, m.output_truncation)
+    pb_write_bool(mut out, 3, m.supports_catalog_revision)
+    pb_write_bool(mut out, 4, m.supports_tool_catalog_signature)
+    pb_write_bool(mut out, 5, m.supports_namespace_instructions)
+    move out
+}
+
+pub fn SessionOpened.decode(bytes: [u8]) -> SessionOpened fails { ProtoDecodeError } {
+    let out = SessionOpened {}
+    let pos: u64 = 0
+    while pos < bytes.len {
+        let (f, wt) = pb_read_tag(bytes, mut pos)?
+        match f {
+            1 => { out.session_id = pb_read_str(bytes, mut pos, wt)? },
+            2 => { out.output_truncation = .Some(pb_read_i32(bytes, mut pos, wt)?) },
+            3 => { out.supports_catalog_revision = pb_read_bool(bytes, mut pos, wt)? },
+            4 => { out.supports_tool_catalog_signature = pb_read_bool(bytes, mut pos, wt)? },
+            5 => { out.supports_namespace_instructions = pb_read_bool(bytes, mut pos, wt)? },
+            _ => { pb_skip_field(bytes, mut pos, wt)? },
+        }
+    }
+    move out
+}
+
+@derive(std.Eq)
+pub struct ToolCallCancelled {
+    pub invocation_id: str = ""
+}
+
+pub fn ToolCallCancelled.encode(m: ToolCallCancelled) -> Vec<u8> {
+    let out = Vec.new<u8>()
+    pb_write_str(mut out, 1, m.invocation_id)
+    move out
+}
+
+pub fn ToolCallCancelled.decode(bytes: [u8]) -> ToolCallCancelled fails { ProtoDecodeError } {
+    let out = ToolCallCancelled {}
+    let pos: u64 = 0
+    while pos < bytes.len {
+        let (f, wt) = pb_read_tag(bytes, mut pos)?
+        match f {
+            1 => { out.invocation_id = pb_read_str(bytes, mut pos, wt)? },
+            _ => { pb_skip_field(bytes, mut pos, wt)? },
+        }
+    }
+    move out
+}
+
+@derive(std.Eq)
+pub struct Notification {
+    pub notification_id: str = ""
+    pub execution_id: str = ""
+    pub cell_id: str = ""
+    pub call_id: str = ""
+    pub text: str = ""
+}
+
+pub fn Notification.encode(m: Notification) -> Vec<u8> {
+    let out = Vec.new<u8>()
+    pb_write_str(mut out, 1, m.notification_id)
+    pb_write_str(mut out, 2, m.execution_id)
+    pb_write_str(mut out, 3, m.cell_id)
+    pb_write_str(mut out, 4, m.call_id)
+    pb_write_str(mut out, 5, m.text)
+    move out
+}
+
+pub fn Notification.decode(bytes: [u8]) -> Notification fails { ProtoDecodeError } {
+    let out = Notification {}
+    let pos: u64 = 0
+    while pos < bytes.len {
+        let (f, wt) = pb_read_tag(bytes, mut pos)?
+        match f {
+            1 => { out.notification_id = pb_read_str(bytes, mut pos, wt)? },
+            2 => { out.execution_id = pb_read_str(bytes, mut pos, wt)? },
+            3 => { out.cell_id = pb_read_str(bytes, mut pos, wt)? },
+            4 => { out.call_id = pb_read_str(bytes, mut pos, wt)? },
+            5 => { out.text = pb_read_str(bytes, mut pos, wt)? },
+            _ => { pb_skip_field(bytes, mut pos, wt)? },
+        }
+    }
+    move out
+}
+
+@derive(std.Eq)
+pub struct NotificationCancelled {
+    pub notification_id: str = ""
+}
+
+pub fn NotificationCancelled.encode(m: NotificationCancelled) -> Vec<u8> {
+    let out = Vec.new<u8>()
+    pb_write_str(mut out, 1, m.notification_id)
+    move out
+}
+
+pub fn NotificationCancelled.decode(bytes: [u8]) -> NotificationCancelled fails { ProtoDecodeError } {
+    let out = NotificationCancelled {}
+    let pos: u64 = 0
+    while pos < bytes.len {
+        let (f, wt) = pb_read_tag(bytes, mut pos)?
+        match f {
+            1 => { out.notification_id = pb_read_str(bytes, mut pos, wt)? },
+            _ => { pb_skip_field(bytes, mut pos, wt)? },
+        }
+    }
+    move out
+}
+
+@derive(std.Eq)
+pub struct CellClosed {
+    pub execution_id: str = ""
+    pub cell_id: str = ""
+    pub final_tool_call_sequence: u64 = 0
+}
+
+pub fn CellClosed.encode(m: CellClosed) -> Vec<u8> {
+    let out = Vec.new<u8>()
+    pb_write_str(mut out, 1, m.execution_id)
+    pb_write_str(mut out, 2, m.cell_id)
+    pb_write_uint64(mut out, 3, m.final_tool_call_sequence)
+    move out
+}
+
+pub fn CellClosed.decode(bytes: [u8]) -> CellClosed fails { ProtoDecodeError } {
+    let out = CellClosed {}
+    let pos: u64 = 0
+    while pos < bytes.len {
+        let (f, wt) = pb_read_tag(bytes, mut pos)?
+        match f {
+            1 => { out.execution_id = pb_read_str(bytes, mut pos, wt)? },
+            2 => { out.cell_id = pb_read_str(bytes, mut pos, wt)? },
+            3 => { out.final_tool_call_sequence = pb_read_uint64(bytes, mut pos, wt)? },
+            _ => { pb_skip_field(bytes, mut pos, wt)? },
+        }
+    }
+    move out
+}
+
+@derive(std.Eq)
+pub enum SessionEventKind {
+    Opened(SessionOpened),
+    ToolCallCancelled(ToolCallCancelled),
+    Notification(Notification),
+    NotificationCancelled(NotificationCancelled),
+    CellClosed(CellClosed),
+    Heartbeat(StreamHeartbeat),
+}
+
+@derive(std.Eq)
+pub struct SessionEvent {
+    pub event: Option<SessionEventKind> = .None
+}
+
+pub fn SessionEvent.encode(m: SessionEvent) -> Vec<u8> {
+    let out = Vec.new<u8>()
+    if m.event is .Some(ev) {
+        match ev {
+            .Opened(v) => { let sub = v.encode(); pb_write_submsg(mut out, 1, sub.view_of()) },
+            .ToolCallCancelled(v) => { let sub = v.encode(); pb_write_submsg(mut out, 2, sub.view_of()) },
+            .Notification(v) => { let sub = v.encode(); pb_write_submsg(mut out, 3, sub.view_of()) },
+            .NotificationCancelled(v) => { let sub = v.encode(); pb_write_submsg(mut out, 4, sub.view_of()) },
+            .CellClosed(v) => { let sub = v.encode(); pb_write_submsg(mut out, 5, sub.view_of()) },
+            .Heartbeat(v) => { let sub = v.encode(); pb_write_submsg(mut out, 6, sub.view_of()) },
+        }
+    }
+    move out
+}
+
+pub fn SessionEvent.decode(bytes: [u8]) -> SessionEvent fails { ProtoDecodeError } {
+    let out = SessionEvent {}
+    let pos: u64 = 0
+    while pos < bytes.len {
+        let (f, wt) = pb_read_tag(bytes, mut pos)?
+        match f {
+            1 => { let raw = pb_read_len_bytes(bytes, mut pos, wt)?; out.event = .Some(.Opened(SessionOpened.decode(raw.view_of())?)) },
+            2 => { let raw = pb_read_len_bytes(bytes, mut pos, wt)?; out.event = .Some(.ToolCallCancelled(ToolCallCancelled.decode(raw.view_of())?)) },
+            3 => { let raw = pb_read_len_bytes(bytes, mut pos, wt)?; out.event = .Some(.Notification(Notification.decode(raw.view_of())?)) },
+            4 => { let raw = pb_read_len_bytes(bytes, mut pos, wt)?; out.event = .Some(.NotificationCancelled(NotificationCancelled.decode(raw.view_of())?)) },
+            5 => { let raw = pb_read_len_bytes(bytes, mut pos, wt)?; out.event = .Some(.CellClosed(CellClosed.decode(raw.view_of())?)) },
+            6 => { let raw = pb_read_len_bytes(bytes, mut pos, wt)?; out.event = .Some(.Heartbeat(StreamHeartbeat.decode(raw.view_of())?)) },
+            _ => { pb_skip_field(bytes, mut pos, wt)? },
+        }
+    }
+    move out
+}
+
+@derive(std.Eq)
+pub struct CloseSessionRequest { pub session_id: str = "" }
+pub fn CloseSessionRequest.encode(m: CloseSessionRequest) -> Vec<u8> {
+    let out = Vec.new<u8>()
+    pb_write_str(mut out, 1, m.session_id)
+    move out
+}
+pub fn CloseSessionRequest.decode(bytes: [u8]) -> CloseSessionRequest fails { ProtoDecodeError } {
+    let out = CloseSessionRequest {}
+    let pos: u64 = 0
+    while pos < bytes.len {
+        let (f, wt) = pb_read_tag(bytes, mut pos)?
+        match f {
+            1 => { out.session_id = pb_read_str(bytes, mut pos, wt)? },
+            _ => { pb_skip_field(bytes, mut pos, wt)? },
+        }
+    }
+    move out
+}
+
+@derive(std.Eq)
+pub struct CloseSessionResponse {}
+pub fn CloseSessionResponse.encode(_m: CloseSessionResponse) -> Vec<u8> { Vec.new() }
+pub fn CloseSessionResponse.decode(bytes: [u8]) -> CloseSessionResponse fails { ProtoDecodeError } {
+    let pos: u64 = 0
+    while pos < bytes.len {
+        let (_, wt) = pb_read_tag(bytes, mut pos)?
+        pb_skip_field(bytes, mut pos, wt)?
+    }
+    CloseSessionResponse {}
+}
+
+@derive(std.Eq)
+pub struct GrpcToolName {
+    pub name: str = ""
+    pub ns: Option<str> = .None
+}
+
+pub fn GrpcToolName.encode(m: GrpcToolName) -> Vec<u8> {
+    let out = Vec.new<u8>()
+    pb_write_str(mut out, 1, m.name)
+    pb_write_opt_str(mut out, 2, m.ns)
+    move out
+}
+
+pub fn GrpcToolName.decode(bytes: [u8]) -> GrpcToolName fails { ProtoDecodeError } {
+    let out = GrpcToolName {}
+    let pos: u64 = 0
+    while pos < bytes.len {
+        let (f, wt) = pb_read_tag(bytes, mut pos)?
+        match f {
+            1 => { out.name = pb_read_str(bytes, mut pos, wt)? },
+            2 => { out.ns = .Some(pb_read_str(bytes, mut pos, wt)?) },
+            _ => { pb_skip_field(bytes, mut pos, wt)? },
+        }
+    }
+    move out
+}
+
+@derive(std.Eq)
+pub struct SubscribeToToolCallsRequest {
+    pub session_id: str = ""
+    pub tool_names: Vec<GrpcToolName> = Vec.new()
+    pub heartbeat_interval_s: u32 = 0
+}
+
+pub fn SubscribeToToolCallsRequest.encode(m: SubscribeToToolCallsRequest) -> Vec<u8> {
+    let out = Vec.new<u8>()
+    pb_write_str(mut out, 1, m.session_id)
+    for tn in m.tool_names.view_of() {
+        let sub = tn.encode()
+        pb_write_submsg(mut out, 2, sub.view_of())
+    }
+    pb_write_uint32(mut out, 4, m.heartbeat_interval_s)
+    move out
+}
+
+pub fn SubscribeToToolCallsRequest.decode(bytes: [u8]) -> SubscribeToToolCallsRequest fails { ProtoDecodeError } {
+    let out = SubscribeToToolCallsRequest {}
+    let pos: u64 = 0
+    while pos < bytes.len {
+        let (f, wt) = pb_read_tag(bytes, mut pos)?
+        match f {
+            1 => { out.session_id = pb_read_str(bytes, mut pos, wt)? },
+            2 => { let raw = pb_read_len_bytes(bytes, mut pos, wt)?; out.tool_names.push(GrpcToolName.decode(raw.view_of())?) },
+            4 => { out.heartbeat_interval_s = pb_read_uint32(bytes, mut pos, wt)? },
+            _ => { pb_skip_field(bytes, mut pos, wt)? },
+        }
+    }
+    move out
+}
+
+@derive(std.Eq)
+pub struct ToolCall {
+    pub session_id: str = ""
+    pub execution_id: str = ""
+    pub cell_id: str = ""
+    pub invocation_id: str = ""
+    pub runtime_tool_call_id: str = ""
+    pub tool_name: Option<GrpcToolName> = .None
+    pub tool_kind: i32 = 0
+    pub input_json: Option<Vec<u8>> = .None
+    pub sequence: u64 = 0
+    pub traceparent: Option<str> = .None
+    pub heartbeat: Option<StreamHeartbeat> = .None
+}
+
+pub fn ToolCall.encode(m: ToolCall) -> Vec<u8> {
+    let out = Vec.new<u8>()
+    pb_write_str(mut out, 1, m.session_id)
+    pb_write_str(mut out, 2, m.execution_id)
+    pb_write_str(mut out, 3, m.cell_id)
+    pb_write_str(mut out, 4, m.invocation_id)
+    pb_write_str(mut out, 5, m.runtime_tool_call_id)
+    if m.tool_name is .Some(tn) {
+        let sub = tn.encode()
+        pb_write_submsg(mut out, 6, sub.view_of())
+    }
+    pb_write_i32_enum(mut out, 7, m.tool_kind)
+    pb_write_opt_bytes(mut out, 8, m.input_json)
+    pb_write_uint64(mut out, 9, m.sequence)
+    pb_write_opt_str(mut out, 10, m.traceparent)
+    if m.heartbeat is .Some(hb) {
+        let sub = hb.encode()
+        pb_write_submsg(mut out, 11, sub.view_of())
+    }
+    move out
+}
+
+pub fn ToolCall.decode(bytes: [u8]) -> ToolCall fails { ProtoDecodeError } {
+    let out = ToolCall {}
+    let pos: u64 = 0
+    while pos < bytes.len {
+        let (f, wt) = pb_read_tag(bytes, mut pos)?
+        match f {
+            1 => { out.session_id = pb_read_str(bytes, mut pos, wt)? },
+            2 => { out.execution_id = pb_read_str(bytes, mut pos, wt)? },
+            3 => { out.cell_id = pb_read_str(bytes, mut pos, wt)? },
+            4 => { out.invocation_id = pb_read_str(bytes, mut pos, wt)? },
+            5 => { out.runtime_tool_call_id = pb_read_str(bytes, mut pos, wt)? },
+            6 => { let raw = pb_read_len_bytes(bytes, mut pos, wt)?; out.tool_name = .Some(GrpcToolName.decode(raw.view_of())?) },
+            7 => { out.tool_kind = pb_read_i32(bytes, mut pos, wt)? },
+            8 => { out.input_json = .Some(pb_read_len_bytes(bytes, mut pos, wt)?) },
+            9 => { out.sequence = pb_read_uint64(bytes, mut pos, wt)? },
+            10 => { out.traceparent = .Some(pb_read_str(bytes, mut pos, wt)?) },
+            11 => { let raw = pb_read_len_bytes(bytes, mut pos, wt)?; out.heartbeat = .Some(StreamHeartbeat.decode(raw.view_of())?) },
+            _ => { pb_skip_field(bytes, mut pos, wt)? },
+        }
+    }
+    move out
+}
+
+@derive(std.Eq)
+pub struct ToolCallSucceeded {
+    pub output_json: Vec<u8> = Vec.new()
+    pub result_format: i32 = 0
+}
+
+pub fn ToolCallSucceeded.encode(m: ToolCallSucceeded) -> Vec<u8> {
+    let out = Vec.new<u8>()
+    pb_write_bytes(mut out, 1, m.output_json.view_of())
+    pb_write_i32_enum(mut out, 2, m.result_format)
+    move out
+}
+
+pub fn ToolCallSucceeded.decode(bytes: [u8]) -> ToolCallSucceeded fails { ProtoDecodeError } {
+    let out = ToolCallSucceeded {}
+    let pos: u64 = 0
+    while pos < bytes.len {
+        let (f, wt) = pb_read_tag(bytes, mut pos)?
+        match f {
+            1 => { out.output_json = pb_read_len_bytes(bytes, mut pos, wt)? },
+            2 => { out.result_format = pb_read_i32(bytes, mut pos, wt)? },
+            _ => { pb_skip_field(bytes, mut pos, wt)? },
+        }
+    }
+    move out
+}
+
+@derive(std.Eq)
+pub struct ToolCallFailed {
+    pub message: str = ""
+}
+
+pub fn ToolCallFailed.encode(m: ToolCallFailed) -> Vec<u8> {
+    let out = Vec.new<u8>()
+    pb_write_str(mut out, 1, m.message)
+    move out
+}
+
+pub fn ToolCallFailed.decode(bytes: [u8]) -> ToolCallFailed fails { ProtoDecodeError } {
+    let out = ToolCallFailed {}
+    let pos: u64 = 0
+    while pos < bytes.len {
+        let (f, wt) = pb_read_tag(bytes, mut pos)?
+        match f {
+            1 => { out.message = pb_read_str(bytes, mut pos, wt)? },
+            _ => { pb_skip_field(bytes, mut pos, wt)? },
+        }
+    }
+    move out
+}
+
+@derive(std.Eq)
+pub enum CompleteToolCallOutcome {
+    Succeeded(ToolCallSucceeded),
+    Failed(ToolCallFailed),
+}
+
+@derive(std.Eq)
+pub struct CompleteToolCallRequest {
+    pub session_id: str = ""
+    pub invocation_id: str = ""
+    pub outcome: Option<CompleteToolCallOutcome> = .None
+}
+
+pub fn CompleteToolCallRequest.encode(m: CompleteToolCallRequest) -> Vec<u8> {
+    let out = Vec.new<u8>()
+    pb_write_str(mut out, 1, m.session_id)
+    pb_write_str(mut out, 2, m.invocation_id)
+    if m.outcome is .Some(oc) {
+        match oc {
+            .Succeeded(s) => { let sub = s.encode(); pb_write_submsg(mut out, 3, sub.view_of()) },
+            .Failed(f) => { let sub = f.encode(); pb_write_submsg(mut out, 4, sub.view_of()) },
+        }
+    }
+    move out
+}
+
+pub fn CompleteToolCallRequest.decode(bytes: [u8]) -> CompleteToolCallRequest fails { ProtoDecodeError } {
+    let out = CompleteToolCallRequest {}
+    let pos: u64 = 0
+    while pos < bytes.len {
+        let (f, wt) = pb_read_tag(bytes, mut pos)?
+        match f {
+            1 => { out.session_id = pb_read_str(bytes, mut pos, wt)? },
+            2 => { out.invocation_id = pb_read_str(bytes, mut pos, wt)? },
+            3 => { let raw = pb_read_len_bytes(bytes, mut pos, wt)?; out.outcome = .Some(.Succeeded(ToolCallSucceeded.decode(raw.view_of())?)) },
+            4 => { let raw = pb_read_len_bytes(bytes, mut pos, wt)?; out.outcome = .Some(.Failed(ToolCallFailed.decode(raw.view_of())?)) },
+            _ => { pb_skip_field(bytes, mut pos, wt)? },
+        }
+    }
+    move out
+}
+
+@derive(std.Eq)
+pub struct CompleteToolCallResponse {}
+pub fn CompleteToolCallResponse.encode(_m: CompleteToolCallResponse) -> Vec<u8> { Vec.new() }
+pub fn CompleteToolCallResponse.decode(bytes: [u8]) -> CompleteToolCallResponse fails { ProtoDecodeError } {
+    let pos: u64 = 0
+    while pos < bytes.len {
+        let (_, wt) = pb_read_tag(bytes, mut pos)?
+        pb_skip_field(bytes, mut pos, wt)?
+    }
+    CompleteToolCallResponse {}
+}
+
+@derive(std.Eq)
+pub struct AcknowledgeNotificationRequest {
+    pub session_id: str = ""
+    pub notification_id: str = ""
+}
+
+pub fn AcknowledgeNotificationRequest.encode(m: AcknowledgeNotificationRequest) -> Vec<u8> {
+    let out = Vec.new<u8>()
+    pb_write_str(mut out, 1, m.session_id)
+    pb_write_str(mut out, 2, m.notification_id)
+    move out
+}
+
+pub fn AcknowledgeNotificationRequest.decode(bytes: [u8]) -> AcknowledgeNotificationRequest fails { ProtoDecodeError } {
+    let out = AcknowledgeNotificationRequest {}
+    let pos: u64 = 0
+    while pos < bytes.len {
+        let (f, wt) = pb_read_tag(bytes, mut pos)?
+        match f {
+            1 => { out.session_id = pb_read_str(bytes, mut pos, wt)? },
+            2 => { out.notification_id = pb_read_str(bytes, mut pos, wt)? },
+            _ => { pb_skip_field(bytes, mut pos, wt)? },
+        }
+    }
+    move out
+}
+
+@derive(std.Eq)
+pub struct AcknowledgeNotificationResponse {}
+pub fn AcknowledgeNotificationResponse.encode(_m: AcknowledgeNotificationResponse) -> Vec<u8> { Vec.new() }
+pub fn AcknowledgeNotificationResponse.decode(bytes: [u8]) -> AcknowledgeNotificationResponse fails { ProtoDecodeError } {
+    let pos: u64 = 0
+    while pos < bytes.len {
+        let (_, wt) = pb_read_tag(bytes, mut pos)?
+        pb_skip_field(bytes, mut pos, wt)?
+    }
+    AcknowledgeNotificationResponse {}
+}
+
+@derive(std.Eq)
+pub struct GrpcToolDefinition {
+    pub name: str = ""
+    pub tool_name: Option<GrpcToolName> = .None
+    pub description: str = ""
+    pub kind: i32 = 0
+    pub input_schema_json: Option<Vec<u8>> = .None
+    pub output_schema_json: Option<Vec<u8>> = .None
+    pub signature: Option<str> = .None
+}
+
+pub fn GrpcToolDefinition.encode(m: GrpcToolDefinition) -> Vec<u8> {
+    let out = Vec.new<u8>()
+    pb_write_str(mut out, 1, m.name)
+    if m.tool_name is .Some(tn) {
+        let sub = tn.encode()
+        pb_write_submsg(mut out, 2, sub.view_of())
+    }
+    pb_write_str(mut out, 3, m.description)
+    pb_write_i32_enum(mut out, 4, m.kind)
+    pb_write_opt_bytes(mut out, 5, m.input_schema_json)
+    pb_write_opt_bytes(mut out, 6, m.output_schema_json)
+    pb_write_opt_str(mut out, 8, m.signature)
+    move out
+}
+
+pub fn GrpcToolDefinition.decode(bytes: [u8]) -> GrpcToolDefinition fails { ProtoDecodeError } {
+    let out = GrpcToolDefinition {}
+    let pos: u64 = 0
+    while pos < bytes.len {
+        let (f, wt) = pb_read_tag(bytes, mut pos)?
+        match f {
+            1 => { out.name = pb_read_str(bytes, mut pos, wt)? },
+            2 => { let raw = pb_read_len_bytes(bytes, mut pos, wt)?; out.tool_name = .Some(GrpcToolName.decode(raw.view_of())?) },
+            3 => { out.description = pb_read_str(bytes, mut pos, wt)? },
+            4 => { out.kind = pb_read_i32(bytes, mut pos, wt)? },
+            5 => { out.input_schema_json = .Some(pb_read_len_bytes(bytes, mut pos, wt)?) },
+            6 => { out.output_schema_json = .Some(pb_read_len_bytes(bytes, mut pos, wt)?) },
+            8 => { out.signature = .Some(pb_read_str(bytes, mut pos, wt)?) },
+            _ => { pb_skip_field(bytes, mut pos, wt)? },
+        }
+    }
+    move out
+}
+
+@derive(std.Eq)
+pub struct GrpcExecuteRequest {
+    pub session_id: str = ""
+    pub execution_id: str = ""
+    pub tool_call_id: str = ""
+    pub source: str = ""
+    pub enabled_tools: Vec<GrpcToolDefinition> = Vec.new()
+    pub yield_time_ms: Option<u64> = .None
+    pub max_output_tokens: Option<u64> = .None
+    pub catalog_revision: Option<u64> = .None
+    pub namespace_instructions: Map<str, str> = Map.new()
+}
+
+pub fn GrpcExecuteRequest.encode(m: GrpcExecuteRequest) -> Vec<u8> {
+    let out = Vec.new<u8>()
+    pb_write_str(mut out, 1, m.session_id)
+    pb_write_str(mut out, 2, m.execution_id)
+    pb_write_str(mut out, 3, m.tool_call_id)
+    pb_write_str(mut out, 4, m.source)
+    for t in m.enabled_tools.view_of() {
+        let sub = t.encode()
+        pb_write_submsg(mut out, 5, sub.view_of())
+    }
+    pb_write_opt_uint64(mut out, 6, m.yield_time_ms)
+    pb_write_opt_uint64(mut out, 7, m.max_output_tokens)
+    pb_write_opt_uint64(mut out, 8, m.catalog_revision)
+    pb_write_map_str_str(mut out, 9, m.namespace_instructions)
+    move out
+}
+
+pub fn GrpcExecuteRequest.decode(bytes: [u8]) -> GrpcExecuteRequest fails { ProtoDecodeError } {
+    let out = GrpcExecuteRequest {}
+    let pos: u64 = 0
+    while pos < bytes.len {
+        let (f, wt) = pb_read_tag(bytes, mut pos)?
+        match f {
+            1 => { out.session_id = pb_read_str(bytes, mut pos, wt)? },
+            2 => { out.execution_id = pb_read_str(bytes, mut pos, wt)? },
+            3 => { out.tool_call_id = pb_read_str(bytes, mut pos, wt)? },
+            4 => { out.source = pb_read_str(bytes, mut pos, wt)? },
+            5 => { let raw = pb_read_len_bytes(bytes, mut pos, wt)?; out.enabled_tools.push(GrpcToolDefinition.decode(raw.view_of())?) },
+            6 => { out.yield_time_ms = .Some(pb_read_uint64(bytes, mut pos, wt)?) },
+            7 => { out.max_output_tokens = .Some(pb_read_uint64(bytes, mut pos, wt)?) },
+            8 => { out.catalog_revision = .Some(pb_read_uint64(bytes, mut pos, wt)?) },
+            9 => {
+                let raw = pb_read_len_bytes(bytes, mut pos, wt)?
+                let (k, v) = pb_read_map_entry_str_str(raw.view_of())?
+                out.namespace_instructions.insert(move k, move v)
+            },
+            _ => { pb_skip_field(bytes, mut pos, wt)? },
+        }
+    }
+    move out
+}
+
+@derive(std.Eq)
+pub struct TextContent { pub text: str = "" }
+pub fn TextContent.encode(m: TextContent) -> Vec<u8> {
+    let out = Vec.new<u8>()
+    pb_write_str(mut out, 1, m.text)
+    move out
+}
+pub fn TextContent.decode(bytes: [u8]) -> TextContent fails { ProtoDecodeError } {
+    let out = TextContent {}
+    let pos: u64 = 0
+    while pos < bytes.len {
+        let (f, wt) = pb_read_tag(bytes, mut pos)?
+        match f {
+            1 => { out.text = pb_read_str(bytes, mut pos, wt)? },
+            _ => { pb_skip_field(bytes, mut pos, wt)? },
+        }
+    }
+    move out
+}
+
+@derive(std.Eq)
+pub struct ImageContent {
+    pub image_url: str = ""
+    pub detail: Option<i32> = .None
+}
+pub fn ImageContent.encode(m: ImageContent) -> Vec<u8> {
+    let out = Vec.new<u8>()
+    pb_write_str(mut out, 1, m.image_url)
+    pb_write_opt_i32_enum(mut out, 2, m.detail)
+    move out
+}
+pub fn ImageContent.decode(bytes: [u8]) -> ImageContent fails { ProtoDecodeError } {
+    let out = ImageContent {}
+    let pos: u64 = 0
+    while pos < bytes.len {
+        let (f, wt) = pb_read_tag(bytes, mut pos)?
+        match f {
+            1 => { out.image_url = pb_read_str(bytes, mut pos, wt)? },
+            2 => { out.detail = .Some(pb_read_i32(bytes, mut pos, wt)?) },
+            _ => { pb_skip_field(bytes, mut pos, wt)? },
+        }
+    }
+    move out
+}
+
+@derive(std.Eq)
+pub struct AudioContent { pub audio_url: str = "" }
+pub fn AudioContent.encode(m: AudioContent) -> Vec<u8> {
+    let out = Vec.new<u8>()
+    pb_write_str(mut out, 1, m.audio_url)
+    move out
+}
+pub fn AudioContent.decode(bytes: [u8]) -> AudioContent fails { ProtoDecodeError } {
+    let out = AudioContent {}
+    let pos: u64 = 0
+    while pos < bytes.len {
+        let (f, wt) = pb_read_tag(bytes, mut pos)?
+        match f {
+            1 => { out.audio_url = pb_read_str(bytes, mut pos, wt)? },
+            _ => { pb_skip_field(bytes, mut pos, wt)? },
+        }
+    }
+    move out
+}
+
+@derive(std.Eq)
+pub enum GrpcContentItemKind {
+    Text(TextContent),
+    Image(ImageContent),
+    Audio(AudioContent),
+}
+
+@derive(std.Eq)
+pub struct GrpcContentItem {
+    pub item: Option<GrpcContentItemKind> = .None
+}
+
+pub fn GrpcContentItem.encode(m: GrpcContentItem) -> Vec<u8> {
+    let out = Vec.new<u8>()
+    if m.item is .Some(it) {
+        match it {
+            .Text(v) => { let sub = v.encode(); pb_write_submsg(mut out, 1, sub.view_of()) },
+            .Image(v) => { let sub = v.encode(); pb_write_submsg(mut out, 2, sub.view_of()) },
+            .Audio(v) => { let sub = v.encode(); pb_write_submsg(mut out, 3, sub.view_of()) },
+        }
+    }
+    move out
+}
+
+pub fn GrpcContentItem.decode(bytes: [u8]) -> GrpcContentItem fails { ProtoDecodeError } {
+    let out = GrpcContentItem {}
+    let pos: u64 = 0
+    while pos < bytes.len {
+        let (f, wt) = pb_read_tag(bytes, mut pos)?
+        match f {
+            1 => { let raw = pb_read_len_bytes(bytes, mut pos, wt)?; out.item = .Some(.Text(TextContent.decode(raw.view_of())?)) },
+            2 => { let raw = pb_read_len_bytes(bytes, mut pos, wt)?; out.item = .Some(.Image(ImageContent.decode(raw.view_of())?)) },
+            3 => { let raw = pb_read_len_bytes(bytes, mut pos, wt)?; out.item = .Some(.Audio(AudioContent.decode(raw.view_of())?)) },
+            _ => { pb_skip_field(bytes, mut pos, wt)? },
+        }
+    }
+    move out
+}
+
+@derive(std.Eq)
+pub struct ExecutionYielded {}
+pub fn ExecutionYielded.encode(_m: ExecutionYielded) -> Vec<u8> { Vec.new() }
+pub fn ExecutionYielded.decode(bytes: [u8]) -> ExecutionYielded fails { ProtoDecodeError } {
+    let pos: u64 = 0
+    while pos < bytes.len {
+        let (_, wt) = pb_read_tag(bytes, mut pos)?
+        pb_skip_field(bytes, mut pos, wt)?
+    }
+    ExecutionYielded {}
+}
+
+@derive(std.Eq)
+pub struct ExecutionTerminated {}
+pub fn ExecutionTerminated.encode(_m: ExecutionTerminated) -> Vec<u8> { Vec.new() }
+pub fn ExecutionTerminated.decode(bytes: [u8]) -> ExecutionTerminated fails { ProtoDecodeError } {
+    let pos: u64 = 0
+    while pos < bytes.len {
+        let (_, wt) = pb_read_tag(bytes, mut pos)?
+        pb_skip_field(bytes, mut pos, wt)?
+    }
+    ExecutionTerminated {}
+}
+
+@derive(std.Eq)
+pub struct ExecutionCompleted {
+    pub error_text: Option<str> = .None
+}
+pub fn ExecutionCompleted.encode(m: ExecutionCompleted) -> Vec<u8> {
+    let out = Vec.new<u8>()
+    pb_write_opt_str(mut out, 1, m.error_text)
+    move out
+}
+pub fn ExecutionCompleted.decode(bytes: [u8]) -> ExecutionCompleted fails { ProtoDecodeError } {
+    let out = ExecutionCompleted {}
+    let pos: u64 = 0
+    while pos < bytes.len {
+        let (f, wt) = pb_read_tag(bytes, mut pos)?
+        match f {
+            1 => { out.error_text = .Some(pb_read_str(bytes, mut pos, wt)?) },
+            _ => { pb_skip_field(bytes, mut pos, wt)? },
+        }
+    }
+    move out
+}
+
+@derive(std.Eq)
+pub enum ExecutionOutcomeKind {
+    Yielded(ExecutionYielded),
+    Terminated(ExecutionTerminated),
+    Completed(ExecutionCompleted),
+}
+
+@derive(std.Eq)
+pub struct ExecutionOutcome {
+    pub cell_id: str = ""
+    pub content_items: Vec<GrpcContentItem> = Vec.new()
+    pub code_mode_host_duration_ns: u64 = 0
+    pub outcome: Option<ExecutionOutcomeKind> = .None
+}
+
+pub fn ExecutionOutcome.encode(m: ExecutionOutcome) -> Vec<u8> {
+    let out = Vec.new<u8>()
+    pb_write_str(mut out, 1, m.cell_id)
+    for item in m.content_items.view_of() {
+        let sub = item.encode()
+        pb_write_submsg(mut out, 2, sub.view_of())
+    }
+    if m.outcome is .Some(oc) {
+        match oc {
+            .Yielded(v) => { let sub = v.encode(); pb_write_submsg(mut out, 3, sub.view_of()) },
+            .Terminated(v) => { let sub = v.encode(); pb_write_submsg(mut out, 4, sub.view_of()) },
+            .Completed(v) => { let sub = v.encode(); pb_write_submsg(mut out, 5, sub.view_of()) },
+        }
+    }
+    pb_write_uint64(mut out, 6, m.code_mode_host_duration_ns)
+    move out
+}
+
+pub fn ExecutionOutcome.decode(bytes: [u8]) -> ExecutionOutcome fails { ProtoDecodeError } {
+    let out = ExecutionOutcome {}
+    let pos: u64 = 0
+    while pos < bytes.len {
+        let (f, wt) = pb_read_tag(bytes, mut pos)?
+        match f {
+            1 => { out.cell_id = pb_read_str(bytes, mut pos, wt)? },
+            2 => { let raw = pb_read_len_bytes(bytes, mut pos, wt)?; out.content_items.push(GrpcContentItem.decode(raw.view_of())?) },
+            3 => { let raw = pb_read_len_bytes(bytes, mut pos, wt)?; out.outcome = .Some(.Yielded(ExecutionYielded.decode(raw.view_of())?)) },
+            4 => { let raw = pb_read_len_bytes(bytes, mut pos, wt)?; out.outcome = .Some(.Terminated(ExecutionTerminated.decode(raw.view_of())?)) },
+            5 => { let raw = pb_read_len_bytes(bytes, mut pos, wt)?; out.outcome = .Some(.Completed(ExecutionCompleted.decode(raw.view_of())?)) },
+            6 => { out.code_mode_host_duration_ns = pb_read_uint64(bytes, mut pos, wt)? },
+            _ => { pb_skip_field(bytes, mut pos, wt)? },
+        }
+    }
+    move out
+}
+
+@derive(std.Eq)
+pub struct ExecutionStarted {
+    pub execution_id: str = ""
+    pub cell_id: str = ""
+}
+pub fn ExecutionStarted.encode(m: ExecutionStarted) -> Vec<u8> {
+    let out = Vec.new<u8>()
+    pb_write_str(mut out, 1, m.execution_id)
+    pb_write_str(mut out, 2, m.cell_id)
+    move out
+}
+pub fn ExecutionStarted.decode(bytes: [u8]) -> ExecutionStarted fails { ProtoDecodeError } {
+    let out = ExecutionStarted {}
+    let pos: u64 = 0
+    while pos < bytes.len {
+        let (f, wt) = pb_read_tag(bytes, mut pos)?
+        match f {
+            1 => { out.execution_id = pb_read_str(bytes, mut pos, wt)? },
+            2 => { out.cell_id = pb_read_str(bytes, mut pos, wt)? },
+            _ => { pb_skip_field(bytes, mut pos, wt)? },
+        }
+    }
+    move out
+}
+
+@derive(std.Eq)
+pub enum ExecuteEventKind {
+    Started(ExecutionStarted),
+    Outcome(ExecutionOutcome),
+}
+
+@derive(std.Eq)
+pub struct ExecuteEvent {
+    pub event: Option<ExecuteEventKind> = .None
+}
+pub fn ExecuteEvent.encode(m: ExecuteEvent) -> Vec<u8> {
+    let out = Vec.new<u8>()
+    if m.event is .Some(ev) {
+        match ev {
+            .Started(v) => { let sub = v.encode(); pb_write_submsg(mut out, 1, sub.view_of()) },
+            .Outcome(v) => { let sub = v.encode(); pb_write_submsg(mut out, 2, sub.view_of()) },
+        }
+    }
+    move out
+}
+pub fn ExecuteEvent.decode(bytes: [u8]) -> ExecuteEvent fails { ProtoDecodeError } {
+    let out = ExecuteEvent {}
+    let pos: u64 = 0
+    while pos < bytes.len {
+        let (f, wt) = pb_read_tag(bytes, mut pos)?
+        match f {
+            1 => { let raw = pb_read_len_bytes(bytes, mut pos, wt)?; out.event = .Some(.Started(ExecutionStarted.decode(raw.view_of())?)) },
+            2 => { let raw = pb_read_len_bytes(bytes, mut pos, wt)?; out.event = .Some(.Outcome(ExecutionOutcome.decode(raw.view_of())?)) },
+            _ => { pb_skip_field(bytes, mut pos, wt)? },
+        }
+    }
+    move out
+}
+
+@derive(std.Eq)
+pub struct GrpcWaitRequest {
+    pub session_id: str = ""
+    pub cell_id: str = ""
+    pub wait_id: str = ""
+    pub yield_time_ms: u64 = 0
+    pub max_output_tokens: Option<u64> = .None
+}
+pub fn GrpcWaitRequest.encode(m: GrpcWaitRequest) -> Vec<u8> {
+    let out = Vec.new<u8>()
+    pb_write_str(mut out, 1, m.session_id)
+    pb_write_str(mut out, 2, m.cell_id)
+    pb_write_str(mut out, 3, m.wait_id)
+    pb_write_uint64(mut out, 4, m.yield_time_ms)
+    pb_write_opt_uint64(mut out, 5, m.max_output_tokens)
+    move out
+}
+pub fn GrpcWaitRequest.decode(bytes: [u8]) -> GrpcWaitRequest fails { ProtoDecodeError } {
+    let out = GrpcWaitRequest {}
+    let pos: u64 = 0
+    while pos < bytes.len {
+        let (f, wt) = pb_read_tag(bytes, mut pos)?
+        match f {
+            1 => { out.session_id = pb_read_str(bytes, mut pos, wt)? },
+            2 => { out.cell_id = pb_read_str(bytes, mut pos, wt)? },
+            3 => { out.wait_id = pb_read_str(bytes, mut pos, wt)? },
+            4 => { out.yield_time_ms = pb_read_uint64(bytes, mut pos, wt)? },
+            5 => { out.max_output_tokens = .Some(pb_read_uint64(bytes, mut pos, wt)?) },
+            _ => { pb_skip_field(bytes, mut pos, wt)? },
+        }
+    }
+    move out
+}
+
+@derive(std.Eq)
+pub enum WaitResponseState {
+    LiveCell(ExecutionOutcome),
+    MissingCell(ExecutionOutcome),
+}
+
+@derive(std.Eq)
+pub struct WaitResponse {
+    pub state: Option<WaitResponseState> = .None
+}
+pub fn WaitResponse.encode(m: WaitResponse) -> Vec<u8> {
+    let out = Vec.new<u8>()
+    if m.state is .Some(st) {
+        match st {
+            .LiveCell(v) => { let sub = v.encode(); pb_write_submsg(mut out, 1, sub.view_of()) },
+            .MissingCell(v) => { let sub = v.encode(); pb_write_submsg(mut out, 2, sub.view_of()) },
+        }
+    }
+    move out
+}
+pub fn WaitResponse.decode(bytes: [u8]) -> WaitResponse fails { ProtoDecodeError } {
+    let out = WaitResponse {}
+    let pos: u64 = 0
+    while pos < bytes.len {
+        let (f, wt) = pb_read_tag(bytes, mut pos)?
+        match f {
+            1 => { let raw = pb_read_len_bytes(bytes, mut pos, wt)?; out.state = .Some(.LiveCell(ExecutionOutcome.decode(raw.view_of())?)) },
+            2 => { let raw = pb_read_len_bytes(bytes, mut pos, wt)?; out.state = .Some(.MissingCell(ExecutionOutcome.decode(raw.view_of())?)) },
+            _ => { pb_skip_field(bytes, mut pos, wt)? },
+        }
+    }
+    move out
+}
+
+@derive(std.Eq)
+pub struct CancelWaitRequest {
+    pub session_id: str = ""
+    pub wait_id: str = ""
+}
+pub fn CancelWaitRequest.encode(m: CancelWaitRequest) -> Vec<u8> {
+    let out = Vec.new<u8>()
+    pb_write_str(mut out, 1, m.session_id)
+    pb_write_str(mut out, 2, m.wait_id)
+    move out
+}
+pub fn CancelWaitRequest.decode(bytes: [u8]) -> CancelWaitRequest fails { ProtoDecodeError } {
+    let out = CancelWaitRequest {}
+    let pos: u64 = 0
+    while pos < bytes.len {
+        let (f, wt) = pb_read_tag(bytes, mut pos)?
+        match f {
+            1 => { out.session_id = pb_read_str(bytes, mut pos, wt)? },
+            2 => { out.wait_id = pb_read_str(bytes, mut pos, wt)? },
+            _ => { pb_skip_field(bytes, mut pos, wt)? },
+        }
+    }
+    move out
+}
+
+@derive(std.Eq)
+pub struct CancelWaitResponse {}
+pub fn CancelWaitResponse.encode(_m: CancelWaitResponse) -> Vec<u8> { Vec.new() }
+pub fn CancelWaitResponse.decode(bytes: [u8]) -> CancelWaitResponse fails { ProtoDecodeError } {
+    let pos: u64 = 0
+    while pos < bytes.len {
+        let (_, wt) = pb_read_tag(bytes, mut pos)?
+        pb_skip_field(bytes, mut pos, wt)?
+    }
+    CancelWaitResponse {}
+}
+
+@derive(std.Eq)
+pub enum YieldObservationTarget {
+    ExecutionId(str),
+    WaitId(str),
+}
+
+@derive(std.Eq)
+pub struct YieldObservationRequest {
+    pub session_id: str = ""
+    pub observation: Option<YieldObservationTarget> = .None
+}
+pub fn YieldObservationRequest.encode(m: YieldObservationRequest) -> Vec<u8> {
+    let out = Vec.new<u8>()
+    pb_write_str(mut out, 1, m.session_id)
+    if m.observation is .Some(obs) {
+        match obs {
+            .ExecutionId(s) => pb_write_str_raw(mut out, 2, s),
+            .WaitId(s) => pb_write_str_raw(mut out, 3, s),
+        }
+    }
+    move out
+}
+pub fn YieldObservationRequest.decode(bytes: [u8]) -> YieldObservationRequest fails { ProtoDecodeError } {
+    let out = YieldObservationRequest {}
+    let pos: u64 = 0
+    while pos < bytes.len {
+        let (f, wt) = pb_read_tag(bytes, mut pos)?
+        match f {
+            1 => { out.session_id = pb_read_str(bytes, mut pos, wt)? },
+            2 => { out.observation = .Some(.ExecutionId(pb_read_str(bytes, mut pos, wt)?)) },
+            3 => { out.observation = .Some(.WaitId(pb_read_str(bytes, mut pos, wt)?)) },
+            _ => { pb_skip_field(bytes, mut pos, wt)? },
+        }
+    }
+    move out
+}
+
+@derive(std.Eq)
+pub struct YieldObservationResponse {}
+pub fn YieldObservationResponse.encode(_m: YieldObservationResponse) -> Vec<u8> { Vec.new() }
+pub fn YieldObservationResponse.decode(bytes: [u8]) -> YieldObservationResponse fails { ProtoDecodeError } {
+    let pos: u64 = 0
+    while pos < bytes.len {
+        let (_, wt) = pb_read_tag(bytes, mut pos)?
+        pb_skip_field(bytes, mut pos, wt)?
+    }
+    YieldObservationResponse {}
+}
+
+@derive(std.Eq)
+pub struct GrpcTerminateRequest {
+    pub session_id: str = ""
+    pub cell_id: str = ""
+    pub max_output_tokens: Option<u64> = .None
+}
+pub fn GrpcTerminateRequest.encode(m: GrpcTerminateRequest) -> Vec<u8> {
+    let out = Vec.new<u8>()
+    pb_write_str(mut out, 1, m.session_id)
+    pb_write_str(mut out, 2, m.cell_id)
+    pb_write_opt_uint64(mut out, 3, m.max_output_tokens)
+    move out
+}
+pub fn GrpcTerminateRequest.decode(bytes: [u8]) -> GrpcTerminateRequest fails { ProtoDecodeError } {
+    let out = GrpcTerminateRequest {}
+    let pos: u64 = 0
+    while pos < bytes.len {
+        let (f, wt) = pb_read_tag(bytes, mut pos)?
+        match f {
+            1 => { out.session_id = pb_read_str(bytes, mut pos, wt)? },
+            2 => { out.cell_id = pb_read_str(bytes, mut pos, wt)? },
+            3 => { out.max_output_tokens = .Some(pb_read_uint64(bytes, mut pos, wt)?) },
+            _ => { pb_skip_field(bytes, mut pos, wt)? },
+        }
+    }
+    move out
+}

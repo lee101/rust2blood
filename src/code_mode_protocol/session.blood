@@ -1,0 +1,129 @@
+// Session types, cell handles, execution limits, and provider/delegate interfaces.
+
+@derive(std.Eq)
+pub enum CodeModeToolResult {
+    Json(std.json.Value),
+    McpCallToolResult(std.json.Value),
+}
+
+pub fn CodeModeToolResult.into_json(move r: CodeModeToolResult) -> std.json.Value {
+    match move r {
+        .Json(v) => move v,
+        .McpCallToolResult(v) => move v,
+    }
+}
+
+pub fn CodeModeToolResult.from_json_value(move v: std.json.Value) -> CodeModeToolResult {
+    .Json(move v)
+}
+
+@derive(std.Eq)
+pub struct CodeModeSessionCellExecutionLimits {
+    pub max_yield_time_ms: Option<u64> = .None
+    pub max_heap_size_bytes: Option<u64> = .None
+}
+
+pub fn CodeModeSessionCellExecutionLimits.default() -> CodeModeSessionCellExecutionLimits {
+    CodeModeSessionCellExecutionLimits { max_yield_time_ms: .None, max_heap_size_bytes: .None }
+}
+
+@derive(std.Eq, Copy)
+pub enum CodeModeOutputTruncation {
+    Client,
+    Server,
+}
+
+pub fn CodeModeOutputTruncation.default() -> CodeModeOutputTruncation { .Client }
+
+@derive(std.Eq)
+pub struct CodeModeSessionOptions {
+    pub cell_execution_limits: CodeModeSessionCellExecutionLimits = CodeModeSessionCellExecutionLimits.default()
+    pub output_truncation: CodeModeOutputTruncation = .Client
+    pub heartbeat_interval_s: u32 = 0
+}
+
+pub fn CodeModeSessionOptions.default() -> CodeModeSessionOptions {
+    CodeModeSessionOptions {
+        cell_execution_limits: CodeModeSessionCellExecutionLimits.default(),
+        output_truncation: .Client,
+        heartbeat_interval_s: 0,
+    }
+}
+
+@derive(std.Eq, std.Hash, std.Ord, std.Json)
+@std.Json(transparent)
+pub struct CellId {
+    pub value: str
+}
+
+pub fn CellId.new(move value: str) -> CellId {
+    CellId { value: move value }
+}
+
+pub fn CellId.as_str(id: CellId) -> view str from { id } {
+    id.value
+}
+
+impl std.Show for CellId {
+    fn show(id: Self, mut out: str) {
+        out.push(id.value)
+    }
+}
+
+pub struct StartedCell {
+    pub cell_id: CellId
+    priv initial_result: Option<Result<RuntimeResponse, str>>
+}
+
+pub fn StartedCell.from_result(move cell_id: CellId, move result: Result<RuntimeResponse, str>) -> StartedCell {
+    StartedCell { cell_id: move cell_id, initial_result: .Some(move result) }
+}
+
+pub fn StartedCell.from_response(move cell_id: CellId, move response: RuntimeResponse) -> StartedCell {
+    StartedCell { cell_id: move cell_id, initial_result: .Some(.Ok(move response)) }
+}
+
+pub fn StartedCell.from_closed(move cell_id: CellId) -> StartedCell {
+    StartedCell { cell_id: move cell_id, initial_result: .None }
+}
+
+pub fn StartedCell.initial_response(move cell: StartedCell) -> Result<RuntimeResponse, str> {
+    match move cell.initial_result {
+        .Some(res) => move res,
+        .None => .Err("exec runtime ended unexpectedly"),
+    }
+}
+
+pub trait CodeModeSessionDelegate {
+    fn invoke_tool(invocation: CodeModeNestedToolCall) -> Result<CodeModeToolResult, str>;
+    fn notify(call_id: str, cell_id: CellId, text: str) -> Result<(), str>;
+    fn cell_closed(cell_id: CellId);
+}
+
+pub struct NoopCodeModeSessionDelegate {}
+
+impl CodeModeSessionDelegate for NoopCodeModeSessionDelegate {
+    fn invoke_tool(_invocation: CodeModeNestedToolCall) -> Result<CodeModeToolResult, str> {
+        .Err("code mode nested tools are unavailable")
+    }
+
+    fn notify(_call_id: str, _cell_id: CellId, _text: str) -> Result<(), str> {
+        .Ok(())
+    }
+
+    fn cell_closed(_cell_id: CellId) {}
+}
+
+pub trait CodeModeSession {
+    fn output_truncation() -> CodeModeOutputTruncation { .Client }
+    fn execute(request: ExecuteRequest) -> Result<StartedCell, str>;
+    fn wait(request: WaitRequest) -> Result<WaitOutcome, str>;
+    fn terminate(request: TerminateRequest) -> Result<WaitOutcome, str>;
+    fn shutdown() -> Result<(), str>;
+}
+
+pub trait CodeModeSessionProvider {
+    fn availability() -> Result<(), str> { .Ok(()) }
+    fn sample_process_metrics() -> Result<CodeModeProcessMetricsSample, str> { .Ok(.Unsupported) }
+    fn default_session_options() -> CodeModeSessionOptions { CodeModeSessionOptions.default() }
+}

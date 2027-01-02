@@ -1,0 +1,198 @@
+
+// Rollout metadata extraction into ThreadMetadata.
+
+// Identifies internal review threads whose user messages are synthetic approval prompts.
+pub fn is_guardian_review_source(source: @codex-protocol@.SessionSource) -> bool {
+    source is .SubAgent(.Other(name)) && name == "guardian"
+}
+
+pub fn enum_to_string<T: std.Json>(value: T) -> str {
+    let encoded = std.json.encode(value)
+    let parsed = std.json.decode<std.json.Value>(encoded) catch { _ => return "" }
+    match parsed {
+        .Str(s) => s.clone(),
+        _ => move encoded,
+    }
+}
+
+pub fn metadata_is_guardian_review(metadata: ThreadMetadata) -> bool {
+    let parsed = std.json.decode<@codex-protocol@.SessionSource>(metadata.source) catch { _ => return false }
+    is_guardian_review_source(parsed)
+}
+
+/// Apply a rollout item to the metadata structure.
+pub fn apply_rollout_item(
+    mut metadata: ThreadMetadata,
+    item: @codex-history@.RolloutItem,
+    default_provider: str,
+) {
+    match item {
+        .SessionMeta(meta_line) => apply_session_meta_from_item(mut metadata, meta_line),
+        .TurnContext(turn_ctx) => apply_turn_context(mut metadata, turn_ctx),
+        .EventMsg { event, .. } => apply_event_msg(mut metadata, event),
+        .ResponseItem(_) => {},
+        .InterAgentCommunication(_) => {},
+        .InterAgentCommunicationMetadata { .. } => {},
+        .Compacted(_) => {},
+        .WorldState(_) => {},
+        .DynamicToolsUpdated { .. } => {},
+        .RetainedContext(_) => {},
+        .SecurityRiskScore(_) => {},
+        .RealtimeItem(_) => {},
+        .TokenUsageRecord(_) => {},
+    }
+    if metadata.model_provider.is_empty() {
+        metadata.model_provider = default_provider.clone()
+    }
+}
+
+/// Return whether this rollout item can mutate thread metadata stored in SQLite.
+pub fn rollout_item_affects_thread_metadata(item: @codex-history@.RolloutItem) -> bool {
+    match item {
+        .SessionMeta(_) | .TurnContext(_) => true,
+        .EventMsg { event, .. } => match event {
+            .TokenCount(_)
+            | .UserMessage(_)
+            | .ThreadGoalUpdated(_)
+            | .ThreadSettingsApplied(_) => true,
+            .ItemCompleted(ev) => match ev.item {
+                .UserMessage(_) | .FunctionCallOutput(_) => true,
+                _ => false,
+            },
+            _ => false,
+        },
+        _ => false,
+    }
+}
+
+priv fn apply_session_meta_from_item(mut metadata: ThreadMetadata, meta_line: @codex-protocol@.SessionMetaLine) {
+    if metadata.id != meta_line.meta.id {
+        return
+    }
+    if metadata.creator_user_id is .None {
+        metadata.creator_user_id = meta_line.meta.creator_user_id.clone()
+    }
+    if metadata.creator_account_id is .None {
+        metadata.creator_account_id = meta_line.meta.creator_account_id.clone()
+    }
+    metadata.id = meta_line.meta.id
+    metadata.attached_thread_parent_id = if meta_line.meta.attached_thread {
+        meta_line.meta.forked_from_id
+    } else {
+        .None
+    }
+    metadata.source = enum_to_string(meta_line.meta.source)
+    if metadata.originator is .None && !meta_line.meta.originator.is_empty() {
+        metadata.originator = .Some(meta_line.meta.originator.clone())
+    }
+    metadata.thread_source = meta_line.meta.thread_source.clone()
+    metadata.agent_nickname = meta_line.meta.agent_nickname.clone()
+    metadata.agent_role = meta_line.meta.agent_role.clone()
+    metadata.agent_path = meta_line.meta.agent_path.clone()
+    if meta_line.meta.model_provider is .Some(provider) {
+        metadata.model_provider = provider.clone()
+    }
+    if !meta_line.meta.cli_version.is_empty() {
+        metadata.cli_version = meta_line.meta.cli_version.clone()
+    }
+    if !meta_line.meta.cwd.is_empty() {
+        metadata.cwd = meta_line.meta.cwd.clone()
+    }
+    if meta_line.git is .Some(git) {
+        metadata.git_sha = match git.commit_hash {
+            .Some(sha) => .Some(sha.value.clone()),
+            .None => .None,
+        }
+        metadata.git_branch = git.branch.clone()
+        metadata.git_origin_url = git.repository_url.clone()
+    }
+}
+
+priv fn apply_turn_context(mut metadata: ThreadMetadata, turn_ctx: @codex-protocol@.TurnContextItem) {
+    if metadata.cwd.is_empty() {
+        metadata.cwd = turn_ctx.cwd.to_path_buf()
+    }
+    metadata.model = .Some(turn_ctx.model.clone())
+    metadata.reasoning_effort = turn_ctx.effort.clone()
+    metadata.sandbox_policy = std.json.encode(turn_ctx.permission_profile)
+    metadata.approval_mode = enum_to_string(turn_ctx.approval_policy)
+}
+
+priv fn apply_event_msg(mut metadata: ThreadMetadata, event: @codex-protocol@.EventMsg) {
+    match event {
+        .TokenCount(token_count) => {
+            if token_count.info is .Some(info) {
+                let total = info.total_token_usage.total_tokens
+                metadata.tokens_used = if total < 0i64 { 0i64 } else { total }
+            }
+        },
+        .UserMessage(user) => {
+            if !metadata_is_guardian_review(metadata) {
+                apply_user_message(mut metadata, user)
+            }
+        },
+        .ItemCompleted(ev) => {
+            if ev.item is .UserMessage(user) {
+                if !metadata_is_guardian_review(metadata) {
+                    apply_user_message(mut metadata, user.as_legacy_user_message_event())
+                }
+            } else if ev.item is .FunctionCallOutput(output) {
+                if !metadata_is_guardian_review(metadata) {
+                    let preview = delivered_prompt_preview(output)
+                    set_preview_if_empty(mut metadata, preview)
+                }
+            }
+        },
+        .ThreadGoalUpdated(ev) => {
+            if !metadata_is_guardian_review(metadata) {
+                let objective = ev.goal.objective.trim()
+                if !objective.is_empty() {
+                    set_preview_if_empty(mut metadata, .Some(objective.clone()))
+                }
+            }
+        },
+        .ThreadSettingsApplied(ev) => {
+            let settings = ev.thread_settings
+            metadata.model = .Some(settings.model.clone())
+            metadata.model_provider = settings.model_provider_id.clone()
+            metadata.reasoning_effort = settings.reasoning_effort.clone()
+            metadata.cwd = settings.cwd.to_path_buf()
+            metadata.sandbox_policy = std.json.encode(settings.permission_profile)
+            metadata.approval_mode = enum_to_string(settings.approval_policy)
+        },
+        _ => {},
+    }
+}
+
+priv fn apply_user_message(mut metadata: ThreadMetadata, user: @codex-protocol@.UserMessageEvent) {
+    let preview = @codex-protocol@.user_message_preview(user)
+    if metadata.first_user_message is .None {
+        metadata.first_user_message = preview.clone()
+    }
+    set_preview_if_empty(mut metadata, preview)
+    if metadata.title.is_empty() {
+        let title = @codex-protocol@.strip_user_message_prefix(user.message)
+        if !title.is_empty() {
+            metadata.title = title.clone()
+        }
+    }
+}
+
+priv fn set_preview_if_empty(mut metadata: ThreadMetadata, preview: Option<str>) {
+    if metadata.preview is .None {
+        metadata.preview = preview.clone()
+    }
+}
+
+pub fn extract_memory_mode(items: [@codex-history@.RolloutItem]) -> Option<str> {
+    let idx = items.len()
+    while idx > 0 {
+        idx -= 1
+        if items[idx] is .SessionMeta(meta_line) {
+            if meta_line.meta.memory_mode is .Some(mode) {
+                return .Some(mode.clone())
+            }
+        }
+    }
+    .None
+}

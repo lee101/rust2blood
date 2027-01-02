@@ -1,0 +1,166 @@
+
+/// Error returned while applying authentication to an outbound request.
+pub enum AuthError {
+    Policy(@codex-http-client@.network_policy.NetworkPolicyDenied),
+    Build(str),
+    Transient(str),
+}
+
+impl std.Show for AuthError {
+    fn show(err: Self, mut out: str) {
+        match err {
+            .Policy(denied) => out.push(std.text.show(denied)),
+            .Build(msg) => out.push("request auth build error: ${msg}"),
+            .Transient(msg) => out.push("transient auth error: ${msg}"),
+        }
+    }
+}
+
+pub fn AuthError.into_transport_error(move err: AuthError) -> @codex-http-client@.http_errors.TransportError {
+    match move err {
+        .Policy(denied) => .Policy(denied),
+        .Build(message) => .Build(move message),
+        .Transient(message) => .Network(move message),
+    }
+}
+
+@derive(std.Eq)
+pub struct AgentIdentityTelemetry {
+    pub agent_id: str
+    pub task_id: str
+}
+
+@derive(std.Eq)
+pub struct AuthHeaderTelemetry {
+    pub attached: bool = false
+    pub name: Option<str> = .None
+}
+
+pub fn AuthHeaderTelemetry.default() -> AuthHeaderTelemetry {
+    AuthHeaderTelemetry { attached: false, name: .None }
+}
+
+/// Applies authentication to API requests.
+/// Header-only providers implement `add_auth_headers`; request-signing providers override `apply_auth`.
+pub shareable service AuthProvider {
+    fn add_auth_headers(mut headers: Vec<@codex-http-client@.request_body.Header>) fails { AuthError }
+    fn to_auth_headers() -> Vec<@codex-http-client@.request_body.Header> fails { AuthError }
+    fn auth_header_telemetry() -> AuthHeaderTelemetry fails { AuthError }
+    fn refresh_after_unauthorized(rejected_headers: Vec<@codex-http-client@.request_body.Header>) -> bool
+    fn apply_auth_headers(move headers: Vec<@codex-http-client@.request_body.Header>) -> Vec<@codex-http-client@.request_body.Header> fails { AuthError }
+    fn apply_auth(move request: @codex-http-client@.transport.Request) -> @codex-http-client@.transport.Request fails { AuthError }
+}
+
+pub fn auth_header_telemetry() -> AuthHeaderTelemetry needs { AuthProvider } fails { AuthError } {
+    AuthProvider.auth_header_telemetry()?
+}
+
+pub fn default_auth_header_telemetry(
+    headers: Vec<@codex-http-client@.request_body.Header>,
+) -> AuthHeaderTelemetry {
+    if headers_contains_key(headers, "authorization") {
+        AuthHeaderTelemetry { attached: true, name: .Some("authorization") }
+    } else {
+        AuthHeaderTelemetry { attached: false, name: .None }
+    }
+}
+
+pub layer NoAuth: AuthProvider {
+    fn add_auth_headers(mut _headers: Vec<@codex-http-client@.request_body.Header>) fails { AuthError } {}
+    fn to_auth_headers() -> Vec<@codex-http-client@.request_body.Header> fails { AuthError } { [] }
+    fn auth_header_telemetry() -> AuthHeaderTelemetry fails { AuthError } {
+        AuthHeaderTelemetry { attached: false, name: .None }
+    }
+    fn refresh_after_unauthorized(_rejected: Vec<@codex-http-client@.request_body.Header>) -> bool { false }
+    fn apply_auth_headers(move headers: Vec<@codex-http-client@.request_body.Header>) -> Vec<@codex-http-client@.request_body.Header> fails { AuthError } {
+        move headers
+    }
+    fn apply_auth(move request: @codex-http-client@.transport.Request) -> @codex-http-client@.transport.Request fails { AuthError } {
+        move request
+    }
+}
+
+pub struct StaticAuth {
+    pub bearer_token: Option<str> = .None
+    pub account_id: Option<str> = .None
+    pub extra_headers: Vec<@codex-http-client@.request_body.Header> = []
+}
+
+pub layer StaticAuthProvider(auth: StaticAuth): AuthProvider {
+    fn add_auth_headers(mut headers: Vec<@codex-http-client@.request_body.Header>) fails { AuthError } {
+        if auth.bearer_token is .Some(token) {
+            if !insert_header_checked(mut headers, "authorization", "Bearer ${token}", true) {
+                fail .Build("invalid authorization header value")
+            }
+        }
+        if auth.account_id is .Some(acct) {
+            if !insert_header_checked(mut headers, "chatgpt-account-id", acct, false) {
+                fail .Build("invalid chatgpt-account-id header value")
+            }
+        }
+        extend_headers(mut headers, auth.extra_headers)
+    }
+    fn to_auth_headers() -> Vec<@codex-http-client@.request_body.Header> fails { AuthError } {
+        let headers = Vec.new<@codex-http-client@.request_body.Header>()
+        if auth.bearer_token is .Some(token) {
+            if !insert_header_checked(mut headers, "authorization", "Bearer ${token}", true) {
+                fail .Build("invalid authorization header value")
+            }
+        }
+        if auth.account_id is .Some(acct) {
+            if !insert_header_checked(mut headers, "chatgpt-account-id", acct, false) {
+                fail .Build("invalid chatgpt-account-id header value")
+            }
+        }
+        extend_headers(mut headers, auth.extra_headers)
+        move headers
+    }
+    fn auth_header_telemetry() -> AuthHeaderTelemetry fails { AuthError } {
+        let headers = Vec.new<@codex-http-client@.request_body.Header>()
+        if auth.bearer_token is .Some(token) {
+            if !insert_header_checked(mut headers, "authorization", "Bearer ${token}", true) {
+                fail .Build("invalid authorization header value")
+            }
+        }
+        if auth.account_id is .Some(acct) {
+            if !insert_header_checked(mut headers, "chatgpt-account-id", acct, false) {
+                fail .Build("invalid chatgpt-account-id header value")
+            }
+        }
+        extend_headers(mut headers, auth.extra_headers)
+        default_auth_header_telemetry(headers)
+    }
+    fn refresh_after_unauthorized(_rejected: Vec<@codex-http-client@.request_body.Header>) -> bool { false }
+    fn apply_auth_headers(move headers: Vec<@codex-http-client@.request_body.Header>) -> Vec<@codex-http-client@.request_body.Header> fails { AuthError } {
+        let auth_headers = Vec.new<@codex-http-client@.request_body.Header>()
+        if auth.bearer_token is .Some(token) {
+            if !insert_header_checked(mut auth_headers, "authorization", "Bearer ${token}", true) {
+                fail .Build("invalid authorization header value")
+            }
+        }
+        if auth.account_id is .Some(acct) {
+            if !insert_header_checked(mut auth_headers, "chatgpt-account-id", acct, false) {
+                fail .Build("invalid chatgpt-account-id header value")
+            }
+        }
+        extend_headers(mut auth_headers, auth.extra_headers)
+        extend_headers(mut headers, auth_headers)
+        move headers
+    }
+    fn apply_auth(move request: @codex-http-client@.transport.Request) -> @codex-http-client@.transport.Request fails { AuthError } {
+        let auth_headers = Vec.new<@codex-http-client@.request_body.Header>()
+        if auth.bearer_token is .Some(token) {
+            if !insert_header_checked(mut auth_headers, "authorization", "Bearer ${token}", true) {
+                fail .Build("invalid authorization header value")
+            }
+        }
+        if auth.account_id is .Some(acct) {
+            if !insert_header_checked(mut auth_headers, "chatgpt-account-id", acct, false) {
+                fail .Build("invalid chatgpt-account-id header value")
+            }
+        }
+        extend_headers(mut auth_headers, auth.extra_headers)
+        extend_headers(mut request.headers, auth_headers)
+        move request
+    }
+}

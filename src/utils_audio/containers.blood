@@ -361,31 +361,468 @@ priv fn ogg_sample_count(bytes:[u8]) -> Option<u64> {
         pos = payload_start + payload_len
     }
     if sample_rate == 0 || !has_granule { return .None }
-    let ticks = std.u64.saturating_sub(last_granule, pre_skip)
-    .Some(normalized_samples(ticks, 1u32, sample_rate))
+    let _ = pre_skip
+    .Some(normalized_samples(last_granule, 1u32, sample_rate))
 }
 
-priv fn mp3_sample_count(bytes:[u8]) -> Option<u64> {
-    let pos:u64 = 0
-    if bytes.len() >= 10 && bytes_eq(bytes, 0, [73u8, 68u8, 51u8]) {
-        let tag_size = ((bytes[6] & 127u8).to_u64() << 21)
-            | ((bytes[7] & 127u8).to_u64() << 14)
-            | ((bytes[8] & 127u8).to_u64() << 7)
-            | (bytes[9] & 127u8).to_u64()
-        pos = 10 + tag_size
+priv fn read_u16_be(bytes:[u8], at:u64) -> Option<u16> {
+    if at + 2 > bytes.len() { return .None }
+    .Some((bytes[at].to_u16() << 8) | bytes[at + 1].to_u16())
+}
+
+priv fn read_ebml_id(bytes:[u8], pos:u64, end:u64) -> Option<(u32, u64)> {
+    if pos >= end { return .None }
+    let first = bytes[pos]
+    let len:u64 = if (first & 128u8) != 0u8 {
+        1
+    } else if (first & 64u8) != 0u8 {
+        2
+    } else if (first & 32u8) != 0u8 {
+        3
+    } else if (first & 16u8) != 0u8 {
+        4
+    } else {
+        return .None
     }
+    if pos + len > end { return .None }
+    let id:u32 = 0
+    for i in 0..len {
+        id = (id << 8) | bytes[pos + i].to_u32()
+    }
+    .Some((id, pos + len))
+}
+
+priv fn read_ebml_vint_raw(bytes:[u8], pos:u64, end:u64) -> Option<(u64, u64, u64)> {
+    if pos >= end { return .None }
+    let first = bytes[pos]
+    if first == 0u8 { return .None }
+    let len:u64 = 1
+    let mask:u8 = 128u8
+    while (first & mask) == 0u8 {
+        len += 1
+        mask = mask >> 1
+        if len > 8 { return .None }
+    }
+    if pos + len > end { return .None }
+    let val:u64 = (first & (mask - 1u8)).to_u64()
+    for i in 1..len {
+        val = (val << 8) | bytes[pos + i].to_u64()
+    }
+    .Some((val, len, pos + len))
+}
+
+priv fn read_ebml_size(bytes:[u8], pos:u64, end:u64) -> Option<(Option<u64>, u64)> {
+    let raw = read_ebml_vint_raw(bytes, pos, end)?
+    let val = raw.0
+    let len = raw.1
+    let next = raw.2
+    let unknown = (1u64 << (7 * len)) - 1u64
+    if val == unknown { return .Some((.None, next)) }
+    .Some((.Some(val), next))
+}
+
+priv fn read_ebml_uint(bytes:[u8], start:u64, end:u64) -> Option<u64> {
+    let len = end - start
+    if len == 0 || len > 8 || end > bytes.len() { return .None }
+    let v:u64 = 0
+    for i in start..end {
+        v = (v << 8) | bytes[i].to_u64()
+    }
+    .Some(v)
+}
+
+priv fn pow2_f64(exp:i64) -> f64 {
+    let res = 1.0
+    if exp >= 0 {
+        let e = exp
+        while e > 0 {
+            res = res * 2.0
+            e -= 1
+        }
+    } else {
+        let e = -exp
+        while e > 0 {
+            res = res * 0.5
+            e -= 1
+        }
+    }
+    res
+}
+
+priv fn read_ebml_float(bytes:[u8], start:u64, end:u64) -> Option<f64> {
+    let len = end - start
+    if len == 4 {
+        let bits = read_u32_be(bytes, start)?
+        let sign = (bits >> 31) != 0u32
+        let exp = ((bits >> 23) & 255u32).to_i64()
+        let frac = (bits & 8388607u32).to_u64()
+        if exp == 255 { return .None }
+        if exp == 0 && frac == 0 { return .Some(0.0) }
+        let val = if exp == 0 {
+            frac.to_f64() * pow2_f64(-149)
+        } else {
+            (8388608u64 + frac).to_f64() * pow2_f64(exp - 150)
+        }
+        return .Some(if sign { -val } else { val })
+    }
+    if len == 8 {
+        let bits = read_u64_be(bytes, start)?
+        let sign = (bits >> 63) != 0u64
+        let exp = ((bits >> 52) & 2047u64).to_i64()
+        let frac = bits & 4503599627370495u64
+        if exp == 2047 { return .None }
+        if exp == 0 && frac == 0 { return .Some(0.0) }
+        let val = if exp == 0 {
+            frac.to_f64() * pow2_f64(-1074)
+        } else {
+            (4503599627370496u64 + frac).to_f64() * pow2_f64(exp - 1075)
+        }
+        return .Some(if sign { -val } else { val })
+    }
+    .None
+}
+
+priv fn is_segment_top_level_id(id:u32) -> bool {
+    id == 0x1F43B675u32
+        || id == 0x1C53BB6Bu32
+        || id == 0x1254C367u32
+        || id == 0x1043A770u32
+        || id == 0x1941A469u32
+        || id == 0x114D9B74u32
+        || id == 0x1549A966u32
+        || id == 0x1654AE6Bu32
+}
+
+priv fn add_opus_frame(bytes:[u8], start:u64, end:u64, mut opus_samples:u64) -> Option<bool> {
+    if start >= end || end > bytes.len() { return .None }
+    let s = opus_packet_samples(bytes[start..end])?
+    if s > 18446744073709551615u64 - opus_samples { return .None }
+    opus_samples += s
+    .Some(true)
+}
+
+priv fn process_mkv_block(bytes:[u8], start:u64, end:u64, target_track:u64, mut opus_samples:u64) -> Option<bool> {
+    let t_raw = read_ebml_vint_raw(bytes, start, end)?
+    let track_num = t_raw.0
+    let pos = t_raw.2
+    if pos + 3 > end { return .None }
+    let flags = bytes[pos + 2]
+    pos += 3
+    if track_num != target_track { return .Some(true) }
+    let lacing = (flags >> 1) & 3u8
+    if lacing == 0u8 {
+        return add_opus_frame(bytes, pos, end, mut opus_samples)
+    }
+    if pos >= end { return .None }
+    let count = bytes[pos].to_u64() + 1
+    pos += 1
+    if lacing == 1u8 {
+        // Xiph lacing
+        let sizes = Vec.with_capacity<u64>(count)
+        let sum:u64 = 0
+        for _ in 0..(count - 1) {
+            let fsz:u64 = 0
+            while true {
+                if pos >= end { return .None }
+                let b = bytes[pos].to_u64()
+                pos += 1
+                fsz += b
+                if b != 255 { break }
+            }
+            sizes.push(fsz)
+            sum += fsz
+        }
+        if pos + sum > end { return .None }
+        sizes.push(end - pos - sum)
+        let cur = pos
+        for sz in sizes {
+            let _ = add_opus_frame(bytes, cur, cur + sz, mut opus_samples)?
+            cur += sz
+        }
+        return .Some(true)
+    }
+    if lacing == 2u8 {
+        // Fixed-size lacing
+        let rem = end - pos
+        if rem == 0 || (rem % count) != 0 { return .None }
+        let fsz = rem / count
+        let cur = pos
+        for _ in 0..count {
+            let _ = add_opus_frame(bytes, cur, cur + fsz, mut opus_samples)?
+            cur += fsz
+        }
+        return .Some(true)
+    }
+    // EBML lacing (lacing == 3)
+    let sizes = Vec.with_capacity<u64>(count)
+    let first = read_ebml_vint_raw(bytes, pos, end)?
+    let prev = first.0
+    pos = first.2
+    sizes.push(prev)
+    let sum = prev
+    for _ in 1..(count - 1) {
+        let delta_raw = read_ebml_vint_raw(bytes, pos, end)?
+        pos = delta_raw.2
+        let bias = (1u64 << (7 * delta_raw.1 - 1)) - 1u64
+        let next_i = prev.to_i64() + delta_raw.0.to_i64() - bias.to_i64()
+        if next_i < 0 { return .None }
+        prev = next_i.to_u64()
+        sizes.push(prev)
+        sum += prev
+    }
+    if pos + sum > end { return .None }
+    sizes.push(end - pos - sum)
+    let cur = pos
+    for sz in sizes {
+        let _ = add_opus_frame(bytes, cur, cur + sz, mut opus_samples)?
+        cur += sz
+    }
+    .Some(true)
+}
+
+priv fn webm_sample_count(bytes:[u8]) -> Option<u64> {
+    if bytes.len() < 8 { return .None }
+    let ebml_hdr = read_ebml_id(bytes, 0, bytes.len())?
+    if ebml_hdr.0 != 0x1A45DFA3u32 { return .None }
+    let ebml_sz = read_ebml_size(bytes, ebml_hdr.1, bytes.len())?
+    let .Some(hdr_len) = ebml_sz.0 else { return .None }
+    let pos = ebml_sz.1 + hdr_len
+    if pos > bytes.len() { return .None }
+
+    // Locate Segment (0x18538067)
+    let seg_start:u64 = 0
+    let seg_end:u64 = 0
+    let found_seg = false
+    while pos < bytes.len() {
+        let elem = read_ebml_id(bytes, pos, bytes.len())?
+        let sz = read_ebml_size(bytes, elem.1, bytes.len())?
+        let data_start = sz.1
+        let data_end = if sz.0 is .Some(n) {
+            if data_start + n > bytes.len() { bytes.len() } else { data_start + n }
+        } else {
+            bytes.len()
+        }
+        if elem.0 == 0x18538067u32 {
+            // Symphonia's MkvReader hits UnexpectedEof at EOF when Segment has unknown size.
+            let .Some(n) = sz.0 else { return .None }
+            seg_start = data_start
+            seg_end = if data_start + n > bytes.len() { bytes.len() } else { data_start + n }
+            found_seg = true
+            break
+        }
+        if sz.0 is .None { return .None }
+        pos = data_end
+    }
+    if !found_seg { return .None }
+
+    let timestamp_scale:u64 = 1000000
+    let declared_duration:Option<f64> = .None
+    let audio_tracks:u64 = 0
+    let target_track:u64 = 0
+    let is_opus = false
+
+    // Pass 1: parse Info and Tracks inside Segment, and record Cluster spans.
+    let clusters = Vec.new<(u64, u64)>()
+    let spos = seg_start
+    while spos < seg_end {
+        let elem = read_ebml_id(bytes, spos, seg_end)?
+        let sz = read_ebml_size(bytes, elem.1, seg_end)?
+        let dstart = sz.1
+        let dend:u64 = 0
+        if sz.0 is .Some(n) {
+            if dstart + n > seg_end { dend = seg_end } else { dend = dstart + n }
+        } else if elem.0 == 0x1F43B675u32 {
+            // Unknown-size Cluster: scan children until next Segment top-level element or EOF.
+            let cscan = dstart
+            while cscan < seg_end {
+                let .Some(ce) = read_ebml_id(bytes, cscan, seg_end) else { break }
+                if is_segment_top_level_id(ce.0) { break }
+                let .Some(csz) = read_ebml_size(bytes, ce.1, seg_end) else { break }
+                let .Some(clen) = csz.0 else { break }
+                if csz.1 + clen > seg_end { cscan = seg_end; break }
+                cscan = csz.1 + clen
+            }
+            dend = cscan
+        } else {
+            dend = seg_end
+        }
+
+        if elem.0 == 0x1549A966u32 {
+            // Info
+            let ipos = dstart
+            while ipos < dend {
+                let ie = read_ebml_id(bytes, ipos, dend)?
+                let isz = read_ebml_size(bytes, ie.1, dend)?
+                let .Some(ilen) = isz.0 else { break }
+                let id_end = isz.1 + ilen
+                if id_end > dend { break }
+                if ie.0 == 0x2AD7B1u32 {
+                    if read_ebml_uint(bytes, isz.1, id_end) is .Some(ts) { timestamp_scale = ts }
+                } else if ie.0 == 0x4489u32 {
+                    declared_duration = read_ebml_float(bytes, isz.1, id_end)
+                }
+                ipos = id_end
+            }
+        } else if elem.0 == 0x1654AE6Bu32 {
+            // Tracks
+            let tpos = dstart
+            while tpos < dend {
+                let te = read_ebml_id(bytes, tpos, dend)?
+                let tsz = read_ebml_size(bytes, te.1, dend)?
+                let .Some(tlen) = tsz.0 else { break }
+                let td_end = tsz.1 + tlen
+                if td_end > dend { break }
+                if te.0 == 0xAEu32 {
+                    // TrackEntry
+                    let track_num:u64 = 0
+                    let track_type:u64 = 0
+                    let codec_opus = false
+                    let epos = tsz.1
+                    while epos < td_end {
+                        let fe = read_ebml_id(bytes, epos, td_end)?
+                        let fsz = read_ebml_size(bytes, fe.1, td_end)?
+                        let .Some(flen) = fsz.0 else { break }
+                        let fd_end = fsz.1 + flen
+                        if fd_end > td_end { break }
+                        if fe.0 == 0xD7u32 {
+                            if read_ebml_uint(bytes, fsz.1, fd_end) is .Some(n) { track_num = n }
+                        } else if fe.0 == 0x83u32 {
+                            if read_ebml_uint(bytes, fsz.1, fd_end) is .Some(tt) { track_type = tt }
+                        } else if fe.0 == 0x86u32 {
+                            // "A_OPUS"
+                            if flen == 6 && bytes_eq(bytes, fsz.1, [65u8, 95u8, 79u8, 80u8, 85u8, 83u8]) {
+                                codec_opus = true
+                            }
+                        }
+                        epos = fd_end
+                    }
+                    if track_type == 2 {
+                        audio_tracks += 1
+                        if audio_tracks == 1 {
+                            target_track = track_num
+                            is_opus = codec_opus
+                        }
+                    }
+                }
+                tpos = td_end
+            }
+        } else if elem.0 == 0x1F43B675u32 {
+            clusters.push((dstart, dend))
+        }
+        spos = dend
+    }
+
+    if audio_tracks == 0 { return .None }
+    if !is_opus {
+        let .Some(dur) = declared_duration else { return .None }
+        if dur <= 0.0 || timestamp_scale == 0 { return .None }
+        let ticks = std.f64.round(dur).to_u64()
+        if ticks == 0 { return .None }
+        return .Some(normalized_samples(ticks, timestamp_scale.to_u32(), 1000000000u32))
+    }
+
+    // Opus in MKV/WebM: require single audio track and sum Opus TOC samples across all clusters.
+    if audio_tracks != 1 { return .None }
+    let opus_samples:u64 = 0
+    for cspan in clusters {
+        let cpos = cspan.0
+        let cend = cspan.1
+        while cpos < cend {
+            let .Some(ce) = read_ebml_id(bytes, cpos, cend) else { break }
+            let .Some(csz) = read_ebml_size(bytes, ce.1, cend) else { break }
+            let .Some(clen) = csz.0 else { break }
+            let cd_end = csz.1 + clen
+            if cd_end > cend { return .None }
+            if ce.0 == 0xA3u32 {
+                // SimpleBlock
+                let _ = process_mkv_block(bytes, csz.1, cd_end, target_track, mut opus_samples)?
+            } else if ce.0 == 0xA0u32 {
+                // BlockGroup -> Block (0xA1)
+                let bpos = csz.1
+                while bpos < cd_end {
+                    let be = read_ebml_id(bytes, bpos, cd_end)?
+                    let bsz = read_ebml_size(bytes, be.1, cd_end)?
+                    let .Some(blen) = bsz.0 else { break }
+                    let bd_end = bsz.1 + blen
+                    if bd_end > cd_end { return .None }
+                    if be.0 == 0xA1u32 {
+                        let _ = process_mkv_block(bytes, bsz.1, bd_end, target_track, mut opus_samples)?
+                    }
+                    bpos = bd_end
+                }
+            }
+            cpos = cd_end
+        }
+    }
+    if opus_samples == 0 { return .None }
+    .Some(normalized_samples(opus_samples, 1u32, 48000u32))
+}
+
+@derive(Copy)
+priv struct MpegFrameHeader {
+    version:u8
+    layer:u8
+    has_crc:bool
+    sample_rate:u32
+    channels:u8
+    spf:u64
+    frame_len:u64
+    side_info_len:u64
+}
+
+priv fn mpeg_bitrate_kbps(version:u8, layer:u8, idx:u8) -> Option<u64> {
+    if idx == 0u8 || idx == 15u8 { return .None }
+    if version == 3u8 {
+        if layer == 3u8 {
+            // MPEG1 Layer I
+            return .Some(match idx {
+                1u8 => 32, 2u8 => 64, 3u8 => 96, 4u8 => 128, 5u8 => 160, 6u8 => 192, 7u8 => 224,
+                8u8 => 256, 9u8 => 288, 10u8 => 320, 11u8 => 352, 12u8 => 384, 13u8 => 416, _ => 448,
+            })
+        }
+        if layer == 2u8 {
+            // MPEG1 Layer II
+            return .Some(match idx {
+                1u8 => 32, 2u8 => 48, 3u8 => 56, 4u8 => 64, 5u8 => 80, 6u8 => 96, 7u8 => 112,
+                8u8 => 128, 9u8 => 160, 10u8 => 192, 11u8 => 224, 12u8 => 256, 13u8 => 320, _ => 384,
+            })
+        }
+        // MPEG1 Layer III
+        return .Some(match idx {
+            1u8 => 32, 2u8 => 40, 3u8 => 48, 4u8 => 56, 5u8 => 64, 6u8 => 80, 7u8 => 96,
+            8u8 => 112, 9u8 => 128, 10u8 => 160, 11u8 => 192, 12u8 => 224, 13u8 => 256, _ => 320,
+        })
+    }
+    if layer == 3u8 {
+        // MPEG2/2.5 Layer I
+        return .Some(match idx {
+            1u8 => 32, 2u8 => 48, 3u8 => 56, 4u8 => 64, 5u8 => 80, 6u8 => 96, 7u8 => 112,
+            8u8 => 128, 9u8 => 144, 10u8 => 160, 11u8 => 176, 12u8 => 192, 13u8 => 224, _ => 256,
+        })
+    }
+    // MPEG2/2.5 Layer II & III
+    .Some(match idx {
+        1u8 => 8, 2u8 => 16, 3u8 => 24, 4u8 => 32, 5u8 => 40, 6u8 => 48, 7u8 => 56,
+        8u8 => 64, 9u8 => 80, 10u8 => 96, 11u8 => 112, 12u8 => 128, 13u8 => 144, _ => 160,
+    })
+}
+
+priv fn parse_mpeg_header(bytes:[u8], pos:u64) -> Option<MpegFrameHeader> {
     if pos + 4 > bytes.len() { return .None }
     let b0 = bytes[pos]
     let b1 = bytes[pos + 1]
     let b2 = bytes[pos + 2]
+    let b3 = bytes[pos + 3]
     if b0 != 255u8 || (b1 & 224u8) != 224u8 { return .None }
     let version = (b1 >> 3) & 3u8
     let layer = (b1 >> 1) & 3u8
+    let has_crc = (b1 & 1u8) == 0u8
     let bitrate_idx = (b2 >> 4) & 15u8
     let sr_idx = (b2 >> 2) & 3u8
-    if version == 1u8 || layer != 1u8 || bitrate_idx == 0u8 || bitrate_idx == 15u8 || sr_idx == 3u8 {
-        return .None
-    }
+    let pad = ((b2 >> 1) & 1u8).to_u64()
+    let channel_mode = (b3 >> 6) & 3u8
+    if version == 1u8 || layer == 0u8 || sr_idx == 3u8 { return .None }
+    let kbps = mpeg_bitrate_kbps(version, layer, bitrate_idx)?
     let sr:u32 = match (version, sr_idx) {
         (3u8, 0u8) => 44100u32,
         (3u8, 1u8) => 48000u32,
@@ -397,46 +834,212 @@ priv fn mp3_sample_count(bytes:[u8]) -> Option<u64> {
         (0u8, 1u8) => 12000u32,
         _ => 8000u32,
     }
-    let spf:u64 = if version == 3u8 { 1152u64 } else { 576u64 }
-    let total_frames:u64 = 0
-    while pos + 4 <= bytes.len() {
-        if bytes[pos] != 255u8 || (bytes[pos + 1] & 224u8) != 224u8 { break }
-        let fv = (bytes[pos + 1] >> 3) & 3u8
-        let fl = (bytes[pos + 1] >> 1) & 3u8
-        let fb = (bytes[pos + 2] >> 4) & 15u8
-        let fs = (bytes[pos + 2] >> 2) & 3u8
-        let pad = ((bytes[pos + 2] >> 1) & 1u8).to_u64()
-        if fv == 1u8 || fl != 1u8 || fb == 0u8 || fb == 15u8 || fs == 3u8 { break }
-        let kbps:u64 = if fv == 3u8 {
-            match fb {
-                1u8 => 32, 2u8 => 40, 3u8 => 48, 4u8 => 56, 5u8 => 64, 6u8 => 80, 7u8 => 96,
-                8u8 => 112, 9u8 => 128, 10u8 => 160, 11u8 => 192, 12u8 => 224, 13u8 => 256, _ => 320,
-            }
-        } else {
-            match fb {
-                1u8 => 8, 2u8 => 16, 3u8 => 24, 4u8 => 32, 5u8 => 40, 6u8 => 48, 7u8 => 56,
-                8u8 => 64, 9u8 => 80, 10u8 => 96, 11u8 => 112, 12u8 => 128, 13u8 => 144, _ => 160,
-            }
-        }
-        let f_sr:u64 = match (fv, fs) {
-            (3u8, 0u8) => 44100, (3u8, 1u8) => 48000, (3u8, 2u8) => 32000,
-            (2u8, 0u8) => 22050, (2u8, 1u8) => 24000, (2u8, 2u8) => 16000,
-            (0u8, 0u8) => 11025, (0u8, 1u8) => 12000, _ => 8000,
-        }
-        let f_spf:u64 = if fv == 3u8 { 1152u64 } else { 576u64 }
-        let frame_len = (f_spf * kbps * 125) / f_sr + pad
-        if frame_len < 4 || pos + frame_len > bytes.len() { break }
-        total_frames += 1
-        pos += frame_len
+    let spf:u64 = if layer == 3u8 {
+        384
+    } else if layer == 2u8 || version == 3u8 {
+        1152
+    } else {
+        576
     }
-    if total_frames == 0 { return .None }
-    .Some(normalized_samples(total_frames * spf, 1u32, sr))
+    let frame_len:u64 = if layer == 3u8 {
+        ((12 * kbps * 1000) / sr.to_u64() + pad) * 4
+    } else {
+        ((spf / 8) * kbps * 1000) / sr.to_u64() + pad
+    }
+    if frame_len < 4 { return .None }
+    let channels:u8 = if channel_mode == 3u8 { 1u8 } else { 2u8 }
+    let side_info_len:u64 = if version == 3u8 {
+        if channels == 1u8 { 17 } else { 32 }
+    } else {
+        if channels == 1u8 { 9 } else { 17 }
+    }
+    .Some(MpegFrameHeader {
+        version,
+        layer,
+        has_crc,
+        sample_rate:sr,
+        channels,
+        spf,
+        frame_len,
+        side_info_len,
+    })
+}
+
+priv fn mpeg_headers_similar(a:MpegFrameHeader, b:MpegFrameHeader) -> bool {
+    a.version == b.version
+        && a.layer == b.layer
+        && a.sample_rate == b.sample_rate
+        && a.channels == b.channels
+}
+
+priv fn all_zero_bytes(bytes:[u8], start:u64, end:u64) -> bool {
+    for i in start..end {
+        if bytes[i] != 0u8 { return false }
+    }
+    true
+}
+
+priv fn crc16_ansi_le(bytes:[u8], start:u64, end:u64) -> u16 {
+    let crc:u16 = 0
+    for i in start..end {
+        crc = crc ^ bytes[i].to_u16()
+        for _ in 0..8 {
+            if (crc & 1u16) != 0u16 {
+                crc = (crc >> 1) ^ 0xA001u16
+            } else {
+                crc = crc >> 1
+            }
+        }
+    }
+    crc
+}
+
+priv fn try_parse_xing_info(frame:[u8], hdr:MpegFrameHeader) -> Option<Option<u64>> {
+    if hdr.layer != 1u8 { return .None }
+    let offset = 4 + hdr.side_info_len
+    if frame.len() < offset + 8 { return .None }
+    let is_xing = bytes_eq(frame, offset, [88u8, 105u8, 110u8, 103u8])
+    let is_info = bytes_eq(frame, offset, [73u8, 110u8, 102u8, 111u8])
+    if !is_xing && !is_info { return .None }
+    if !all_zero_bytes(frame, 4, offset) { return .None }
+    let cur = offset + 4
+    let flags = read_u32_be(frame, cur)?
+    cur += 4
+    let num_frames:Option<u32> = .None
+    if (flags & 1u32) != 0u32 {
+        num_frames = read_u32_be(frame, cur)
+        if num_frames is .None { return .None }
+        cur += 4
+    }
+    if (flags & 2u32) != 0u32 {
+        if cur + 4 > frame.len() { return .None }
+        cur += 4
+    }
+    if (flags & 4u32) != 0u32 {
+        if cur + 100 > frame.len() { return .None }
+        cur += 100
+    }
+    if (flags & 8u32) != 0u32 {
+        if cur + 4 > frame.len() { return .None }
+        cur += 4
+    }
+    let delay:u64 = 0
+    let padding:u64 = 0
+    if frame.len() >= cur + 24 {
+        let is_lame = bytes_eq(frame, cur, [76u8, 65u8, 77u8, 69u8])
+        let is_lav = bytes_eq(frame, cur, [76u8, 97u8, 118u8, 102u8])
+            || bytes_eq(frame, cur, [76u8, 97u8, 118u8, 99u8])
+        let cand_delay:u64 = 0
+        let cand_padding:u64 = 0
+        if is_lame || is_lav {
+            let trim = (frame[cur + 21].to_u64() << 16)
+                | (frame[cur + 22].to_u64() << 8)
+                | frame[cur + 23].to_u64()
+            cand_delay = 529 + (trim >> 12)
+            cand_padding = std.u64.saturating_sub(trim & 4095u64, 529)
+        }
+        let tag_ok = true
+        if frame.len() >= cur + 36 && (hdr.has_crc || is_lame) {
+            let stored = read_u16_be(frame, cur + 34)?
+            if stored != 0u16 {
+                let computed = crc16_ansi_le(frame, 0, cur + 34)
+                tag_ok = stored == computed
+            }
+        }
+        if tag_ok {
+            delay = cand_delay
+            padding = cand_padding
+        }
+    }
+    let .Some(nf) = num_frames else { return .Some(.None) }
+    let total = std.u64.saturating_sub(nf.to_u64() * hdr.spf, delay + padding)
+    .Some(.Some(normalized_samples(total, 1u32, hdr.sample_rate)))
+}
+
+priv fn try_parse_vbri(frame:[u8], hdr:MpegFrameHeader) -> Option<u64> {
+    if hdr.layer != 1u8 { return .None }
+    if frame.len() < 62 { return .None }
+    if !bytes_eq(frame, 36, [86u8, 66u8, 82u8, 73u8]) { return .None }
+    if !all_zero_bytes(frame, 4, 36) { return .None }
+    if read_u16_be(frame, 40)? != 1u16 { return .None }
+    let num_frames = read_u32_be(frame, 50)?.to_u64()
+    .Some(normalized_samples(num_frames * hdr.spf, 1u32, hdr.sample_rate))
+}
+
+priv fn mp3_sample_count(bytes:[u8]) -> Option<u64> {
+    let pos:u64 = 0
+    while pos + 10 <= bytes.len() && bytes_eq(bytes, pos, [73u8, 68u8, 51u8]) {
+        let tag_size = ((bytes[pos + 6] & 127u8).to_u64() << 21)
+            | ((bytes[pos + 7] & 127u8).to_u64() << 14)
+            | ((bytes[pos + 8] & 127u8).to_u64() << 7)
+            | (bytes[pos + 9] & 127u8).to_u64()
+        let footer:u64 = if (bytes[pos + 5] & 16u8) != 0u8 { 10 } else { 0 }
+        pos = pos + 10 + tag_size + footer
+    }
+
+    // Find first strict valid MPEG audio frame.
+    let first_pos:u64 = 0
+    let first_hdr:Option<MpegFrameHeader> = .None
+    let scan = pos
+    while scan + 4 <= bytes.len() {
+        if bytes[scan] != 255u8 || (bytes[scan + 1] & 224u8) != 224u8 {
+            scan += 1
+            continue
+        }
+        if parse_mpeg_header(bytes, scan) is .Some(hdr) && scan + hdr.frame_len <= bytes.len() {
+            let next_at = scan + hdr.frame_len
+            let ok = true
+            if next_at + 4 <= bytes.len() {
+                if parse_mpeg_header(bytes, next_at) is .Some(nhdr) {
+                    ok = mpeg_headers_similar(hdr, nhdr)
+                } else {
+                    ok = false
+                }
+            }
+            if ok {
+                first_pos = scan
+                first_hdr = .Some(hdr)
+                break
+            }
+        }
+        scan += 1
+    }
+    let .Some(hdr0) = first_hdr else { return .None }
+    let first_frame = bytes[first_pos..(first_pos + hdr0.frame_len)]
+
+    // 1. Xing / Info VBR or CBR header
+    if try_parse_xing_info(first_frame, hdr0) is .Some(res) {
+        return res
+    }
+    // 2. VBRI VBR header
+    if try_parse_vbri(first_frame, hdr0) is .Some(samples) {
+        return .Some(samples)
+    }
+    // 3. Raw CBR / mixed-frame duration estimation matching Symphonia's estimate_num_mpeg_frames
+    let total_len = bytes.len() - first_pos
+    let total_frame_len:u64 = 0
+    let total_frames:u64 = 0
+    let cur = first_pos
+    while cur + 4 <= bytes.len() {
+        let .Some(h) = parse_mpeg_header(bytes, cur) else { return .None }
+        if cur + h.frame_len > bytes.len() { return .None }
+        total_frame_len += h.frame_len
+        total_frames += 1
+        cur += h.frame_len
+        if total_frames > 16 || total_frame_len > 16384 {
+            let avg = total_frame_len.to_f64() / total_frames.to_f64()
+            let est_frames = (total_len.to_f64() / avg).to_u64()
+            return .Some(normalized_samples(est_frames * hdr0.spf, 1u32, hdr0.sample_rate))
+        }
+    }
+    .None
 }
 
 priv fn decoded_sample_count(canonical_mime:str, bytes:[u8]) -> Option<u64> {
     if canonical_mime == "audio/wav" { return probed_wav_samples(bytes) }
     if canonical_mime == "audio/mp4" { return mp4_audio_sample_count(bytes) }
     if canonical_mime == "audio/ogg" { return ogg_sample_count(bytes) }
+    if canonical_mime == "audio/webm" { return webm_sample_count(bytes) }
     if canonical_mime == "audio/mpeg" { return mp3_sample_count(bytes) }
     .None
 }

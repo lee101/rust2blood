@@ -1,0 +1,195 @@
+
+// Bounded image selection shared by Guardian consumers.
+
+priv const MAX_TRANSCRIPT_IMAGES: u64 = 4
+priv const MAX_TRANSCRIPT_IMAGE_BYTES: u64 = 8 * 1024 * 1024
+
+@derive(std.Eq)
+pub struct TranscriptImageInput {
+    pub enabled: bool,
+    pub include_tool_outputs: bool,
+    pub node_repl_images: Vec<@codex-protocol@.ContentItem> = [],
+}
+
+@derive(std.Eq)
+pub struct TranscriptImages {
+    pub images: Vec<@codex-protocol@.ContentItem> = [],
+    pub omitted_bytes: u64 = 0,
+}
+
+pub fn TranscriptImages.default() -> TranscriptImages { TranscriptImages {} }
+
+priv fn image_ref_bytes(image: @codex-protocol@.ImageReference) -> u64 {
+    match image {
+        .Inline { image_url } => image_url.len(),
+        .File { file_id } => file_id.len(),
+    }
+}
+
+priv fn include_transcript_image(
+    mut images: Vec<@codex-protocol@.ContentItem>,
+    mut head: u64,
+    mut image_reference_bytes: u64,
+    mut omitted_bytes: u64,
+    image: @codex-protocol@.ImageReference,
+    detail: Option<@codex-protocol@.ImageDetail>,
+) {
+    let reference_bytes = image_ref_bytes(image)
+    if reference_bytes > MAX_TRANSCRIPT_IMAGE_BYTES {
+        omitted_bytes = std.u64.saturating_add(omitted_bytes, reference_bytes)
+        return
+    }
+    while (images.len() - head) >= MAX_TRANSCRIPT_IMAGES
+        || image_reference_bytes + reference_bytes > MAX_TRANSCRIPT_IMAGE_BYTES
+    {
+        if head >= images.len() { break }
+        if images[head] is .InputImage { image: evicted, .. } {
+            let evicted_bytes = image_ref_bytes(evicted)
+            image_reference_bytes = std.u64.saturating_sub(image_reference_bytes, evicted_bytes)
+            omitted_bytes = std.u64.saturating_add(omitted_bytes, evicted_bytes)
+            head += 1
+        } else {
+            break
+        }
+    }
+    image_reference_bytes = std.u64.saturating_add(image_reference_bytes, reference_bytes)
+    images.push(.InputImage { image: image.clone(), detail })
+}
+
+pub fn TranscriptImages.collect(
+    items: [@codex-protocol@.ResponseItem],
+    input: TranscriptImageInput,
+) -> TranscriptImages {
+    if !input.enabled {
+        return TranscriptImages { images: [], omitted_bytes: 0 }
+    }
+    let images = Vec.new<@codex-protocol@.ContentItem>()
+    let head: u64 = 0
+    let image_reference_bytes: u64 = 0
+    let omitted_bytes: u64 = 0
+
+    for item in items {
+        match item {
+            .Message { role, content, .. } => {
+                if role == "user" || role == "assistant" {
+                    for part in content {
+                        if part is .InputImage { image, detail } {
+                            include_transcript_image(
+                                mut images, mut head, mut image_reference_bytes, mut omitted_bytes,
+                                image, detail,
+                            )
+                        }
+                    }
+                }
+            },
+            .FunctionCallOutput { output, .. } => {
+                if input.include_tool_outputs {
+                    if output.content_items() is .Some(content) {
+                        for part in content {
+                            if part is .InputImage { image, detail } {
+                                include_transcript_image(
+                                    mut images, mut head, mut image_reference_bytes, mut omitted_bytes,
+                                    image, detail,
+                                )
+                            }
+                        }
+                    }
+                }
+            },
+            .CustomToolCallOutput { output, .. } => {
+                if input.include_tool_outputs {
+                    if output.content_items() is .Some(content) {
+                        for part in content {
+                            if part is .InputImage { image, detail } {
+                                include_transcript_image(
+                                    mut images, mut head, mut image_reference_bytes, mut omitted_bytes,
+                                    image, detail,
+                                )
+                            }
+                        }
+                    }
+                }
+            },
+            _ => {},
+        }
+    }
+    if input.include_tool_outputs {
+        for img in input.node_repl_images {
+            if img is .InputImage { image: .Inline { image_url }, detail } {
+                include_transcript_image(
+                    mut images, mut head, mut image_reference_bytes, mut omitted_bytes,
+                    .Inline { image_url: image_url.clone() }, detail,
+                )
+            }
+        }
+    }
+    let out = Vec.with_capacity<@codex-protocol@.ContentItem>(images.len() - head)
+    for i in head..images.len() {
+        out.push(images[i].clone())
+    }
+    TranscriptImages { images: move out, omitted_bytes }
+}
+
+pub fn ComposedContext.retain_new_images(
+    mut ctx: ComposedContext,
+    history: [@codex-protocol@.ResponseItem],
+    prepare: (@codex-protocol@.ImageReference, mut Option<@codex-protocol@.ImageDetail>) -> Option<@codex-protocol@.ImageReference>,
+) -> u64 {
+    let retained_images_built = false
+    let retained_images = Vec.new<@codex-protocol@.ImageReference>()
+    let image_count: u64 = 0
+    for s_idx in 0..ctx.sections.len() {
+        if !(ctx.sections[s_idx].delivery is .UserContent(_)) { continue }
+        let sec_id = ctx.sections[s_idx].id.clone()
+        if ctx.sections[s_idx].delivery is .UserContent(items) {
+            let list = items.clone()
+            let kept = Vec.with_capacity<Budgeted<SectionContent>>(list.len())
+            for item in move list {
+                if item.content is .Other(.InputImage { image, detail }) {
+                    let cur_detail = detail
+                    let prepared_opt = prepare(image, mut cur_detail)
+                    if prepared_opt is .Some(prepared) {
+                        if !retained_images_built {
+                            retained_images_built = true
+                            for h_item in history {
+                                if h_item is .Message { content, .. } {
+                                    for c in content {
+                                        if c is .InputImage { image: h_img, .. } {
+                                            retained_images.push(h_img.clone())
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                        let found = false
+                        for existing in retained_images {
+                            if existing == prepared { found = true; break }
+                        }
+                        if !found {
+                            image_count += 1
+                            let updated = item.clone()
+                            updated.content = .Other(.InputImage { image: image.clone(), detail: cur_detail })
+                            kept.push(move updated)
+                        }
+                    } else {
+                        ctx.truncations.push(TruncationObservation {
+                            source: .None,
+                            component: sec_id.clone(),
+                            original_bytes: item.content.evidence_bytes(),
+                            retained_bytes: 0,
+                        })
+                    }
+                } else {
+                    kept.push(move item)
+                }
+            }
+            ctx.sections[s_idx].delivery = .UserContent(move kept)
+        }
+    }
+    image_count
+}
+
+priv fn contribute_transcript_images(input: SectionInput) -> Option<ContextSection> {
+    let .Some(images) = input.images else { return .None }
+    .Some(.TranscriptImages(TranscriptImages.collect(input.history.items(), images)))
+}

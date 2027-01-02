@@ -40,6 +40,49 @@ pub struct AwsSignedRequest {
     pub headers:Vec<(str, str)> = []
 }
 
+/// Credential HTTP transport settings derived from `HttpClientFactory` (matches Rust `transport.rs`).
+/// Redirects and request logging are disabled so signed headers and metadata tokens cannot leak.
+pub struct AwsCredentialTransportConfig {
+    pub route_class:@codex-http-client@.client_tls.ClientRouteClass
+    pub follow_redirects:bool
+    pub request_logging:bool
+    pub connect_timeout_ns:Option<u64>
+    pub read_timeout_ns:Option<u64>
+    priv network_policy:@codex-http-client@.network_policy.NetworkPolicy
+}
+
+pub fn AwsCredentialTransportConfig.close(move cfg:AwsCredentialTransportConfig) {
+    @codex-http-client@.network_policy.NetworkPolicy.close(move cfg.network_policy)
+}
+
+pub fn AwsCredentialTransportConfig.network_policy(cfg:AwsCredentialTransportConfig) -> @codex-http-client@.network_policy.NetworkPolicy {
+    cfg.network_policy.share()
+}
+
+pub fn build_credential_transport_config(
+    factory:@codex-http-client@.factory.HttpClientFactory,
+    connect_timeout_ns:Option<u64>,
+    read_timeout_ns:Option<u64>,
+) -> AwsCredentialTransportConfig {
+    let builder = @codex-http-client@.client_builder.HttpClientBuilder.new()
+        .without_redirects()
+        .without_request_logging()
+    if connect_timeout_ns is .Some(timeout) {
+        builder = builder.connect_timeout(timeout)
+    }
+    let follow_redirects = builder.follows_redirects()
+    let request_logging = builder.request_logging_enabled()
+    @codex-http-client@.client_builder.HttpClientBuilder.close(move builder)
+    AwsCredentialTransportConfig {
+        route_class:.Auth,
+        follow_redirects,
+        request_logging,
+        connect_timeout_ns,
+        read_timeout_ns,
+        network_policy:factory.network_policy(),
+    }
+}
+
 @derive(std.Eq)
 pub enum AwsAuthError {
     Policy(@codex-http-client@.network_policy.NetworkPolicyDenied),
@@ -48,7 +91,7 @@ pub enum AwsAuthError {
     MissingCredentialsProvider,
     MissingRegion,
     ProfileLoad { message:str },
-    Credentials { message:str, retryable:bool },
+    Credentials { message:str, retryable:bool, provider_error:Option<std.sys.IoError> = .None },
     InvalidUrl { message:str },
     InvalidUri { message:str },
     BuildHttpRequest { message:str },
@@ -58,6 +101,13 @@ pub enum AwsAuthError {
     SigningFailure { message:str },
 }
 
+/// Returns the caller-supplied credential IO error without exposing SDK internals.
+pub fn AwsAuthError.credentials_provider_error(e:AwsAuthError) -> Option<std.sys.IoError> {
+    if e is .Credentials { provider_error, .. } { return provider_error.clone() }
+    .None
+}
+
+/// Returns whether retrying the outbound request can reasonably recover from this auth error.
 pub fn AwsAuthError.is_retryable(e:AwsAuthError) -> bool {
     if e is .Credentials { retryable, .. } { return retryable }
     false

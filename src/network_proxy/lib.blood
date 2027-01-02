@@ -1,0 +1,530 @@
+// Core error types, reason constants, path authorization, attribution framing,
+// cancellation/disconnect tracking, process log metadata, and HTTP transaction fingerprinting.
+
+pub const REASON_DENIED: str = "denied"
+pub const REASON_METHOD_NOT_ALLOWED: str = "method_not_allowed"
+pub const REASON_MITM_HOOK_DENIED: str = "mitm_hook_denied"
+pub const REASON_MITM_REQUIRED: str = "mitm_required"
+pub const REASON_NOT_ALLOWED: str = "not_allowed"
+pub const REASON_NOT_ALLOWED_LOCAL: str = "not_allowed_local"
+pub const REASON_POLICY_DENIED: str = "policy_denied"
+pub const REASON_PROXY_DISABLED: str = "proxy_disabled"
+pub const REASON_UNIX_SOCKET_UNSUPPORTED: str = "unix_socket_unsupported"
+
+pub const PROXY_ATTRIBUTION_TOKEN_ENV_KEY: str = "CODEX_NETWORK_PROXY_ATTRIBUTION"
+pub const MAX_ATTRIBUTION_TOKEN_LEN: u64 = 128
+pub const MAX_TRANSACTION_BODY_BYTES: u64 = 16 * 1024 * 1024
+
+@derive(std.Eq)
+pub enum NetworkProxyError {
+    InvalidConfig(str),
+    InvalidPattern(str),
+    ConstraintViolation(str),
+    PolicyDenied(str),
+    InvalidInput(str),
+    Io(str),
+    Protocol(str),
+}
+
+impl std.Show for NetworkProxyError {
+    fn show(e: Self, mut out: str) {
+        match e {
+            .InvalidConfig(m) => out.push(m),
+            .InvalidPattern(m) => out.push(m),
+            .ConstraintViolation(m) => out.push(m),
+            .PolicyDenied(m) => out.push(m),
+            .InvalidInput(m) => out.push(m),
+            .Io(m) => out.push(m),
+            .Protocol(m) => out.push(m),
+        }
+    }
+}
+
+pub fn NetworkProxyError.message(e: NetworkProxyError) -> str {
+    match e {
+        .InvalidConfig(m) => m.clone(),
+        .InvalidPattern(m) => m.clone(),
+        .ConstraintViolation(m) => m.clone(),
+        .PolicyDenied(m) => m.clone(),
+        .InvalidInput(m) => m.clone(),
+        .Io(m) => m.clone(),
+        .Protocol(m) => m.clone(),
+    }
+}
+
+// ============ Hex / SHA-256 helpers ============
+
+priv fn hex_nibble_lower(n: u8) -> u8 {
+    if n < 10 { 48 + n } else { 87 + n }
+}
+
+pub fn hex_encode_lower(bytes: [u8]) -> str {
+    let out = Vec.with_capacity<u8>(bytes.len * 2)
+    for i in 0u64..bytes.len {
+        let b = bytes[i]
+        out.push(hex_nibble_lower((b >> 4) & 15))
+        out.push(hex_nibble_lower(b & 15))
+    }
+    std.text.from_utf8_lossy(out)
+}
+
+pub fn sha256_hex_bytes(data: [u8]) -> str {
+    let digest = std.crypto.sha256(data)
+    hex_encode_lower(digest)
+}
+
+pub fn sha256_hex_str(s: str) -> str {
+    sha256_hex_bytes(std.bytes.of_str(s).view_of())
+}
+
+priv fn decode_hex_digit_opt(b: u8) -> Option<u8> {
+    if b >= 48 && b <= 57 { return .Some(b - 48) }
+    if b >= 97 && b <= 102 { return .Some(b - 87) }
+    if b >= 65 && b <= 70 { return .Some(b - 55) }
+    .None
+}
+
+priv fn is_ascii_lower_hex_64(s: str) -> bool {
+    if s.len() != 64 { return false }
+    for i in 0u64..64u64 {
+        let b = s.byte(i)
+        if !((b >= 48 && b <= 57) || (b >= 97 && b <= 102)) {
+            return false
+        }
+    }
+    true
+}
+
+priv fn is_ascii_hex_byte(b: u8) -> bool {
+    (b >= 48 && b <= 57) || (b >= 65 && b <= 70) || (b >= 97 && b <= 102)
+}
+
+priv fn is_ascii_alpha_byte(b: u8) -> bool {
+    (b >= 65 && b <= 90) || (b >= 97 && b <= 122)
+}
+
+priv fn is_ascii_alnum_byte(b: u8) -> bool {
+    is_ascii_alpha_byte(b) || (b >= 48 && b <= 57)
+}
+
+priv fn is_ascii_digit_byte(b: u8) -> bool {
+    b >= 48 && b <= 57
+}
+
+priv fn is_ascii_graphic_byte(b: u8) -> bool {
+    b >= 33 && b <= 126
+}
+
+priv fn is_ascii_control_byte(b: u8) -> bool {
+    b < 32 || b == 127
+}
+
+priv fn str_eq_ignore_ascii_case(a: str, b: str) -> bool {
+    if a.len() != b.len() { return false }
+    for i in 0u64..a.len() {
+        if std.text.ascii_lower(a.byte(i)) != std.text.ascii_lower(b.byte(i)) {
+            return false
+        }
+    }
+    true
+}
+
+priv fn str_contains_byte(s: str, target: u8) -> bool {
+    for i in 0u64..s.len() {
+        if s.byte(i) == target { return true }
+    }
+    false
+}
+
+priv fn str_ends_with_ignore_ascii_case(s: str, suffix: str) -> bool {
+    if suffix.len() > s.len() { return false }
+    let start = s.len() - suffix.len()
+    for i in 0u64..suffix.len() {
+        if std.text.ascii_lower(s.byte(start + i)) != std.text.ascii_lower(suffix.byte(i)) {
+            return false
+        }
+    }
+    true
+}
+
+priv fn str_starts_with_ignore_ascii_case(s: str, prefix: str) -> bool {
+    if prefix.len() > s.len() { return false }
+    for i in 0u64..prefix.len() {
+        if std.text.ascii_lower(s.byte(i)) != std.text.ascii_lower(prefix.byte(i)) {
+            return false
+        }
+    }
+    true
+}
+
+priv fn trim_end_char(s: str, ch: u8) -> str {
+    let end = s.len()
+    while end > 0 && s.byte(end - 1) == ch {
+        end -= 1
+    }
+    s[0..end].clone()
+}
+
+priv fn parse_u16_decimal(s: str) -> Option<u16> {
+    if s.is_empty() || s.len() > 5 { return .None }
+    let n: u64 = 0
+    for i in 0u64..s.len() {
+        let b = s.byte(i)
+        if b < 48 || b > 57 { return .None }
+        n = n * 10 + (b - 48).to_u64()
+        if n > 65535 { return .None }
+    }
+    .Some(n.to_u16())
+}
+
+priv fn parse_u64_decimal(s: str) -> Option<u64> {
+    if s.is_empty() || s.len() > 20 { return .None }
+    let n: u64 = 0
+    for i in 0u64..s.len() {
+        let b = s.byte(i)
+        if b < 48 || b > 57 { return .None }
+        let d = (b - 48).to_u64()
+        if n > (18446744073709551615u64 - d) / 10 { return .None }
+        n = n * 10 + d
+    }
+    .Some(n)
+}
+
+// ============ Authorization Path Safety ============
+
+/// Returns whether `path` has an unambiguous interpretation for authorization.
+/// Rejects path forms that common upstreams may decode or normalize into a different
+/// resource after a MITM hook has matched.
+pub fn is_safe_for_authorization(path: str) -> bool {
+    let start: u64 = 0
+    let len = path.len()
+    loop {
+        let end = start
+        while end < len && path.byte(end) != 47 {
+            end += 1
+        }
+        if !is_safe_segment_for_authorization(path[start..end]) {
+            return false
+        }
+        if end >= len { return true }
+        start = end + 1
+    }
+}
+
+priv fn is_safe_segment_for_authorization(segment: view str) -> bool {
+    let len = segment.len()
+    let index: u64 = 0
+    let decoded_dots: u64 = 0
+    let has_non_dot = false
+    while index < len {
+        let b = segment.byte(index)
+        if b == 46 {
+            decoded_dots += 1
+            index += 1
+        } else if b == 92 || b == 59 {
+            return false
+        } else if b == 37 {
+            if index + 2 >= len { return false }
+            let .Some(high) = decode_hex_digit_opt(segment.byte(index + 1)) else { return false }
+            let .Some(low) = decode_hex_digit_opt(segment.byte(index + 2)) else { return false }
+            let decoded = (high << 4) | low
+            if decoded == 37 || decoded == 47 || decoded == 92 || decoded == 59 {
+                return false
+            } else if decoded == 46 {
+                decoded_dots += 1
+            } else {
+                has_non_dot = true
+            }
+            index += 3
+        } else {
+            has_non_dot = true
+            index += 1
+        }
+    }
+    has_non_dot || (decoded_dots != 1 && decoded_dots != 2)
+}
+
+// ============ Executor-Specific Socket Path Validation ============
+
+pub fn socket_path_is_absolute(platform: @codex-utils-path-uri@.Platform, path: str) -> bool {
+    if path.starts_with("/") { return true }
+    match platform.path_convention() {
+        .Some(.Posix) => false,
+        .Some(.Windows) => windows_path_is_absolute(path),
+        .None => windows_path_is_absolute(path),
+    }
+}
+
+priv fn windows_path_is_absolute(path: str) -> bool {
+    let len = path.len()
+    if len >= 3 && is_ascii_alpha_byte(path.byte(0)) && path.byte(1) == 58 {
+        let sep = path.byte(2)
+        if sep == 92 || sep == 47 { return true }
+    }
+    if len < 2 { return false }
+    let b0 = path.byte(0)
+    let b1 = path.byte(1)
+    if !((b0 == 92 || b0 == 47) && (b1 == 92 || b1 == 47)) {
+        return false
+    }
+    if path.starts_with("\\\\?\\") { return true }
+    if len >= 4 && path.byte(2) == 46 && (path.byte(3) == 92 || path.byte(3) == 47) {
+        return true
+    }
+    // UNC path: \\server\share
+    let i: u64 = 2
+    let server_start = i
+    while i < len && path.byte(i) != 92 && path.byte(i) != 47 { i += 1 }
+    if i == server_start || i >= len { return false }
+    i += 1
+    let share_start = i
+    while i < len && path.byte(i) != 92 && path.byte(i) != 47 { i += 1 }
+    i > share_start
+}
+
+// ============ Attribution Frame ============
+
+/// Writes the trusted bridge preface consumed by the shared proxy ingress:
+/// 8-byte magic `\0CDXPXY1` + 2-byte big-endian token length + UTF-8 token bytes.
+pub fn write_attribution_frame(token: str) -> Vec<u8> fails { NetworkProxyError } {
+    if token.is_empty() || token.len() > MAX_ATTRIBUTION_TOKEN_LEN {
+        fail .InvalidInput("invalid network proxy attribution token length")
+    }
+    let out = Vec.with_capacity<u8>(10 + token.len())
+    out.push(0)
+    out.push(67) // C
+    out.push(68) // D
+    out.push(88) // X
+    out.push(80) // P
+    out.push(88) // X
+    out.push(89) // Y
+    out.push(49) // 1
+    let tlen = token.len().to_u16()
+    out.push(((tlen >> 8) & 255).to_u8())
+    out.push((tlen & 255).to_u8())
+    for i in 0u64..token.len() {
+        out.push(token.byte(i))
+    }
+    move out
+}
+
+pub fn parse_attribution_frame(bytes: [u8]) -> (Option<str>, u64) fails { NetworkProxyError } {
+    if bytes.len == 0 {
+        fail .Io("empty proxy connection")
+    }
+    if bytes[0] != 0 {
+        return (.None, 0)
+    }
+    if bytes.len < 10 {
+        fail .InvalidInput("invalid network proxy attribution frame")
+    }
+    if bytes[0] != 0 || bytes[1] != 67 || bytes[2] != 68 || bytes[3] != 88
+        || bytes[4] != 80 || bytes[5] != 88 || bytes[6] != 89 || bytes[7] != 49 {
+        fail .InvalidInput("invalid network proxy attribution frame")
+    }
+    let token_len = (bytes[8].to_u64() << 8) | bytes[9].to_u64()
+    if token_len == 0 || token_len > MAX_ATTRIBUTION_TOKEN_LEN {
+        fail .InvalidInput("invalid network proxy attribution token length")
+    }
+    if bytes.len < 10 + token_len {
+        fail .InvalidInput("truncated network proxy attribution token")
+    }
+    let slice = bytes[10..10 + token_len]
+    let token = std.text.from_utf8_slice(slice) catch { _ => fail .InvalidInput("network proxy attribution token is not UTF-8") }
+    (.Some(move token), 10 + token_len)
+}
+
+// ============ Process Log Metadata ============
+
+@derive(std.Eq)
+pub struct ExecutorLogIdentity {
+    pub environment_id: str
+    pub registration_id: str
+}
+
+@derive(std.Eq)
+pub struct NetworkProxyProcessLogMetadata {
+    pub thread_id: Option<str> = .None
+    pub tool_call_id: Option<str> = .None
+    pub executor_identity: Option<ExecutorLogIdentity> = .None
+}
+
+pub fn NetworkProxyProcessLogMetadata.default() -> NetworkProxyProcessLogMetadata {
+    NetworkProxyProcessLogMetadata {}
+}
+
+// ============ Request Cancellation & Disconnect ============
+
+@derive(Copy, std.Eq)
+pub enum NetworkRequestCancellationReason {
+    ProcessFinished,
+    ProcessCancelled,
+    ConnectionClosed,
+    TimedOut,
+}
+
+pub struct NetworkRequestCancellation {
+    priv state: std.sync.Shared<std.sync.Mutex<Option<NetworkRequestCancellationReason>>>
+}
+
+pub fn NetworkRequestCancellation.default() -> NetworkRequestCancellation {
+    NetworkRequestCancellation { state: std.sync.Shared.new_mutex<Option<NetworkRequestCancellationReason>>(.None) }
+}
+
+pub fn NetworkRequestCancellation.share(c: NetworkRequestCancellation) -> NetworkRequestCancellation {
+    NetworkRequestCancellation { state: c.state.share() }
+}
+
+pub fn NetworkRequestCancellation.reason(c: NetworkRequestCancellation) -> Option<NetworkRequestCancellationReason> {
+    c.state.with_mutex { r => r }
+}
+
+pub fn NetworkRequestCancellation.record(c: NetworkRequestCancellation, reason: NetworkRequestCancellationReason) {
+    c.state.with_mutex { mut r =>
+        if r is .None {
+            r = .Some(reason)
+        }
+    }
+}
+
+pub fn NetworkRequestCancellation.close(move c: NetworkRequestCancellation) {
+    std.sync.Shared.release_mutex(move c.state)
+}
+
+pub struct NetworkRequestDisconnect {
+    priv elapsed_ns: std.sync.Shared<std.sync.Mutex<Option<u64>>>
+}
+
+pub fn NetworkRequestDisconnect.default() -> NetworkRequestDisconnect {
+    NetworkRequestDisconnect { elapsed_ns: std.sync.Shared.new_mutex<Option<u64>>(.None) }
+}
+
+pub fn NetworkRequestDisconnect.share(d: NetworkRequestDisconnect) -> NetworkRequestDisconnect {
+    NetworkRequestDisconnect { elapsed_ns: d.elapsed_ns.share() }
+}
+
+pub fn NetworkRequestDisconnect.elapsed_ns(d: NetworkRequestDisconnect) -> Option<u64> {
+    d.elapsed_ns.with_mutex { v => v }
+}
+
+pub fn NetworkRequestDisconnect.record_elapsed_ns(d: NetworkRequestDisconnect, ns: u64) {
+    d.elapsed_ns.with_mutex { mut v =>
+        if v is .None {
+            v = .Some(ns)
+        }
+    }
+}
+
+pub fn NetworkRequestDisconnect.close(move d: NetworkRequestDisconnect) {
+    std.sync.Shared.release_mutex(move d.elapsed_ns)
+}
+
+// ============ HttpTransaction ============
+
+@derive(std.Eq, std.Json)
+@std.Json(deny_unknown_fields)
+pub struct HttpTransaction {
+    pub method: str
+    pub target_sha256: str
+    pub headers_sha256: str
+    pub body_sha256: str
+    pub body_bytes: u64
+}
+
+pub fn supported_transaction_method(method: str) -> bool {
+    method == "GET" || method == "HEAD" || method == "POST"
+        || method == "PUT" || method == "PATCH" || method == "DELETE" || method == "OPTIONS"
+}
+
+pub fn HttpTransaction.is_valid(t: HttpTransaction) -> bool {
+    supported_transaction_method(t.method)
+        && t.body_bytes <= MAX_TRANSACTION_BODY_BYTES
+        && is_ascii_lower_hex_64(t.target_sha256)
+        && is_ascii_lower_hex_64(t.headers_sha256)
+        && is_ascii_lower_hex_64(t.body_sha256)
+}
+
+priv fn push_u64_be(mut buf: Vec<u8>, v: u64) {
+    buf.push(((v >> 56) & 255).to_u8())
+    buf.push(((v >> 48) & 255).to_u8())
+    buf.push(((v >> 40) & 255).to_u8())
+    buf.push(((v >> 32) & 255).to_u8())
+    buf.push(((v >> 24) & 255).to_u8())
+    buf.push(((v >> 16) & 255).to_u8())
+    buf.push(((v >> 8) & 255).to_u8())
+    buf.push((v & 255).to_u8())
+}
+
+/// Computes canonical header SHA-256 matching Rust `transaction::capture`:
+/// unique lowercased header names sorted ascending, each value framed with
+/// big-endian u64 byte length for name and value.
+pub fn compute_transaction_headers_sha256(headers: [(str, str)]) -> str {
+    let grouped = Map.new<str, Vec<str>>()
+    for h in headers {
+        let lower = std.text.ascii_lower_str(h.0)
+        if grouped.lookup(lower) is .Some(existing) {
+            let vals = existing.clone()
+            vals.push(h.1.clone())
+            grouped.insert(move lower, move vals)
+        } else {
+            grouped.insert(move lower, [h.1.clone()])
+        }
+    }
+    let names = grouped.keys()
+    names.sort()
+    let buf = Vec.new<u8>()
+    for name in names {
+        if grouped.lookup(name) is .Some(vals) {
+            for val in vals {
+                push_u64_be(mut buf, name.len())
+                for i in 0u64..name.len() { buf.push(name.byte(i)) }
+                push_u64_be(mut buf, val.len())
+                for i in 0u64..val.len() { buf.push(val.byte(i)) }
+            }
+        }
+    }
+    sha256_hex_bytes(buf)
+}
+
+pub fn capture_http_transaction(
+    method: str,
+    path_and_query: str,
+    headers: [(str, str)],
+    body: [u8],
+) -> HttpTransaction fails { NetworkProxyError } {
+    if !supported_transaction_method(method) {
+        fail .PolicyDenied("unsupported transaction method")
+    }
+    let path_only = if (try std.text.split_once(path_and_query, "?")) is .Ok(p) { p.before } else { path_and_query }
+    if !path_only.starts_with("/") || path_only.starts_with("//") || !is_safe_for_authorization(path_only) {
+        fail .PolicyDenied("unsafe request path")
+    }
+    if body.len > MAX_TRANSACTION_BODY_BYTES {
+        fail .PolicyDenied("request body exceeds configured limit")
+    }
+    for h in headers {
+        let kl = std.text.ascii_lower_str(h.0)
+        if kl == "upgrade" || kl == "trailer" {
+            fail .PolicyDenied("unsupported request header")
+        }
+        if kl == "content-length" {
+            if h.1.len() > 1 && h.1.starts_with("0") {
+                fail .PolicyDenied("leading zero content-length")
+            }
+        }
+    }
+    if !supported_transfer_framing(headers) || is_amazon_event_stream(headers) {
+        fail .PolicyDenied("unsupported request framing")
+    }
+    if !content_length_matches(headers, body.len) {
+        fail .PolicyDenied("content-length mismatch")
+    }
+    let target = if path_and_query.is_empty() { "/" } else { path_and_query }
+    HttpTransaction {
+        method: method.clone(),
+        target_sha256: sha256_hex_str(target),
+        headers_sha256: compute_transaction_headers_sha256(headers),
+        body_sha256: sha256_hex_bytes(body),
+        body_bytes: body.len,
+    }
+}

@@ -1,0 +1,142 @@
+
+pub const MAX_TOKEN_BYTES: u64 = 16_384
+pub const REQUEST_AUTH_BUFFER_SIZE: u64 = 7 + MAX_TOKEN_BYTES + 2
+
+priv fn is_rfc6750_bearer_byte(b: u8) -> bool {
+    is_ascii_alnum_byte(b) || b == 45 || b == 46 || b == 95 || b == 126 || b == 43 || b == 47 || b == 61
+}
+
+/// Validate a GitHub OIDC request token matching `github_oidc::validate_github_request_token`.
+/// Strips at most one trailing `\n` then at most one trailing `\r`, then checks RFC 6750 bearer alphabet.
+pub fn validate_github_request_token(raw: [u8]) -> u64 fails { ProxyError } {
+    let len = raw.len
+    if len > 0 && raw[len - 1] == 10 {
+        len -= 1
+    }
+    if len > 0 && raw[len - 1] == 13 {
+        len -= 1
+    }
+    if len == 0 || len > MAX_TOKEN_BYTES {
+        fail .Auth("invalid workload identity bearer credential")
+    }
+    for i in 0u64..len {
+        if !is_rfc6750_bearer_byte(raw[i]) {
+            fail .Auth("invalid workload identity bearer credential")
+        }
+    }
+    len
+}
+
+/// Validate and normalize the GitHub OIDC request URL, replacing any existing `audience` query parameter
+/// without echoing the input URL in diagnostics.
+pub fn build_github_oidc_url(request_url: str, audience: str) -> str fails { ProxyError } {
+    let parsed = std.url.parse(request_url) catch { _ => fail .Auth("invalid GitHub OIDC request URL") }
+    if parsed.scheme != "https" || parsed.host.is_empty() || !parsed.userinfo.is_empty() || parsed.fragment is .Some(_) {
+        fail .Auth("GitHub OIDC request URL must be HTTPS without user info or fragment")
+    }
+    let out = "https://${parsed.host}"
+    if parsed.port is .Some(p) && p != 443 {
+        out.push(":$p")
+    }
+    if parsed.path.is_empty() {
+        out.push("/")
+    } else {
+        out.push(parsed.path)
+    }
+    let first = true
+    if parsed.query is .Some(q) && !q.is_empty() {
+        let at: u64 = 0
+        while at < q.len() {
+            let p = std.url.next_param(q, mut at) catch { _ => break }
+            if p.key == "audience" { continue }
+            if first {
+                out.push("?")
+                first = false
+            } else {
+                out.push("&")
+            }
+            std.url.encode_form(mut out, p.key)
+            out.push("=")
+            std.url.encode_form(mut out, p.value)
+        }
+    }
+    if first {
+        out.push("?")
+    } else {
+        out.push("&")
+    }
+    out.push("audience=")
+    std.url.encode_form(mut out, audience)
+    move out
+}
+
+/// Read the GitHub OIDC request bearer header from a reader callback without echoing read errors.
+pub fn read_request_auth(
+    read_fn: (mut [u8]) -> Result<u64, std.sys.IoError>,
+) -> str fails { ProxyError } {
+    read_auth_header_with(
+        REQUEST_AUTH_BUFFER_SIZE,
+        |mut dst: [u8]| -> Result<u64, std.sys.IoError> {
+            match read_fn(mut dst) {
+                .Ok(n) => .Ok(n),
+                .Err(_) => .Err(std.sys.io(.Other { code: 0 }, "could not read GitHub OIDC request credential from stdin")),
+            }
+        },
+        |raw: [u8]| -> Result<u64, ProxyError> { try validate_github_request_token(raw) },
+        "GitHub OIDC request credential too large",
+    )?
+}
+
+@derive(std.Json)
+priv struct GithubOidcResponse {
+    pub value: str
+}
+
+/// GitHub Actions OIDC subject token source. Intentionally omits `Show` to protect `request_auth`.
+pub struct GithubOidc {
+    pub request_url: str
+    priv request_auth: str
+}
+
+pub fn GithubOidc.from_reader(
+    request_url: str,
+    audience: str,
+    read_fn: (mut [u8]) -> Result<u64, std.sys.IoError>,
+) -> GithubOidc fails { ProxyError } {
+    let url = build_github_oidc_url(request_url, audience)?
+    let auth = read_request_auth(read_fn)?
+    GithubOidc { request_url: move url, request_auth: move auth }
+}
+
+pub fn GithubOidc.from_stdin(request_url: str, audience: str) -> GithubOidc needs { std.sys.Stdio } fails { ProxyError } {
+    GithubOidc.from_reader(
+        request_url,
+        audience,
+        |mut dst: [u8]| -> Result<u64, std.sys.IoError> { try read_from_stdin_slice(mut dst) },
+    )?
+}
+
+pub fn GithubOidc.from_parts_for_test(request_url: str, request_auth: str) -> GithubOidc {
+    GithubOidc { request_url: request_url.clone(), request_auth: request_auth.clone() }
+}
+
+pub fn GithubOidc.fetch_subject_token(oidc: GithubOidc, client: TokenClient) -> str
+    needs { http.Client } fails { ProxyError } {
+    let headers = http.ClientHeaders.new()
+    headers.set("Authorization", oidc.request_auth) catch { _ => fail .Auth("GitHub OIDC token request failed") }
+    let req = http.ClientRequest {
+        method: .Get,
+        url: oidc.request_url.clone(),
+        headers: move headers,
+        body: .Empty,
+        timeout: http.ClientTimeout { connect_ms: 10_000, headers_ms: 30_000, total_ms: 30_000, idle_ms: 30_000 },
+        max_response_bytes: MAX_RESPONSE_BYTES,
+    }
+    let raw = client.execute_bounded(move req, "GitHub OIDC")?
+    let parsed = std.json.decode_bytes<GithubOidcResponse>(raw.view_of()) catch { _ => {
+        raw.zeroize()
+        fail .Auth("GitHub OIDC returned an invalid token response")
+    } }
+    raw.zeroize()
+    move parsed.value
+}

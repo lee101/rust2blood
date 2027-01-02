@@ -1,0 +1,349 @@
+
+pub struct ForwardConfig {
+    pub upstream_url: str
+    pub host_header: str
+}
+
+/// Validate upstream URL and derive the `Host` header (`host:port` when explicit port, else `host`).
+pub fn build_forward_config(upstream_url: str) -> ForwardConfig fails { ProxyError } {
+    let parsed = std.url.parse(upstream_url) catch { _ => fail .InvalidArgs("parsing --upstream-url") }
+    if parsed.host.is_empty() {
+        fail .InvalidArgs("upstream URL must include a host")
+    }
+    let host_header = match parsed.port {
+        .Some(p) => "${parsed.host}:$p",
+        .None => parsed.host.clone(),
+    }
+    ForwardConfig {
+        upstream_url: parsed.href(),
+        host_header: move host_header,
+    }
+}
+
+/// Only `POST /v1/responses` (exact path, no query string) is permitted by the proxy.
+pub fn is_allowed_proxy_request(method: str, target: str) -> bool {
+    method == "POST" && target == "/v1/responses"
+}
+
+/// Filter incoming headers (stripping `authorization` and `host`) and inject fresh `authorization` and `host`.
+pub fn filter_request_headers(
+    incoming: [(str, str)],
+    auth_header: str,
+    host_header: str,
+) -> Vec<(str, str)> {
+    let out = Vec.new<(str, str)>()
+    for h in incoming {
+        let lower = std.text.ascii_lower_str(h.0)
+        if lower == "authorization" || lower == "host" { continue }
+        out.push((move lower, h.1.clone()))
+    }
+    out.push(("authorization", auth_header.clone()))
+    out.push(("host", host_header.clone()))
+    move out
+}
+
+/// Hop-by-hop response headers managed by the HTTP server itself.
+pub fn is_hop_by_hop_response_header(name: str) -> bool {
+    let lower = std.text.ascii_lower_str(name)
+    lower == "content-length"
+        || lower == "transfer-encoding"
+        || lower == "connection"
+        || lower == "trailer"
+        || lower == "upgrade"
+}
+
+pub fn filter_response_headers(upstream: [(str, str)]) -> Vec<(str, str)> {
+    let out = Vec.new<(str, str)>()
+    for h in upstream {
+        if is_hop_by_hop_response_header(h.0) { continue }
+        out.push((h.0.clone(), h.1.clone()))
+    }
+    move out
+}
+
+/// Write startup info JSON `{"port":<u16>,"pid":<u32>}\n`, creating parent directories as needed.
+pub fn write_server_info(path: str, port: u16, pid: u32) needs { std.sys.Fs } fails { ProxyError } {
+    if std.path.parent_view(path) is .Some(parent) && !parent.is_empty() {
+        std.sys.Fs.make_dir_all(parent.clone()) catch { err => fail .Io(err.path.clone()) }
+    }
+    let info = ServerInfo { port, pid }
+    let line = std.json.encode(info)
+    line.push("\n")
+    let bytes = Vec.new<u8>()
+    for i in 0u64..line.len() { bytes.push(line.byte(i)) }
+    std.sys.Fs.write(path, bytes) catch { err => fail .Io(err.path.clone()) }
+}
+
+/// Bind a loopback-only (`127.0.0.1`) TCP listener on the requested port (or ephemeral port 0).
+pub fn bind_loopback_listener(port: Option<u16>) -> (std.os.Fd, u16) needs { std.sys.Net } fails { ProxyError } {
+    let p: u16 = port ?? 0
+    let addr = std.sys.SocketAddr.v4(std.sys.Ipv4Addr.LOCALHOST, p)
+    let fd = std.sys.Net.listen(addr, std.sys.ListenOptions {}) catch { err => fail .Io("failed to bind 127.0.0.1:$p: ${err.path}") }
+    let bound_port = std.sys.Net.local_port(fd) catch { err => {
+        std.sys.Net.close_quiet(move fd)
+        fail .Io("failed to read local_port: ${err.path}")
+    } }
+    (move fd, bound_port)
+}
+
+/// Apply pre-main process hardening via codex-process-hardening.
+pub fn pre_main_hardening() needs { @codex-process-hardening@.HardeningPlatform } {
+    @codex-process-hardening@.pre_main_hardening()
+}
+
+priv struct ParsedHttpRequest {
+    method: str
+    target: str
+    headers: Vec<(str, str)>
+    body: Vec<u8>
+}
+
+priv fn parse_hex_u64(raw: str) -> Option<u64> {
+    let s = raw.trim()
+    if s.is_empty() { return .None }
+    let n: u64 = 0
+    for i in 0u64..s.len() {
+        let b = s.byte(i)
+        let d: u64 = if b >= 48 && b <= 57 { (b - 48).to_u64() }
+            else if b >= 65 && b <= 70 { (b - 55).to_u64() }
+            else if b >= 97 && b <= 102 { (b - 87).to_u64() }
+            else { return .None }
+        n = n * 16 + d
+    }
+    .Some(n)
+}
+
+priv fn decode_chunked_body(raw: [u8]) -> Option<Vec<u8>> {
+    let out = Vec.new<u8>()
+    let at: u64 = 0
+    loop {
+        let line_end = at
+        while line_end + 1 < raw.len && !(raw[line_end] == 13 && raw[line_end + 1] == 10) {
+            line_end += 1
+        }
+        if line_end + 1 >= raw.len { return .None }
+        let size_line = std.text.from_utf8_lossy(raw[at..line_end])
+        let size_part = if (try std.text.split_once(size_line, ";")) is .Ok(p) { p.before } else { size_line }
+        let .Some(chunk_len) = parse_hex_u64(size_part) else { return .None }
+        at = line_end + 2
+        if chunk_len == 0 {
+            return .Some(move out)
+        }
+        if at + chunk_len + 2 > raw.len { return .None }
+        for j in 0u64..chunk_len {
+            out.push(raw[at + j])
+        }
+        at += chunk_len + 2
+    }
+}
+
+priv fn read_http1_request(fd: std.os.Fd) -> Option<ParsedHttpRequest> needs { std.sys.Net } fails { ProxyError } {
+    let raw = std.bytes.Bytes.new()
+    let header_end: Option<u64> = .None
+    while raw.len() < 131_072 {
+        let n = std.sys.Net.recv_upto(fd, mut raw, 8192) catch { err => fail .Io(err.path.clone()) }
+        if n == 0 {
+            if raw.is_empty() { return .None }
+            fail .Protocol("incomplete HTTP request headers")
+        }
+        let i: u64 = 0
+        while i + 4 <= raw.len() {
+            if std.bytes.eq(raw.view_of()[i..i + 4], b"\r\n\r\n") {
+                header_end = .Some(i)
+                break
+            }
+            i += 1
+        }
+        if header_end is .Some(_) { break }
+    }
+    let .Some(hend) = header_end else { fail .Protocol("HTTP request headers too large") }
+    let head_text = std.text.from_utf8_lossy(raw.view_of()[0..hend])
+    let lines = std.text.split(head_text, "\r\n")
+    if lines.is_empty() { fail .Protocol("empty HTTP request line") }
+    let req_parts = std.text.split(lines[0], " ")
+    if req_parts.len() < 2 { fail .Protocol("malformed HTTP request line") }
+    let method = req_parts[0].clone()
+    let target = req_parts[1].clone()
+    let headers = Vec.new<(str, str)>()
+    let content_length: Option<u64> = .None
+    let is_chunked = false
+    for idx in 1u64..lines.len() {
+        let line = lines[idx]
+        let pair = std.text.split_once(line, ":") catch { _ => continue }
+        let k = pair.before.trim().clone()
+        let v = pair.after.trim().clone()
+        let kl = std.text.ascii_lower_str(k)
+        if kl == "content-length" {
+            let cl_opt: Option<u64> = try std.text.parse_u64(v)
+            if cl_opt is .Some(cl) { content_length = .Some(cl) }
+        } else if kl == "transfer-encoding" {
+            if std.text.ascii_lower_str(v).contains("chunked") { is_chunked = true }
+        }
+        headers.push((move k, move v))
+    }
+    let body_start = hend + 4
+    let body = Vec.new<u8>()
+    if is_chunked {
+        loop {
+            if decode_chunked_body(raw.view_of()[body_start..raw.len()]) is .Some(decoded) {
+                body = move decoded
+                break
+            }
+            let n = std.sys.Net.recv_upto(fd, mut raw, 16384) catch { err => fail .Io(err.path.clone()) }
+            if n == 0 { fail .Protocol("truncated chunked body") }
+        }
+    } else if content_length is .Some(cl) {
+        let need = body_start + cl
+        while raw.len() < need {
+            let n = std.sys.Net.recv_upto(fd, mut raw, 16384) catch { err => fail .Io(err.path.clone()) }
+            if n == 0 { fail .Protocol("truncated request body") }
+        }
+        for j in body_start..need {
+            body.push(raw.byte(j))
+        }
+    }
+    .Some(ParsedHttpRequest { method, target, headers, body })
+}
+
+priv fn reason_phrase(status: u16) -> str {
+    match status {
+        200 => "OK",
+        201 => "Created",
+        204 => "No Content",
+        302 => "Found",
+        400 => "Bad Request",
+        401 => "Unauthorized",
+        403 => "Forbidden",
+        404 => "Not Found",
+        502 => "Bad Gateway",
+        503 => "Service Unavailable",
+        _ => "Status",
+    }
+}
+
+priv fn send_http1_response(fd: std.os.Fd, status: u16, headers: [(str, str)], body: [u8])
+    needs { std.sys.Net } fails { ProxyError } {
+    let out = std.bytes.Bytes.with_capacity(256 + body.len)
+    out.push_str("HTTP/1.1 $status ${reason_phrase(status)}\r\n")
+    for h in headers {
+        out.push_str("${h.0}: ${h.1}\r\n")
+    }
+    out.push_str("Content-Length: ${body.len}\r\nConnection: close\r\n\r\n")
+    out.push_bytes(body)
+    std.sys.Net.send(fd, out.view_of()) catch { err => fail .Io(err.path.clone()) }
+}
+
+/// Handle a single accepted loopback HTTP/1.1 connection. Returns `true` if `/shutdown` was requested.
+pub fn handle_proxy_connection(
+    move fd: std.os.Fd,
+    auth: Auth,
+    config: ForwardConfig,
+    dump_dir: Option<ExchangeDumper>,
+    http_shutdown: bool,
+) -> bool needs { http.Client, std.sys.Net, std.sys.Fs, std.sys.Clock } fails { ProxyError } {
+    defer std.sys.Net.close_quiet(move fd)
+    let .Some(req) = read_http1_request(fd)? else { return false }
+    if http_shutdown && req.method == "GET" && req.target == "/shutdown" {
+        let _ = try send_http1_response(fd, 200, [], b"")
+        return true
+    }
+    if !is_allowed_proxy_request(req.method, req.target) {
+        let _ = try send_http1_response(fd, 403, [], b"")
+        return false
+    }
+    let exchange_dump: Option<ExchangeDump> = match dump_dir {
+        .Some(dumper) => match try dumper.dump_request(req.method, req.target, req.headers.view_of(), req.body.view_of()) {
+            .Ok(d) => .Some(move d),
+            .Err(_) => .None,
+        },
+        .None => .None,
+    }
+    let auth_header = auth.header() catch { err => {
+        let _ = try send_http1_response(fd, 502, [], b"")
+        fail move err
+    } }
+    defer AuthHeader.close(move auth_header)
+    let fwd_headers = filter_request_headers(req.headers.view_of(), auth_header.value, config.host_header)
+    let wire_headers = http.ClientHeaders.new()
+    for h in fwd_headers {
+        // http.Client derives Host and Content-Length directly from upstream_url and body.
+        if h.0 == "host" || h.0 == "content-length" || h.0 == "transfer-encoding" { continue }
+        let _ = try wire_headers.append(h.0, h.1)
+    }
+    let client_req = http.ClientRequest {
+        method: .Post,
+        url: config.upstream_url.clone(),
+        headers: move wire_headers,
+        body: .Bytes { data: move req.body },
+        timeout: http.ClientTimeout { connect_ms: 10_000, headers_ms: 0, total_ms: 0, idle_ms: 0 },
+        max_response_bytes: 67_108_864,
+    }
+    let upstream_resp = http.Client.execute(client_req) catch { _ => {
+        let _ = try send_http1_response(fd, 502, [], b"")
+        fail .Upstream("forwarding request to upstream")
+    } }
+    if upstream_resp.status == 401 {
+        // Do not replay a Responses POST; invalidate only this issuance.
+        auth_header.invalidate()
+    }
+    let raw_resp_headers = Vec.new<(str, str)>()
+    for entry in upstream_resp.headers.entries() {
+        raw_resp_headers.push((entry.name.clone(), std.text.from_utf8_lossy(entry.value.view_of())))
+    }
+    let client_headers = filter_response_headers(raw_resp_headers.view_of())
+    let _ = try send_http1_response(fd, upstream_resp.status, client_headers.view_of(), upstream_resp.body.view_of())
+    if exchange_dump is .Some(dump) {
+        let _ = try dump.write_response(upstream_resp.status, raw_resp_headers.view_of(), upstream_resp.body.view_of())
+    }
+    false
+}
+
+/// Entry point matching `codex_responses_api_proxy::run_main`.
+pub fn run_main(args: Args) needs { http.Client, std.sys.Stdio, std.sys.Net, std.sys.Fs, std.sys.Clock, std.sys.Process } fails { ProxyError } {
+    let auth = Auth.from_args(args)?
+    defer Auth.close(move auth)
+    if args.github_oidc {
+        let initial = auth.header()?
+        AuthHeader.close(move initial)
+    }
+    let config = build_forward_config(args.upstream_url)?
+    let dumper: Option<ExchangeDumper> = match args.dump_dir {
+        .Some(dir) => .Some(ExchangeDumper.new(dir)?),
+        .None => .None,
+    }
+    defer {
+        if move dumper is .Some(d) { ExchangeDumper.close(move d) }
+    }
+    let (listener, bound_port) = bind_loopback_listener(args.port)?
+    defer std.sys.Net.close_quiet(move listener)
+    if args.server_info is .Some(path) {
+        write_server_info(path, bound_port, std.sys.Process.pid())?
+    }
+    std.sys.Stdio.eprintln("responses-api-proxy listening on 127.0.0.1:$bound_port")
+    loop {
+        let conn = std.sys.Net.accept(listener) catch { err => fail .Io(err.path.clone()) }
+        let shutdown = handle_proxy_connection(move conn, auth, config, dumper, args.http_shutdown) catch { err => {
+            std.sys.Stdio.eprintln("forwarding error: ${err.message()}")
+            false
+        } }
+        if shutdown { return }
+    }
+}
+
+/// Pre-main process hardening matching `#[ctor] fn pre_main()` in `src/main.rs`.
+pub fn pre_main() needs { @codex-process-hardening@.HardeningPlatform } {
+    @codex-process-hardening@.pre_main_hardening()
+}
+
+/// CLI entrypoint matching `codex-responses-api-proxy` binary (`src/main.rs`).
+pub fn proxy_main(args: Vec<str>) -> u8 needs { http.Client, std.sys.Stdio, std.sys.Net, std.sys.Fs, std.sys.Clock, std.sys.Process, std.sys.Env } fails { std.sys.IoError } {
+    let parsed = Args.parse(args) catch { err => {
+        std.sys.Stdio.eprintln(err.message())
+        return 2u8
+    } }
+    run_main(parsed) catch { err => {
+        std.sys.Stdio.eprintln(err.message())
+        return 1u8
+    } }
+    0u8
+}

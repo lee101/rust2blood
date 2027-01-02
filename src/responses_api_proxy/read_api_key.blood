@@ -1,0 +1,116 @@
+
+pub const API_KEY_BUFFER_SIZE: u64 = 1024
+pub const AUTH_HEADER_PREFIX: str = "Bearer "
+
+priv fn is_ascii_alnum_byte(b: u8) -> bool {
+    (b >= 48 && b <= 57) || (b >= 65 && b <= 90) || (b >= 97 && b <= 122)
+}
+
+/// Validate API key bytes matching `read_api_key::validate_auth_header_bytes`.
+/// Trims any trailing `\r` / `\n` bytes and ensures the remaining bytes match `^[A-Za-z0-9\-_]+$`.
+pub fn validate_auth_header_bytes(raw: [u8]) -> u64 fails { ProxyError } {
+    let len = raw.len
+    while len > 0 && (raw[len - 1] == 10 || raw[len - 1] == 13) {
+        len -= 1
+    }
+    if len == 0 {
+        fail .Auth("API key must be provided via stdin (e.g. printenv OPENAI_API_KEY | env -u OPENAI_API_KEY codex-responses-api-proxy)")
+    }
+    for i in 0u64..len {
+        let b = raw[i]
+        if !(is_ascii_alnum_byte(b) || b == 45 || b == 95) {
+            fail .Auth("API key may only contain ASCII letters, numbers, '-' or '_'")
+        }
+    }
+    len
+}
+
+/// Read a single credential line into a fixed-size zeroized buffer, prepending `"Bearer "`.
+pub fn read_auth_header_with(
+    buf_size: u64,
+    read_fn: (mut [u8]) -> Result<u64, std.sys.IoError>,
+    validate: ([u8]) -> Result<u64, ProxyError>,
+    buffer_full_msg: str,
+) -> str fails { ProxyError } {
+    let prefix = b"Bearer "
+    let prefix_len: u64 = prefix.len
+    if buf_size <= prefix_len {
+        fail .Auth(buffer_full_msg.clone())
+    }
+    let buf = std.bytes.Bytes.zeroed(buf_size)
+    defer { buf.zeroize() }
+    buf.copy_from_slice(0, prefix, 0, prefix_len)
+    let capacity = buf_size - prefix_len
+    let total_read: u64 = 0
+    let saw_newline = false
+    let saw_eof = false
+
+    while total_read < capacity {
+        let start = prefix_len + total_read
+        let slice = buf.slice_mut(start, buf_size)
+        let n = match read_fn(mut slice) {
+            .Ok(count) => count,
+            .Err(err) => fail .Io(err.path.clone()),
+        }
+        if n == 0 {
+            saw_eof = true
+            break
+        }
+        let max_n = if n > slice.len { slice.len } else { n }
+        let found_nl = false
+        for j in 0u64..max_n {
+            if buf.byte(start + j) == 10 {
+                total_read += j + 1
+                saw_newline = true
+                found_nl = true
+                break
+            }
+        }
+        if found_nl { break }
+        total_read += max_n
+    }
+
+    if total_read == capacity && !saw_newline && !saw_eof {
+        fail .Auth(buffer_full_msg.clone())
+    }
+
+    let validated_len = match validate(buf.view_range(prefix_len, prefix_len + total_read)) {
+        .Ok(l) => l,
+        .Err(err) => fail move err,
+    }
+    let total = prefix_len + validated_len
+    let header_str = buf.to_str_range(0, total) catch { _ => fail .Auth("reading Authorization header from stdin as UTF-8") }
+    move header_str
+}
+
+/// Read and validate an API key using a custom reader callback.
+pub fn read_api_key_with(
+    read_fn: (mut [u8]) -> Result<u64, std.sys.IoError>,
+) -> str fails { ProxyError } {
+    read_auth_header_with(
+        API_KEY_BUFFER_SIZE,
+        read_fn,
+        |raw: [u8]| -> Result<u64, ProxyError> { try validate_auth_header_bytes(raw) },
+        "API key is too large to fit in the 1024-byte buffer",
+    )?
+}
+
+/// Read a single chunk directly from `std.sys.Stdio` without internal buffering copies.
+pub fn read_from_stdin_slice(mut dst: [u8]) -> u64 needs { std.sys.Stdio } fails { std.sys.IoError } {
+    if dst.len == 0 { return 0 }
+    let tmp = std.bytes.Bytes.with_capacity(dst.len)
+    defer { tmp.zeroize() }
+    let n = std.sys.Stdio.read_in_max(mut tmp, dst.len)?
+    let copy_len = if n < dst.len { n } else { dst.len }
+    for i in 0u64..copy_len {
+        dst[i] = tmp.byte(i)
+    }
+    copy_len
+}
+
+/// Read and validate an OpenAI API key from stdin, returning `"Bearer <key>"`.
+pub fn read_auth_header_from_stdin() -> str needs { std.sys.Stdio } fails { ProxyError } {
+    read_api_key_with(|mut dst: [u8]| -> Result<u64, std.sys.IoError> {
+        try read_from_stdin_slice(mut dst)
+    })?
+}

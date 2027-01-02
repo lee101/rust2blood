@@ -1,0 +1,590 @@
+namespace codex_git_utils
+
+priv fn run_test_git(cwd: str, args: [str]) -> str needs { std.sys.Env, std.sys.Process } {
+    let full = Vec.new<str>()
+    full.push("-c")
+    full.push("user.name=Codex Tests")
+    full.push("-c")
+    full.push("user.email=codex-tests@example.com")
+    full.push("-c")
+    full.push("commit.gpgsign=false")
+    full.push("-c")
+    full.push("core.autocrlf=false")
+    full.push("-c")
+    full.push("core.hooksPath=/dev/null")
+    for a in args { full.push(a.clone()) }
+    let cmd = build_git_command("git", full, cwd, [
+        ("GIT_CONFIG_GLOBAL", "/dev/null"),
+        ("GIT_CONFIG_NOSYSTEM", "1"),
+    ], ["GIT_CONFIG", "GIT_CONFIG_COUNT", "GIT_CONFIG_PARAMETERS"], 10_000_000_000)
+    let out = std.sys.run_bytes(cmd, GIT_OUTPUT_LIMIT) catch { _ => { assert false; return "" } }
+    assert exit_success(out.status)
+    std.text.from_utf8_lossy(out.stdout)
+}
+
+priv fn write_text(path: str, content: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    std.sys.Fs.write(path, str_to_bytes_vec(content))?
+}
+
+test "decode_git_path handles unquoted, C escapes, octal UTF-8, and rejects invalid inputs" {
+    assert decode_git_path("plain/path.txt") == .Some("plain/path.txt")
+    assert decode_git_path("\"hello\\tworld.txt\"") == .Some("hello\tworld.txt")
+    assert decode_git_path("\"line1\\nline2\\\"\\\\\"") == .Some("line1\nline2\"\\")
+    assert decode_git_path("\"caf\\303\\251.txt\"") == .Some("café.txt")
+    assert decode_git_path("\"\\377\"") == .None
+    assert decode_git_path("\"unterminated") == .None
+    assert decode_git_path("\"ok\"trailing") == .None
+    assert decode_git_path("\"bad\\xescape\"") == .None
+    assert decode_git_path("\"\\400\"") == .None
+    assert decode_git_path("\"\\12\"") == .None
+}
+
+test "git_config_override_env encodes empty and multiple overrides" {
+    assert git_config_override_env([]).is_empty()
+    let env = git_config_override_env([("a=b.c", "val=1"), ("user.name", "Codex")])
+    assert env.len() == 5
+    assert env[0] == ("GIT_CONFIG_COUNT", "2")
+    assert env[1] == ("GIT_CONFIG_KEY_0", "a=b.c")
+    assert env[2] == ("GIT_CONFIG_VALUE_0", "val=1")
+    assert env[3] == ("GIT_CONFIG_KEY_1", "user.name")
+    assert env[4] == ("GIT_CONFIG_VALUE_1", "Codex")
+}
+
+test "canonicalize_git_remote_url normalizes github, ghe, and rejects invalid" {
+    for remote in [
+        "git@github.com:OpenAI/Codex.git",
+        "ssh://git@github.com/openai/codex.git",
+        "ssh://git@github.com:22/OpenAI/Codex.git",
+        "https://github.com/openai/codex.git",
+        "https://github.com:443/openai/codex.git",
+        "https://token@github.com/openai/codex/",
+        "github.com/OpenAI/Codex.git",
+    ] {
+        assert canonicalize_git_remote_url(remote) == .Some("github.com/openai/codex")
+    }
+    assert canonicalize_git_remote_url("git@ghe.company.com:Org/Repo.git") == .Some("ghe.company.com/Org/Repo")
+    assert canonicalize_git_remote_url("ssh://git@ghe.company.com:2222/Org/Repo.git") == .Some("ghe.company.com:2222/Org/Repo")
+    for bad in ["", "file:///tmp/repo", "github.com/openai", "/tmp/repo", "github.com/../repo"] {
+        assert canonicalize_git_remote_url(bad) == .None
+    }
+}
+
+priv struct FakeProbeResp {
+    expected_args: Vec<str>
+    output: Option<Vec<u8>>
+}
+
+priv struct FakeProbeState {
+    queue: Vec<FakeProbeResp>
+    cursor: u64 = 0
+}
+
+priv layer FakeFsmonitorProbe(move st: std.sync.Mutex<FakeProbeState>): FsmonitorProbeRunner {
+    fn run_probe(args: [str]) -> Option<Vec<u8>> {
+        st.with { mut s =>
+            assert s.cursor < s.queue.len()
+            let item = s.queue[s.cursor].clone()
+            s.cursor += 1
+            assert args.len == item.expected_args.len()
+            for i in 0..args.len {
+                assert args[i] == item.expected_args[i]
+            }
+            move item.output
+        }
+    }
+}
+
+priv fn make_probe_resp(args: [str], raw: Option<str>) -> FakeProbeResp {
+    let expected_args = Vec.new<str>()
+    for a in args { expected_args.push(a.clone()) }
+    let output: Option<Vec<u8>> = if raw is .Some(text) {
+        .Some(str_to_bytes_vec(text))
+    } else {
+        .None
+    }
+    FakeProbeResp { expected_args, output }
+}
+
+test "detect_fsmonitor_override covers all config spellings and daemon capability" {
+    assert FsmonitorOverride.Disabled.git_config_arg() == "core.fsmonitor=false"
+    assert FsmonitorOverride.BuiltIn.git_config_arg() == "core.fsmonitor=true"
+
+    let cfg_args = ["config", "--null", "--get", "core.fsmonitor"]
+    let cap_args = ["version", "--build-options"]
+
+    // 1. Missing config -> Disabled
+    let s1 = std.sync.Mutex.new(FakeProbeState { queue: [make_probe_resp(cfg_args, .None)] })
+    provide { FakeFsmonitorProbe(move s1) } { assert detect_fsmonitor_override() == .Disabled }
+
+    // 2. Helper path -> Disabled
+    let s2 = std.sync.Mutex.new(FakeProbeState { queue: [
+        make_probe_resp(cfg_args, .Some("/tmp/fsmonitor-helper\u{0}")),
+        make_probe_resp(["config", "--null", "--type=bool", "--fixed-value", "--get", "core.fsmonitor", "/tmp/fsmonitor-helper"], .None),
+    ] })
+    provide { FakeFsmonitorProbe(move s2) } { assert detect_fsmonitor_override() == .Disabled }
+
+    // 3. False spelling -> Disabled
+    let s3 = std.sync.Mutex.new(FakeProbeState { queue: [make_probe_resp(cfg_args, .Some("OFF\u{0}"))] })
+    provide { FakeFsmonitorProbe(move s3) } { assert detect_fsmonitor_override() == .Disabled }
+
+    // 4. Unsupported Git -> Disabled
+    let s4 = std.sync.Mutex.new(FakeProbeState { queue: [
+        make_probe_resp(cfg_args, .Some("yes\u{0}")),
+        make_probe_resp(cap_args, .Some("")),
+    ] })
+    provide { FakeFsmonitorProbe(move s4) } { assert detect_fsmonitor_override() == .Disabled }
+
+    // 5. Common true spelling + capability -> BuiltIn
+    let s5 = std.sync.Mutex.new(FakeProbeState { queue: [
+        make_probe_resp(cfg_args, .Some("On\u{0}")),
+        make_probe_resp(cap_args, .Some("feature: fsmonitor--daemon\n")),
+    ] })
+    provide { FakeFsmonitorProbe(move s5) } { assert detect_fsmonitor_override() == .BuiltIn }
+
+    // 6. Numeric true -> BuiltIn
+    let s6 = std.sync.Mutex.new(FakeProbeState { queue: [
+        make_probe_resp(cfg_args, .Some("2k\u{0}")),
+        make_probe_resp(["config", "--null", "--type=bool", "--fixed-value", "--get", "core.fsmonitor", "2k"], .Some("true\u{0}")),
+        make_probe_resp(cap_args, .Some("  feature: fsmonitor--daemon  \n")),
+    ] })
+    provide { FakeFsmonitorProbe(move s6) } { assert detect_fsmonitor_override() == .BuiltIn }
+
+    // 7. Valueless true -> BuiltIn
+    let s7 = std.sync.Mutex.new(FakeProbeState { queue: [
+        make_probe_resp(cfg_args, .Some("\u{0}")),
+        make_probe_resp(["config", "--null", "--type=bool", "--fixed-value", "--get", "core.fsmonitor", ""], .Some("true\u{0}")),
+        make_probe_resp(cap_args, .Some("feature: fsmonitor--daemon\n")),
+    ] })
+    provide { FakeFsmonitorProbe(move s7) } { assert detect_fsmonitor_override() == .BuiltIn }
+
+    // 8. Explicit empty false -> Disabled
+    let s8 = std.sync.Mutex.new(FakeProbeState { queue: [
+        make_probe_resp(cfg_args, .Some("\u{0}")),
+        make_probe_resp(["config", "--null", "--type=bool", "--fixed-value", "--get", "core.fsmonitor", ""], .Some("false\u{0}")),
+    ] })
+    provide { FakeFsmonitorProbe(move s8) } { assert detect_fsmonitor_override() == .Disabled }
+}
+
+test "extract_paths_from_patch and parse_git_apply_output cover quoting and precedence" {
+    let diff1 = "diff --git \"a/hello world.txt\" \"b/hello world.txt\"\nnew file mode 100644\n"
+    assert extract_paths_from_patch(diff1) == ["hello world.txt"]
+
+    let diff2 = "diff --git a/dev/null b/ok.txt\n"
+    assert extract_paths_from_patch(diff2) == ["ok.txt"]
+
+    let diff3 = "diff --git \"a/hello\\tworld.txt\" \"b/hello\\tworld.txt\"\n"
+    assert extract_paths_from_patch(diff3) == ["hello\tworld.txt"]
+
+    let (a1, s1, c1) = parse_git_apply_output("", "error: patch failed: \"hello\\tworld.txt\":1\n")
+    assert a1.is_empty()
+    assert c1.is_empty()
+    assert s1 == ["hello\tworld.txt"]
+
+    let mixed = "Checking patch foo.txt...\nApplied patch to foo.txt cleanly.\nChecking patch bar.txt...\nerror: patch failed: bar.txt:12\nFalling back to three-way merge...\nApplied patch to bar.txt with conflicts.\nU bar.txt\nChecking patch baz.txt...\nFailed to perform three-way merge...\nwarning: Cannot merge binary files: img.png (ours vs. theirs)\nSkipped patch 'skip.txt'.\n"
+    let (a2, s2, c2) = parse_git_apply_output("", mixed)
+    assert a2 == ["foo.txt"]
+    assert s2 == ["baz.txt", "skip.txt"]
+    assert c2 == ["bar.txt", "img.png"]
+}
+
+test "apply_git_patch adds, conflicts, reverts, and honors preflight" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs, std.sys.SystemProcess } {
+    let tmp = std.test.TempDir.with_prefix("git-utils-apply-")?
+    defer std.test.TempDir.close_quiet(move tmp)
+    let root = tmp.path()
+
+    let _ = run_test_git(root, ["init", "-q", "-b", "main"])
+    write_text(std.path.join(root, "file.txt"), "orig\n")?
+    let _ = run_test_git(root, ["add", "file.txt"])
+    let _ = run_test_git(root, ["commit", "-q", "-m", "seed"])
+
+    // Add new file
+    let add_diff = "diff --git a/hello.txt b/hello.txt\nnew file mode 100644\n--- /dev/null\n+++ b/hello.txt\n@@ -0,0 +1,2 @@\n+hello\n+world\n"
+    let r_add = apply_git_patch(ApplyGitRequest { cwd: root.clone(), diff: add_diff, revert: false, preflight: false })?
+    assert r_add.exit_code == 0
+    assert std.sys.Fs.exists(std.path.join(root, "hello.txt"))?
+
+    // Forward apply then revert
+    let mod_diff = "diff --git a/file.txt b/file.txt\n--- a/file.txt\n+++ b/file.txt\n@@ -1,1 +1,1 @@\n-orig\n+ORIG\n"
+    let r_fwd = apply_git_patch(ApplyGitRequest { cwd: root.clone(), diff: mod_diff.clone(), revert: false, preflight: false })?
+    assert r_fwd.exit_code == 0
+    assert std.sys.Fs.read_text(std.path.join(root, "file.txt"))? == "ORIG\n"
+
+    // Preflight revert leaves file unchanged
+    let r_pre = apply_git_patch(ApplyGitRequest { cwd: root.clone(), diff: mod_diff.clone(), revert: true, preflight: true })?
+    assert r_pre.exit_code == 0
+    assert r_pre.cmd_for_log.contains("--check")
+    assert std.sys.Fs.read_text(std.path.join(root, "file.txt"))? == "ORIG\n"
+
+    // Real revert restores orig
+    let r_rev = apply_git_patch(ApplyGitRequest { cwd: root.clone(), diff: mod_diff, revert: true, preflight: false })?
+    assert r_rev.exit_code == 0
+    assert std.sys.Fs.read_text(std.path.join(root, "file.txt"))? == "orig\n"
+
+    // Preflight blocks partial changes
+    let partial = "diff --git a/ok.txt b/ok.txt\nnew file mode 100644\n--- /dev/null\n+++ b/ok.txt\n@@ -0,0 +1,1 @@\n+alpha\n\ndiff --git a/ghost.txt b/ghost.txt\n--- a/ghost.txt\n+++ b/ghost.txt\n@@ -1,1 +1,1 @@\n-old\n+new\n"
+    let r_block = apply_git_patch(ApplyGitRequest { cwd: root.clone(), diff: partial, revert: false, preflight: true })?
+    assert r_block.exit_code != 0
+    assert !(std.sys.Fs.exists(std.path.join(root, "ok.txt"))?)
+    }
+}
+
+test "merge_base_with_head finds shared commit, handles missing branch, and rejects non-repo" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs, std.sys.SystemProcess } {
+    let tmp = std.test.TempDir.with_prefix("git-utils-branch-")?
+    defer std.test.TempDir.close_quiet(move tmp)
+    let non_repo = tmp.path()
+    let non_res = try merge_base_with_head(non_repo, "main")
+    assert non_res is .Err(.NotAGitRepository { .. })
+
+    let repo = std.path.join(non_repo, "repo")
+    std.sys.Fs.create_dir(repo)?
+    let _ = run_test_git(repo, ["init", "-q", "-b", "main"])
+    write_text(std.path.join(repo, "base.txt"), "base\n")?
+    let _ = run_test_git(repo, ["add", "base.txt"])
+    let _ = run_test_git(repo, ["commit", "-q", "-m", "base"])
+    let base_sha = run_test_git(repo, ["rev-parse", "HEAD"]).trim()
+
+    let _ = run_test_git(repo, ["checkout", "-q", "-b", "feature"])
+    write_text(std.path.join(repo, "feature.txt"), "feat\n")?
+    let _ = run_test_git(repo, ["add", "feature.txt"])
+    let _ = run_test_git(repo, ["commit", "-q", "-m", "feat"])
+
+    let _ = run_test_git(repo, ["checkout", "-q", "main"])
+    write_text(std.path.join(repo, "main.txt"), "main\n")?
+    let _ = run_test_git(repo, ["add", "main.txt"])
+    let _ = run_test_git(repo, ["commit", "-q", "-m", "main"])
+
+    let _ = run_test_git(repo, ["checkout", "-q", "feature"])
+    assert merge_base_with_head(repo, "main")? == .Some(base_sha)
+    assert merge_base_with_head(repo, "missing-branch")? == .None
+    }
+}
+
+test "info, remotes, and git_diff_to_remote work end-to-end on real git repo" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs, std.sys.SystemProcess } {
+    let tmp = std.test.TempDir.with_prefix("git-utils-info-")?
+    defer std.test.TempDir.close_quiet(move tmp)
+    let root = tmp.path()
+
+    // Non-repo returns Unavailable
+    assert get_head_state(root) == .Unavailable
+    assert get_head_commit_hash(root) == .None
+
+    let repo = std.path.join(root, "repo")
+    let sub = std.path.join(repo, "nested")
+    std.sys.Fs.make_dir_all(sub)?
+    let _ = run_test_git(repo, ["init", "-q", "-b", "main"])
+
+    // Unborn repo -> Missing
+    assert get_head_state(repo) == .Missing
+    assert get_git_repo_root(sub) == .Some(repo.clone())
+
+    // Configure credential-bearing insteadOf rewrite
+    let _ = run_test_git(repo, ["config", "url.https://alice:secret@example.invalid/.insteadOf", "https://short.invalid/"])
+    let _ = run_test_git(repo, ["remote", "add", "origin", "https://short.invalid/org/repo.git"])
+    let _ = run_test_git(repo, ["remote", "add", "upstream", "git@github.com:org/upstream.git"])
+
+    let unborn_info = collect_git_info(repo)
+    assert unborn_info is .Some(_)
+    if unborn_info is .Some(info) {
+        assert info.commit_hash == .None
+        assert info.branch == .None
+        assert info.repository_url is .Some(_)
+        if info.repository_url is .Some(u) {
+            assert u.as_str() == "https://example.invalid/org/repo.git"
+        }
+        // JSON skips None fields
+        let encoded = std.json.encode(info)
+        assert encoded == "{\"repository_url\":\"https://example.invalid/org/repo.git\"}"
+    }
+
+    // Commit and verify full info, recent_commits, branches, remotes, diff_to_remote
+    write_text(std.path.join(repo, "a.txt"), "hello\n")?
+    let _ = run_test_git(repo, ["add", "a.txt"])
+    let _ = run_test_git(repo, ["commit", "-q", "-m", "initial commit"])
+    let sha1 = run_test_git(repo, ["rev-parse", "HEAD"]).trim()
+
+    assert get_head_state(repo) == .Commit(codex_protocol.GitSha.new(sha1))
+    assert get_head_commit_hash(repo) == .Some(codex_protocol.GitSha.new(sha1))
+    assert current_branch_name(repo) == .Some("main")
+    assert default_branch_name(repo) == .Some("main")
+
+    let _ = run_test_git(repo, ["branch", "zeta"])
+    let _ = run_test_git(repo, ["branch", "alpha"])
+    assert local_git_branches(repo) == ["main", "alpha", "zeta"]
+
+    let commits = recent_commits(repo, 5)
+    assert commits.len() == 1
+    assert commits[0].sha == sha1
+    assert commits[0].subject == "initial commit"
+
+    let remotes = get_git_remote_urls(repo)
+    assert remotes is .Some(_)
+    if remotes is .Some(map) {
+        let orig: Option<codex_protocol.SanitizedGitUrl> = try map.get("origin")
+        let up: Option<codex_protocol.SanitizedGitUrl> = try map.get("upstream")
+        assert orig is .Some(_)
+        assert up is .Some(_)
+        if orig is .Some(u) { assert u.as_str() == "https://example.invalid/org/repo.git" }
+        if up is .Some(u) { assert u.as_str() == "git@github.com:org/upstream.git" }
+    }
+
+    // Set remote tracking ref and check git_diff_to_remote with tracked + untracked file
+    let _ = run_test_git(repo, ["update-ref", "refs/remotes/origin/main", "HEAD"])
+    let _ = run_test_git(repo, ["remote", "set-head", "origin", "main"])
+    write_text(std.path.join(repo, "a.txt"), "changed\n")?
+    write_text(std.path.join(repo, "-new.txt"), "dash file\n")?
+    let dtr = git_diff_to_remote(repo)
+    assert dtr is .Some(_)
+    if dtr is .Some(d) {
+        assert d.sha == codex_protocol.GitSha.new(sha1)
+        assert d.diff.contains("a.txt")
+        assert d.diff.contains("-new.txt")
+    }
+    }
+}
+
+test "status parses porcelain v2 and probes worktree changes" {
+    provide { std.sys.Clock.Live, std.sys.SystemEnv, std.sys.SystemFs, std.sys.SystemProcess } {
+    // Pure parser tests (SHA-256 + non-UTF-8 path)
+    let sha256 = std.text.repeat("ab", 32)
+    let raw = str_to_bytes_vec("# branch.head (detached)\n# branch.oid $sha256\n? file-")
+    raw.push(255u8)
+    raw.push(10u8)
+    let parsed = parse_worktree_status(raw)
+    assert parsed == .Some(GitWorktreeStatus {
+        head_commit_hash: .Some(codex_protocol.GitSha.new(sha256)),
+        has_changes: true,
+    })
+    assert parse_worktree_status(str_to_bytes_vec("# branch.head main\n")) == .None
+    assert parse_worktree_status(str_to_bytes_vec("# branch.oid abc123\n")) == .None
+    assert parse_worktree_status(str_to_bytes_vec("# branch.oid (initial)\n# branch.oid (initial)\n")) == .None
+
+    // Live git status + probe_worktree_changes
+    let tmp = std.test.TempDir.with_prefix("git-utils-status-")?
+    defer std.test.TempDir.close_quiet(move tmp)
+    let root = tmp.path()
+    ensure_git_baseline_repository(root)?
+    let head = get_head_commit_hash(root)
+    assert head is .Some(_)
+    assert get_has_changes_in_repo(root, root) == .Some(false)
+    assert get_worktree_status_in_repo(root, root) == .Some(GitWorktreeStatus { head_commit_hash: head.clone(), has_changes: false })
+
+    let nested = std.path.join(root, "nested")
+    std.sys.Fs.create_dir(nested)?
+    assert probe_worktree_changes(nested, root) == .None
+
+    let bracket = std.path.join(root, "[recent]")
+    std.sys.Fs.create_dir(bracket)?
+    write_text(std.path.join(bracket, "leaf"), "new\n")?
+    assert get_has_changes_in_repo(root, root) == .Some(true)
+    let probed = probe_worktree_changes(nested, root)
+    assert probed == .Some((root.clone(), GitWorktreeStatus { head_commit_hash: head.clone(), has_changes: true }))
+    }
+}
+
+test "worktree identity and linked_worktree_cwds validate backlinks and aliases" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs } {
+    let tmp = std.test.TempDir.with_prefix("git-utils-worktree-")?
+    defer std.test.TempDir.close_quiet(move tmp)
+    let root = tmp.path()
+    let primary = std.path.join(root, "primary")
+    let linked = std.path.join(root, "linked")
+    let admin = std.path.join(primary, ".git/worktrees/linked")
+    std.sys.Fs.make_dir_all(std.path.join(primary, "nested"))?
+    std.sys.Fs.make_dir_all(std.path.join(linked, "nested"))?
+    std.sys.Fs.make_dir_all(admin)?
+    write_text(std.path.join(primary, ".git/HEAD"), "ref: refs/heads/main\n")?
+    write_text(std.path.join(admin, "commondir"), "../..\n")?
+    write_text(std.path.join(admin, "gitdir"), "${std.path.join(linked, ".git")}\n")?
+    write_text(std.path.join(linked, ".git"), "gitdir: $admin\n")?
+
+    let primary_nested = codex_utils_absolute_path.canonicalize_existing(std.path.join(primary, "nested"))?
+    let linked_nested = codex_utils_absolute_path.canonicalize_existing(std.path.join(linked, "nested"))?
+
+    let id1 = repository_identity(primary_nested)
+    let id2 = repository_identity(linked_nested)
+    assert id1 is .Some(_)
+    assert id1 == id2
+    assert linked_worktree_cwds(linked_nested) == .Some([linked_nested.clone(), primary_nested.clone()])
+
+    // Symlink alias preserved
+    let alias = std.path.join(root, "primary-alias")
+    create_symlink(primary, primary, alias)?
+    let logical = std.path.join(alias, "nested")
+    assert linked_worktree_cwds(logical) == .Some([logical.clone(), primary_nested.clone(), linked_nested.clone()])
+
+    // Mismatched backlink rejected
+    write_text(std.path.join(admin, "gitdir"), std.path.join(primary, ".git"))?
+    assert repository_identity(linked_nested) == .None
+    assert linked_worktree_cwds(primary_nested) == .Some([primary_nested.clone()])
+    }
+}
+
+priv fn uri_to_local_path(path: codex_utils_path_uri.PathUri) -> str fails { std.sys.IoError } {
+    let bytes = path.to_abs_bytes() catch { e => fail std.sys.io(.Invalid, e.reason) }
+    std.text.from_utf8_slice(bytes) catch { _ => fail std.sys.io(.Invalid, "non-utf8 path") }
+}
+
+priv layer LocalExecutorFs: codex_file_system.ExecutorFileSystem needs { std.sys.Fs } {
+    fn canonicalize(path: codex_utils_path_uri.PathUri, _sandbox: Option<codex_file_system.FileSystemSandboxContext>) -> codex_utils_path_uri.PathUri fails { std.sys.IoError } {
+        let local = uri_to_local_path(path)?
+        let canon = codex_utils_absolute_path.canonicalize_existing(local)?
+        codex_utils_path_uri.PathUri.from_host_native_bytes(canon) catch { e => fail std.sys.io(.Invalid, e.reason) }
+    }
+    fn read_file(path: codex_utils_path_uri.PathUri, _options: codex_file_system.ReadFileOptions, _sandbox: Option<codex_file_system.FileSystemSandboxContext>) -> Vec<u8> fails { std.sys.IoError } {
+        std.sys.Fs.read(uri_to_local_path(path)?)?
+    }
+    fn write_file(path: codex_utils_path_uri.PathUri, contents: Vec<u8>, _options: codex_file_system.WriteFileOptions, _sandbox: Option<codex_file_system.FileSystemSandboxContext>) fails { std.sys.IoError } {
+        std.sys.Fs.write(uri_to_local_path(path)?, contents)?
+    }
+    fn create_directory(path: codex_utils_path_uri.PathUri, _options: codex_file_system.CreateDirectoryOptions, _sandbox: Option<codex_file_system.FileSystemSandboxContext>) fails { std.sys.IoError } {
+        std.sys.Fs.make_dir_all(uri_to_local_path(path)?)?
+    }
+    fn get_metadata(path: codex_utils_path_uri.PathUri, _options: codex_file_system.GetMetadataOptions, _sandbox: Option<codex_file_system.FileSystemSandboxContext>) -> codex_file_system.FileMetadata fails { std.sys.IoError } {
+        let local = uri_to_local_path(path)?
+        let lst = std.sys.Fs.lstat(local)?
+        let is_symlink = lst.kind is .Symlink
+        let st = if is_symlink { std.sys.Fs.stat(local) catch { _ => lst } } else { lst }
+        codex_file_system.FileMetadata {
+            is_directory: st.kind is .Dir,
+            is_file: st.kind is .File,
+            is_symlink,
+            size: st.len,
+            created_at_ms: 0,
+            modified_at_ms: st.modified.ns / 1_000_000,
+        }
+    }
+    fn read_directory(path: codex_utils_path_uri.PathUri, _sandbox: Option<codex_file_system.FileSystemSandboxContext>) -> Vec<codex_file_system.ReadDirectoryEntry> fails { std.sys.IoError } {
+        let list = std.sys.Fs.list(uri_to_local_path(path)?)?
+        let out = Vec.new<codex_file_system.ReadDirectoryEntry>()
+        for e in list {
+            out.push(codex_file_system.ReadDirectoryEntry {
+                file_name: e.name.clone(),
+                is_directory: e.kind is .Dir,
+                is_file: e.kind is .File,
+            })
+        }
+        move out
+    }
+    fn walk(_path: codex_utils_path_uri.PathUri, _options: codex_file_system.WalkOptions, _sandbox: Option<codex_file_system.FileSystemSandboxContext>) -> codex_file_system.WalkOutcome fails { std.sys.IoError } {
+        codex_file_system.WalkOutcome.default()
+    }
+    fn remove(path: codex_utils_path_uri.PathUri, _options: codex_file_system.RemoveOptions, _sandbox: Option<codex_file_system.FileSystemSandboxContext>) fails { std.sys.IoError } {
+        std.sys.Fs.remove(uri_to_local_path(path)?)?
+    }
+    fn copy_path(_src: codex_utils_path_uri.PathUri, _dst: codex_utils_path_uri.PathUri, _options: codex_file_system.CopyOptions, _sandbox: Option<codex_file_system.FileSystemSandboxContext>) fails { std.sys.IoError } {}
+}
+
+test "trust resolves main repo, linked worktree, and marks broken gitfile" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs } {
+    let tmp = std.test.TempDir.with_prefix("git-utils-trust-")?
+    defer std.test.TempDir.close_quiet(move tmp)
+    let root = codex_utils_absolute_path.canonicalize_existing(tmp.path())?
+    let primary = std.path.join(root, "primary")
+    let linked = std.path.join(root, "linked")
+    let broken = std.path.join(root, "broken")
+    let admin = std.path.join(primary, ".git/worktrees/linked")
+    std.sys.Fs.make_dir_all(std.path.join(primary, "sub"))?
+    std.sys.Fs.make_dir_all(std.path.join(linked, "sub"))?
+    std.sys.Fs.make_dir_all(admin)?
+    std.sys.Fs.make_dir_all(broken)?
+    write_text(std.path.join(primary, ".git/HEAD"), "ref: refs/heads/main\n")?
+    write_text(std.path.join(admin, "commondir"), "../..\n")?
+    write_text(std.path.join(admin, "gitdir"), "${std.path.join(linked, ".git")}\n")?
+    write_text(std.path.join(linked, ".git"), "gitdir: $admin\n")?
+    write_text(std.path.join(broken, ".git"), "gitdir: /nonexistent/path\n")?
+
+    let primary_abs = codex_utils_absolute_path.AbsolutePathBuf.from_absolute_path_checked(primary)?
+    let linked_sub = codex_utils_absolute_path.AbsolutePathBuf.from_absolute_path_checked(std.path.join(linked, "sub"))?
+    let linked_abs = codex_utils_absolute_path.AbsolutePathBuf.from_absolute_path_checked(linked)?
+    let broken_abs = codex_utils_absolute_path.AbsolutePathBuf.from_absolute_path_checked(broken)?
+    let linked_uri = codex_utils_path_uri.PathUri.from_abs_path(linked_sub)?
+    let primary_uri = codex_utils_path_uri.PathUri.from_abs_path(primary_abs)?
+
+    provide { LocalExecutorFs } {
+        assert resolve_root_git_project_for_trust(linked_sub) == .Some(primary_abs.clone())
+        assert resolve_root_git_project_uri_for_trust(linked_uri) == .Some(primary_uri.clone())
+        let ck = discover_git_checkout(linked_sub)
+        assert ck == .Some(GitCheckout { root: linked_abs.clone(), trust_root: .Some(primary_abs.clone()) })
+        let bck = discover_git_checkout(broken_abs)
+        assert bck == .Some(GitCheckout { root: broken_abs.clone(), trust_root: .None })
+    }
+    }
+}
+
+test "baseline reset, diff, recovery, and git replace isolation" {
+    provide { std.sys.Clock.Live, std.sys.SystemEnv, std.sys.SystemFs, std.sys.SystemProcess } {
+    assert GitBaselineChangeStatus.Added.label() == "A"
+    assert GitBaselineChangeStatus.Modified.label() == "M"
+    assert GitBaselineChangeStatus.Deleted.label() == "D"
+
+    let tmp = std.test.TempDir.with_prefix("git-utils-baseline-")?
+    defer std.test.TempDir.close_quiet(move tmp)
+    let root = std.path.join(tmp.path(), "repo")
+    std.sys.Fs.make_dir_all(std.path.join(root, "rollout_summaries"))?
+    write_text(std.path.join(root, "MEMORY.md"), "old\n")?
+    write_text(std.path.join(root, "rollout_summaries/deleted.md"), "stale evidence\n")?
+
+    reset_git_repository(root)?
+    let clean = diff_since_latest_init(root)?
+    assert !clean.has_changes()
+    assert clean.unified_diff == ""
+    assert run_test_git(root, ["ls-files"]).contains("MEMORY.md")
+
+    // Modify, add, delete
+    write_text(std.path.join(root, "MEMORY.md"), "new\n")?
+    write_text(std.path.join(root, "memory_summary.md"), "summary\n")?
+    std.sys.Fs.remove(std.path.join(root, "rollout_summaries/deleted.md"))?
+
+    let diff = diff_since_latest_init(root)?
+    assert diff.has_changes()
+    assert diff.changes == [
+        GitBaselineChange { status: .Modified, path: "MEMORY.md" },
+        GitBaselineChange { status: .Added, path: "memory_summary.md" },
+        GitBaselineChange { status: .Deleted, path: "rollout_summaries/deleted.md" },
+    ]
+    assert diff.unified_diff.contains("diff --git a/MEMORY.md b/MEMORY.md")
+    assert diff.unified_diff.contains("-old")
+    assert diff.unified_diff.contains("+new")
+    assert diff.unified_diff.contains("new file mode 100644")
+    assert diff.unified_diff.contains("deleted file mode 100644")
+
+    // Added blob must not have been written to loose object store
+    let added_oid = compute_blob_oid_hex(str_to_bytes_vec("summary\n"))
+    let loose_added = std.path.join(root, ".git/objects/${added_oid[0..2]}/${added_oid[2..40]}")
+    assert !(std.sys.Fs.exists(loose_added)?)
+
+    // Ignore git replace refs
+    reset_git_repository(root)?
+    let _ = run_test_git(root, ["replace", "-f", "HEAD^{tree}", "HEAD:MEMORY.md"])
+    let after_replace = diff_since_latest_init(root)?
+    assert !after_replace.has_changes()
+
+    // Interrupted reset recovery (missing version file + missing index)
+    std.sys.Fs.remove(std.path.join(root, ".git/codex-baseline-version"))?
+    std.sys.Fs.remove(std.path.join(root, ".git/index"))?
+    ensure_git_baseline_repository(root)?
+    assert run_test_git(root, ["ls-tree", "-r", "--name-only", "HEAD"]) == ""
+    let recovered = diff_since_latest_init(root)?
+    assert recovered.has_changes()
+    assert recovered.changes.len() == 2
+    }
+}
+
+test "platform create_symlink creates readable symlink and error Show formats cleanly" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs } {
+    let tmp = std.test.TempDir.with_prefix("git-utils-sym-")?
+    defer std.test.TempDir.close_quiet(move tmp)
+    let target = std.path.join(tmp.path(), "target.txt")
+    let link = std.path.join(tmp.path(), "link.txt")
+    write_text(target, "hello")?
+    create_symlink(target, target, link)?
+    assert std.sys.Fs.read_link(link)? == target
+
+    let err = GitToolingError.NotAGitRepository { path: "/tmp/nope" }
+    let shown = "$err"
+    assert shown.contains("is not a git repository")
+    }
+}

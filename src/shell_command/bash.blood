@@ -1,0 +1,997 @@
+// Pure native Blood Bash command extraction, word-only sequence parser, and literal command extractor.
+
+pub fn extract_bash_command(command: [str]) -> Option<(str, str)> {
+    if command.len != 3 { return .None }
+    let shell = command[0]
+    let flag = command[1]
+    let script = command[2]
+    if flag != "-lc" && flag != "-c" { return .None }
+    match detect_shell_type(shell) {
+        .Some(.Zsh) | .Some(.Bash) | .Some(.Sh) => .Some((shell.clone(), script.clone())),
+        _ => .None,
+    }
+}
+
+priv fn is_bash_plain_word_forbidden_byte(b: u8) -> bool {
+    // { } * ? [ ] \ ~ ^ # $ `
+    b == 123 || b == 125 || b == 42 || b == 63 || b == 91 || b == 93
+        || b == 92 || b == 126 || b == 94 || b == 35 || b == 36 || b == 96
+}
+
+priv fn is_bash_literal_bare_word(word: str) -> bool {
+    if word.is_empty() { return false }
+    if word.byte(0) == 61 { return false }
+    for i in 0..word.len() {
+        if is_bash_plain_word_forbidden_byte(word.byte(i)) {
+            return false
+        }
+    }
+    true
+}
+
+priv fn is_bash_reserved_keyword(word: str) -> bool {
+    match word {
+        "if" | "then" | "elif" | "else" | "fi"
+        | "for" | "select" | "in" | "do" | "done"
+        | "while" | "until" | "case" | "esac"
+        | "function" | "time" | "coproc" | "!" | "{" | "}" | "[[" | "]]" => true,
+        _ => false,
+    }
+}
+
+priv fn is_bash_valid_var_name(name: str) -> bool {
+    if name.is_empty() { return false }
+    let b0 = name.byte(0)
+    if !(b0 == 95 || is_ascii_alpha(b0)) { return false }
+    for i in 1..name.len() {
+        let b = name.byte(i)
+        if !(b == 95 || is_ascii_alnum(b)) { return false }
+    }
+    true
+}
+
+priv fn is_bash_assignment_word(word: str) -> bool {
+    let eq = word.find("=") catch { _ => return false }
+    if eq == 0 { return false }
+    let lhs = if word.byte(eq - 1) == 43 && eq > 1 {
+        word[0..(eq - 1)]
+    } else {
+        word[0..eq]
+    }
+    is_bash_valid_var_name(lhs)
+}
+
+priv fn is_bash_ws(b: u8) -> bool {
+    b == 32 || b == 9 || b == 10 || b == 13
+}
+
+priv fn is_bash_meta(b: u8) -> bool {
+    b == 32 || b == 9 || b == 10 || b == 13
+        || b == 59 || b == 38 || b == 124
+        || b == 40 || b == 41 || b == 60 || b == 62
+}
+
+/// Parse a double-quoted bash string starting at `pos` (pointing to '"').
+/// Returns (content, next_pos) ONLY if the string contains no expansions ($ or `)
+/// and no double-quote escapes (\" \\ \$ \` \<newline>).
+priv fn parse_bash_plain_double_quote(src: str, pos: u64) -> Option<(str, u64)> {
+    let i = pos + 1
+    let len = src.len()
+    let start = i
+    while i < len {
+        let b = src.byte(i)
+        if b == 34 {
+            return .Some((src[start..i].clone(), i + 1))
+        }
+        if b == 36 || b == 96 {
+            // $VAR, $(...), `...` — expansion inside double quotes
+            return .None
+        }
+        if b == 92 {
+            if i + 1 >= len { return .None }
+            let next = src.byte(i + 1)
+            // Double quotes suppress globbing, not escape removal for $, `, ", \, \n
+            if next == 36 || next == 96 || next == 34 || next == 92 || next == 10 {
+                return .None
+            }
+            i += 2
+            continue
+        }
+        i += 1
+    }
+    .None
+}
+
+/// Parse a single-quoted bash raw string starting at `pos` (pointing to '\'').
+priv fn parse_bash_raw_string(src: str, pos: u64) -> Option<(str, u64)> {
+    let i = pos + 1
+    let len = src.len()
+    let start = i
+    while i < len {
+        if src.byte(i) == 39 {
+            return .Some((src[start..i].clone(), i + 1))
+        }
+        i += 1
+    }
+    .None
+}
+
+/// Parses a shell script consisting ONLY of plain word-only commands joined by
+/// the safe operators `&&`, `||`, `;`, `|`.
+pub fn parse_shell_script_into_commands(script: str) -> Option<Vec<Vec<str>>> {
+    let commands = Vec.new<Vec<str>>()
+    let current_cmd = Vec.new<str>()
+    let len = script.len()
+    let pos: u64 = 0
+    let expect_command = false
+
+    loop {
+        // Skip horizontal whitespace (newlines act as command separators in bash)
+        while pos < len && (script.byte(pos) == 32 || script.byte(pos) == 9 || script.byte(pos) == 13) {
+            pos += 1
+        }
+        if pos >= len {
+            if !current_cmd.is_empty() {
+                commands.push(move current_cmd)
+                current_cmd = Vec.new()
+            } else if expect_command {
+                // Trailing operator like `ls &&`
+                return .None
+            }
+            return .Some(move commands)
+        }
+
+        let b = script.byte(pos)
+
+        // Newline separates commands if not after binary operator (wait: in tree-sitter-bash,
+        // `ls\npwd` has two commands separated by newline, `ls &&\npwd` is valid, `;` at end is ok?
+        // Wait: in tree-sitter-bash `ls &&` is ERROR, `ls ;` is valid? Let's check!)
+        if b == 10 {
+            if !current_cmd.is_empty() {
+                commands.push(move current_cmd)
+                current_cmd = Vec.new()
+                expect_command = false
+            }
+            pos += 1
+            continue
+        }
+
+        // Operators
+        if b == 38 {
+            // Must be &&
+            if pos + 1 >= len || script.byte(pos + 1) != 38 {
+                return .None
+            }
+            if pos + 2 < len && script.byte(pos + 2) == 38 {
+                return .None
+            }
+            if current_cmd.is_empty() {
+                return .None
+            }
+            commands.push(move current_cmd)
+            current_cmd = Vec.new()
+            expect_command = true
+            pos += 2
+            continue
+        }
+
+        if b == 124 {
+            // | or || (reject |&, |||)
+            if current_cmd.is_empty() {
+                return .None
+            }
+            if pos + 1 < len && script.byte(pos + 1) == 38 {
+                return .None
+            }
+            if pos + 1 < len && script.byte(pos + 1) == 124 {
+                if pos + 2 < len && script.byte(pos + 2) == 124 {
+                    return .None
+                }
+                pos += 2
+            } else {
+                pos += 1
+            }
+            commands.push(move current_cmd)
+            current_cmd = Vec.new()
+            expect_command = true
+            continue
+        }
+
+        if b == 59 {
+            // ; (reject ;; or ;& or leading ;)
+            if current_cmd.is_empty() {
+                return .None
+            }
+            if pos + 1 < len && (script.byte(pos + 1) == 59 || script.byte(pos + 1) == 38) {
+                return .None
+            }
+            commands.push(move current_cmd)
+            current_cmd = Vec.new()
+            expect_command = false
+            pos += 1
+            continue
+        }
+
+        // Disallowed metacharacters: ( ) < > # (comment is disallowed named node!)
+        if b == 40 || b == 41 || b == 60 || b == 62 || b == 35 {
+            return .None
+        }
+
+        // Parse one word (possibly a concatenation of bare, double-quoted, single-quoted segments)
+        let word_builder = std.text.Builder.new()
+        let seg_count: u64 = 0
+        let first_seg_was_bare = false
+        let raw_bare = ""
+
+        while pos < len {
+            let c = script.byte(pos)
+            if is_bash_meta(c) { break }
+            if c == 34 {
+                let .Some((s, next_pos)) = parse_bash_plain_double_quote(script, pos) else {
+                    return .None
+                }
+                word_builder.push_str(s)
+                pos = next_pos
+                seg_count += 1
+            } else if c == 39 {
+                let .Some((s, next_pos)) = parse_bash_raw_string(script, pos) else {
+                    return .None
+                }
+                word_builder.push_str(s)
+                pos = next_pos
+                seg_count += 1
+            } else {
+                let start = pos
+                while pos < len {
+                    let c2 = script.byte(pos)
+                    if is_bash_meta(c2) || c2 == 34 || c2 == 39 { break }
+                    pos += 1
+                }
+                let bare = script[start..pos]
+                if !is_bash_literal_bare_word(bare) {
+                    return .None
+                }
+                if seg_count == 0 {
+                    first_seg_was_bare = true
+                    raw_bare = bare.clone()
+                }
+                word_builder.push_str(bare)
+                seg_count += 1
+            }
+        }
+
+        if seg_count == 0 {
+            return .None
+        }
+        let word = word_builder.finish()
+        // In tree-sitter-bash, empty concatenation is rejected; empty standalone quoted string "" or '' is ok as arg
+        if seg_count > 1 && word.is_empty() {
+            return .None
+        }
+
+        // Command-position checks matching tree-sitter-bash
+        if current_cmd.is_empty() {
+            // command_name's named child must be "word" (not a quoted string, number, concatenation, keyword, or assignment)
+            if seg_count != 1 || !first_seg_was_bare {
+                return .None
+            }
+            if is_bash_reserved_keyword(raw_bare) {
+                return .None
+            }
+            if is_bash_assignment_word(raw_bare) {
+                return .None
+            }
+            // Pure digits in command position is parsed as "number" or "word"; tree-sitter parses it as word in command_name,
+            // while bare keywords like `declare`/`export`/`local`/`readonly`/`typeset`/`unset` are declaration_command/unset_command!
+            if raw_bare == "export" || raw_bare == "declare" || raw_bare == "typeset"
+                || raw_bare == "local" || raw_bare == "readonly" || raw_bare == "unset"
+                || raw_bare == "unsetenv"
+            {
+                return .None
+            }
+        }
+
+        current_cmd.push(move word)
+        expect_command = false
+    }
+}
+
+pub fn parse_shell_lc_plain_commands(command: [str]) -> Option<Vec<Vec<str>>> {
+    let .Some((_, script)) = extract_bash_command(command) else { return .None }
+    parse_shell_script_into_commands(script)
+}
+
+// --- Complex Bash literal command extractor (for dangerous-command detection) ---
+// Accepts complex shell syntax (if/then/fi, for/do/done, while/do/done, case/esac,
+// subshells, redirections, $(...), `...`, env assignments before commands),
+// rejects syntax errors (e.g. `if then rm -rf ...` or unclosed quotes/blocks),
+// and extracts the literal words of every command invocation.
+
+priv enum BashLitWord {
+    Literal(str),
+    Dynamic,
+}
+
+priv struct BashLitParser {
+    src: str
+    pos: u64
+    commands: Vec<Vec<str>>
+    has_error: bool
+}
+
+priv fn BashLitParser.skip_hws(mut p: BashLitParser) {
+    while p.pos < p.src.len() {
+        let b = p.src.byte(p.pos)
+        if b == 32 || b == 9 || b == 13 {
+            p.pos += 1
+        } else if b == 92 && p.pos + 1 < p.src.len() && p.src.byte(p.pos + 1) == 10 {
+            p.pos += 2
+        } else {
+            break
+        }
+    }
+}
+
+priv fn BashLitParser.skip_comment(mut p: BashLitParser) {
+    if p.pos < p.src.len() && p.src.byte(p.pos) == 35 {
+        while p.pos < p.src.len() && p.src.byte(p.pos) != 10 {
+            p.pos += 1
+        }
+    }
+}
+
+priv fn BashLitParser.skip_ws_and_comments(mut p: BashLitParser) {
+    loop {
+        p.skip_hws()
+        if p.pos < p.src.len() && p.src.byte(p.pos) == 35 {
+            p.skip_comment()
+            continue
+        }
+        if p.pos < p.src.len() && p.src.byte(p.pos) == 10 {
+            p.pos += 1
+            continue
+        }
+        break
+    }
+}
+
+// Parse a sub-script inside $(...) or `...` and collect any literal commands inside it.
+priv fn BashLitParser.parse_embedded_script(mut p: BashLitParser, sub: str) {
+    let sub_p = BashLitParser { src: sub.clone(), pos: 0, commands: Vec.new(), has_error: false }
+    sub_p.parse_list("")
+    if sub_p.has_error || sub_p.pos < sub_p.src.len() {
+        p.has_error = true
+        return
+    }
+    for c in move sub_p.commands {
+        p.commands.push(move c)
+    }
+}
+
+// Scan $(...) starting at '$' (pos points to '$', pos+1 is '('). Advances pos past ')'.
+priv fn BashLitParser.scan_dollar_paren(mut p: BashLitParser) {
+    let len = p.src.len()
+    // Check $(( arithmetic ))
+    if p.pos + 2 < len && p.src.byte(p.pos + 2) == 40 {
+        p.pos += 3
+        let depth: u64 = 1
+        while p.pos < len && depth > 0 {
+            if p.src.byte(p.pos) == 40 && p.pos + 1 < len && p.src.byte(p.pos + 1) == 40 {
+                depth += 1
+                p.pos += 2
+            } else if p.src.byte(p.pos) == 41 && p.pos + 1 < len && p.src.byte(p.pos + 1) == 41 {
+                depth -= 1
+                p.pos += 2
+            } else {
+                p.pos += 1
+            }
+        }
+        if depth != 0 { p.has_error = true }
+        return
+    }
+    // Command substitution $(...)
+    p.pos += 2
+    let start = p.pos
+    let depth: u64 = 1
+    let in_sq = false
+    let in_dq = false
+    while p.pos < len && depth > 0 {
+        let b = p.src.byte(p.pos)
+        if in_sq {
+            if b == 39 { in_sq = false }
+            p.pos += 1
+        } else if in_dq {
+            if b == 92 && p.pos + 1 < len { p.pos += 2; continue }
+            if b == 34 { in_dq = false }
+            p.pos += 1
+        } else {
+            if b == 92 && p.pos + 1 < len { p.pos += 2; continue }
+            if b == 39 { in_sq = true; p.pos += 1 }
+            else if b == 34 { in_dq = true; p.pos += 1 }
+            else if b == 40 { depth += 1; p.pos += 1 }
+            else if b == 41 {
+                depth -= 1
+                if depth == 0 {
+                    let body = p.src[start..p.pos]
+                    p.pos += 1
+                    p.parse_embedded_script(body)
+                    return
+                }
+                p.pos += 1
+            } else {
+                p.pos += 1
+            }
+        }
+    }
+    p.has_error = true
+}
+
+// Scan `...` starting at '`'.
+priv fn BashLitParser.scan_backtick(mut p: BashLitParser) {
+    let len = p.src.len()
+    p.pos += 1
+    let start = p.pos
+    while p.pos < len {
+        let b = p.src.byte(p.pos)
+        if b == 92 && p.pos + 1 < len {
+            p.pos += 2
+            continue
+        }
+        if b == 96 {
+            let body = p.src[start..p.pos]
+            p.pos += 1
+            p.parse_embedded_script(body)
+            return
+        }
+        p.pos += 1
+    }
+    p.has_error = true
+}
+
+// Scan ${...} starting at '$'.
+priv fn BashLitParser.scan_dollar_brace(mut p: BashLitParser) {
+    let len = p.src.len()
+    p.pos += 2
+    let depth: u64 = 1
+    while p.pos < len && depth > 0 {
+        let b = p.src.byte(p.pos)
+        if b == 92 && p.pos + 1 < len { p.pos += 2; continue }
+        if b == 123 { depth += 1; p.pos += 1 }
+        else if b == 125 { depth -= 1; p.pos += 1 }
+        else if b == 36 && p.pos + 1 < len && p.src.byte(p.pos + 1) == 40 {
+            p.scan_dollar_paren()
+        } else {
+            p.pos += 1
+        }
+    }
+    if depth != 0 { p.has_error = true }
+}
+
+// Scan a double-quoted string starting at '"'. Returns Some(literal) if completely literal, None if dynamic.
+priv fn BashLitParser.scan_double_quote(mut p: BashLitParser) -> Option<str> {
+    let len = p.src.len()
+    let start = p.pos + 1
+    p.pos += 1
+    let literal_ok = true
+    while p.pos < len {
+        let b = p.src.byte(p.pos)
+        if b == 34 {
+            let end = p.pos
+            p.pos += 1
+            if literal_ok {
+                return .Some(p.src[start..end].clone())
+            }
+            return .None
+        }
+        if b == 92 {
+            if p.pos + 1 >= len { p.has_error = true; return .None }
+            let next = p.src.byte(p.pos + 1)
+            if next == 36 || next == 96 || next == 34 || next == 92 || next == 10 {
+                literal_ok = false
+            }
+            p.pos += 2
+            continue
+        }
+        if b == 36 {
+            literal_ok = false
+            if p.pos + 1 < len && p.src.byte(p.pos + 1) == 40 {
+                p.scan_dollar_paren()
+            } else if p.pos + 1 < len && p.src.byte(p.pos + 1) == 123 {
+                p.scan_dollar_brace()
+            } else {
+                p.pos += 1
+            }
+            continue
+        }
+        if b == 96 {
+            literal_ok = false
+            p.scan_backtick()
+            continue
+        }
+        p.pos += 1
+    }
+    p.has_error = true
+    .None
+}
+
+// Scan a single-quoted string starting at '\''.
+priv fn BashLitParser.scan_single_quote(mut p: BashLitParser) -> Option<str> {
+    let len = p.src.len()
+    let start = p.pos + 1
+    p.pos += 1
+    while p.pos < len {
+        if p.src.byte(p.pos) == 39 {
+            let end = p.pos
+            p.pos += 1
+            return .Some(p.src[start..end].clone())
+        }
+        p.pos += 1
+    }
+    p.has_error = true
+    .None
+}
+
+// Scan an ANSI-C $'...' string starting at '$'.
+priv fn BashLitParser.scan_ansi_c_quote(mut p: BashLitParser) {
+    let len = p.src.len()
+    p.pos += 2
+    while p.pos < len {
+        let b = p.src.byte(p.pos)
+        if b == 92 && p.pos + 1 < len { p.pos += 2; continue }
+        if b == 39 { p.pos += 1; return }
+        p.pos += 1
+    }
+    p.has_error = true
+}
+
+// Read one shell word at p.pos. Returns (raw_text, BashLitWord).
+priv fn BashLitParser.read_word(mut p: BashLitParser) -> (str, BashLitWord) {
+    let len = p.src.len()
+    let word_start = p.pos
+    let b = std.text.Builder.new()
+    let all_literal = true
+    let segs: u64 = 0
+
+    while p.pos < len {
+        let c = p.src.byte(p.pos)
+        if is_bash_meta(c) { break }
+        if c == 34 {
+            match p.scan_double_quote() {
+                .Some(s) => b.push_str(s),
+                .None => { all_literal = false },
+            }
+            segs += 1
+        } else if c == 39 {
+            match p.scan_single_quote() {
+                .Some(s) => b.push_str(s),
+                .None => { all_literal = false },
+            }
+            segs += 1
+        } else if c == 36 {
+            all_literal = false
+            if p.pos + 1 < len && p.src.byte(p.pos + 1) == 40 {
+                p.scan_dollar_paren()
+            } else if p.pos + 1 < len && p.src.byte(p.pos + 1) == 123 {
+                p.scan_dollar_brace()
+            } else if p.pos + 1 < len && p.src.byte(p.pos + 1) == 39 {
+                p.scan_ansi_c_quote()
+            } else {
+                p.pos += 1
+            }
+            segs += 1
+        } else if c == 96 {
+            all_literal = false
+            p.scan_backtick()
+            segs += 1
+        } else if c == 92 {
+            all_literal = false
+            if p.pos + 1 < len { p.pos += 2 } else { p.pos += 1 }
+            segs += 1
+        } else {
+            let start = p.pos
+            while p.pos < len {
+                let c2 = p.src.byte(p.pos)
+                if is_bash_meta(c2) || c2 == 34 || c2 == 39 || c2 == 36 || c2 == 96 || c2 == 92 {
+                    break
+                }
+                p.pos += 1
+            }
+            let bare = p.src[start..p.pos]
+            if !is_bash_literal_bare_word(bare) {
+                all_literal = false
+            }
+            b.push_str(bare)
+            segs += 1
+        }
+    }
+
+    let raw = p.src[word_start..p.pos].clone()
+    let lit = b.finish()
+    if all_literal && (segs == 1 || !lit.is_empty()) {
+        (move raw, .Literal(move lit))
+    } else {
+        (move raw, .Dynamic)
+    }
+}
+
+priv fn BashLitParser.peek_word_raw(p: BashLitParser) -> str {
+    let i = p.pos
+    let len = p.src.len()
+    while i < len {
+        let c = p.src.byte(i)
+        if is_bash_meta(c) || c == 34 || c == 39 || c == 36 || c == 96 || c == 92 { break }
+        i += 1
+    }
+    p.src[p.pos..i].clone()
+}
+
+priv fn BashLitParser.skip_redirection(mut p: BashLitParser) {
+    let len = p.src.len()
+    // Optional fd digits already handled by caller if attached; consume operator <, >, <<, >>, <&, >&, <>, <<<, &>
+    if p.pos < len && (p.src.byte(p.pos) == 60 || p.src.byte(p.pos) == 62) {
+        let op = p.src.byte(p.pos)
+        p.pos += 1
+        if p.pos < len && p.src.byte(p.pos) == op {
+            p.pos += 1
+            if op == 60 && p.pos < len && (p.src.byte(p.pos) == 60 || p.src.byte(p.pos) == 45) {
+                p.pos += 1
+            }
+        } else if p.pos < len && (p.src.byte(p.pos) == 38 || p.src.byte(p.pos) == 62 || p.src.byte(p.pos) == 124) {
+            p.pos += 1
+        }
+        p.skip_hws()
+        // Consume redirection target word (if present)
+        if p.pos < len && !is_bash_meta(p.src.byte(p.pos)) {
+            let _ = p.read_word()
+        } else {
+            p.has_error = true
+        }
+    }
+}
+
+priv fn is_stop_keyword(word: str, stop_set: str) -> bool {
+    if stop_set.is_empty() || word.is_empty() { return false }
+    // stop_set is pipe-delimited keywords e.g. "|then|elif|else|fi|"
+    stop_set.contains("|$word|")
+}
+
+priv fn BashLitParser.parse_list(mut p: BashLitParser, stop_set: str) {
+    let len = p.src.len()
+    loop {
+        if p.has_error { return }
+        p.skip_ws_and_comments()
+        if p.pos >= len { return }
+        let b = p.src.byte(p.pos)
+        if b == 41 || b == 125 {
+            if is_stop_keyword(if b == 41 { ")" } else { "}" }, stop_set) {
+                return
+            }
+            p.has_error = true
+            return
+        }
+        let peek = p.peek_word_raw()
+        if is_stop_keyword(peek, stop_set) {
+            return
+        }
+        p.parse_pipeline()
+        if p.has_error { return }
+        p.skip_hws()
+        if p.pos < len {
+            let c = p.src.byte(p.pos)
+            if c == 59 {
+                p.pos += 1
+                if p.pos < len && p.src.byte(p.pos) == 59 {
+                    // `;;` inside case
+                    if is_stop_keyword(";;", stop_set) {
+                        p.pos -= 1
+                        return
+                    }
+                    p.has_error = true
+                    return
+                }
+            } else if c == 38 {
+                if p.pos + 1 < len && p.src.byte(p.pos + 1) == 38 {
+                    p.pos += 2
+                } else {
+                    p.pos += 1
+                }
+            } else if c == 124 && p.pos + 1 < len && p.src.byte(p.pos + 1) == 124 {
+                p.pos += 2
+            } else if c == 10 {
+                p.pos += 1
+            }
+        }
+    }
+}
+
+priv fn BashLitParser.parse_pipeline(mut p: BashLitParser) {
+    let len = p.src.len()
+    p.skip_ws_and_comments()
+    if p.pos < len && p.src.byte(p.pos) == 33 && (p.pos + 1 >= len || is_bash_ws(p.src.byte(p.pos + 1))) {
+        p.pos += 1
+        p.skip_ws_and_comments()
+    }
+    p.parse_command_or_compound()
+    loop {
+        if p.has_error { return }
+        p.skip_hws()
+        if p.pos < len && p.src.byte(p.pos) == 124 {
+            if p.pos + 1 < len && p.src.byte(p.pos + 1) == 124 {
+                // || is a list operator, not pipeline
+                return
+            }
+            p.pos += 1
+            if p.pos < len && p.src.byte(p.pos) == 38 { p.pos += 1 }
+            p.skip_ws_and_comments()
+            p.parse_command_or_compound()
+        } else {
+            return
+        }
+    }
+}
+
+priv fn BashLitParser.parse_command_or_compound(mut p: BashLitParser) {
+    let len = p.src.len()
+    if p.pos >= len { p.has_error = true; return }
+    let b = p.src.byte(p.pos)
+
+    // Subshell (...)
+    if b == 40 {
+        p.pos += 1
+        p.parse_list("|)|")
+        p.skip_ws_and_comments()
+        if p.pos >= len || p.src.byte(p.pos) != 41 { p.has_error = true; return }
+        p.pos += 1
+        p.consume_trailing_redirections()
+        return
+    }
+
+    // Brace group { ...; }
+    if b == 123 && (p.pos + 1 >= len || is_bash_ws(p.src.byte(p.pos + 1))) {
+        p.pos += 1
+        p.parse_list("|}|")
+        p.skip_ws_and_comments()
+        if p.pos >= len || p.src.byte(p.pos) != 125 { p.has_error = true; return }
+        p.pos += 1
+        p.consume_trailing_redirections()
+        return
+    }
+
+    let kw = p.peek_word_raw()
+    if kw == "if" {
+        p.pos += 2
+        let cond_start = p.pos
+        p.parse_list("|then|")
+        // Empty condition like `if then ...` is a syntax error!
+        let cond_trimmed = p.src[cond_start..p.pos].trim()
+        if cond_trimmed.is_empty() { p.has_error = true; return }
+        if p.peek_word_raw() != "then" { p.has_error = true; return }
+        p.pos += 4
+        p.parse_list("|elif|else|fi|")
+        while p.peek_word_raw() == "elif" {
+            p.pos += 4
+            let ec_start = p.pos
+            p.parse_list("|then|")
+            if p.src[ec_start..p.pos].trim().is_empty() { p.has_error = true; return }
+            if p.peek_word_raw() != "then" { p.has_error = true; return }
+            p.pos += 4
+            p.parse_list("|elif|else|fi|")
+        }
+        if p.peek_word_raw() == "else" {
+            p.pos += 4
+            p.parse_list("|fi|")
+        }
+        if p.peek_word_raw() != "fi" { p.has_error = true; return }
+        p.pos += 2
+        p.consume_trailing_redirections()
+        return
+    }
+
+    if kw == "for" || kw == "select" {
+        p.pos += kw.len()
+        p.skip_ws_and_comments()
+        // var name
+        let (var_raw, _) = p.read_word()
+        if var_raw.is_empty() { p.has_error = true; return }
+        p.skip_ws_and_comments()
+        if p.peek_word_raw() == "in" {
+            p.pos += 2
+            loop {
+                p.skip_hws()
+                if p.pos >= len { break }
+                let c = p.src.byte(p.pos)
+                if c == 59 || c == 10 { p.pos += 1; break }
+                if p.peek_word_raw() == "do" { break }
+                let _ = p.read_word()
+            }
+        } else if p.pos < len && (p.src.byte(p.pos) == 59 || p.src.byte(p.pos) == 10) {
+            p.pos += 1
+        }
+        p.skip_ws_and_comments()
+        if p.peek_word_raw() != "do" { p.has_error = true; return }
+        p.pos += 2
+        p.parse_list("|done|")
+        if p.peek_word_raw() != "done" { p.has_error = true; return }
+        p.pos += 4
+        p.consume_trailing_redirections()
+        return
+    }
+
+    if kw == "while" || kw == "until" {
+        p.pos += kw.len()
+        let c_start = p.pos
+        p.parse_list("|do|")
+        if p.src[c_start..p.pos].trim().is_empty() { p.has_error = true; return }
+        if p.peek_word_raw() != "do" { p.has_error = true; return }
+        p.pos += 2
+        p.parse_list("|done|")
+        if p.peek_word_raw() != "done" { p.has_error = true; return }
+        p.pos += 4
+        p.consume_trailing_redirections()
+        return
+    }
+
+    if kw == "case" {
+        p.pos += 4
+        p.skip_ws_and_comments()
+        let _ = p.read_word()
+        p.skip_ws_and_comments()
+        if p.peek_word_raw() != "in" { p.has_error = true; return }
+        p.pos += 2
+        loop {
+            p.skip_ws_and_comments()
+            if p.peek_word_raw() == "esac" { p.pos += 4; break }
+            if p.pos >= len { p.has_error = true; return }
+            // Skip pattern up to ')'
+            while p.pos < len && p.src.byte(p.pos) != 41 {
+                if p.src.byte(p.pos) == 39 { let _ = p.scan_single_quote() }
+                else if p.src.byte(p.pos) == 34 { let _ = p.scan_double_quote() }
+                else { p.pos += 1 }
+            }
+            if p.pos >= len { p.has_error = true; return }
+            p.pos += 1
+            p.parse_list("|;;|esac|")
+            p.skip_ws_and_comments()
+            if p.pos + 1 < len && p.src.byte(p.pos) == 59 && p.src.byte(p.pos + 1) == 59 {
+                p.pos += 2
+            }
+        }
+        p.consume_trailing_redirections()
+        return
+    }
+
+    // Simple command
+    p.parse_simple_command()
+}
+
+priv fn BashLitParser.consume_trailing_redirections(mut p: BashLitParser) {
+    let len = p.src.len()
+    loop {
+        p.skip_hws()
+        if p.pos >= len { return }
+        let c = p.src.byte(p.pos)
+        if c == 60 || c == 62 {
+            p.skip_redirection()
+        } else if is_ascii_digit(c) {
+            let save = p.pos
+            while p.pos < len && is_ascii_digit(p.src.byte(p.pos)) { p.pos += 1 }
+            if p.pos < len && (p.src.byte(p.pos) == 60 || p.src.byte(p.pos) == 62) {
+                p.skip_redirection()
+            } else {
+                p.pos = save
+                return
+            }
+        } else {
+            return
+        }
+    }
+}
+
+priv fn BashLitParser.parse_simple_command(mut p: BashLitParser) {
+    let len = p.src.len()
+    let words = Vec.new<str>()
+    let found_cmd_name = false
+    let cmd_name_is_dynamic = false
+    let any_token = false
+
+    loop {
+        p.skip_hws()
+        if p.pos >= len { break }
+        let c = p.src.byte(p.pos)
+        if c == 10 || c == 59 || c == 38 || c == 124 || c == 41 || c == 35 {
+            break
+        }
+        if c == 60 || c == 62 {
+            // Check process substitution <(...) or >(...) vs redirection
+            if p.pos + 1 < len && p.src.byte(p.pos + 1) == 40 {
+                // Process substitution
+                p.pos += 1 // at '(' -> reuse scan logic
+                let save_pos = p.pos
+                p.pos += 1
+                let start = p.pos
+                let depth: u64 = 1
+                while p.pos < len && depth > 0 {
+                    if p.src.byte(p.pos) == 40 { depth += 1 }
+                    else if p.src.byte(p.pos) == 41 { depth -= 1 }
+                    if depth > 0 { p.pos += 1 }
+                }
+                if depth == 0 {
+                    let body = p.src[start..p.pos]
+                    p.pos += 1
+                    p.parse_embedded_script(body)
+                } else {
+                    let _ = save_pos
+                    p.has_error = true
+                }
+                any_token = true
+                continue
+            }
+            p.skip_redirection()
+            any_token = true
+            continue
+        }
+        if c == 40 {
+            p.has_error = true
+            return
+        }
+        // Check fd-prefixed redirection e.g. 2>/dev/null
+        if is_ascii_digit(c) {
+            let save = p.pos
+            while p.pos < len && is_ascii_digit(p.src.byte(p.pos)) { p.pos += 1 }
+            if p.pos < len && (p.src.byte(p.pos) == 60 || p.src.byte(p.pos) == 62) {
+                p.skip_redirection()
+                any_token = true
+                continue
+            }
+            p.pos = save
+        }
+
+        let (raw, lit_word) = p.read_word()
+        if raw.is_empty() { break }
+        any_token = true
+
+        // Prefix variable assignments before command_name (e.g. HOME=$(mktemp -d) node ...)
+        if !found_cmd_name && !cmd_name_is_dynamic && is_bash_assignment_word(raw) {
+            continue
+        }
+
+        if !found_cmd_name && !cmd_name_is_dynamic {
+            match move lit_word {
+                .Literal(w) => {
+                    words.push(move w)
+                    found_cmd_name = true
+                },
+                .Dynamic => {
+                    cmd_name_is_dynamic = true
+                },
+            }
+        } else if found_cmd_name {
+            if lit_word is .Literal(w) {
+                words.push(move w)
+            }
+        }
+    }
+
+    if !any_token {
+        p.has_error = true
+        return
+    }
+    if found_cmd_name {
+        p.commands.push(move words)
+    }
+}
+
+pub fn parse_shell_lc_literal_commands(command: [str]) -> Option<Vec<Vec<str>>> {
+    let .Some((_, script)) = extract_bash_command(command) else { return .None }
+    let parser = BashLitParser {
+        src: script.clone(),
+        pos: 0,
+        commands: Vec.new(),
+        has_error: false,
+    }
+    parser.parse_list("")
+    if parser.has_error || parser.pos < parser.src.len() {
+        return .None
+    }
+    .Some(move parser.commands)
+}

@@ -1,0 +1,186 @@
+
+/// Standard gRPC status codes matching `tonic::Code`.
+@derive(Copy, std.Eq)
+pub enum GrpcCode {
+    Ok,
+    Cancelled,
+    Unknown,
+    InvalidArgument,
+    DeadlineExceeded,
+    NotFound,
+    AlreadyExists,
+    PermissionDenied,
+    ResourceExhausted,
+    FailedPrecondition,
+    Aborted,
+    OutOfRange,
+    Unimplemented,
+    Internal,
+    Unavailable,
+    DataLoss,
+    Unauthenticated,
+}
+
+pub fn GrpcCode.from_u32(code: u32) -> GrpcCode {
+    match code {
+        0 => .Ok,
+        1 => .Cancelled,
+        2 => .Unknown,
+        3 => .InvalidArgument,
+        4 => .DeadlineExceeded,
+        5 => .NotFound,
+        6 => .AlreadyExists,
+        7 => .PermissionDenied,
+        8 => .ResourceExhausted,
+        9 => .FailedPrecondition,
+        10 => .Aborted,
+        11 => .OutOfRange,
+        12 => .Unimplemented,
+        13 => .Internal,
+        14 => .Unavailable,
+        15 => .DataLoss,
+        16 => .Unauthenticated,
+        _ => .Unknown,
+    }
+}
+
+pub fn GrpcCode.as_u32(code: GrpcCode) -> u32 {
+    match code {
+        .Ok => 0,
+        .Cancelled => 1,
+        .Unknown => 2,
+        .InvalidArgument => 3,
+        .DeadlineExceeded => 4,
+        .NotFound => 5,
+        .AlreadyExists => 6,
+        .PermissionDenied => 7,
+        .ResourceExhausted => 8,
+        .FailedPrecondition => 9,
+        .Aborted => 10,
+        .OutOfRange => 11,
+        .Unimplemented => 12,
+        .Internal => 13,
+        .Unavailable => 14,
+        .DataLoss => 15,
+        .Unauthenticated => 16,
+    }
+}
+
+impl std.Show for GrpcCode {
+    fn show(code: Self, mut out: str) {
+        match code {
+            .Ok => out.push("The operation completed successfully"),
+            .Cancelled => out.push("The operation was cancelled"),
+            .Unknown => out.push("Unknown error"),
+            .InvalidArgument => out.push("Client specified an invalid argument"),
+            .DeadlineExceeded => out.push("Deadline expired before operation could complete"),
+            .NotFound => out.push("Some requested entity was not found"),
+            .AlreadyExists => out.push("Some entity that we attempted to create already exists"),
+            .PermissionDenied => out.push("The caller does not have permission to execute the specified operation"),
+            .ResourceExhausted => out.push("Some resource has been exhausted"),
+            .FailedPrecondition => out.push("The system is not in a state required for the operation's execution"),
+            .Aborted => out.push("The operation was aborted"),
+            .OutOfRange => out.push("Operation was attempted past the valid range"),
+            .Unimplemented => out.push("Operation is not implemented or not supported"),
+            .Internal => out.push("Internal error"),
+            .Unavailable => out.push("The service is currently unavailable"),
+            .DataLoss => out.push("Unrecoverable data loss or corruption"),
+            .Unauthenticated => out.push("The request does not have valid authentication credentials"),
+        }
+    }
+}
+
+/// Errors returned by workload identity configuration, assertion acquisition, and token exchange.
+@derive(std.Eq)
+pub enum WorkloadIdentityError {
+    Policy(@codex-http-client@.network_policy.NetworkPolicyDenied),
+    InvalidFederationRuleId,
+    AssertionFileMustBeAbsolute,
+    InvalidAssertion,
+    AssertionTooLarge,
+    InvalidSpiffeEndpoint,
+    InvalidSpiffeAudience,
+    InvalidSpiffeId,
+    UnsupportedSpiffePlatform,
+    SpiffeUnavailable,
+    SpiffeRejected(GrpcCode),
+    AmbiguousSpiffeIdentity,
+    AssertionFile { path: str, kind: std.sys.IoKind },
+    HttpClientConfiguration,
+    InvalidTokenUrl,
+    ExchangeUnavailable,
+    ExchangeTlsFailure,
+    ExchangeRejected(u64),
+    InvalidExchangeResponse,
+}
+
+priv fn assertion_file_error_message(kind: std.sys.IoKind) -> str {
+    match kind {
+        .NotFound => "Workload identity token file not found. Check that OPENAI_IDENTITY_TOKEN_FILE points to a file visible to the Codex process.",
+        .Denied | .NotPermitted => "Permission denied reading the workload identity token file. Check that the Codex process can read the file configured by OPENAI_IDENTITY_TOKEN_FILE.",
+        _ => "Could not read the workload identity token file. Check that OPENAI_IDENTITY_TOKEN_FILE points to a file the Codex process can read.",
+    }
+}
+
+impl std.Show for WorkloadIdentityError {
+    fn show(e: Self, mut out: str) {
+        match e {
+            .Policy(denied) => out.push(std.text.show(denied)),
+            .InvalidFederationRuleId => out.push("the workload identity federation rule ID must not be empty"),
+            .AssertionFileMustBeAbsolute => out.push("the workload identity assertion file path must be absolute"),
+            .InvalidAssertion => out.push("the workload identity assertion is invalid"),
+            .AssertionTooLarge => out.push("the workload identity assertion exceeds 16 KiB"),
+            .InvalidSpiffeEndpoint => out.push("the SPIFFE Workload API endpoint must be an absolute unix: socket URI"),
+            .InvalidSpiffeAudience => out.push("the SPIFFE JWT-SVID audience must not be empty or contain NUL"),
+            .InvalidSpiffeId => out.push("the requested SPIFFE ID is invalid"),
+            .UnsupportedSpiffePlatform => out.push("SPIFFE Workload API authentication requires a Unix platform"),
+            .SpiffeUnavailable => out.push("the SPIFFE Workload API is unavailable or timed out"),
+            .SpiffeRejected(code) => out.push("the SPIFFE Workload API rejected the request with gRPC status ${code}"),
+            .AmbiguousSpiffeIdentity => out.push("the SPIFFE Workload API returned multiple JWT-SVIDs; configure an explicit SPIFFE ID"),
+            .AssertionFile { path, kind } => out.push("${assertion_file_error_message(kind)} Path: ${path}"),
+            .HttpClientConfiguration => out.push("could not configure the workload identity HTTP client"),
+            .InvalidTokenUrl => out.push("the workload identity token URL must use HTTPS or loopback HTTP"),
+            .ExchangeUnavailable => out.push("the workload identity token exchange is unavailable"),
+            .ExchangeTlsFailure => out.push("Could not establish a secure connection for workload identity sign-in. Check the trusted CA certificates on this host or container."),
+            .ExchangeRejected(code) => out.push("the workload identity token exchange was rejected with HTTP ${code}"),
+            .InvalidExchangeResponse => out.push("the workload identity token exchange returned an invalid response"),
+        }
+    }
+}
+
+/// Whether retrying the operation may succeed without changing configuration.
+pub fn WorkloadIdentityError.is_transient(err: WorkloadIdentityError) -> bool {
+    match err {
+        .AssertionFile { kind, .. } => match kind {
+            .NotFound | .TimedOut | .WouldBlock => true,
+            .Other { code } => code == std.os.EINTR,
+            _ => false,
+        },
+        .ExchangeUnavailable | .ExchangeTlsFailure | .SpiffeUnavailable => true,
+        .ExchangeRejected(code) => code == 408 || code == 429 || (code >= 500 && code <= 599),
+        .SpiffeRejected(code) => match code {
+            .Unavailable | .DeadlineExceeded | .ResourceExhausted | .Aborted | .Cancelled | .Internal => true,
+            _ => false,
+        },
+        _ => false,
+    }
+}
+
+/// Classifies a `RouteFailureClass` into `ExchangeTlsFailure` vs `ExchangeUnavailable`.
+pub fn classify_exchange_route_failure(failure_class: Option<@codex-http-client@.RouteFailureClass>) -> WorkloadIdentityError {
+    if failure_class == .Some(.TlsError) {
+        .ExchangeTlsFailure
+    } else {
+        .ExchangeUnavailable
+    }
+}
+
+/// Classifies a `TransportError` from the token exchange endpoint.
+pub fn classify_exchange_transport_error(err: @codex-http-client@.http_errors.TransportError) -> WorkloadIdentityError {
+    match err {
+        .Policy(denied) => .Policy(denied),
+        .Http { status, .. } => .ExchangeRejected(status),
+        .ResponseTooLarge { .. } => .InvalidExchangeResponse,
+        .Connection(_) | .Timeout | .Network(_) | .RetryLimit | .Build(_) => .ExchangeUnavailable,
+    }
+}

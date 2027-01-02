@@ -1,0 +1,256 @@
+namespace codex_shell_command
+
+test "shlex split, quote, and join match POSIX shlex" {
+    assert shlex_split("ls -la 'hello world' \"foo\\$$bar\"") == .Some(["ls", "-la", "hello world", "foo$$bar"])
+    assert shlex_split("unterminated 'quote") is .None
+    assert shlex_join(["eza", "--color=always", "src"]) == "eza '--color=always' src"
+    assert shlex_join(["echo", ""]) == "echo ''"
+    assert shlex_try_quote("a\u{0}b") is .None
+}
+
+test "shell_detect classifies all shell types and startup scripts" {
+    assert detect_shell_type("zsh") == .Some(.Zsh)
+    assert detect_shell_type("/bin/bash") == .Some(.Bash)
+    assert detect_shell_type("/bin/sh") == .Some(.Sh)
+    assert detect_shell_type("pwsh.exe") == .Some(.PowerShell)
+    assert detect_shell_type("/usr/local/bin/powershell.exe") == .Some(.PowerShell)
+    assert detect_shell_type("cmd.exe") == .Some(.Cmd)
+    assert detect_shell_type("fish") is .None
+    assert ShellType.PowerShell.name() == "powershell"
+    assert shell_startup_script(.Bash).contains(".bashrc")
+    assert shell_startup_script(.Zsh).contains(".zshrc")
+    assert shell_startup_script(.Sh) == ""
+    assert ultimate_fallback_shell() == DetectedShell { shell_type: .Sh, shell_path: "/bin/sh" }
+}
+
+test "bash plain word-only command sequence parsing and rejections" {
+    assert parse_shell_script_into_commands("ls && pwd; echo 'hi there' | wc -l")
+        == .Some([["ls"], ["pwd"], ["echo", "hi there"], ["wc", "-l"]])
+    assert parse_shell_script_into_commands(r#"rg -g"*.py" pattern"#)
+        == .Some([["rg", "-g*.py", "pattern"]])
+    assert parse_shell_script_into_commands(r#"echo "/usr"'/'"local"/bin"#)
+        == .Some([["echo", "/usr/local/bin"]])
+    assert parse_shell_script_into_commands("git commit -m \"line1\nline2\"")
+        == .Some([["git", "commit", "-m", "line1\nline2"]])
+    // Disallowed constructs
+    assert parse_shell_script_into_commands("ls > out.txt") is .None
+    assert parse_shell_script_into_commands("(ls)") is .None
+    assert parse_shell_script_into_commands("echo $(pwd)") is .None
+    assert parse_shell_script_into_commands("echo \"$$HOME\"") is .None
+    assert parse_shell_script_into_commands("FOO=bar ls") is .None
+    assert parse_shell_script_into_commands("find . -{delete,print}") is .None
+    assert parse_shell_script_into_commands("ls &&") is .None
+    assert parse_shell_script_into_commands("&& ls") is .None
+    assert parse_shell_script_into_commands("ls ;; pwd") is .None
+    assert parse_shell_script_into_commands("ls | | wc") is .None
+    assert parse_shell_script_into_commands(r#"echo "\\""#) is .None
+}
+
+test "powershell extraction, utf8 prefixing, and literal lowering" {
+    let cmd: [str; 3] = ["powershell", "-Command", "Write-Host hi"]
+    assert extract_powershell_command(cmd) == .Some(("powershell", "Write-Host hi"))
+    let prefixed = prefix_powershell_script_with_utf8(cmd)
+    assert prefixed[2] == "${UTF8_OUTPUT_PREFIX}Write-Host hi"
+    assert prefix_powershell_script_with_utf8(prefixed.view_of()) == prefixed
+
+    assert parse_powershell_script_into_plain_commands("Get-Content 'foo bar'") == .Some([["Get-Content", "foo bar"]])
+    assert parse_powershell_script_into_plain_commands("Write-Output 'a''b'") == .Some([["Write-Output", "a'b"]])
+    assert parse_powershell_script_into_plain_commands("Get-Content --flag=value | Measure-Object")
+        == .Some([["Get-Content", "--flag=value"], ["Measure-Object"]])
+    assert parse_powershell_script_into_plain_commands("git log -1 Cargo.toml")
+        == .Some([["git", "log", "-1", "Cargo.toml"]])
+    assert parse_powershell_script_into_plain_commands("echo safe && Remove-Item C:\\important")
+        == .Some([["echo", "safe"], ["Remove-Item", "C:\\important"]])
+    assert parse_powershell_script_into_plain_commands("<# note #>\nGet-Content foo")
+        == .Some([["Get-Content", "foo"]])
+    assert parse_powershell_script_into_plain_commands("pwd#evil --flag=value")
+        == .Some([["pwd#evil", "--flag=value"]])
+
+    // Rejections
+    assert parse_powershell_script_into_plain_commands("(Get-Content foo.rs -Raw)") is .None
+    assert parse_powershell_script_into_plain_commands("git log --% HEAD") is .None
+    assert parse_powershell_script_into_plain_commands("Get-Content -foo=bar") is .None
+    assert parse_powershell_script_into_plain_commands("Get-Content -Path:1") is .None
+    assert parse_powershell_script_into_plain_commands("Write-Output 0x10") is .None
+    assert parse_powershell_script_into_plain_commands("Write-Output 01") is .None
+    assert parse_powershell_script_into_plain_commands("using module ./x.psm1\nGet-Content a") is .None
+    assert parse_powershell_script_into_plain_commands("#requires -Version 7\nGet-Content a") is .None
+    assert parse_powershell_script_into_plain_commands("git status --short#; Remove-Item victim") is .None
+    assert parse_powershell_script_into_plain_commands("Remove-Item test \u{2013}Force") is .None
+    assert parse_powershell_script_into_plain_commands("''") is .None
+}
+
+test "dangerous_command_match POSIX forced rm, wrappers, and complex bash syntax" {
+    assert dangerous_command_match(["rm", "-rf", "/"]) == .Some(.ForcedRm)
+    assert dangerous_command_match(["/bin/rm", "-fr", "/tmp/x"]) == .Some(.ForcedRm)
+    assert dangerous_command_match(["sudo", "rm", "--force", "/tmp/x"]) == .Some(.ForcedRm)
+    assert dangerous_command_match(["env", "A=1", "rm", "-f", "/tmp/x"]) == .Some(.ForcedRm)
+    assert dangerous_command_match(["bash", "-lc", "if test -d /tmp/x; then rm --force /tmp/x; fi"]) == .Some(.ForcedRm)
+    assert dangerous_command_match(["bash", "-lc", "for t in a b; do rm -r -f \"$$t\"; done"]) == .Some(.ForcedRm)
+    assert dangerous_command_match(["bash", "-lc", "echo \"$$(rm -rf /tmp/x)\""]) == .Some(.ForcedRm)
+    assert dangerous_command_match(["bash", "-lc", "trap 'rm -rf /tmp/x' EXIT"]) == .Some(.ForcedRm)
+
+    // Non-dangerous
+    assert dangerous_command_match(["rm", "-r", "/tmp/x"]) is .None
+    assert dangerous_command_match(["rm", "--", "-f"]) is .None
+    assert dangerous_command_match(["bash", "-lc", "echo 'rm -rf /tmp/x'"]) is .None
+    assert dangerous_command_match(["bash", "-lc", "cmd=rm; $$cmd -rf /tmp/x"]) is .None
+    assert dangerous_command_match(["bash", "-lc", "if then rm -rf /tmp/x"]) is .None
+
+    // Depth fail-closed (> 8)
+    let deep = Vec.new<str>()
+    for _ in 0..9u64 { deep.push("env") }
+    deep.push("rm")
+    deep.push("-rf")
+    deep.push("/tmp/x")
+    assert dangerous_command_match(deep.view_of()) == .Some(.Other)
+}
+
+test "dangerous_command_match Windows PowerShell, CMD, and GUI rules" {
+    assert dangerous_command_match_for_platform(["powershell", "-Command", "Start-Process 'https://example.com'"], .Windows) == .Some(.Other)
+    assert dangerous_command_match_for_platform(["powershell", "-Command", "Remove-Item test -Recurse -Force"], .Windows) == .Some(.Other)
+    assert dangerous_command_match_for_platform(["powershell", "-Command", "Start-Process notepad.exe"], .Windows) is .None
+    assert dangerous_command_match_for_platform(["cmd", "/c", "del /f file.txt"], .Windows) == .Some(.Other)
+    assert dangerous_command_match_for_platform(["cmd", "/c", "echo hi&&rmdir /s /q dir"], .Windows) == .Some(.Other)
+    assert dangerous_command_match_for_platform(["cmd", "/c", "del", "file.txt"], .Windows) is .None
+    assert dangerous_command_match_for_platform(["msedge.exe", "https://example.com"], .Windows) == .Some(.Other)
+    assert dangerous_command_match_for_platform(["explorer.exe", "."], .Windows) is .None
+}
+
+test "parse_command classifies Read, ListFiles, Search, and Unknown" {
+    assert parse_command(["bash", "-lc", "cat webview/README.md"])
+        == [.Read { cmd: "cat webview/README.md", name: "README.md", path: "webview/README.md" }]
+    assert parse_command(["bash", "-lc", "cd foo && cat foo.txt"])
+        == [.Read { cmd: "cat foo.txt", name: "foo.txt", path: "foo/foo.txt" }]
+    assert parse_command(["bash", "-lc", "rg --files webview/src | sed -n"])
+        == [.ListFiles { cmd: "rg --files webview/src", path: .Some("webview") }]
+    assert parse_command(["bash", "-lc", "rg -n \"BUG|FIXME\" -S | head -n 200"])
+        == [.Search { cmd: "rg -n 'BUG|FIXME' -S", query: .Some("BUG|FIXME"), path: .None }]
+    assert parse_command(["git", "grep", "-l", "TODO", "src"])
+        == [.Search { cmd: "git grep -l TODO src", query: .Some("TODO"), path: .Some("src") }]
+    assert parse_command(["git", "ls-files", "--exclude", "target", "src"])
+        == [.ListFiles { cmd: "git ls-files --exclude target src", path: .Some("src") }]
+    assert parse_command(["git", "status"])
+        == [.Unknown { cmd: "git status" }]
+    assert parse_command(["bash", "-lc", "rg -l Foo src | xargs perl -pi -e 's/Foo/Bar/g'"])
+        == [.Unknown { cmd: "rg -l Foo src | xargs perl -pi -e 's/Foo/Bar/g'" }]
+}
+
+test "parse_command handles head, tail, sed, awk, nl, fd, find, python, and PowerShell Get-Content" {
+    assert parse_command(["bash", "-lc", "head -n 50 Cargo.toml"])
+        == [.Read { cmd: "head -n 50 Cargo.toml", name: "Cargo.toml", path: "Cargo.toml" }]
+    assert parse_command(["bash", "-lc", "tail -n +522 README.md"])
+        == [.Read { cmd: "tail -n +522 README.md", name: "README.md", path: "README.md" }]
+    assert parse_command(["bash", "-lc", "sed -n '1,20p' src/lib.rs"])
+        == [.Read { cmd: "sed -n '1,20p' src/lib.rs", name: "lib.rs", path: "src/lib.rs" }]
+    assert parse_command(["bash", "-lc", "nl -ba Cargo.toml"])
+        == [.Read { cmd: "nl -ba Cargo.toml", name: "Cargo.toml", path: "Cargo.toml" }]
+    assert parse_command(["fd", "main", "src/app"])
+        == [.Search { cmd: "fd main src/app", query: .Some("main"), path: .Some("app") }]
+    assert parse_command(["fd", "./src"])
+        == [.ListFiles { cmd: "fd ./src", path: .Some(".") }]
+    assert parse_command(["find", "src", "-name", "*.rs"])
+        == [.Search { cmd: "find src -name '*.rs'", query: .Some("*.rs"), path: .Some("src") }]
+    assert parse_command(["bash", "-lc", "python3 -c \"import os; print(os.listdir('.'))\""])
+        == [.ListFiles { cmd: "python3 -c \"import os; print(os.listdir('.'))\"", path: .None }]
+    assert parse_command(["powershell.exe", "-NoProfile", "-Command", "Get-Content -Raw Cargo.toml"])
+        == [.Read { cmd: "Get-Content -Raw Cargo.toml", name: "Cargo.toml", path: "Cargo.toml" }]
+}
+
+test "shell_snapshot capture scripts and brokered credential restore" {
+    let opts = SnapshotCaptureOptions { startup: .Interactive, declarations: true, environment: true }
+    let bash_script = snapshot_capture_script(.Bash, opts)
+    assert bash_script is .Some(_)
+    let zsh_src = snapshot_source_capture_script(.Zsh, opts)
+    assert zsh_src is .Some(_)
+    assert snapshot_capture_script(.PowerShell, opts) is .None
+    assert posix_env_path_expansion_function().contains("__codex_snapshot_expand_env")
+
+    let env = Map.new<str, str>()
+    env.insert("${SNAPSHOT_BROKERED_VALUE_ENV_PREFIX}API_KEY", "dummy")
+    env.insert("${SNAPSHOT_BROKERED_UNSET_ENV_PREFIX}OLD_KEY", "1")
+    let restored = build_brokered_credential_exports(env, true)
+    assert restored.contains("export API_KEY=")
+    assert restored.contains("unset OLD_KEY")
+    assert restored.contains("__CODEX_SNAPSHOT_BROKER_XTRACE")
+}
+
+test "shell_snapshot CapturedSnapshot.parse and render_script" {
+    let payload = str_to_bytes_vec("# Snapshot file\n# Functions\n\n\u{0}# aliases 0\n\n\u{0}FOO\u{0}declare -x FOO=\"bar\"\n\u{0}CODEX_THREAD_ID\u{0}declare -x CODEX_THREAD_ID=\"t1\"\n\u{0}\u{0}FOO=bar\u{0}")
+    let .Some(snap) = CapturedSnapshot.parse(.Bash, payload.view_of()) else {
+        assert false
+        return
+    }
+    assert snap.render_state().contains("# Snapshot file")
+    let policy = codex_protocol.ShellEnvironmentPolicy.default()
+    let rendered = snap.render_script(policy)
+    assert rendered.contains("declare -x FOO=\"bar\"")
+    assert !rendered.contains("CODEX_THREAD_ID")
+}
+
+test "shell_snapshot ANSI-C literal decoder handles Bash and Zsh escapes" {
+    assert decode_ansi_c_bytes("$$'a\\nb\\x41'", .Bash, .Posix) == .Some([97, 10, 98, 65])
+    assert decode_ansi_c_bytes("$$'\\u0041'", .Bash, .Posix) == .Some([65])
+    assert decode_ansi_c_bytes("$$'\\u0041'", .Bash, .LegacyBash) == .Some([92, 117, 48, 48, 52, 49])
+    assert decode_ansi_c_bytes("$$'\\101'", .Zsh, .Posix) == .Some([65])
+}
+
+test "shell_detect runtime home and default shell discovery on Linux" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs } {
+        let home = get_user_home_path()
+        assert home is .Some(_)
+        let shell = default_user_shell()
+        assert !shell.shell_path.is_empty()
+    }
+}
+
+test "prepare_snapshot_credentials replaces brokered alias and rejects leaked credential" {
+    let payload = str_to_bytes_vec("# Snapshot file\n# Functions\n\n\u{0}# aliases 0\n\n\u{0}MY_ALIAS\u{0}declare -x MY_ALIAS=\"prefix-REAL_SECRET_VALUE_1234-suffix\"\n\u{0}PLAIN\u{0}declare -x PLAIN=\"hello\"\n\u{0}\u{0}")
+    let .Some(snap) = CapturedSnapshot.parse(.Bash, payload.view_of()) else {
+        assert false
+        return
+    }
+    let orig = Map.new<str, str>()
+    orig.insert("API_KEY", "DUMMY_TOKEN_VALUE_9999")
+    orig.insert("MY_ALIAS", "prefix-DUMMY_TOKEN_VALUE_9999-suffix")
+    orig.insert("PLAIN", "hello")
+    let restored = Map.new<str, str>()
+    restored.insert("API_KEY", "REAL_SECRET_VALUE_1234")
+    let discovered = Map.new<str, str>()
+    discovered.insert("API_KEY", "DUMMY_TOKEN_VALUE_9999")
+    discovered.insert("MY_ALIAS", "prefix-DUMMY_TOKEN_VALUE_9999-suffix")
+    let allowed = Map.new<str, str>()
+    allowed.insert("API_KEY", "DUMMY_TOKEN_VALUE_9999")
+    allowed.insert("MY_ALIAS", "prefix-DUMMY_TOKEN_VALUE_9999-suffix")
+    allowed.insert("PLAIN", "hello")
+
+    let env = SnapshotCredentialEnvironment {
+        original: move orig,
+        restored: move restored,
+        configured: Map.new(),
+        discovered: move discovered,
+        allowed: move allowed,
+        brokered_keys: ["API_KEY"],
+        brokered_alias_keys: [],
+        allowed_brokered_keys: ["API_KEY"],
+    }
+    let prep = prepare_snapshot_credentials(
+        snap,
+        env,
+        |_k: str| -> bool { false },
+        |text: str| -> (bool, str) {
+            if text.contains("REAL_SECRET_VALUE_1234") {
+                (true, text.replace("REAL_SECRET_VALUE_1234", "DUMMY_TOKEN_VALUE_9999"))
+            } else {
+                (true, text.clone())
+            }
+        },
+    )
+    let .Some(out) = prep else {
+        assert false
+        return
+    }
+    assert out.script.contains("declare -x MY_ALIAS=prefix-\"$${API_KEY-}\"-suffix")
+    assert out.script.contains("declare -x PLAIN=\"hello\"")
+    assert out.aliases.lookup("MY_ALIAS") == .Some("prefix-DUMMY_TOKEN_VALUE_9999-suffix")
+}

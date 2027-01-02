@@ -1,0 +1,2850 @@
+// Native Starlark-subset lexer, parser, AST evaluator, and POSIX shlex splitter
+// for Codex execution policy files.
+
+@derive(Copy)
+priv struct StarSpan {
+    start_line: u64,
+    start_col: u64,
+    end_line: u64,
+    end_col: u64,
+}
+
+priv fn span_to_location(path: str, span: StarSpan) -> @codex-execpolicy-rules@.ErrorLocation {
+    @codex-execpolicy-rules@.ErrorLocation {
+        path: path.clone(),
+        range: @codex-execpolicy-rules@.TextRange {
+            start: @codex-execpolicy-rules@.TextPosition { line: span.start_line, column: span.start_col },
+            end: @codex-execpolicy-rules@.TextPosition { line: span.end_line, column: span.end_col },
+        },
+    }
+}
+
+priv fn star_err(path: str, span: StarSpan, message: str) -> Error {
+    Error.Starlark {
+        message: message.clone(),
+        location: .Some(span_to_location(path, span)),
+    }
+}
+
+// ============================================================================
+// POSIX shlex splitter (matches Rust `shlex::split` 1.3.0)
+// ============================================================================
+
+priv fn is_shlex_ws(c: u32) -> bool {
+    c == 32 || c == 9 || c == 10 || c == 13
+}
+
+priv fn shlex_split(input: str) -> Option<Vec<str>> {
+    let out = Vec.new<str>()
+    let n = input.len()
+    let i: u64 = 0
+    while i < n {
+        // Skip whitespace
+        while i < n {
+            let b = input.byte(i)
+            if b == 32 || b == 9 || b == 10 || b == 13 {
+                i += 1
+            } else {
+                break
+            }
+        }
+        if i >= n { break }
+        // Comment at start of word
+        if input.byte(i) == 35 {
+            while i < n && input.byte(i) != 10 {
+                i += 1
+            }
+            continue
+        }
+        let tok = ""
+        let started = false
+        while i < n {
+            let b = input.byte(i)
+            if b == 32 || b == 9 || b == 10 || b == 13 {
+                break
+            }
+            if b == 39 {
+                // Single-quoted segment
+                started = true
+                i += 1
+                let closed = false
+                while i < n {
+                    let sb = input.byte(i)
+                    if sb == 39 {
+                        i += 1
+                        closed = true
+                        break
+                    }
+                    let step = std.text.scalar_len(sb)
+                    tok.push(input[i..i + step])
+                    i += step
+                }
+                if !closed { return .None }
+            } else if b == 34 {
+                // Double-quoted segment
+                started = true
+                i += 1
+                let closed = false
+                while i < n {
+                    let db = input.byte(i)
+                    if db == 34 {
+                        i += 1
+                        closed = true
+                        break
+                    }
+                    if db == 92 {
+                        i += 1
+                        if i >= n { return .None }
+                        let nb = input.byte(i)
+                        if nb == 10 {
+                            // Line continuation
+                            i += 1
+                        } else if nb == 34 || nb == 92 || nb == 36 || nb == 96 {
+                            tok.push(input[i..i + 1])
+                            i += 1
+                        } else {
+                            tok.push("\\")
+                            let step = std.text.scalar_len(nb)
+                            tok.push(input[i..i + step])
+                            i += step
+                        }
+                    } else {
+                        let step = std.text.scalar_len(db)
+                        tok.push(input[i..i + step])
+                        i += step
+                    }
+                }
+                if !closed { return .None }
+            } else if b == 92 {
+                // Backslash escape outside quotes
+                i += 1
+                if i >= n { return .None }
+                let nb = input.byte(i)
+                if nb == 10 {
+                    // Line continuation: does not by itself emit a token
+                    i += 1
+                } else {
+                    started = true
+                    let step = std.text.scalar_len(nb)
+                    tok.push(input[i..i + step])
+                    i += step
+                }
+            } else {
+                started = true
+                let step = std.text.scalar_len(b)
+                tok.push(input[i..i + step])
+                i += step
+            }
+        }
+        if started {
+            out.push(move tok)
+        }
+    }
+    .Some(move out)
+}
+
+// ============================================================================
+// Starlark Lexer
+// ============================================================================
+
+priv enum TokKind {
+    Ident(str),
+    Int(i64),
+    Float(f64),
+    Str(str),
+    FStr { raw: bool, body: str },
+    KwTrue,
+    KwFalse,
+    KwNone,
+    KwAnd,
+    KwOr,
+    KwNot,
+    KwIn,
+    KwIf,
+    KwElif,
+    KwElse,
+    KwFor,
+    KwDef,
+    KwReturn,
+    KwPass,
+    KwBreak,
+    KwContinue,
+    KwLoad,
+    LParen,
+    RParen,
+    LBracket,
+    RBracket,
+    LBrace,
+    RBrace,
+    Comma,
+    Colon,
+    Semi,
+    Dot,
+    Assign,
+    PlusAssign,
+    MinusAssign,
+    StarAssign,
+    EqEq,
+    NotEq,
+    Lt,
+    LtEq,
+    Gt,
+    GtEq,
+    Plus,
+    Minus,
+    Star,
+    StarStar,
+    Slash,
+    SlashSlash,
+    Percent,
+    Pipe,
+    Newline,
+    Indent,
+    Dedent,
+    Eof,
+}
+
+priv struct Token {
+    kind: TokKind,
+    span: StarSpan,
+}
+
+priv fn hex_val(b: u8) -> Option<u32> {
+    if b >= 48 && b <= 57 { return .Some((b - 48).to_u32()) }
+    if b >= 65 && b <= 70 { return .Some((b - 55).to_u32()) }
+    if b >= 97 && b <= 102 { return .Some((b - 87).to_u32()) }
+    .None
+}
+
+priv fn is_ident_start(b: u8) -> bool {
+    (b >= 65 && b <= 90) || (b >= 97 && b <= 122) || b == 95
+}
+
+priv fn is_ident_cont(b: u8) -> bool {
+    is_ident_start(b) || (b >= 48 && b <= 57)
+}
+
+priv struct LexState {
+    path: str,
+    src: str,
+    pos: u64,
+    line: u64,
+    col: u64,
+}
+
+priv fn LexState.cur_span(lex: LexState) -> StarSpan {
+    StarSpan {
+        start_line: lex.line,
+        start_col: lex.col,
+        end_line: lex.line,
+        end_col: lex.col + 1,
+    }
+}
+
+priv fn LexState.decode_escape(mut lex: LexState, mut out: str) fails { Error } {
+    let n = lex.src.len()
+    if lex.pos >= n {
+        fail star_err(lex.path, lex.cur_span(), "unterminated escape sequence in string literal")
+    }
+    let esc_span = lex.cur_span()
+    let b = lex.src.byte(lex.pos)
+    if b == 10 {
+        // Line continuation inside string
+        lex.pos += 1
+        lex.line += 1
+        lex.col = 1
+        return
+    }
+    if b == 13 && lex.pos + 1 < n && lex.src.byte(lex.pos + 1) == 10 {
+        lex.pos += 2
+        lex.line += 1
+        lex.col = 1
+        return
+    }
+    lex.pos += 1
+    lex.col += 1
+    if b == 92 { out.push("\\"); return }
+    if b == 34 { out.push("\""); return }
+    if b == 39 { out.push("'"); return }
+    if b == 110 { out.push("\n"); return }
+    if b == 114 { out.push("\r"); return }
+    if b == 116 { out.push("\t"); return }
+    if b == 97 { std.text.push_scalar(mut out, 7u32); return }
+    if b == 98 { std.text.push_scalar(mut out, 8u32); return }
+    if b == 102 { std.text.push_scalar(mut out, 12u32); return }
+    if b == 118 { std.text.push_scalar(mut out, 11u32); return }
+    if b >= 48 && b <= 55 {
+        // Octal escape (1..3 digits)
+        let val: u32 = (b - 48).to_u32()
+        for _ in 0..2 {
+            if lex.pos < n {
+                let nb = lex.src.byte(lex.pos)
+                if nb >= 48 && nb <= 55 {
+                    val = val * 8 + (nb - 48).to_u32()
+                    lex.pos += 1
+                    lex.col += 1
+                } else {
+                    break
+                }
+            }
+        }
+        if val > 255 {
+            fail star_err(lex.path, esc_span, "octal escape out of range")
+        }
+        std.text.push_scalar(mut out, val)
+        return
+    }
+    if b == 120 || b == 117 || b == 85 {
+        let digits: u64 = if b == 120 { 2 } else if b == 117 { 4 } else { 8 }
+        if lex.pos + digits > n {
+            fail star_err(lex.path, esc_span, "incomplete unicode/hex escape sequence")
+        }
+        let val: u32 = 0
+        for _ in 0..digits {
+            let .Some(d) = hex_val(lex.src.byte(lex.pos)) else {
+                fail star_err(lex.path, esc_span, "invalid hex digit in escape sequence")
+            }
+            val = val * 16 + d
+            lex.pos += 1
+            lex.col += 1
+        }
+        if val > 0x10FFFF || (val >= 0xD800 && val <= 0xDFFF) {
+            fail star_err(lex.path, esc_span, "invalid unicode code point in escape sequence")
+        }
+        std.text.push_scalar(mut out, val)
+        return
+    }
+    // Starlark/Python preserves unrecognized escape sequence as backslash + char
+    out.push("\\")
+    let step = std.text.scalar_len(b)
+    lex.pos -= 1
+    lex.col -= 1
+    out.push(lex.src[lex.pos..lex.pos + step])
+    lex.pos += step
+    lex.col += 1
+}
+
+priv fn LexState.lex_string(mut lex: LexState, raw: bool, fstr: bool, start_line: u64, start_col: u64) -> Token fails { Error } {
+    let n = lex.src.len()
+    let quote = lex.src.byte(lex.pos)
+    let triple = lex.pos + 2 < n && lex.src.byte(lex.pos + 1) == quote && lex.src.byte(lex.pos + 2) == quote
+    if triple {
+        lex.pos += 3
+        lex.col += 3
+    } else {
+        lex.pos += 1
+        lex.col += 1
+    }
+    let out = ""
+    let closed = false
+    while lex.pos < n {
+        let b = lex.src.byte(lex.pos)
+        if !triple && (b == 10 || b == 13) {
+            fail star_err(lex.path, StarSpan { start_line, start_col, end_line: lex.line, end_col: lex.col }, "unterminated string literal")
+        }
+        if b == quote {
+            if triple {
+                if lex.pos + 2 < n && lex.src.byte(lex.pos + 1) == quote && lex.src.byte(lex.pos + 2) == quote {
+                    lex.pos += 3
+                    lex.col += 3
+                    closed = true
+                    break
+                }
+                out.push(lex.src[lex.pos..lex.pos + 1])
+                lex.pos += 1
+                lex.col += 1
+                continue
+            } else {
+                lex.pos += 1
+                lex.col += 1
+                closed = true
+                break
+            }
+        }
+        if b == 92 {
+            if raw || fstr {
+                // Keep backslash in raw strings and defer escape decoding in f-strings
+                // (so `{expr}` inside f-string is parsed properly before unescaping literal chunks).
+                out.push("\\")
+                lex.pos += 1
+                lex.col += 1
+                if lex.pos < n {
+                    let nb = lex.src.byte(lex.pos)
+                    let step = std.text.scalar_len(nb)
+                    out.push(lex.src[lex.pos..lex.pos + step])
+                    lex.pos += step
+                    if nb == 10 {
+                        lex.line += 1
+                        lex.col = 1
+                    } else {
+                        lex.col += 1
+                    }
+                }
+            } else {
+                lex.pos += 1
+                lex.col += 1
+                lex.decode_escape(mut out)?
+            }
+        } else {
+            let step = std.text.scalar_len(b)
+            out.push(lex.src[lex.pos..lex.pos + step])
+            lex.pos += step
+            if b == 10 {
+                lex.line += 1
+                lex.col = 1
+            } else {
+                lex.col += 1
+            }
+        }
+    }
+    if !closed {
+        fail star_err(lex.path, StarSpan { start_line, start_col, end_line: lex.line, end_col: lex.col }, "unterminated string literal")
+    }
+    let span = StarSpan { start_line, start_col, end_line: lex.line, end_col: lex.col }
+    if fstr {
+        Token { kind: .FStr { raw, body: move out }, span }
+    } else {
+        Token { kind: .Str(move out), span }
+    }
+}
+
+priv fn decode_nonraw_str_chunk(path: str, span: StarSpan, raw_chunk: str) -> str fails { Error } {
+    let sub = LexState { path: path.clone(), src: raw_chunk.clone(), pos: 0, line: span.start_line, col: span.start_col }
+    let out = ""
+    let n = raw_chunk.len()
+    while sub.pos < n {
+        let b = raw_chunk.byte(sub.pos)
+        if b == 92 {
+            sub.pos += 1
+            sub.col += 1
+            sub.decode_escape(mut out)?
+        } else {
+            let step = std.text.scalar_len(b)
+            out.push(raw_chunk[sub.pos..sub.pos + step])
+            sub.pos += step
+            if b == 10 { sub.line += 1; sub.col = 1 } else { sub.col += 1 }
+        }
+    }
+    move out
+}
+
+priv fn tokenize_starlark(path: str, src: str) -> Vec<Token> fails { Error } {
+    let lex = LexState { path: path.clone(), src: src.clone(), pos: 0, line: 1, col: 1 }
+    let tokens = Vec.new<Token>()
+    let indent_stack: Vec<u64> = [0u64]
+    let bracket_depth: u64 = 0
+    let at_line_start = true
+    let n = src.len()
+
+    while lex.pos < n {
+        if at_line_start && bracket_depth == 0 {
+            let indent: u64 = 0
+            while lex.pos < n {
+                let b = src.byte(lex.pos)
+                if b == 32 {
+                    indent += 1
+                    lex.pos += 1
+                    lex.col += 1
+                } else if b == 9 {
+                    indent += 8 - (indent % 8)
+                    lex.pos += 1
+                    lex.col += 1
+                } else {
+                    break
+                }
+            }
+            if lex.pos >= n { break }
+            let b = src.byte(lex.pos)
+            if b == 35 {
+                while lex.pos < n && src.byte(lex.pos) != 10 {
+                    let step = std.text.scalar_len(src.byte(lex.pos))
+                    lex.pos += step
+                    lex.col += 1
+                }
+                if lex.pos < n && src.byte(lex.pos) == 10 {
+                    lex.pos += 1
+                    lex.line += 1
+                    lex.col = 1
+                }
+                continue
+            }
+            if b == 10 {
+                lex.pos += 1
+                lex.line += 1
+                lex.col = 1
+                continue
+            }
+            if b == 13 {
+                lex.pos += 1
+                if lex.pos < n && src.byte(lex.pos) == 10 { lex.pos += 1 }
+                lex.line += 1
+                lex.col = 1
+                continue
+            }
+            at_line_start = false
+            let top = indent_stack[indent_stack.len() - 1]
+            let sp = StarSpan { start_line: lex.line, start_col: 1, end_line: lex.line, end_col: lex.col }
+            if indent > top {
+                indent_stack.push(indent)
+                tokens.push(Token { kind: .Indent, span: sp })
+            } else if indent < top {
+                while indent_stack.len() > 1 && indent_stack[indent_stack.len() - 1] > indent {
+                    let _ = indent_stack.pop() ?? 0
+                    tokens.push(Token { kind: .Dedent, span: sp })
+                }
+                if indent_stack[indent_stack.len() - 1] != indent {
+                    fail star_err(path, sp, "unindent does not match any outer indentation level")
+                }
+            }
+        }
+
+        if lex.pos >= n { break }
+        let b = src.byte(lex.pos)
+
+        // Horizontal whitespace
+        if b == 32 || b == 9 || b == 12 {
+            lex.pos += 1
+            lex.col += 1
+            continue
+        }
+
+        // Line continuation backslash
+        if b == 92 {
+            if lex.pos + 1 < n && src.byte(lex.pos + 1) == 10 {
+                lex.pos += 2
+                lex.line += 1
+                lex.col = 1
+                continue
+            }
+            if lex.pos + 2 < n && src.byte(lex.pos + 1) == 13 && src.byte(lex.pos + 2) == 10 {
+                lex.pos += 3
+                lex.line += 1
+                lex.col = 1
+                continue
+            }
+            fail star_err(path, lex.cur_span(), "unexpected backslash outside string literal")
+        }
+
+        // Comment
+        if b == 35 {
+            while lex.pos < n && src.byte(lex.pos) != 10 {
+                let step = std.text.scalar_len(src.byte(lex.pos))
+                lex.pos += step
+                lex.col += 1
+            }
+            continue
+        }
+
+        // Newline
+        if b == 10 || b == 13 {
+            let nl_span = lex.cur_span()
+            lex.pos += 1
+            if b == 13 && lex.pos < n && src.byte(lex.pos) == 10 {
+                lex.pos += 1
+            }
+            lex.line += 1
+            lex.col = 1
+            if bracket_depth == 0 {
+                if !tokens.is_empty() && !(tokens[tokens.len() - 1].kind is .Newline) {
+                    tokens.push(Token { kind: .Newline, span: nl_span })
+                }
+                at_line_start = true
+            }
+            continue
+        }
+
+        let start_line = lex.line
+        let start_col = lex.col
+
+        // String literal (with optional r/f/rf/fr prefix)
+        if b == 34 || b == 39 {
+            tokens.push(lex.lex_string(false, false, start_line, start_col)?)
+            continue
+        }
+        if (b == 114 || b == 82 || b == 102 || b == 70) && lex.pos + 1 < n {
+            let b1 = src.byte(lex.pos + 1)
+            if b1 == 34 || b1 == 39 {
+                let is_raw = b == 114 || b == 82
+                let is_f = b == 102 || b == 70
+                lex.pos += 1
+                lex.col += 1
+                tokens.push(lex.lex_string(is_raw, is_f, start_line, start_col)?)
+                continue
+            }
+            if lex.pos + 2 < n {
+                let b2 = src.byte(lex.pos + 2)
+                let rf = (b == 114 || b == 82) && (b1 == 102 || b1 == 70)
+                let fr = (b == 102 || b == 70) && (b1 == 114 || b1 == 82)
+                if (rf || fr) && (b2 == 34 || b2 == 39) {
+                    lex.pos += 2
+                    lex.col += 2
+                    tokens.push(lex.lex_string(true, true, start_line, start_col)?)
+                    continue
+                }
+            }
+        }
+
+        // Number literal
+        if b >= 48 && b <= 57 {
+            let num_start = lex.pos
+            let is_float = false
+            if b == 48 && lex.pos + 1 < n {
+                let nb = src.byte(lex.pos + 1)
+                if nb == 120 || nb == 88 || nb == 111 || nb == 79 || nb == 98 || nb == 66 {
+                    let radix: u8 = if nb == 120 || nb == 88 { 16u8 } else if nb == 111 || nb == 79 { 8u8 } else { 2u8 }
+                    lex.pos += 2
+                    lex.col += 2
+                    let digits = ""
+                    while lex.pos < n {
+                        let cb = src.byte(lex.pos)
+                        if cb == 95 { lex.pos += 1; lex.col += 1; continue }
+                        if std.text.is_ascii_alnum(cb) {
+                            digits.push(src[lex.pos..lex.pos + 1])
+                            lex.pos += 1
+                            lex.col += 1
+                        } else { break }
+                    }
+                    let span = StarSpan { start_line, start_col, end_line: lex.line, end_col: lex.col }
+                    if digits.is_empty() {
+                        fail star_err(path, span, "invalid integer literal")
+                    }
+                    let val = std.num.parse_i64_radix(digits, radix) catch {
+                        _ => fail star_err(path, span, "invalid integer literal")
+                    }
+                    tokens.push(Token { kind: .Int(val), span })
+                    continue
+                }
+            }
+            let raw_num = ""
+            while lex.pos < n {
+                let cb = src.byte(lex.pos)
+                if cb == 95 { lex.pos += 1; lex.col += 1; continue }
+                if cb >= 48 && cb <= 57 {
+                    raw_num.push(src[lex.pos..lex.pos + 1])
+                    lex.pos += 1
+                    lex.col += 1
+                } else { break }
+            }
+            if lex.pos < n && src.byte(lex.pos) == 46 {
+                is_float = true
+                raw_num.push(".")
+                lex.pos += 1
+                lex.col += 1
+                while lex.pos < n {
+                    let cb = src.byte(lex.pos)
+                    if cb == 95 { lex.pos += 1; lex.col += 1; continue }
+                    if cb >= 48 && cb <= 57 {
+                        raw_num.push(src[lex.pos..lex.pos + 1])
+                        lex.pos += 1
+                        lex.col += 1
+                    } else { break }
+                }
+            }
+            if lex.pos < n && (src.byte(lex.pos) == 101 || src.byte(lex.pos) == 69) {
+                is_float = true
+                raw_num.push("e")
+                lex.pos += 1
+                lex.col += 1
+                if lex.pos < n && (src.byte(lex.pos) == 43 || src.byte(lex.pos) == 45) {
+                    raw_num.push(src[lex.pos..lex.pos + 1])
+                    lex.pos += 1
+                    lex.col += 1
+                }
+                while lex.pos < n {
+                    let cb = src.byte(lex.pos)
+                    if cb == 95 { lex.pos += 1; lex.col += 1; continue }
+                    if cb >= 48 && cb <= 57 {
+                        raw_num.push(src[lex.pos..lex.pos + 1])
+                        lex.pos += 1
+                        lex.col += 1
+                    } else { break }
+                }
+            }
+            let span = StarSpan { start_line, start_col, end_line: lex.line, end_col: lex.col }
+            if is_float {
+                let fval = std.num.parse_f64(raw_num) catch {
+                    _ => fail star_err(path, span, "invalid float literal")
+                }
+                tokens.push(Token { kind: .Float(fval), span })
+            } else {
+                let ival = std.num.parse_i64(raw_num) catch {
+                    _ => fail star_err(path, span, "invalid integer literal")
+                }
+                tokens.push(Token { kind: .Int(ival), span })
+            }
+            let _ = num_start
+            continue
+        }
+
+        // Identifier / keyword
+        if is_ident_start(b) {
+            let id_start = lex.pos
+            while lex.pos < n && is_ident_cont(src.byte(lex.pos)) {
+                lex.pos += 1
+                lex.col += 1
+            }
+            let word = src[id_start..lex.pos].clone()
+            let span = StarSpan { start_line, start_col, end_line: lex.line, end_col: lex.col }
+            let kind = match word {
+                "True" => TokKind.KwTrue,
+                "False" => TokKind.KwFalse,
+                "None" => TokKind.KwNone,
+                "and" => TokKind.KwAnd,
+                "or" => TokKind.KwOr,
+                "not" => TokKind.KwNot,
+                "in" => TokKind.KwIn,
+                "if" => TokKind.KwIf,
+                "elif" => TokKind.KwElif,
+                "else" => TokKind.KwElse,
+                "for" => TokKind.KwFor,
+                "def" => TokKind.KwDef,
+                "return" => TokKind.KwReturn,
+                "pass" => TokKind.KwPass,
+                "break" => TokKind.KwBreak,
+                "continue" => TokKind.KwContinue,
+                "load" => TokKind.KwLoad,
+                _ => TokKind.Ident(move word),
+            }
+            tokens.push(Token { kind: move kind, span })
+            continue
+        }
+
+        // Two-character operators
+        if lex.pos + 1 < n {
+            let b1 = src.byte(lex.pos + 1)
+            let two: Option<TokKind> = if b == 61 && b1 == 61 { .Some(.EqEq) }
+                else if b == 33 && b1 == 61 { .Some(.NotEq) }
+                else if b == 60 && b1 == 61 { .Some(.LtEq) }
+                else if b == 62 && b1 == 61 { .Some(.GtEq) }
+                else if b == 47 && b1 == 47 { .Some(.SlashSlash) }
+                else if b == 42 && b1 == 42 { .Some(.StarStar) }
+                else if b == 43 && b1 == 61 { .Some(.PlusAssign) }
+                else if b == 45 && b1 == 61 { .Some(.MinusAssign) }
+                else if b == 42 && b1 == 61 { .Some(.StarAssign) }
+                else { .None }
+            if two is .Some(tk) {
+                lex.pos += 2
+                lex.col += 2
+                tokens.push(Token {
+                    kind: move tk,
+                    span: StarSpan { start_line, start_col, end_line: lex.line, end_col: lex.col },
+                })
+                continue
+            }
+        }
+
+        // Single-character punctuation & operators
+        lex.pos += 1
+        lex.col += 1
+        let span = StarSpan { start_line, start_col, end_line: lex.line, end_col: lex.col }
+        let single = match b {
+            40 => { bracket_depth += 1; TokKind.LParen },
+            41 => { if bracket_depth > 0 { bracket_depth -= 1 }; TokKind.RParen },
+            91 => { bracket_depth += 1; TokKind.LBracket },
+            93 => { if bracket_depth > 0 { bracket_depth -= 1 }; TokKind.RBracket },
+            123 => { bracket_depth += 1; TokKind.LBrace },
+            125 => { if bracket_depth > 0 { bracket_depth -= 1 }; TokKind.RBrace },
+            44 => TokKind.Comma,
+            58 => TokKind.Colon,
+            59 => TokKind.Semi,
+            46 => TokKind.Dot,
+            61 => TokKind.Assign,
+            60 => TokKind.Lt,
+            62 => TokKind.Gt,
+            43 => TokKind.Plus,
+            45 => TokKind.Minus,
+            42 => TokKind.Star,
+            47 => TokKind.Slash,
+            37 => TokKind.Percent,
+            124 => TokKind.Pipe,
+            _ => fail star_err(path, span, "unexpected character in Starlark source"),
+        }
+        tokens.push(Token { kind: move single, span })
+    }
+
+    let eof_span = StarSpan { start_line: lex.line, start_col: lex.col, end_line: lex.line, end_col: lex.col }
+    if !tokens.is_empty() && !(tokens[tokens.len() - 1].kind is .Newline) {
+        tokens.push(Token { kind: .Newline, span: eof_span })
+    }
+    while indent_stack.len() > 1 {
+        let _ = indent_stack.pop() ?? 0
+        tokens.push(Token { kind: .Dedent, span: eof_span })
+    }
+    tokens.push(Token { kind: .Eof, span: eof_span })
+    move tokens
+}
+
+// ============================================================================
+// Starlark AST (Arena-Allocated)
+// ============================================================================
+
+priv enum UnaryOp { Neg, Pos, Not }
+priv enum BinOp { Add, Sub, Mul, Div, FloorDiv, Mod, Pipe, Eq, NotEq, Lt, LtEq, Gt, GtEq, In, NotIn, And, Or }
+
+priv enum FStrPart {
+    Lit(str),
+    Expr(u64),
+}
+
+priv enum StarArg {
+    Pos(u64),
+    Kw { name: str, val: u64 },
+    Star(u64),
+    KwStar(u64),
+}
+
+priv struct StarParam {
+    name: str,
+    default_expr: Option<u64>,
+}
+
+priv enum ExprKind {
+    NoneLit,
+    BoolLit(bool),
+    IntLit(i64),
+    FloatLit(f64),
+    StrLit(str),
+    FStr(Vec<FStrPart>),
+    Ident(str),
+    List(Vec<u64>),
+    Tuple(Vec<u64>),
+    Dict(Vec<(u64, u64)>),
+    ListComp { elem: u64, target: str, iter: u64, cond: Option<u64> },
+    Unary { op: UnaryOp, operand: u64 },
+    Binary { op: BinOp, left: u64, right: u64 },
+    IfExpr { cond: u64, then_expr: u64, else_expr: u64 },
+    Attr { obj: u64, name: str },
+    Index { obj: u64, idx: u64 },
+    Slice { obj: u64, start: Option<u64>, end: Option<u64> },
+    Call { callee: u64, args: Vec<StarArg> },
+}
+
+priv struct StarExpr {
+    kind: ExprKind,
+    span: StarSpan,
+}
+
+priv enum AssignTarget {
+    Name(str),
+    Tuple(Vec<str>),
+    Index { obj: u64, idx: u64 },
+}
+
+priv struct IfBranch {
+    cond: u64,
+    body: Vec<u64>,
+}
+
+priv enum StmtKind {
+    ExprStmt(u64),
+    Assign { target: AssignTarget, val: u64 },
+    AugAssign { name: str, op: BinOp, val: u64 },
+    IfStmt { branches: Vec<IfBranch>, else_body: Vec<u64> },
+    ForStmt { target: AssignTarget, iter: u64, body: Vec<u64> },
+    DefStmt { name: str, params: Vec<StarParam>, body: Vec<u64> },
+    ReturnStmt(Option<u64>),
+    PassStmt,
+    BreakStmt,
+    ContinueStmt,
+}
+
+priv struct StarStmt {
+    kind: StmtKind,
+    span: StarSpan,
+}
+
+priv struct StarModule {
+    path: str,
+    exprs: Vec<StarExpr>,
+    stmts: Vec<StarStmt>,
+    top_stmts: Vec<u64>,
+}
+
+priv struct StarParser {
+    path: str,
+    tokens: Vec<Token>,
+    pos: u64,
+    exprs: Vec<StarExpr>,
+    stmts: Vec<StarStmt>,
+}
+
+priv fn StarParser.peek(p: StarParser) -> Token {
+    if p.pos < p.tokens.len() { p.tokens[p.pos].clone() } else { p.tokens[p.tokens.len() - 1].clone() }
+}
+
+priv fn StarParser.peek_at(p: StarParser, offset: u64) -> Token {
+    let idx = p.pos + offset
+    if idx < p.tokens.len() { p.tokens[idx].clone() } else { p.tokens[p.tokens.len() - 1].clone() }
+}
+
+priv fn StarParser.bump(mut p: StarParser) -> Token {
+    let tok = p.peek()
+    if p.pos + 1 < p.tokens.len() { p.pos += 1 }
+    move tok
+}
+
+priv fn StarParser.add_expr(mut p: StarParser, move kind: ExprKind, span: StarSpan) -> u64 {
+    let id = p.exprs.len()
+    p.exprs.push(StarExpr { kind: move kind, span })
+    id
+}
+
+priv fn StarParser.add_stmt(mut p: StarParser, move kind: StmtKind, span: StarSpan) -> u64 {
+    let id = p.stmts.len()
+    p.stmts.push(StarStmt { kind: move kind, span })
+    id
+}
+
+priv fn StarParser.skip_newlines(mut p: StarParser) {
+    while p.peek().kind is .Newline {
+        let _ = p.bump()
+    }
+}
+
+priv fn StarParser.parse_module(mut p: StarParser) -> Vec<u64> fails { Error } {
+    let body = Vec.new<u64>()
+    p.skip_newlines()
+    while !(p.peek().kind is .Eof) {
+        let stmt_id = p.parse_stmt()?
+        body.push(stmt_id)
+        p.skip_newlines()
+    }
+    move body
+}
+
+priv fn StarParser.parse_block(mut p: StarParser) -> Vec<u64> fails { Error } {
+    let colon = p.bump()
+    if !(colon.kind is .Colon) {
+        fail star_err(p.path, colon.span, "expected ':' before block")
+    }
+    if !(p.peek().kind is .Newline) {
+        // Single-line suite: `if cond: stmt`
+        let stmts: Vec<u64> = [p.parse_simple_stmt()?]
+        if p.peek().kind is .Newline { let _ = p.bump() }
+        return move stmts
+    }
+    p.skip_newlines()
+    let ind = p.bump()
+    if !(ind.kind is .Indent) {
+        fail star_err(p.path, ind.span, "expected indented block")
+    }
+    let body = Vec.new<u64>()
+    p.skip_newlines()
+    while !(p.peek().kind is .Dedent) && !(p.peek().kind is .Eof) {
+        body.push(p.parse_stmt()?)
+        p.skip_newlines()
+    }
+    if p.peek().kind is .Dedent {
+        let _ = p.bump()
+    }
+    move body
+}
+
+priv fn StarParser.parse_stmt(mut p: StarParser) -> u64 fails { Error } {
+    let tok = p.peek()
+    match tok.kind {
+        .KwIf => p.parse_if_stmt()?,
+        .KwFor => p.parse_for_stmt()?,
+        .KwDef => p.parse_def_stmt()?,
+        .KwLoad => fail star_err(p.path, tok.span, "load() statements are not supported in execpolicy files"),
+        _ => {
+            let st = p.parse_simple_stmt()?
+            if p.peek().kind is .Semi {
+                let _ = p.bump()
+            } else if p.peek().kind is .Newline {
+                let _ = p.bump()
+            }
+            st
+        }
+    }
+}
+
+priv fn StarParser.parse_if_stmt(mut p: StarParser) -> u64 fails { Error } {
+    let start_span = p.bump().span
+    let branches = Vec.new<IfBranch>()
+    let cond = p.parse_expr()?
+    let body = p.parse_block()?
+    branches.push(IfBranch { cond, body: move body })
+    p.skip_newlines()
+    while p.peek().kind is .KwElif {
+        let _ = p.bump()
+        let c = p.parse_expr()?
+        let b = p.parse_block()?
+        branches.push(IfBranch { cond: c, body: move b })
+        p.skip_newlines()
+    }
+    let else_body = Vec.new<u64>()
+    if p.peek().kind is .KwElse {
+        let _ = p.bump()
+        else_body = p.parse_block()?
+    }
+    p.add_stmt(.IfStmt { branches: move branches, else_body: move else_body }, start_span)
+}
+
+priv fn StarParser.parse_for_stmt(mut p: StarParser) -> u64 fails { Error } {
+    let start_span = p.bump().span
+    let first = p.bump()
+    let .Ident(name0) = first.kind else {
+        fail star_err(p.path, first.span, "expected variable name in for loop")
+    }
+    let target = if p.peek().kind is .Comma {
+        let names: Vec<str> = [move name0]
+        while p.peek().kind is .Comma {
+            let _ = p.bump()
+            let nt = p.bump()
+            let .Ident(nm) = nt.kind else {
+                fail star_err(p.path, nt.span, "expected variable name in tuple unpack")
+            }
+            names.push(move nm)
+        }
+        AssignTarget.Tuple(move names)
+    } else {
+        AssignTarget.Name(move name0)
+    }
+    let in_tok = p.bump()
+    if !(in_tok.kind is .KwIn) {
+        fail star_err(p.path, in_tok.span, "expected 'in' in for loop")
+    }
+    let iter = p.parse_expr()?
+    let body = p.parse_block()?
+    p.add_stmt(.ForStmt { target: move target, iter, body: move body }, start_span)
+}
+
+priv fn StarParser.parse_def_stmt(mut p: StarParser) -> u64 fails { Error } {
+    let start_span = p.bump().span
+    let nt = p.bump()
+    let .Ident(name) = nt.kind else {
+        fail star_err(p.path, nt.span, "expected function name after 'def'")
+    }
+    let lp = p.bump()
+    if !(lp.kind is .LParen) {
+        fail star_err(p.path, lp.span, "expected '(' after function name")
+    }
+    let params = Vec.new<StarParam>()
+    while !(p.peek().kind is .RParen) && !(p.peek().kind is .Eof) {
+        let pt = p.bump()
+        let .Ident(pname) = pt.kind else {
+            fail star_err(p.path, pt.span, "expected parameter name")
+        }
+        let def_val: Option<u64> = if p.peek().kind is .Assign {
+            let _ = p.bump()
+            .Some(p.parse_expr()?)
+        } else {
+            .None
+        }
+        params.push(StarParam { name: move pname, default_expr: def_val })
+        if p.peek().kind is .Comma { let _ = p.bump() } else { break }
+    }
+    let rp = p.bump()
+    if !(rp.kind is .RParen) {
+        fail star_err(p.path, rp.span, "expected ')' after parameters")
+    }
+    let body = p.parse_block()?
+    p.add_stmt(.DefStmt { name: move name, params: move params, body: move body }, start_span)
+}
+
+priv fn StarParser.parse_simple_stmt(mut p: StarParser) -> u64 fails { Error } {
+    let tok = p.peek()
+    match tok.kind {
+        .KwPass => { let t = p.bump(); return p.add_stmt(.PassStmt, t.span) },
+        .KwBreak => { let t = p.bump(); return p.add_stmt(.BreakStmt, t.span) },
+        .KwContinue => { let t = p.bump(); return p.add_stmt(.ContinueStmt, t.span) },
+        .KwReturn => {
+            let t = p.bump()
+            let val: Option<u64> = if p.peek().kind is .Newline || p.peek().kind is .Semi || p.peek().kind is .Eof {
+                .None
+            } else {
+                .Some(p.parse_expr()?)
+            }
+            return p.add_stmt(.ReturnStmt(val), t.span)
+        },
+        _ => {}
+    }
+
+    // Check tuple unpacking assignment: `a, b = expr`
+    if tok.kind is .Ident(_) && p.peek_at(1).kind is .Comma {
+        let save = p.pos
+        let names = Vec.new<str>()
+        let ok = true
+        loop {
+            if p.peek().kind is .Ident(nm) {
+                names.push(nm.clone())
+                let _ = p.bump()
+                if p.peek().kind is .Comma {
+                    let _ = p.bump()
+                    if p.peek().kind is .Assign { break }
+                } else {
+                    break
+                }
+            } else {
+                ok = false
+                break
+            }
+        }
+        if ok && p.peek().kind is .Assign {
+            let _ = p.bump()
+            let val = p.parse_expr()?
+            return p.add_stmt(.Assign { target: .Tuple(move names), val }, tok.span)
+        }
+        p.pos = save
+    }
+
+    let lhs = p.parse_expr()?
+    let next = p.peek()
+    match next.kind {
+        .Assign => {
+            let _ = p.bump()
+            let val = p.parse_expr()?
+            let target = match p.exprs[lhs].kind {
+                .Ident(nm) => AssignTarget.Name(nm.clone()),
+                .Index { obj, idx } => AssignTarget.Index { obj, idx },
+                _ => fail star_err(p.path, next.span, "invalid assignment target"),
+            }
+            p.add_stmt(.Assign { target: move target, val }, tok.span)
+        },
+        .PlusAssign => {
+            let _ = p.bump()
+            let val = p.parse_expr()?
+            let .Ident(nm) = p.exprs[lhs].kind else {
+                fail star_err(p.path, next.span, "invalid augmented assignment target")
+            }
+            p.add_stmt(.AugAssign { name: nm.clone(), op: .Add, val }, tok.span)
+        },
+        .MinusAssign => {
+            let _ = p.bump()
+            let val = p.parse_expr()?
+            let .Ident(nm) = p.exprs[lhs].kind else {
+                fail star_err(p.path, next.span, "invalid augmented assignment target")
+            }
+            p.add_stmt(.AugAssign { name: nm.clone(), op: .Sub, val }, tok.span)
+        },
+        .StarAssign => {
+            let _ = p.bump()
+            let val = p.parse_expr()?
+            let .Ident(nm) = p.exprs[lhs].kind else {
+                fail star_err(p.path, next.span, "invalid augmented assignment target")
+            }
+            p.add_stmt(.AugAssign { name: nm.clone(), op: .Mul, val }, tok.span)
+        },
+        _ => p.add_stmt(.ExprStmt(lhs), tok.span),
+    }
+}
+
+priv fn StarParser.parse_expr(mut p: StarParser) -> u64 fails { Error } {
+    let expr = p.parse_or()?
+    if p.peek().kind is .KwIf {
+        let _ = p.bump()
+        let cond = p.parse_or()?
+        let et = p.bump()
+        if !(et.kind is .KwElse) {
+            fail star_err(p.path, et.span, "expected 'else' in conditional expression")
+        }
+        let else_expr = p.parse_expr()?
+        let sp = StarSpan {
+            start_line: p.exprs[expr].span.start_line,
+            start_col: p.exprs[expr].span.start_col,
+            end_line: p.exprs[else_expr].span.end_line,
+            end_col: p.exprs[else_expr].span.end_col,
+        }
+        return p.add_expr(.IfExpr { cond, then_expr: expr, else_expr }, sp)
+    }
+    expr
+}
+
+priv fn StarParser.parse_or(mut p: StarParser) -> u64 fails { Error } {
+    let left = p.parse_and()?
+    while p.peek().kind is .KwOr {
+        let _ = p.bump()
+        let right = p.parse_and()?
+        let sp = merge_span(p.exprs[left].span, p.exprs[right].span)
+        left = p.add_expr(.Binary { op: .Or, left, right }, sp)
+    }
+    left
+}
+
+priv fn StarParser.parse_and(mut p: StarParser) -> u64 fails { Error } {
+    let left = p.parse_not()?
+    while p.peek().kind is .KwAnd {
+        let _ = p.bump()
+        let right = p.parse_not()?
+        let sp = merge_span(p.exprs[left].span, p.exprs[right].span)
+        left = p.add_expr(.Binary { op: .And, left, right }, sp)
+    }
+    left
+}
+
+priv fn StarParser.parse_not(mut p: StarParser) -> u64 fails { Error } {
+    if p.peek().kind is .KwNot {
+        let t = p.bump()
+        let operand = p.parse_not()?
+        let sp = merge_span(t.span, p.exprs[operand].span)
+        return p.add_expr(.Unary { op: .Not, operand }, sp)
+    }
+    p.parse_cmp()?
+}
+
+priv fn StarParser.parse_cmp(mut p: StarParser) -> u64 fails { Error } {
+    let left = p.parse_bitor()?
+    loop {
+        let op: Option<BinOp> = match p.peek().kind {
+            .EqEq => { let _ = p.bump(); .Some(.Eq) },
+            .NotEq => { let _ = p.bump(); .Some(.NotEq) },
+            .Lt => { let _ = p.bump(); .Some(.Lt) },
+            .LtEq => { let _ = p.bump(); .Some(.LtEq) },
+            .Gt => { let _ = p.bump(); .Some(.Gt) },
+            .GtEq => { let _ = p.bump(); .Some(.GtEq) },
+            .KwIn => { let _ = p.bump(); .Some(.In) },
+            .KwNot => {
+                if p.peek_at(1).kind is .KwIn {
+                    let _ = p.bump()
+                    let _ = p.bump()
+                    .Some(.NotIn)
+                } else {
+                    .None
+                }
+            },
+            _ => .None,
+        }
+        let .Some(bop) = op else { break }
+        let right = p.parse_bitor()?
+        let sp = merge_span(p.exprs[left].span, p.exprs[right].span)
+        left = p.add_expr(.Binary { op: bop, left, right }, sp)
+    }
+    left
+}
+
+priv fn StarParser.parse_bitor(mut p: StarParser) -> u64 fails { Error } {
+    let left = p.parse_add()?
+    while p.peek().kind is .Pipe {
+        let _ = p.bump()
+        let right = p.parse_add()?
+        let sp = merge_span(p.exprs[left].span, p.exprs[right].span)
+        left = p.add_expr(.Binary { op: .Pipe, left, right }, sp)
+    }
+    left
+}
+
+priv fn StarParser.parse_add(mut p: StarParser) -> u64 fails { Error } {
+    let left = p.parse_mul()?
+    loop {
+        let op: Option<BinOp> = match p.peek().kind {
+            .Plus => { let _ = p.bump(); .Some(.Add) },
+            .Minus => { let _ = p.bump(); .Some(.Sub) },
+            _ => .None,
+        }
+        let .Some(bop) = op else { break }
+        let right = p.parse_mul()?
+        let sp = merge_span(p.exprs[left].span, p.exprs[right].span)
+        left = p.add_expr(.Binary { op: bop, left, right }, sp)
+    }
+    left
+}
+
+priv fn StarParser.parse_mul(mut p: StarParser) -> u64 fails { Error } {
+    let left = p.parse_unary()?
+    loop {
+        let op: Option<BinOp> = match p.peek().kind {
+            .Star => { let _ = p.bump(); .Some(.Mul) },
+            .Slash => { let _ = p.bump(); .Some(.Div) },
+            .SlashSlash => { let _ = p.bump(); .Some(.FloorDiv) },
+            .Percent => { let _ = p.bump(); .Some(.Mod) },
+            _ => .None,
+        }
+        let .Some(bop) = op else { break }
+        let right = p.parse_unary()?
+        let sp = merge_span(p.exprs[left].span, p.exprs[right].span)
+        left = p.add_expr(.Binary { op: bop, left, right }, sp)
+    }
+    left
+}
+
+priv fn StarParser.parse_unary(mut p: StarParser) -> u64 fails { Error } {
+    match p.peek().kind {
+        .Minus => {
+            let t = p.bump()
+            let operand = p.parse_unary()?
+            p.add_expr(.Unary { op: .Neg, operand }, merge_span(t.span, p.exprs[operand].span))
+        },
+        .Plus => {
+            let t = p.bump()
+            let operand = p.parse_unary()?
+            p.add_expr(.Unary { op: .Pos, operand }, merge_span(t.span, p.exprs[operand].span))
+        },
+        _ => p.parse_postfix()?,
+    }
+}
+
+priv fn StarParser.parse_postfix(mut p: StarParser) -> u64 fails { Error } {
+    let expr = p.parse_primary()?
+    loop {
+        match p.peek().kind {
+            .LParen => {
+                let _ = p.bump()
+                let args = Vec.new<StarArg>()
+                while !(p.peek().kind is .RParen) && !(p.peek().kind is .Eof) {
+                    if p.peek().kind is .StarStar {
+                        let _ = p.bump()
+                        args.push(.KwStar(p.parse_expr()?))
+                    } else if p.peek().kind is .Star {
+                        let _ = p.bump()
+                        args.push(.Star(p.parse_expr()?))
+                    } else if p.peek().kind is .Ident(kw_name) && p.peek_at(1).kind is .Assign {
+                        let _ = p.bump()
+                        let _ = p.bump()
+                        args.push(.Kw { name: kw_name.clone(), val: p.parse_expr()? })
+                    } else {
+                        args.push(.Pos(p.parse_expr()?))
+                    }
+                    if p.peek().kind is .Comma {
+                        let _ = p.bump()
+                    } else {
+                        break
+                    }
+                }
+                let rp = p.bump()
+                if !(rp.kind is .RParen) {
+                    fail star_err(p.path, rp.span, "expected ')' to close function call")
+                }
+                let sp = merge_span(p.exprs[expr].span, rp.span)
+                expr = p.add_expr(.Call { callee: expr, args: move args }, sp)
+            },
+            .Dot => {
+                let _ = p.bump()
+                let nt = p.bump()
+                let .Ident(attr) = nt.kind else {
+                    fail star_err(p.path, nt.span, "expected attribute name after '.'")
+                }
+                let sp = merge_span(p.exprs[expr].span, nt.span)
+                expr = p.add_expr(.Attr { obj: expr, name: move attr }, sp)
+            },
+            .LBracket => {
+                let _ = p.bump()
+                let is_slice = false
+                let start_expr: Option<u64> = .None
+                let end_expr: Option<u64> = .None
+                if p.peek().kind is .Colon {
+                    is_slice = true
+                    let _ = p.bump()
+                    if !(p.peek().kind is .RBracket) {
+                        end_expr = .Some(p.parse_expr()?)
+                    }
+                } else {
+                    let first = p.parse_expr()?
+                    if p.peek().kind is .Colon {
+                        is_slice = true
+                        start_expr = .Some(first)
+                        let _ = p.bump()
+                        if !(p.peek().kind is .RBracket) {
+                            end_expr = .Some(p.parse_expr()?)
+                        }
+                    } else {
+                        start_expr = .Some(first)
+                    }
+                }
+                let rb = p.bump()
+                if !(rb.kind is .RBracket) {
+                    fail star_err(p.path, rb.span, "expected ']' to close subscript")
+                }
+                let sp = merge_span(p.exprs[expr].span, rb.span)
+                if is_slice {
+                    expr = p.add_expr(.Slice { obj: expr, start: start_expr, end: end_expr }, sp)
+                } else {
+                    let .Some(idx) = start_expr else {
+                        fail star_err(p.path, rb.span, "missing index expression")
+                    }
+                    expr = p.add_expr(.Index { obj: expr, idx }, sp)
+                }
+            },
+            _ => break,
+        }
+    }
+    expr
+}
+
+priv fn StarParser.parse_fstring_parts(mut p: StarParser, raw: bool, body: str, span: StarSpan) -> Vec<FStrPart> fails { Error } {
+    let parts = Vec.new<FStrPart>()
+    let cur = ""
+    let i: u64 = 0
+    let n = body.len()
+    while i < n {
+        let b = body.byte(i)
+        if b == 123 {
+            // '{'
+            if i + 1 < n && body.byte(i + 1) == 123 {
+                cur.push("{")
+                i += 2
+                continue
+            }
+            if !cur.is_empty() {
+                let text = if raw { cur.clone() } else { decode_nonraw_str_chunk(p.path, span, cur)? }
+                parts.push(.Lit(move text))
+                cur = ""
+            }
+            i += 1
+            let expr_start = i
+            let depth: u64 = 1
+            let in_q: u8 = 0
+            while i < n && depth > 0 {
+                let cb = body.byte(i)
+                if in_q != 0 {
+                    if cb == 92 && i + 1 < n { i += 2; continue }
+                    if cb == in_q { in_q = 0 }
+                    i += 1
+                } else {
+                    if cb == 34 || cb == 39 { in_q = cb; i += 1 }
+                    else if cb == 123 { depth += 1; i += 1 }
+                    else if cb == 125 { depth -= 1; if depth > 0 { i += 1 } }
+                    else { i += 1 }
+                }
+            }
+            if depth != 0 {
+                fail star_err(p.path, span, "unclosed '{' in f-string")
+            }
+            let expr_src = body[expr_start..i].clone()
+            i += 1 // consume '}'
+            let sub_toks = tokenize_starlark(p.path, expr_src)?
+            let sub_p = StarParser {
+                path: p.path.clone(),
+                tokens: move sub_toks,
+                pos: 0,
+                exprs: move p.exprs,
+                stmts: move p.stmts,
+            }
+            let sub_res = try sub_p.parse_expr()
+            p.exprs = move sub_p.exprs
+            p.stmts = move sub_p.stmts
+            let eid = match move sub_res {
+                .Ok(id) => id,
+                .Err(err) => fail move err,
+            }
+            parts.push(.Expr(eid))
+        } else if b == 125 {
+            if i + 1 < n && body.byte(i + 1) == 125 {
+                cur.push("}")
+                i += 2
+            } else {
+                fail star_err(p.path, span, "single '}' encountered in f-string")
+            }
+        } else {
+            let step = std.text.scalar_len(b)
+            cur.push(body[i..i + step])
+            i += step
+        }
+    }
+    if !cur.is_empty() {
+        let text = if raw { cur.clone() } else { decode_nonraw_str_chunk(p.path, span, cur)? }
+        parts.push(.Lit(move text))
+    }
+    move parts
+}
+
+priv fn StarParser.parse_primary(mut p: StarParser) -> u64 fails { Error } {
+    let tok = p.bump()
+    match tok.kind {
+        .KwNone => p.add_expr(.NoneLit, tok.span),
+        .KwTrue => p.add_expr(.BoolLit(true), tok.span),
+        .KwFalse => p.add_expr(.BoolLit(false), tok.span),
+        .Int(v) => p.add_expr(.IntLit(v), tok.span),
+        .Float(v) => p.add_expr(.FloatLit(v), tok.span),
+        .Str(s) => {
+            let combined = s.clone()
+            let sp = tok.span
+            while p.peek().kind is .Str(_) {
+                let nt = p.bump()
+                if nt.kind is .Str(more) {
+                    combined.push(more)
+                    sp = merge_span(sp, nt.span)
+                }
+            }
+            p.add_expr(.StrLit(move combined), sp)
+        },
+        .FStr { raw, body } => {
+            let parts = p.parse_fstring_parts(raw, body, tok.span)?
+            p.add_expr(.FStr(move parts), tok.span)
+        },
+        .Ident(name) => p.add_expr(.Ident(name.clone()), tok.span),
+        .LParen => {
+            if p.peek().kind is .RParen {
+                let rp = p.bump()
+                return p.add_expr(.Tuple([]), merge_span(tok.span, rp.span))
+            }
+            let first = p.parse_expr()?
+            if p.peek().kind is .Comma {
+                let elems: Vec<u64> = [first]
+                while p.peek().kind is .Comma {
+                    let _ = p.bump()
+                    if p.peek().kind is .RParen { break }
+                    elems.push(p.parse_expr()?)
+                }
+                let rp = p.bump()
+                if !(rp.kind is .RParen) {
+                    fail star_err(p.path, rp.span, "expected ')' to close tuple")
+                }
+                return p.add_expr(.Tuple(move elems), merge_span(tok.span, rp.span))
+            }
+            let rp = p.bump()
+            if !(rp.kind is .RParen) {
+                fail star_err(p.path, rp.span, "expected ')' to close parenthesized expression")
+            }
+            first
+        },
+        .LBracket => {
+            if p.peek().kind is .RBracket {
+                let rb = p.bump()
+                return p.add_expr(.List([]), merge_span(tok.span, rb.span))
+            }
+            let first = p.parse_expr()?
+            if p.peek().kind is .KwFor {
+                // List comprehension: `[expr for x in iter (if cond)?]`
+                let _ = p.bump()
+                let vt = p.bump()
+                let .Ident(target) = vt.kind else {
+                    fail star_err(p.path, vt.span, "expected loop variable in list comprehension")
+                }
+                let it = p.bump()
+                if !(it.kind is .KwIn) {
+                    fail star_err(p.path, it.span, "expected 'in' in list comprehension")
+                }
+                let iter = p.parse_or()?
+                let cond: Option<u64> = if p.peek().kind is .KwIf {
+                    let _ = p.bump()
+                    .Some(p.parse_or()?)
+                } else {
+                    .None
+                }
+                let rb = p.bump()
+                if !(rb.kind is .RBracket) {
+                    fail star_err(p.path, rb.span, "expected ']' to close list comprehension")
+                }
+                return p.add_expr(.ListComp { elem: first, target: move target, iter, cond }, merge_span(tok.span, rb.span))
+            }
+            let elems: Vec<u64> = [first]
+            while p.peek().kind is .Comma {
+                let _ = p.bump()
+                if p.peek().kind is .RBracket { break }
+                elems.push(p.parse_expr()?)
+            }
+            let rb = p.bump()
+            if !(rb.kind is .RBracket) {
+                fail star_err(p.path, rb.span, "expected ']' to close list")
+            }
+            p.add_expr(.List(move elems), merge_span(tok.span, rb.span))
+        },
+        .LBrace => {
+            let entries = Vec.new<(u64, u64)>()
+            while !(p.peek().kind is .RBrace) && !(p.peek().kind is .Eof) {
+                let k = p.parse_expr()?
+                let col = p.bump()
+                if !(col.kind is .Colon) {
+                    fail star_err(p.path, col.span, "expected ':' in dict literal")
+                }
+                let v = p.parse_expr()?
+                entries.push((k, v))
+                if p.peek().kind is .Comma {
+                    let _ = p.bump()
+                } else {
+                    break
+                }
+            }
+            let rb = p.bump()
+            if !(rb.kind is .RBrace) {
+                fail star_err(p.path, rb.span, "expected '}' to close dict literal")
+            }
+            p.add_expr(.Dict(move entries), merge_span(tok.span, rb.span))
+        },
+        _ => fail star_err(p.path, tok.span, "unexpected token in expression"),
+    }
+}
+
+priv fn merge_span(a: StarSpan, b: StarSpan) -> StarSpan {
+    StarSpan {
+        start_line: a.start_line,
+        start_col: a.start_col,
+        end_line: b.end_line,
+        end_col: b.end_col,
+    }
+}
+
+priv fn parse_starlark(path: str, src: str) -> StarModule fails { Error } {
+    let tokens = tokenize_starlark(path, src)?
+    let parser = StarParser {
+        path: path.clone(),
+        tokens: move tokens,
+        pos: 0,
+        exprs: [],
+        stmts: [],
+    }
+    let top_stmts = parser.parse_module()?
+    StarModule {
+        path: path.clone(),
+        exprs: move parser.exprs,
+        stmts: move parser.stmts,
+        top_stmts: move top_stmts,
+    }
+}
+
+// ============================================================================
+// Starlark Values & Evaluator
+// ============================================================================
+
+priv enum StarVal {
+    NoneVal,
+    BoolVal(bool),
+    IntVal(i64),
+    FloatVal(f64),
+    StrVal(str),
+    ListVal(Vec<StarVal>),
+    TupleVal(Vec<StarVal>),
+    DictVal(Vec<(StarVal, StarVal)>),
+    FuncVal { name: str, params: Vec<StarParam>, body: Vec<u64> },
+    BuiltinVal(str),
+}
+
+fn star_val_type_name(v: StarVal) -> str { v.type_name() }
+
+fn StarVal.type_name(v: StarVal) -> str {
+    match v {
+        .NoneVal => "NoneType",
+        .BoolVal(_) => "bool",
+        .IntVal(_) => "int",
+        .FloatVal(_) => "float",
+        .StrVal(_) => "string",
+        .ListVal(_) => "list",
+        .TupleVal(_) => "tuple",
+        .DictVal(_) => "dict",
+        .FuncVal { .. } => "function",
+        .BuiltinVal(_) => "function",
+    }
+}
+
+priv fn StarVal.truthy(v: StarVal) -> bool {
+    match v {
+        .NoneVal => false,
+        .BoolVal(b) => b,
+        .IntVal(i) => i != 0,
+        .FloatVal(f) => f != 0.0,
+        .StrVal(s) => !s.is_empty(),
+        .ListVal(xs) => !xs.is_empty(),
+        .TupleVal(xs) => !xs.is_empty(),
+        .DictVal(xs) => !xs.is_empty(),
+        .FuncVal { .. } => true,
+        .BuiltinVal(_) => true,
+    }
+}
+
+priv fn star_val_eq(a: StarVal, b: StarVal) -> bool {
+    match a {
+        .NoneVal => b is .NoneVal,
+        .BoolVal(x) => if b is .BoolVal(y) { x == y } else { false },
+        .IntVal(x) => match b {
+            .IntVal(y) => x == y,
+            .FloatVal(y) => x.to_f64() == y,
+            _ => false,
+        },
+        .FloatVal(x) => match b {
+            .FloatVal(y) => x == y,
+            .IntVal(y) => x == y.to_f64(),
+            _ => false,
+        },
+        .StrVal(x) => if b is .StrVal(y) { x == y } else { false },
+        .ListVal(xs) => {
+            let .ListVal(ys) = b else { return false }
+            if xs.len() != ys.len() { return false }
+            for i in 0..xs.len() {
+                if !star_val_eq(xs[i], ys[i]) { return false }
+            }
+            true
+        },
+        .TupleVal(xs) => {
+            let .TupleVal(ys) = b else { return false }
+            if xs.len() != ys.len() { return false }
+            for i in 0..xs.len() {
+                if !star_val_eq(xs[i], ys[i]) { return false }
+            }
+            true
+        },
+        .DictVal(xs) => {
+            let .DictVal(ys) = b else { return false }
+            if xs.len() != ys.len() { return false }
+            for entry in xs {
+                let found = false
+                for other in ys {
+                    if star_val_eq(entry.0, other.0) && star_val_eq(entry.1, other.1) {
+                        found = true
+                        break
+                    }
+                }
+                if !found { return false }
+            }
+            true
+        },
+        .FuncVal { name, .. } => if b is .FuncVal { name: n2, .. } { name == n2 } else { false },
+        .BuiltinVal(n1) => if b is .BuiltinVal(n2) { n1 == n2 } else { false },
+    }
+}
+
+priv fn star_val_display(v: StarVal) -> str {
+    match v {
+        .NoneVal => "None",
+        .BoolVal(b) => if b { "True" } else { "False" },
+        .IntVal(i) => "$i",
+        .FloatVal(f) => "$f",
+        .StrVal(s) => s.clone(),
+        .ListVal(xs) => {
+            let parts = Vec.new<str>()
+            for x in xs { parts.push(star_val_repr(x)) }
+            "[${std.text.join(parts, ", ")}]"
+        },
+        .TupleVal(xs) => {
+            let parts = Vec.new<str>()
+            for x in xs { parts.push(star_val_repr(x)) }
+            if xs.len() == 1 { "(${parts[0]},)" } else { "(${std.text.join(parts, ", ")})" }
+        },
+        .DictVal(xs) => {
+            let parts = Vec.new<str>()
+            for entry in xs { parts.push("${star_val_repr(entry.0)}: ${star_val_repr(entry.1)}") }
+            "{${std.text.join(parts, ", ")}}"
+        },
+        .FuncVal { name, .. } => "<function $name>",
+        .BuiltinVal(name) => "<built-in function $name>",
+    }
+}
+
+priv fn star_val_repr(v: StarVal) -> str {
+    match v {
+        .StrVal(s) => std.json.encode(s),
+        _ => star_val_display(v),
+    }
+}
+
+priv enum Flow {
+    Normal,
+    Break,
+    Continue,
+    Return(StarVal),
+}
+
+priv struct EvalCtx {
+    module: StarModule,
+    globals: Map<str, StarVal>,
+    depth: u64,
+    steps: u64,
+}
+
+priv const MAX_EVAL_DEPTH: u64 = 64
+priv const MAX_EVAL_STEPS: u64 = 200000
+
+priv fn EvalCtx.tick(mut ctx: EvalCtx, span: StarSpan) fails { Error } {
+    ctx.steps += 1
+    if ctx.steps > MAX_EVAL_STEPS {
+        fail star_err(ctx.module.path, span, "Starlark evaluation step limit exceeded")
+    }
+}
+
+priv fn EvalCtx.lookup(ctx: EvalCtx, locals: Option<Map<str, StarVal>>, name: str) -> Option<StarVal> {
+    if locals is .Some(loc) {
+        if loc.get_view(name) is .Some(v) { return .Some(v.to_owned()) }
+    }
+    if ctx.globals.get_view(name) is .Some(v) { return .Some(v.to_owned()) }
+    match name {
+        "prefix_rule" | "network_rule" | "host_executable" | "len" | "str" | "int" | "bool"
+        | "list" | "tuple" | "dict" | "range" | "sorted" | "reversed" | "enumerate" | "zip"
+        | "min" | "max" | "any" | "all" | "repr" | "type" | "fail" | "print" => .Some(.BuiltinVal(name.clone())),
+        _ => .None,
+    }
+}
+
+priv fn EvalCtx.assign_var(mut ctx: EvalCtx, mut locals: Option<Map<str, StarVal>>, name: str, move val: StarVal) {
+    match locals {
+        .Some(loc) => {
+            let m = loc.clone()
+            m.insert(name.clone(), move val)
+            locals = .Some(move m)
+        },
+        .None => {
+            ctx.globals.insert(name.clone(), move val)
+        },
+    }
+}
+
+priv fn EvalCtx.to_items(ctx: EvalCtx, v: StarVal, span: StarSpan) -> Vec<StarVal> fails { Error } {
+    match v {
+        .ListVal(xs) => xs.clone(),
+        .TupleVal(xs) => xs.clone(),
+        .DictVal(xs) => {
+            let ks = Vec.new<StarVal>()
+            for e in xs { ks.push(e.0.clone()) }
+            move ks
+        },
+        .StrVal(s) => {
+            let cs = Vec.new<StarVal>()
+            let i: u64 = 0
+            while i < s.len() {
+                let step = std.text.scalar_len(s.byte(i))
+                cs.push(.StrVal(s[i..i + step].clone()))
+                i += step
+            }
+            move cs
+        },
+        other => fail star_err(ctx.module.path, span, "type '${other.type_name()}' is not iterable"),
+    }
+}
+
+fn star_exec_block(
+    mut ctx: EvalCtx,
+    mut parser: PolicyParser,
+    mut locals: Option<Map<str, StarVal>>,
+    stmts: Vec<u64>,
+) -> Flow needs { std.sys.Fs, std.sys.Env } fails { Error } {
+    ctx.exec_block(mut parser, mut locals, stmts)?
+}
+
+fn EvalCtx.exec_block(
+    mut ctx: EvalCtx,
+    mut parser: PolicyParser,
+    mut locals: Option<Map<str, StarVal>>,
+    stmts: Vec<u64>,
+) -> Flow needs { std.sys.Fs, std.sys.Env } fails { Error } {
+    for sid in stmts {
+        let flow = ctx.exec_stmt(mut parser, mut locals, sid)?
+        if !(flow is .Normal) { return move flow }
+    }
+    .Normal
+}
+
+priv fn EvalCtx.exec_stmt(
+    mut ctx: EvalCtx,
+    mut parser: PolicyParser,
+    mut locals: Option<Map<str, StarVal>>,
+    sid: u64,
+) -> Flow needs { std.sys.Fs, std.sys.Env } fails { Error } {
+    let stmt = ctx.module.stmts[sid].clone()
+    ctx.tick(stmt.span)?
+    match stmt.kind {
+        .PassStmt => .Normal,
+        .BreakStmt => .Break,
+        .ContinueStmt => .Continue,
+        .ReturnStmt(opt) => {
+            let rv = match opt {
+                .Some(eid) => ctx.eval_expr(mut parser, mut locals, eid)?,
+                .None => StarVal.NoneVal,
+            }
+            .Return(move rv)
+        },
+        .ExprStmt(eid) => {
+            let _ = ctx.eval_expr(mut parser, mut locals, eid)?
+            .Normal
+        },
+        .Assign { target, val } => {
+            let rv = ctx.eval_expr(mut parser, mut locals, val)?
+            match target {
+                .Name(nm) => ctx.assign_var(mut locals, nm, move rv),
+                .Tuple(names) => {
+                    let items = ctx.to_items(rv, stmt.span)?
+                    if items.len() != names.len() {
+                        fail star_err(ctx.module.path, stmt.span, "unpacking length mismatch")
+                    }
+                    for i in 0..names.len() {
+                        ctx.assign_var(mut locals, names[i], items[i].clone())
+                    }
+                },
+                .Index { obj, idx } => {
+                    let .Ident(nm) = ctx.module.exprs[obj].kind else {
+                        fail star_err(ctx.module.path, stmt.span, "index assignment requires a variable")
+                    }
+                    let key_val = ctx.eval_expr(mut parser, mut locals, idx)?
+                    let .Some(cur) = ctx.lookup(locals, nm) else {
+                        fail star_err(ctx.module.path, stmt.span, "undefined variable '$nm'")
+                    }
+                    match cur {
+                        .ListVal(xs) => {
+                            let .IntVal(ix) = key_val else {
+                                fail star_err(ctx.module.path, stmt.span, "list index must be int")
+                            }
+                            let len_i = xs.len().to_i64()
+                            let adj = if ix < 0 { ix + len_i } else { ix }
+                            if adj < 0 || adj >= len_i {
+                                fail star_err(ctx.module.path, stmt.span, "list assignment index out of range")
+                            }
+                            let list = xs.clone()
+                            list[adj.to_u64()] = move rv
+                            ctx.assign_var(mut locals, nm, .ListVal(move list))
+                        },
+                        .DictVal(xs) => {
+                            let entries = xs.clone()
+                            let replaced = false
+                            for i in 0..entries.len() {
+                                if star_val_eq(entries[i].0, key_val) {
+                                    entries[i] = (key_val.clone(), rv.clone())
+                                    replaced = true
+                                    break
+                                }
+                            }
+                            if !replaced { entries.push((move key_val, move rv)) }
+                            ctx.assign_var(mut locals, nm, .DictVal(move entries))
+                        },
+                        other => fail star_err(ctx.module.path, stmt.span, "type '${other.type_name()}' does not support item assignment"),
+                    }
+                },
+            }
+            .Normal
+        },
+        .AugAssign { name, op, val } => {
+            let .Some(lhs) = ctx.lookup(locals, name) else {
+                fail star_err(ctx.module.path, stmt.span, "undefined variable '$name'")
+            }
+            let rhs = ctx.eval_expr(mut parser, mut locals, val)?
+            let res = ctx.eval_binop(op, lhs, rhs, stmt.span)?
+            ctx.assign_var(mut locals, name, move res)
+            .Normal
+        },
+        .IfStmt { branches, else_body } => {
+            for br in branches {
+                let cv = ctx.eval_expr(mut parser, mut locals, br.cond)?
+                if cv.truthy() {
+                    return ctx.exec_block(mut parser, mut locals, br.body)?
+                }
+            }
+            if !else_body.is_empty() {
+                return ctx.exec_block(mut parser, mut locals, else_body)?
+            }
+            .Normal
+        },
+        .ForStmt { target, iter, body } => {
+            let iv = ctx.eval_expr(mut parser, mut locals, iter)?
+            let items = ctx.to_items(iv, stmt.span)?
+            for item in items {
+                match target {
+                    .Name(nm) => ctx.assign_var(mut locals, nm, item.clone()),
+                    .Tuple(names) => {
+                        let sub = ctx.to_items(item, stmt.span)?
+                        if sub.len() != names.len() {
+                            fail star_err(ctx.module.path, stmt.span, "unpacking length mismatch in for loop")
+                        }
+                        for i in 0..names.len() {
+                            ctx.assign_var(mut locals, names[i], sub[i].clone())
+                        }
+                    },
+                    _ => fail star_err(ctx.module.path, stmt.span, "invalid for loop target"),
+                }
+                let flow = ctx.exec_block(mut parser, mut locals, body)?
+                match flow {
+                    .Normal => {},
+                    .Continue => {},
+                    .Break => break,
+                    .Return(rv) => return .Return(move rv),
+                }
+            }
+            .Normal
+        },
+        .DefStmt { name, params, body } => {
+            ctx.assign_var(mut locals, name, .FuncVal {
+                name: name.clone(),
+                params: params.clone(),
+                body: body.clone(),
+            })
+            .Normal
+        },
+    }
+}
+
+priv fn EvalCtx.eval_expr(
+    mut ctx: EvalCtx,
+    mut parser: PolicyParser,
+    mut locals: Option<Map<str, StarVal>>,
+    eid: u64,
+) -> StarVal needs { std.sys.Fs, std.sys.Env } fails { Error } {
+    let expr = ctx.module.exprs[eid].clone()
+    ctx.tick(expr.span)?
+    match expr.kind {
+        .NoneLit => .NoneVal,
+        .BoolLit(b) => .BoolVal(b),
+        .IntLit(i) => .IntVal(i),
+        .FloatLit(f) => .FloatVal(f),
+        .StrLit(s) => .StrVal(s.clone()),
+        .FStr(parts) => {
+            let out = ""
+            for part in parts {
+                match part {
+                    .Lit(s) => out.push(s),
+                    .Expr(sub_eid) => {
+                        let v = ctx.eval_expr(mut parser, mut locals, sub_eid)?
+                        out.push(star_val_display(v))
+                    },
+                }
+            }
+            .StrVal(move out)
+        },
+        .Ident(name) => {
+            let .Some(v) = ctx.lookup(locals, name) else {
+                fail star_err(ctx.module.path, expr.span, "variable `$name` not found")
+            }
+            move v
+        },
+        .List(elems) => {
+            let xs = Vec.new<StarVal>()
+            for e in elems {
+                xs.push(ctx.eval_expr(mut parser, mut locals, e)?)
+            }
+            .ListVal(move xs)
+        },
+        .Tuple(elems) => {
+            let xs = Vec.new<StarVal>()
+            for e in elems {
+                xs.push(ctx.eval_expr(mut parser, mut locals, e)?)
+            }
+            .TupleVal(move xs)
+        },
+        .Dict(entries) => {
+            let xs = Vec.new<(StarVal, StarVal)>()
+            for pair in entries {
+                let k = ctx.eval_expr(mut parser, mut locals, pair.0)?
+                let v = ctx.eval_expr(mut parser, mut locals, pair.1)?
+                let replaced = false
+                for i in 0..xs.len() {
+                    if star_val_eq(xs[i].0, k) {
+                        xs[i] = (k.clone(), v.clone())
+                        replaced = true
+                        break
+                    }
+                }
+                if !replaced { xs.push((move k, move v)) }
+            }
+            .DictVal(move xs)
+        },
+        .ListComp { elem, target, iter, cond } => {
+            let iv = ctx.eval_expr(mut parser, mut locals, iter)?
+            let items = ctx.to_items(iv, expr.span)?
+            let out = Vec.new<StarVal>()
+            let comp_loc = match locals {
+                .Some(loc) => loc.clone(),
+                .None => Map.new<str, StarVal>(),
+            }
+            for item in items {
+                comp_loc.insert(target.clone(), item.clone())
+                let sub_loc: Option<Map<str, StarVal>> = .Some(comp_loc.clone())
+                let keep = match cond {
+                    .Some(ce) => ctx.eval_expr(mut parser, mut sub_loc, ce)?.truthy(),
+                    .None => true,
+                }
+                if keep {
+                    out.push(ctx.eval_expr(mut parser, mut sub_loc, elem)?)
+                }
+            }
+            .ListVal(move out)
+        },
+        .Unary { op, operand } => {
+            let v = ctx.eval_expr(mut parser, mut locals, operand)?
+            match op {
+                .Not => .BoolVal(!v.truthy()),
+                .Neg => match v {
+                    .IntVal(i) => .IntVal(-i),
+                    .FloatVal(f) => .FloatVal(-f),
+                    other => fail star_err(ctx.module.path, expr.span, "cannot negate '${other.type_name()}'"),
+                },
+                .Pos => match v {
+                    .IntVal(i) => .IntVal(i),
+                    .FloatVal(f) => .FloatVal(f),
+                    other => fail star_err(ctx.module.path, expr.span, "unary '+' unsupported on '${other.type_name()}'"),
+                },
+            }
+        },
+        .Binary { op, left, right } => {
+            // Short-circuit `and` / `or`
+            if op is .And {
+                let lv = ctx.eval_expr(mut parser, mut locals, left)?
+                if !lv.truthy() { return move lv }
+                return ctx.eval_expr(mut parser, mut locals, right)?
+            }
+            if op is .Or {
+                let lv = ctx.eval_expr(mut parser, mut locals, left)?
+                if lv.truthy() { return move lv }
+                return ctx.eval_expr(mut parser, mut locals, right)?
+            }
+            let lv = ctx.eval_expr(mut parser, mut locals, left)?
+            let rv = ctx.eval_expr(mut parser, mut locals, right)?
+            ctx.eval_binop(op, lv, rv, expr.span)?
+        },
+        .IfExpr { cond, then_expr, else_expr } => {
+            if ctx.eval_expr(mut parser, mut locals, cond)?.truthy() {
+                ctx.eval_expr(mut parser, mut locals, then_expr)?
+            } else {
+                ctx.eval_expr(mut parser, mut locals, else_expr)?
+            }
+        },
+        .Attr { obj, name } => {
+            let _ = ctx.eval_expr(mut parser, mut locals, obj)?
+            fail star_err(ctx.module.path, expr.span, "attribute '$name' can only be called as a method")
+        },
+        .Index { obj, idx } => {
+            let ov = ctx.eval_expr(mut parser, mut locals, obj)?
+            let iv = ctx.eval_expr(mut parser, mut locals, idx)?
+            ctx.eval_index(ov, iv, expr.span)?
+        },
+        .Slice { obj, start, end } => {
+            let ov = ctx.eval_expr(mut parser, mut locals, obj)?
+            let sv: Option<i64> = match start {
+                .Some(e) => {
+                    let v = ctx.eval_expr(mut parser, mut locals, e)?
+                    match v {
+                        .NoneVal => .None,
+                        .IntVal(i) => .Some(i),
+                        other => fail star_err(ctx.module.path, expr.span, "slice index must be int (got ${other.type_name()})"),
+                    }
+                },
+                .None => .None,
+            }
+            let ev: Option<i64> = match end {
+                .Some(e) => {
+                    let v = ctx.eval_expr(mut parser, mut locals, e)?
+                    match v {
+                        .NoneVal => .None,
+                        .IntVal(i) => .Some(i),
+                        other => fail star_err(ctx.module.path, expr.span, "slice index must be int (got ${other.type_name()})"),
+                    }
+                },
+                .None => .None,
+            }
+            ctx.eval_slice(ov, sv, ev, expr.span)?
+        },
+        .Call { callee, args } => {
+            // Check for method call `obj.method(...)`
+            if ctx.module.exprs[callee].kind is .Attr { obj, name } {
+                let recv = ctx.eval_expr(mut parser, mut locals, obj)?
+                let pos_args = Vec.new<StarVal>()
+                let kw_args = Vec.new<(str, StarVal)>()
+                ctx.eval_call_args(mut parser, mut locals, args, mut pos_args, mut kw_args, expr.span)?
+                // Handle mutating list.append / list.extend when receiver is a simple variable
+                if recv is .ListVal(xs) && (name == "append" || name == "extend") {
+                    let list = xs.clone()
+                    if name == "append" {
+                        if pos_args.len() != 1 || !kw_args.is_empty() {
+                            fail star_err(ctx.module.path, expr.span, "list.append expects 1 argument")
+                        }
+                        list.push(pos_args[0].clone())
+                    } else {
+                        if pos_args.len() != 1 || !kw_args.is_empty() {
+                            fail star_err(ctx.module.path, expr.span, "list.extend expects 1 argument")
+                        }
+                        let more = ctx.to_items(pos_args[0], expr.span)?
+                        for item in more { list.push(item.clone()) }
+                    }
+                    if ctx.module.exprs[obj].kind is .Ident(vname) {
+                        ctx.assign_var(mut locals, vname, .ListVal(move list))
+                    }
+                    return .NoneVal
+                }
+                return ctx.eval_method(recv, name, pos_args, kw_args, expr.span)?
+            }
+            let fn_val = ctx.eval_expr(mut parser, mut locals, callee)?
+            let pos_args = Vec.new<StarVal>()
+            let kw_args = Vec.new<(str, StarVal)>()
+            ctx.eval_call_args(mut parser, mut locals, args, mut pos_args, mut kw_args, expr.span)?
+            ctx.eval_call(mut parser, fn_val, pos_args, kw_args, expr.span)?
+        },
+    }
+}
+
+priv fn EvalCtx.eval_call_args(
+    mut ctx: EvalCtx,
+    mut parser: PolicyParser,
+    mut locals: Option<Map<str, StarVal>>,
+    args: Vec<StarArg>,
+    mut pos_args: Vec<StarVal>,
+    mut kw_args: Vec<(str, StarVal)>,
+    span: StarSpan,
+) needs { std.sys.Fs, std.sys.Env } fails { Error } {
+    for arg in args {
+        match arg {
+            .Pos(eid) => pos_args.push(ctx.eval_expr(mut parser, mut locals, eid)?),
+            .Kw { name, val } => {
+                let v = ctx.eval_expr(mut parser, mut locals, val)?
+                for existing in kw_args {
+                    if existing.0 == name {
+                        fail star_err(ctx.module.path, span, "duplicate keyword argument '$name'")
+                    }
+                }
+                kw_args.push((name.clone(), move v))
+            },
+            .Star(eid) => {
+                let v = ctx.eval_expr(mut parser, mut locals, eid)?
+                let items = ctx.to_items(v, span)?
+                for item in items { pos_args.push(item.clone()) }
+            },
+            .KwStar(eid) => {
+                let v = ctx.eval_expr(mut parser, mut locals, eid)?
+                let .DictVal(entries) = v else {
+                    fail star_err(ctx.module.path, span, "**kwargs must be a dict")
+                }
+                for entry in entries {
+                    let .StrVal(kname) = entry.0 else {
+                        fail star_err(ctx.module.path, span, "**kwargs keys must be strings")
+                    }
+                    for existing in kw_args {
+                        if existing.0 == kname {
+                            fail star_err(ctx.module.path, span, "duplicate keyword argument '$kname'")
+                        }
+                    }
+                    kw_args.push((kname.clone(), entry.1.clone()))
+                }
+            },
+        }
+    }
+}
+
+priv fn EvalCtx.eval_binop(ctx: EvalCtx, op: BinOp, lv: StarVal, rv: StarVal, span: StarSpan) -> StarVal fails { Error } {
+    match op {
+        .Eq => return .BoolVal(star_val_eq(lv, rv)),
+        .NotEq => return .BoolVal(!star_val_eq(lv, rv)),
+        .In | .NotIn => {
+            let found = match rv {
+                .StrVal(hay) => {
+                    let .StrVal(needle) = lv else {
+                        fail star_err(ctx.module.path, span, "'in <string>' requires string as left operand")
+                    }
+                    hay.contains(needle)
+                },
+                .ListVal(xs) => {
+                    let hit = false
+                    for x in xs { if star_val_eq(x, lv) { hit = true; break } }
+                    hit
+                },
+                .TupleVal(xs) => {
+                    let hit = false
+                    for x in xs { if star_val_eq(x, lv) { hit = true; break } }
+                    hit
+                },
+                .DictVal(xs) => {
+                    let hit = false
+                    for entry in xs { if star_val_eq(entry.0, lv) { hit = true; break } }
+                    hit
+                },
+                other => fail star_err(ctx.module.path, span, "argument of type '${other.type_name()}' is not iterable"),
+            }
+            return .BoolVal(if op is .In { found } else { !found })
+        },
+        .Add => {
+            match lv {
+                .IntVal(a) => match rv {
+                    .IntVal(b) => return .IntVal(a + b),
+                    .FloatVal(b) => return .FloatVal(a.to_f64() + b),
+                    _ => {},
+                },
+                .FloatVal(a) => match rv {
+                    .FloatVal(b) => return .FloatVal(a + b),
+                    .IntVal(b) => return .FloatVal(a + b.to_f64()),
+                    _ => {},
+                },
+                .StrVal(a) => if rv is .StrVal(b) {
+                    let out = a.clone()
+                    out.push(b)
+                    return .StrVal(move out)
+                },
+                .ListVal(a) => if rv is .ListVal(b) {
+                    let out = a.clone()
+                    for item in b { out.push(item.clone()) }
+                    return .ListVal(move out)
+                },
+                .TupleVal(a) => if rv is .TupleVal(b) {
+                    let out = a.clone()
+                    for item in b { out.push(item.clone()) }
+                    return .TupleVal(move out)
+                },
+                _ => {},
+            }
+            fail star_err(ctx.module.path, span, "unsupported '+' for '${lv.type_name()}' and '${rv.type_name()}'")
+        },
+        .Sub => {
+            match lv {
+                .IntVal(a) => if rv is .IntVal(b) { return .IntVal(a - b) } else if rv is .FloatVal(b) { return .FloatVal(a.to_f64() - b) },
+                .FloatVal(a) => if rv is .FloatVal(b) { return .FloatVal(a - b) } else if rv is .IntVal(b) { return .FloatVal(a - b.to_f64()) },
+                _ => {},
+            }
+            fail star_err(ctx.module.path, span, "unsupported '-' for '${lv.type_name()}' and '${rv.type_name()}'")
+        },
+        .Mul => {
+            match lv {
+                .IntVal(a) => match rv {
+                    .IntVal(b) => return .IntVal(a * b),
+                    .FloatVal(b) => return .FloatVal(a.to_f64() * b),
+                    .StrVal(s) => {
+                        let out = ""
+                        if a > 0 { for _ in 0..a.to_u64() { out.push(s) } }
+                        return .StrVal(move out)
+                    },
+                    .ListVal(xs) => {
+                        let out = Vec.new<StarVal>()
+                        if a > 0 { for _ in 0..a.to_u64() { for x in xs { out.push(x.clone()) } } }
+                        return .ListVal(move out)
+                    },
+                    _ => {},
+                },
+                .FloatVal(a) => if rv is .FloatVal(b) { return .FloatVal(a * b) } else if rv is .IntVal(b) { return .FloatVal(a * b.to_f64()) },
+                .StrVal(s) => if rv is .IntVal(b) {
+                    let out = ""
+                    if b > 0 { for _ in 0..b.to_u64() { out.push(s) } }
+                    return .StrVal(move out)
+                },
+                .ListVal(xs) => if rv is .IntVal(b) {
+                    let out = Vec.new<StarVal>()
+                    if b > 0 { for _ in 0..b.to_u64() { for x in xs { out.push(x.clone()) } } }
+                    return .ListVal(move out)
+                },
+                _ => {},
+            }
+            fail star_err(ctx.module.path, span, "unsupported '*' for '${lv.type_name()}' and '${rv.type_name()}'")
+        },
+        .Div => {
+            let af = match lv { .IntVal(x) => x.to_f64(), .FloatVal(x) => x, _ => fail star_err(ctx.module.path, span, "unsupported '/'") }
+            let bf = match rv { .IntVal(x) => x.to_f64(), .FloatVal(x) => x, _ => fail star_err(ctx.module.path, span, "unsupported '/'") }
+            if bf == 0.0 { fail star_err(ctx.module.path, span, "division by zero") }
+            return .FloatVal(af / bf)
+        },
+        .FloorDiv => {
+            if lv is .IntVal(a) && rv is .IntVal(b) {
+                if b == 0 { fail star_err(ctx.module.path, span, "integer division by zero") }
+                let q = a / b
+                let r = a % b
+                if r != 0 && ((r < 0) != (b < 0)) { return .IntVal(q - 1) }
+                return .IntVal(q)
+            }
+            fail star_err(ctx.module.path, span, "unsupported '//'")
+        },
+        .Mod => {
+            if lv is .IntVal(a) && rv is .IntVal(b) {
+                if b == 0 { fail star_err(ctx.module.path, span, "integer modulo by zero") }
+                let r = a % b
+                if r != 0 && ((r < 0) != (b < 0)) { return .IntVal(r + b) }
+                return .IntVal(r)
+            }
+            fail star_err(ctx.module.path, span, "unsupported '%'")
+        },
+        .Pipe => {
+            if lv is .DictVal(a) && rv is .DictVal(b) {
+                let out = a.clone()
+                for entry in b {
+                    let replaced = false
+                    for i in 0..out.len() {
+                        if star_val_eq(out[i].0, entry.0) {
+                            out[i] = (entry.0.clone(), entry.1.clone())
+                            replaced = true
+                            break
+                        }
+                    }
+                    if !replaced { out.push((entry.0.clone(), entry.1.clone())) }
+                }
+                return .DictVal(move out)
+            }
+            if lv is .IntVal(a) && rv is .IntVal(b) { return .IntVal(a | b) }
+            fail star_err(ctx.module.path, span, "unsupported '|'")
+        },
+        .Lt | .LtEq | .Gt | .GtEq => {
+            let ord = star_cmp(ctx.module.path, lv, rv, span)?
+            let ok = match op {
+                .Lt => ord is .Less,
+                .LtEq => ord is .Less || ord is .Equal,
+                .Gt => ord is .Greater,
+                .GtEq => ord is .Greater || ord is .Equal,
+                _ => false,
+            }
+            return .BoolVal(ok)
+        },
+        _ => fail star_err(ctx.module.path, span, "unsupported binary operator"),
+    }
+}
+
+priv fn star_cmp(path: str, a: StarVal, b: StarVal, span: StarSpan) -> std.Ordering fails { Error } {
+    match a {
+        .IntVal(x) => match b {
+            .IntVal(y) => return x.cmp(y),
+            .FloatVal(y) => return x.to_f64().cmp(y),
+            _ => {},
+        },
+        .FloatVal(x) => match b {
+            .FloatVal(y) => return x.cmp(y),
+            .IntVal(y) => return x.cmp(y.to_f64()),
+            _ => {},
+        },
+        .StrVal(x) => if b is .StrVal(y) { return x.cmp(y) },
+        .BoolVal(x) => if b is .BoolVal(y) { return (if x { 1i64 } else { 0i64 }).cmp(if y { 1i64 } else { 0i64 }) },
+        _ => {},
+    }
+    fail star_err(path, span, "cannot compare '${a.type_name()}' and '${b.type_name()}'")
+}
+
+priv fn EvalCtx.eval_index(ctx: EvalCtx, ov: StarVal, iv: StarVal, span: StarSpan) -> StarVal fails { Error } {
+    match ov {
+        .ListVal(xs) => {
+            let .IntVal(ix) = iv else { fail star_err(ctx.module.path, span, "list index must be int") }
+            let len_i = xs.len().to_i64()
+            let adj = if ix < 0 { ix + len_i } else { ix }
+            if adj < 0 || adj >= len_i { fail star_err(ctx.module.path, span, "list index out of range") }
+            xs[adj.to_u64()].clone()
+        },
+        .TupleVal(xs) => {
+            let .IntVal(ix) = iv else { fail star_err(ctx.module.path, span, "tuple index must be int") }
+            let len_i = xs.len().to_i64()
+            let adj = if ix < 0 { ix + len_i } else { ix }
+            if adj < 0 || adj >= len_i { fail star_err(ctx.module.path, span, "tuple index out of range") }
+            xs[adj.to_u64()].clone()
+        },
+        .StrVal(s) => {
+            let .IntVal(ix) = iv else { fail star_err(ctx.module.path, span, "string index must be int") }
+            let chars = Vec.new<str>()
+            let i: u64 = 0
+            while i < s.len() {
+                let step = std.text.scalar_len(s.byte(i))
+                chars.push(s[i..i + step].clone())
+                i += step
+            }
+            let len_i = chars.len().to_i64()
+            let adj = if ix < 0 { ix + len_i } else { ix }
+            if adj < 0 || adj >= len_i { fail star_err(ctx.module.path, span, "string index out of range") }
+            .StrVal(chars[adj.to_u64()].clone())
+        },
+        .DictVal(xs) => {
+            for entry in xs {
+                if star_val_eq(entry.0, iv) { return entry.1.clone() }
+            }
+            fail star_err(ctx.module.path, span, "key not found in dict")
+        },
+        other => fail star_err(ctx.module.path, span, "type '${other.type_name()}' is not subscriptable"),
+    }
+}
+
+priv fn clamp_slice_bound(opt: Option<i64>, len: i64, default_val: i64) -> u64 {
+    let raw = match opt {
+        .Some(v) => if v < 0 { v + len } else { v },
+        .None => default_val,
+    }
+    if raw < 0 { return 0 }
+    if raw > len { return len.to_u64() }
+    raw.to_u64()
+}
+
+priv fn EvalCtx.eval_slice(ctx: EvalCtx, ov: StarVal, start: Option<i64>, end: Option<i64>, span: StarSpan) -> StarVal fails { Error } {
+    match ov {
+        .ListVal(xs) => {
+            let len_i = xs.len().to_i64()
+            let lo = clamp_slice_bound(start, len_i, 0)
+            let hi = clamp_slice_bound(end, len_i, len_i)
+            let out = Vec.new<StarVal>()
+            if lo < hi {
+                for i in lo..hi { out.push(xs[i].clone()) }
+            }
+            .ListVal(move out)
+        },
+        .TupleVal(xs) => {
+            let len_i = xs.len().to_i64()
+            let lo = clamp_slice_bound(start, len_i, 0)
+            let hi = clamp_slice_bound(end, len_i, len_i)
+            let out = Vec.new<StarVal>()
+            if lo < hi {
+                for i in lo..hi { out.push(xs[i].clone()) }
+            }
+            .TupleVal(move out)
+        },
+        .StrVal(s) => {
+            let chars = Vec.new<str>()
+            let i: u64 = 0
+            while i < s.len() {
+                let step = std.text.scalar_len(s.byte(i))
+                chars.push(s[i..i + step].clone())
+                i += step
+            }
+            let len_i = chars.len().to_i64()
+            let lo = clamp_slice_bound(start, len_i, 0)
+            let hi = clamp_slice_bound(end, len_i, len_i)
+            let out = ""
+            if lo < hi {
+                for j in lo..hi { out.push(chars[j]) }
+            }
+            .StrVal(move out)
+        },
+        other => fail star_err(ctx.module.path, span, "type '${other.type_name()}' is not sliceable"),
+    }
+}
+
+priv fn EvalCtx.eval_method(
+    ctx: EvalCtx,
+    recv: StarVal,
+    name: str,
+    pos: Vec<StarVal>,
+    kw: Vec<(str, StarVal)>,
+    span: StarSpan,
+) -> StarVal fails { Error } {
+    match recv {
+        .StrVal(s) => {
+            if !kw.is_empty() { fail star_err(ctx.module.path, span, "str.$name does not accept keyword arguments") }
+            match name {
+                "strip" => return .StrVal(trim_unicode(s)),
+                "lower" => return .StrVal(std.text.ascii_lower_str(s)),
+                "upper" => {
+                    let out = ""
+                    for c in s.chars() {
+                        if c >= 97 && c <= 122 { std.text.push_scalar(mut out, c - 32) }
+                        else { std.text.push_scalar(mut out, c) }
+                    }
+                    return .StrVal(move out)
+                },
+                "startswith" => {
+                    if pos.len() != 1 { fail star_err(ctx.module.path, span, "str.startswith expects 1 argument") }
+                    let .StrVal(pfx) = pos[0] else { fail star_err(ctx.module.path, span, "str.startswith expects string") }
+                    return .BoolVal(s.starts_with(pfx))
+                },
+                "endswith" => {
+                    if pos.len() != 1 { fail star_err(ctx.module.path, span, "str.endswith expects 1 argument") }
+                    let .StrVal(sfx) = pos[0] else { fail star_err(ctx.module.path, span, "str.endswith expects string") }
+                    return .BoolVal(s.ends_with(sfx))
+                },
+                "removeprefix" => {
+                    if pos.len() != 1 { fail star_err(ctx.module.path, span, "str.removeprefix expects 1 argument") }
+                    let .StrVal(pfx) = pos[0] else { fail star_err(ctx.module.path, span, "str.removeprefix expects string") }
+                    if s.starts_with(pfx) { return .StrVal(s[pfx.len()..s.len()].clone()) }
+                    return .StrVal(s.clone())
+                },
+                "removesuffix" => {
+                    if pos.len() != 1 { fail star_err(ctx.module.path, span, "str.removesuffix expects 1 argument") }
+                    let .StrVal(sfx) = pos[0] else { fail star_err(ctx.module.path, span, "str.removesuffix expects string") }
+                    if s.ends_with(sfx) { return .StrVal(s[0..s.len() - sfx.len()].clone()) }
+                    return .StrVal(s.clone())
+                },
+                "join" => {
+                    if pos.len() != 1 { fail star_err(ctx.module.path, span, "str.join expects 1 argument") }
+                    let items = ctx.to_items(pos[0], span)?
+                    let strs = Vec.new<str>()
+                    for it in items {
+                        let .StrVal(st) = it else { fail star_err(ctx.module.path, span, "str.join expects sequence of strings") }
+                        strs.push(st.clone())
+                    }
+                    return .StrVal(std.text.join(strs, s))
+                },
+                "split" => {
+                    if pos.is_empty() {
+                        // Split on ASCII whitespace
+                        let parts = Vec.new<StarVal>()
+                        let cur = ""
+                        for c in s.chars() {
+                            if is_unicode_ws(c) {
+                                if !cur.is_empty() { parts.push(.StrVal(move cur)); cur = "" }
+                            } else {
+                                std.text.push_scalar(mut cur, c)
+                            }
+                        }
+                        if !cur.is_empty() { parts.push(.StrVal(move cur)) }
+                        return .ListVal(move parts)
+                    }
+                    let .StrVal(sep) = pos[0] else { fail star_err(ctx.module.path, span, "str.split separator must be string") }
+                    if sep.is_empty() { fail star_err(ctx.module.path, span, "empty separator in str.split") }
+                    let parts = Vec.new<StarVal>()
+                    for part in s.split(sep) { parts.push(.StrVal(part.clone())) }
+                    return .ListVal(move parts)
+                },
+                "replace" => {
+                    if pos.len() != 2 { fail star_err(ctx.module.path, span, "str.replace expects 2 arguments") }
+                    let .StrVal(from) = pos[0] else { fail star_err(ctx.module.path, span, "str.replace expects strings") }
+                    let .StrVal(to) = pos[1] else { fail star_err(ctx.module.path, span, "str.replace expects strings") }
+                    return .StrVal(s.replace(from, to))
+                },
+                _ => fail star_err(ctx.module.path, span, "string has no method '$name'"),
+            }
+        },
+        .DictVal(xs) => {
+            match name {
+                "get" => {
+                    if pos.is_empty() || pos.len() > 2 { fail star_err(ctx.module.path, span, "dict.get expects 1 or 2 arguments") }
+                    for entry in xs {
+                        if star_val_eq(entry.0, pos[0]) { return entry.1.clone() }
+                    }
+                    if pos.len() == 2 { return pos[1].clone() }
+                    return .NoneVal
+                },
+                "keys" => {
+                    let ks = Vec.new<StarVal>()
+                    for entry in xs { ks.push(entry.0.clone()) }
+                    return .ListVal(move ks)
+                },
+                "values" => {
+                    let vs = Vec.new<StarVal>()
+                    for entry in xs { vs.push(entry.1.clone()) }
+                    return .ListVal(move vs)
+                },
+                "items" => {
+                    let its = Vec.new<StarVal>()
+                    for entry in xs { its.push(.TupleVal([entry.0.clone(), entry.1.clone()])) }
+                    return .ListVal(move its)
+                },
+                _ => fail star_err(ctx.module.path, span, "dict has no method '$name'"),
+            }
+        },
+        .ListVal(xs) => {
+            match name {
+                "copy" => return .ListVal(xs.clone()),
+                _ => fail star_err(ctx.module.path, span, "list has no method '$name'"),
+            }
+        },
+        other => fail star_err(ctx.module.path, span, "type '${other.type_name()}' has no method '$name'"),
+    }
+}
+
+priv fn EvalCtx.eval_call(
+    mut ctx: EvalCtx,
+    mut parser: PolicyParser,
+    fn_val: StarVal,
+    pos: Vec<StarVal>,
+    kw: Vec<(str, StarVal)>,
+    span: StarSpan,
+) -> StarVal needs { std.sys.Fs, std.sys.Env } fails { Error } {
+    if ctx.depth >= MAX_EVAL_DEPTH {
+        fail star_err(ctx.module.path, span, "maximum recursion depth exceeded")
+    }
+    match fn_val {
+        .BuiltinVal(name) => {
+            if name == "prefix_rule" {
+                builtin_prefix_rule(mut parser, ctx.module.path, pos, kw, span)?
+                return .NoneVal
+            }
+            if name == "network_rule" {
+                builtin_network_rule(mut parser, ctx.module.path, pos, kw, span)?
+                return .NoneVal
+            }
+            if name == "host_executable" {
+                builtin_host_executable(mut parser, ctx.module.path, pos, kw, span)?
+                return .NoneVal
+            }
+            ctx.eval_std_builtin(name, pos, kw, span)?
+        },
+        .FuncVal { name, params, body } => {
+            let fn_locals = Map.new<str, StarVal>()
+            if pos.len() > params.len() {
+                fail star_err(ctx.module.path, span, "function '$name' takes at most ${params.len()} arguments")
+            }
+            for i in 0..pos.len() {
+                fn_locals.insert(params[i].name.clone(), pos[i].clone())
+            }
+            for kv in kw {
+                let matched = false
+                for pr in params {
+                    if pr.name == kv.0 { matched = true; break }
+                }
+                if !matched {
+                    fail star_err(ctx.module.path, span, "function '$name' got unexpected keyword argument '${kv.0}'")
+                }
+                if fn_locals.get_view(kv.0) is .Some(_) {
+                    fail star_err(ctx.module.path, span, "function '$name' got multiple values for argument '${kv.0}'")
+                }
+                fn_locals.insert(kv.0.clone(), kv.1.clone())
+            }
+            for pr in params {
+                if fn_locals.get_view(pr.name) is .None {
+                    if pr.default_expr is .Some(deid) {
+                        let empty_loc: Option<Map<str, StarVal>> = .None
+                        let dv = ctx.eval_expr(mut parser, mut empty_loc, deid)?
+                        fn_locals.insert(pr.name.clone(), move dv)
+                    } else {
+                        fail star_err(ctx.module.path, span, "function '$name' missing required argument '${pr.name}'")
+                    }
+                }
+            }
+            ctx.depth += 1
+            let wrapped: Option<Map<str, StarVal>> = .Some(move fn_locals)
+            let flow = ctx.exec_block(mut parser, mut wrapped, body)?
+            ctx.depth -= 1
+            match flow {
+                .Return(v) => move v,
+                _ => .NoneVal,
+            }
+        },
+        other => fail star_err(ctx.module.path, span, "object of type '${other.type_name()}' is not callable"),
+    }
+}
+
+priv fn EvalCtx.eval_std_builtin(
+    ctx: EvalCtx,
+    name: str,
+    pos: Vec<StarVal>,
+    kw: Vec<(str, StarVal)>,
+    span: StarSpan,
+) -> StarVal fails { Error } {
+    match name {
+        "len" => {
+            if pos.len() != 1 || !kw.is_empty() { fail star_err(ctx.module.path, span, "len() takes exactly 1 argument") }
+            match pos[0] {
+                .ListVal(xs) => .IntVal(xs.len().to_i64()),
+                .TupleVal(xs) => .IntVal(xs.len().to_i64()),
+                .DictVal(xs) => .IntVal(xs.len().to_i64()),
+                .StrVal(s) => {
+                    let count: i64 = 0
+                    for _ in s.chars() { count += 1 }
+                    .IntVal(count)
+                },
+                other => fail star_err(ctx.module.path, span, "object of type '${other.type_name()}' has no len()"),
+            }
+        },
+        "str" => {
+            if pos.is_empty() { return .StrVal("") }
+            .StrVal(star_val_display(pos[0]))
+        },
+        "repr" => {
+            if pos.len() != 1 { fail star_err(ctx.module.path, span, "repr() takes 1 argument") }
+            .StrVal(star_val_repr(pos[0]))
+        },
+        "type" => {
+            if pos.len() != 1 { fail star_err(ctx.module.path, span, "type() takes 1 argument") }
+            .StrVal(pos[0].type_name())
+        },
+        "bool" => {
+            if pos.is_empty() { return .BoolVal(false) }
+            .BoolVal(pos[0].truthy())
+        },
+        "int" => {
+            if pos.is_empty() { return .IntVal(0) }
+            match pos[0] {
+                .IntVal(i) => .IntVal(i),
+                .BoolVal(b) => .IntVal(if b { 1 } else { 0 }),
+                .FloatVal(f) => .IntVal(f.to_i64()),
+                .StrVal(s) => {
+                    let v = std.num.parse_i64(trim_unicode(s)) catch {
+                        _ => fail star_err(ctx.module.path, span, "invalid literal for int(): '$s'")
+                    }
+                    .IntVal(v)
+                },
+                other => fail star_err(ctx.module.path, span, "cannot convert '${other.type_name()}' to int"),
+            }
+        },
+        "list" => {
+            if pos.is_empty() { return .ListVal([]) }
+            .ListVal(ctx.to_items(pos[0], span)?)
+        },
+        "tuple" => {
+            if pos.is_empty() { return .TupleVal([]) }
+            .TupleVal(ctx.to_items(pos[0], span)?)
+        },
+        "dict" => {
+            if pos.is_empty() {
+                let entries = Vec.new<(StarVal, StarVal)>()
+                for kv in kw { entries.push((.StrVal(kv.0.clone()), kv.1.clone())) }
+                return .DictVal(move entries)
+            }
+            if pos[0] is .DictVal(xs) { return .DictVal(xs.clone()) }
+            fail star_err(ctx.module.path, span, "dict() unsupported argument")
+        },
+        "range" => {
+            let start: i64 = 0
+            let stop: i64 = 0
+            let step: i64 = 1
+            if pos.len() == 1 {
+                let .IntVal(v) = pos[0] else { fail star_err(ctx.module.path, span, "range() arg must be int") }
+                stop = v
+            } else if pos.len() == 2 {
+                let .IntVal(a) = pos[0] else { fail star_err(ctx.module.path, span, "range() arg must be int") }
+                let .IntVal(b) = pos[1] else { fail star_err(ctx.module.path, span, "range() arg must be int") }
+                start = a; stop = b
+            } else if pos.len() == 3 {
+                let .IntVal(a) = pos[0] else { fail star_err(ctx.module.path, span, "range() arg must be int") }
+                let .IntVal(b) = pos[1] else { fail star_err(ctx.module.path, span, "range() arg must be int") }
+                let .IntVal(c) = pos[2] else { fail star_err(ctx.module.path, span, "range() arg must be int") }
+                if c == 0 { fail star_err(ctx.module.path, span, "range() step cannot be zero") }
+                start = a; stop = b; step = c
+            } else {
+                fail star_err(ctx.module.path, span, "range() expects 1 to 3 arguments")
+            }
+            let out = Vec.new<StarVal>()
+            let cur = start
+            while (step > 0 && cur < stop) || (step < 0 && cur > stop) {
+                out.push(.IntVal(cur))
+                cur += step
+                if out.len() > 100000 { fail star_err(ctx.module.path, span, "range() size limit exceeded") }
+            }
+            .ListVal(move out)
+        },
+        "reversed" => {
+            if pos.len() != 1 { fail star_err(ctx.module.path, span, "reversed() takes 1 argument") }
+            let items = ctx.to_items(pos[0], span)?
+            items.reverse()
+            .ListVal(move items)
+        },
+        "enumerate" => {
+            if pos.is_empty() || pos.len() > 2 { fail star_err(ctx.module.path, span, "enumerate() takes 1 or 2 arguments") }
+            let items = ctx.to_items(pos[0], span)?
+            let idx: i64 = if pos.len() == 2 {
+                let .IntVal(s) = pos[1] else { fail star_err(ctx.module.path, span, "enumerate() start must be int") }
+                s
+            } else { 0 }
+            let out = Vec.new<StarVal>()
+            for it in items {
+                out.push(.TupleVal([.IntVal(idx), it.clone()]))
+                idx += 1
+            }
+            .ListVal(move out)
+        },
+        "any" => {
+            if pos.len() != 1 { fail star_err(ctx.module.path, span, "any() takes 1 argument") }
+            for it in ctx.to_items(pos[0], span)? { if it.truthy() { return .BoolVal(true) } }
+            .BoolVal(false)
+        },
+        "all" => {
+            if pos.len() != 1 { fail star_err(ctx.module.path, span, "all() takes 1 argument") }
+            for it in ctx.to_items(pos[0], span)? { if !it.truthy() { return .BoolVal(false) } }
+            .BoolVal(true)
+        },
+        "sorted" => {
+            if pos.len() != 1 { fail star_err(ctx.module.path, span, "sorted() takes 1 argument") }
+            let items = ctx.to_items(pos[0], span)?
+            // Simple insertion sort using star_cmp
+            let i: u64 = 1
+            while i < items.len() {
+                let j = i
+                while j > 0 {
+                    if star_cmp(ctx.module.path, items[j], items[j - 1], span)? is .Less {
+                        let tmp = items[j].clone()
+                        items[j] = items[j - 1].clone()
+                        items[j - 1] = move tmp
+                        j -= 1
+                    } else {
+                        break
+                    }
+                }
+                i += 1
+            }
+            .ListVal(move items)
+        },
+        "zip" => {
+            if pos.is_empty() { return .ListVal([]) }
+            let seqs = Vec.new<Vec<StarVal>>()
+            let min_len: u64 = 0
+            for i in 0..pos.len() {
+                let it = ctx.to_items(pos[i], span)?
+                if i == 0 || it.len() < min_len { min_len = it.len() }
+                seqs.push(move it)
+            }
+            let out = Vec.new<StarVal>()
+            for k in 0..min_len {
+                let row = Vec.new<StarVal>()
+                for seq in seqs { row.push(seq[k].clone()) }
+                out.push(.TupleVal(move row))
+            }
+            .ListVal(move out)
+        },
+        "min" | "max" => {
+            let items = if pos.len() == 1 { ctx.to_items(pos[0], span)? } else { pos.clone() }
+            if items.is_empty() { fail star_err(ctx.module.path, span, "$name() arg is empty") }
+            let best = items[0].clone()
+            for i in 1..items.len() {
+                let ord = star_cmp(ctx.module.path, items[i], best, span)?
+                if (name == "min" && ord is .Less) || (name == "max" && ord is .Greater) {
+                    best = items[i].clone()
+                }
+            }
+            move best
+        },
+        "fail" => {
+            let parts = Vec.new<str>()
+            for a in pos { parts.push(star_val_display(a)) }
+            let msg = if parts.is_empty() { "fail()" } else { std.text.join(parts, " ") }
+            fail star_err(ctx.module.path, span, msg)
+        },
+        "print" => .NoneVal,
+        _ => fail star_err(ctx.module.path, span, "unknown builtin '$name'"),
+    }
+}

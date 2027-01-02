@@ -1,0 +1,357 @@
+namespace codex_workload_identity
+
+priv fn make_wag_jwt(header_json: str, claims_json: str) -> str {
+    let h = std.enc.base64_str(std.bytes.of_str(header_json), .UrlNoPad)
+    let c = std.enc.base64_str(std.bytes.of_str(claims_json), .UrlNoPad)
+    "${h}.${c}.c2ln"
+}
+
+priv fn make_chatgpt_token_json(token: str, expires_in: u64) -> str {
+    "{\"access_token\":\"${token}\",\"issued_token_type\":\"urn:ietf:params:oauth:token-type:access_token\",\"token_type\":\"Bearer\",\"expires_in\":${expires_in},\"scope\":\"openid profile\",\"chatgpt_account_id\":\"workspace-one\",\"chatgpt_account_user_id\":\"membership-one\",\"user_id\":\"user-one\",\"chatgpt_plan_type\":\"enterprise\"}"
+}
+
+priv fn make_api_token_json(token: str, expires_in: u64) -> str {
+    "{\"access_token\":\"${token}\",\"issued_token_type\":\"urn:ietf:params:oauth:token-type:access_token\",\"token_type\":\"Bearer\",\"expires_in\":${expires_in},\"wif_product\":\"api\",\"api_organization_id\":\"org-one\",\"api_project_id\":\"proj-one\",\"user_id\":\"service-account-one\"}"
+}
+
+test "error messages and transience classification match rust contract" {
+    let perm = WorkloadIdentityError.AssertionFile { path: "identity.jwt", kind: .Denied }
+    assert std.text.show(perm) == "Permission denied reading the workload identity token file. Check that the Codex process can read the file configured by OPENAI_IDENTITY_TOKEN_FILE. Path: identity.jwt"
+    assert !perm.is_transient()
+
+    let missing = WorkloadIdentityError.AssertionFile { path: "/tmp/missing", kind: .NotFound }
+    assert missing.is_transient()
+
+    let tls_err = classify_exchange_route_failure(.Some(.TlsError))
+    assert tls_err == .ExchangeTlsFailure
+    assert std.text.show(tls_err) == "Could not establish a secure connection for workload identity sign-in. Check the trusted CA certificates on this host or container."
+    assert tls_err.is_transient()
+
+    assert WorkloadIdentityError.ExchangeUnavailable.is_transient()
+    assert WorkloadIdentityError.SpiffeUnavailable.is_transient()
+    assert WorkloadIdentityError.ExchangeRejected(408).is_transient()
+    assert WorkloadIdentityError.ExchangeRejected(429).is_transient()
+    assert WorkloadIdentityError.ExchangeRejected(503).is_transient()
+    assert !WorkloadIdentityError.ExchangeRejected(400).is_transient()
+    assert !WorkloadIdentityError.ExchangeRejected(401).is_transient()
+    assert !WorkloadIdentityError.ExchangeRejected(403).is_transient()
+    assert WorkloadIdentityError.SpiffeRejected(.Unavailable).is_transient()
+    assert WorkloadIdentityError.SpiffeRejected(.DeadlineExceeded).is_transient()
+    assert WorkloadIdentityError.SpiffeRejected(.Internal).is_transient()
+    assert !WorkloadIdentityError.SpiffeRejected(.PermissionDenied).is_transient()
+    assert !WorkloadIdentityError.SpiffeRejected(.InvalidArgument).is_transient()
+}
+
+test "config requires non-empty rule id, absolute file path, and secure token url" {
+    assert (try WorkloadIdentityConfig.new("  ", .File("/abs/path"), .None)) is .Err(.InvalidFederationRuleId)
+    assert (try WorkloadIdentityConfig.new("rule_one", .File("relative.jwt"), .None)) is .Err(.AssertionFileMustBeAbsolute)
+
+    let cfg = WorkloadIdentityConfig.new("  idpm_rule_one  ", .File("/tmp/token"), .None)?
+    assert cfg.federation_rule_id == "idpm_rule_one"
+
+    let factory = codex_http_client.factory.HttpClientFactory.new(.ReqwestDefault)
+    defer codex_http_client.factory.HttpClientFactory.close(move factory)
+    let bad_url = std.url.parse("http://auth.example.com/oauth/token")?
+    match move try WorkloadIdentityExchange.new(cfg, bad_url, factory) {
+        .Ok(ex) => { WorkloadIdentityExchange.close(move ex); assert false },
+        .Err(err) => { assert err == .InvalidTokenUrl },
+    }
+
+    let good_https = std.url.parse("https://auth.example.com/oauth/token")?
+    assert !validate_token_url(good_https)?
+    let good_loopback = std.url.parse("http://127.0.0.1:8080/oauth/token")?
+    assert validate_token_url(good_loopback)?
+    let good_localhost = std.url.parse("http://localhost:8080/oauth/token")?
+    assert validate_token_url(good_localhost)?
+    let good_ipv6 = std.url.parse("http://[::1]:8080/oauth/token")?
+    assert validate_token_url(good_ipv6)?
+    assert (try validate_token_url(std.url.parse("https://u@auth.example.com/oauth/token")?)) is .Err(.InvalidTokenUrl)
+    assert (try validate_token_url(std.url.parse("https://auth.example.com/oauth/token?a=1")?)) is .Err(.InvalidTokenUrl)
+    assert (try validate_token_url(std.url.parse("https://auth.example.com/oauth/token#frag")?)) is .Err(.InvalidTokenUrl)
+}
+
+test "strict json object rejects positional arrays and duplicate keys" {
+    let ok = decode_strict_json_object(std.bytes.of_str(" {\"typ\":\"oauth-wag+jwt\",\"alg\":\"ES256\"}"))?
+    assert ok.get("typ")?.as_str() == .Some("oauth-wag+jwt")
+    assert (try decode_strict_json_object(std.bytes.of_str("[\"oauth-wag+jwt\",\"ES256\"]"))) is .Err(.InvalidExchangeResponse)
+    assert (try decode_strict_json_object(std.bytes.of_str("{\"typ\":\"x\",\"typ\":\"y\",\"alg\":\"a\"}"))) is .Err(.InvalidExchangeResponse)
+    assert (try decode_strict_json_object(std.bytes.of_str("{\"outer\":{\"a\":1,\"a\":2}}"))) is .Err(.InvalidExchangeResponse)
+}
+
+test "assertion validation enforces 16 KiB limit, non-empty, and no NUL" {
+    assert validate_assertion("  assertion-one\n")? == "assertion-one"
+    assert (try validate_assertion("   ")) is .Err(.InvalidAssertion)
+    assert (try validate_assertion("abc\u{0}def")) is .Err(.InvalidAssertion)
+    let exact = ""
+    for _ in 0..16384u64 { exact.push("x") }
+    assert validate_assertion(exact)?.len() == 16384
+    exact.push("x")
+    assert (try validate_assertion(exact)) is .Err(.AssertionTooLarge)
+}
+
+test "token exchange response parsing handles chatgpt, api, redaction, and rejects invalid shapes" {
+    let tok = parse_token_exchange_response(std.bytes.of_str(make_chatgpt_token_json("sensitive-secret", 600)))?
+    assert tok.access_token == "sensitive-secret"
+    assert tok.expires_in == 600
+    assert !std.text.show(tok).contains("sensitive-secret")
+    assert tok.metadata is .Chatgpt(_)
+
+    let api_tok = parse_token_exchange_response(std.bytes.of_str(make_api_token_json("api-secret", 300)))?
+    assert api_tok.metadata == .Api(ApiTokenMetadata {
+        api_organization_id: "org-one",
+        api_project_id: "proj-one",
+        user_id: "service-account-one",
+    })
+
+    // Zero or >3600 expires_in rejected
+    assert (try parse_token_exchange_response(std.bytes.of_str(make_chatgpt_token_json("s", 0)))) is .Err(.InvalidExchangeResponse)
+    assert (try parse_token_exchange_response(std.bytes.of_str(make_chatgpt_token_json("s", 3601)))) is .Err(.InvalidExchangeResponse)
+    // Unknown or null wif_product rejected
+    assert (try parse_token_exchange_response(std.bytes.of_str("{\"access_token\":\"a\",\"issued_token_type\":\"urn:ietf:params:oauth:token-type:access_token\",\"token_type\":\"Bearer\",\"expires_in\":60,\"wif_product\":null,\"scope\":\"s\",\"chatgpt_account_id\":\"a\",\"chatgpt_account_user_id\":\"u\",\"user_id\":\"u\"}"))) is .Err(.InvalidExchangeResponse)
+    assert (try parse_token_exchange_response(std.bytes.of_str("{\"access_token\":\"a\",\"issued_token_type\":\"urn:ietf:params:oauth:token-type:access_token\",\"token_type\":\"Bearer\",\"expires_in\":60,\"wif_product\":\"other\",\"scope\":\"s\",\"chatgpt_account_id\":\"a\",\"chatgpt_account_user_id\":\"u\",\"user_id\":\"u\"}"))) is .Err(.InvalidExchangeResponse)
+}
+
+test "grant window bounds future issuance without extending expiry" {
+    assert valid_grant_window(105, 165, 60, 100)
+    assert !valid_grant_window(106, 166, 60, 100)
+    assert !valid_grant_window(105, 104, 1, 100)
+    assert !valid_grant_window(99, 100, 1, 100)
+    assert !valid_grant_window(100, 161, 60, 100)
+    assert !valid_grant_window(100, 160, 0, 100)
+}
+
+test "spiffe id, endpoint parsing, protobuf wire codec, and svid selection" {
+    let id = SpiffeId.parse("SPIFFE://Example.Org/MyWorkload")?
+    assert std.text.show(id) == "spiffe://example.org/MyWorkload"
+    assert (try SpiffeId.parse("https://example.org/a")) is .Err(.InvalidSpiffeId)
+    assert (try SpiffeId.parse("spiffe://example.org/a/")) is .Err(.InvalidSpiffeId)
+    assert (try SpiffeId.parse("spiffe://example.org//a")) is .Err(.InvalidSpiffeId)
+    assert (try SpiffeId.parse("spiffe://example.org/./a")) is .Err(.InvalidSpiffeId)
+    assert (try SpiffeId.parse("spiffe://example.org/../a")) is .Err(.InvalidSpiffeId)
+
+    let api = SpiffeWorkloadApi.new("unix:///tmp/agent%20socket", "codex-test", .Some("spiffe://example.org/workload"))?
+    assert api.socket_path() == "/tmp/agent socket"
+    assert api.audience() == "codex-test"
+    let short_api = SpiffeWorkloadApi.new("unix:/tmp/spire.sock", "codex-test", .None)?
+    assert short_api.socket_path() == "/tmp/spire.sock"
+
+    assert (try SpiffeWorkloadApi.new("tcp://127.0.0.1:8080", "aud", .None)) is .Err(.InvalidSpiffeEndpoint)
+    assert (try SpiffeWorkloadApi.new("unix:///tmp/a%00b", "aud", .None)) is .Err(.InvalidSpiffeEndpoint)
+    assert (try SpiffeWorkloadApi.new("unix:///tmp/a.sock", "   ", .None)) is .Err(.InvalidSpiffeAudience)
+    assert (try SpiffeWorkloadApi.new("unix:///tmp/a.sock", "a\u{0}b", .None)) is .Err(.InvalidSpiffeAudience)
+
+    let svid_good = make_wag_jwt("{\"alg\":\"ES256\",\"typ\":\"JWT\"}", "{\"sub\":\"spiffe://example.org/workload\",\"aud\":[\"codex-test\"],\"exp\":4102444800}")
+    let svid_single_aud = make_wag_jwt("{\"alg\":\"ES256\",\"typ\":\"JWT\"}", "{\"sub\":\"spiffe://example.org/workload\",\"aud\":\"codex-test\",\"exp\":4102444800}")
+    let svid_wrong_aud = make_wag_jwt("{\"alg\":\"ES256\",\"typ\":\"JWT\"}", "{\"sub\":\"spiffe://example.org/workload\",\"aud\":\"other\",\"exp\":4102444800}")
+    let svid_wrong_sub = make_wag_jwt("{\"alg\":\"ES256\",\"typ\":\"JWT\"}", "{\"sub\":\"spiffe://example.org/other\",\"aud\":\"codex-test\",\"exp\":4102444800}")
+
+    assert api.select_assertion([svid_good.clone()])? == svid_good
+    assert api.select_assertion([svid_single_aud.clone()])? == svid_single_aud
+    assert (try api.select_assertion([])) is .Err(.InvalidAssertion)
+    assert (try api.select_assertion([svid_good.clone(), svid_single_aud.clone()])) is .Err(.AmbiguousSpiffeIdentity)
+    assert (try api.select_assertion([svid_wrong_aud])) is .Err(.InvalidAssertion)
+    assert (try api.select_assertion([svid_wrong_sub])) is .Err(.InvalidAssertion)
+
+    // Protobuf request encoding check
+    let req_bytes = encode_spiffe_jwt_request("codex-test", .Some(id))
+    assert !req_bytes.is_empty()
+}
+
+priv struct MockHttpState {
+    status: u64
+    body: str
+    calls: u64
+    last_body: str
+}
+
+priv layer MockHttp(state: std.sync.Shared<std.sync.Mutex<MockHttpState>>): codex_http_client.transport.HttpTransport {
+    fn execute(move req: codex_http_client.transport.Request) -> codex_http_client.transport.Response fails { codex_http_client.http_errors.TransportError } {
+        let req_bytes = codex_http_client.request_body.Body.into_bytes(move req.body)
+        let req_str = std.text.from_utf8(req_bytes) catch { _ => "" }
+        let pair = state.with_mutex { mut s =>
+            s.calls += 1
+            s.last_body = req_str.clone()
+            (s.status, s.body.clone())
+        }
+        if pair.0 >= 200 && pair.0 < 300 {
+            return codex_http_client.transport.Response {
+                status: pair.0,
+                headers: codex_http_client.request_ids.CodexHeaderMap.default(),
+                body: std.bytes.Bytes.from_vec(std.bytes.of_str(pair.1)),
+            }
+        }
+        fail .Http { status: pair.0, url: .None, headers: .None, body: .Some(pair.1), retry_after: .None }
+    }
+    fn stream(move _req: codex_http_client.transport.Request) -> codex_http_client.transport.LiveStream fails { codex_http_client.http_errors.TransportError } {
+        fail .Build("unused")
+    }
+    fn stream_with_deadline(move _req: codex_http_client.transport.Request, _deadline: Option<u64>) -> codex_http_client.transport.LiveStream fails { codex_http_client.http_errors.TransportError } {
+        fail .Build("unused")
+    }
+}
+
+test "exchange caches token, falls back on transient proactive refresh, and refreshes on rejection" {
+    let mock = std.sync.Shared.new_mutex(MockHttpState {
+        status: 200,
+        body: make_chatgpt_token_json("access-1", 600),
+        calls: 0,
+        last_body: "",
+    })
+    defer std.sync.Shared.release_mutex(move mock)
+    provide { std.sys.Clock.Test, std.sys.MemFs, std.tasks.PoolTasks, MockHttp(mock), NoSpiffeTransport } {
+        std.sys.Fs.write("/identity-token", std.bytes.of_str("assertion-one\n"))?
+        let cfg = WorkloadIdentityConfig.new("idpm_rule_one", .File("/identity-token"), .Some("ctx-raw"))?
+        let factory = codex_http_client.factory.HttpClientFactory.new(.ReqwestDefault)
+        defer codex_http_client.factory.HttpClientFactory.close(move factory)
+        let exchange = WorkloadIdentityExchange.new(cfg, std.url.parse("http://127.0.0.1:8080/oauth/token")?, factory)?
+        defer WorkloadIdentityExchange.close(move exchange)
+
+        let first = exchange.resolve()?
+        assert first.access_token == "access-1"
+        assert first.version() == 1
+        assert exchange.resolve()? == first
+        assert mock.with_mutex { mut s => s.calls } == 1
+        assert mock.with_mutex { mut s => s.last_body.clone() } == "grant_type=urn%3Aietf%3Aparams%3Aoauth%3Agrant-type%3Ajwt-bearer&assertion=assertion-one&federation_rule_id=idpm_rule_one&workload_identity_context=ctx-raw"
+
+        // Force proactive refresh with transient 503 -> should fall back to cached token
+        mock.with_mutex { mut s => s.status = 503; s.body = "unavailable" }
+        exchange.set_refresh_at_for_test(std.sys.Clock.now())
+        let fallback = exchange.resolve()?
+        assert fallback.access_token == "access-1"
+        assert fallback.version() == 1
+        assert mock.with_mutex { mut s => s.calls } == 2
+
+        // Forced refresh after downstream rejection succeeds with rotated assertion
+        std.sys.Fs.write("/identity-token", std.bytes.of_str("assertion-two"))?
+        mock.with_mutex { mut s => s.status = 200; s.body = make_chatgpt_token_json("access-2", 600) }
+        let refreshed = exchange.refresh(first.version())?
+        assert refreshed.access_token == "access-2"
+        assert refreshed.version() == 2
+        assert mock.with_mutex { mut s => s.calls } == 3
+    }
+}
+
+test "managed exchange denies before reading assertion file" {
+    let mock = std.sync.Shared.new_mutex(MockHttpState { status: 200, body: "", calls: 0, last_body: "" })
+    defer std.sync.Shared.release_mutex(move mock)
+    provide { std.sys.Clock.Test, std.sys.MemFs, std.tasks.PoolTasks, MockHttp(mock), NoSpiffeTransport } {
+        let controller = codex_http_client.network_policy.NetworkPolicyController.new()
+        defer codex_http_client.network_policy.NetworkPolicyController.close(move controller)
+        let policy = controller.policy()
+        defer codex_http_client.network_policy.NetworkPolicy.close(move policy)
+        let factory = codex_http_client.factory.HttpClientFactory.new(.ReqwestDefault).with_network_policy(policy)
+        defer codex_http_client.factory.HttpClientFactory.close(move factory)
+        let cfg = WorkloadIdentityConfig.new("rule", .File("/missing-assertion"), .None)?
+        let exchange = WorkloadIdentityExchange.new(cfg, std.url.parse("http://127.0.0.1:8080/oauth/token")?, factory)?
+        defer WorkloadIdentityExchange.close(move exchange)
+
+        assert (try exchange.resolve()) is .Err(.Policy(.Unavailable))
+        assert mock.with_mutex { mut s => s.calls } == 0
+        assert controller.publish(policy.revision(), .Restricted { allowed_hosts: [] })
+        assert (try exchange.resolve()) is .Err(.Policy(.Destination))
+        assert mock.with_mutex { mut s => s.calls } == 0
+    }
+}
+
+priv struct GrantMockState {
+    first_body: str
+    second_body: str
+    calls: u64
+    auth_req_body: str
+    broker_req_body: str
+}
+
+priv layer GrantMockHttp(state: std.sync.Shared<std.sync.Mutex<GrantMockState>>): codex_http_client.transport.HttpTransport {
+    fn execute(move req: codex_http_client.transport.Request) -> codex_http_client.transport.Response fails { codex_http_client.http_errors.TransportError } {
+        let req_bytes = codex_http_client.request_body.Body.into_bytes(move req.body)
+        let req_str = std.text.from_utf8(req_bytes) catch { _ => "" }
+        let reply = state.with_mutex { mut s =>
+            s.calls += 1
+            if s.calls == 1 {
+                s.auth_req_body = req_str.clone()
+                s.first_body.clone()
+            } else {
+                s.broker_req_body = req_str.clone()
+                s.second_body.clone()
+            }
+        }
+        codex_http_client.transport.Response {
+            status: 200,
+            headers: codex_http_client.request_ids.CodexHeaderMap.default(),
+            body: std.bytes.Bytes.from_vec(std.bytes.of_str(reply)),
+        }
+    }
+    fn stream(move _req: codex_http_client.transport.Request) -> codex_http_client.transport.LiveStream fails { codex_http_client.http_errors.TransportError } {
+        fail .Build("unused")
+    }
+    fn stream_with_deadline(move _req: codex_http_client.transport.Request, _deadline: Option<u64>) -> codex_http_client.transport.LiveStream fails { codex_http_client.http_errors.TransportError } {
+        fail .Build("unused")
+    }
+}
+
+test "workload_grant executes two-hop exchange, validates claims, redacts show, and serializes json" {
+    provide { std.sys.Clock.Live, std.sys.MemFs, std.tasks.PoolTasks, NoSpiffeTransport } {
+        let now = (std.sys.Clock.wall().ns / 1000000000i64).to_u64()
+        let exp = now + 30
+        let platform_jwt = make_wag_jwt(
+            "{\"typ\":\"application/oauth-wag+jwt\",\"alg\":\"ES256\"}",
+            "{\"iss\":\"https://platform.example\",\"sub\":\"job\",\"aud\":\"https://broker.example/tenant/\",\"jti\":\"one\",\"iat\":${now},\"exp\":${exp}}",
+        )
+        let enterprise_jwt = make_wag_jwt(
+            "{\"typ\":\"application/oauth-wag+jwt\",\"alg\":\"ES256\"}",
+            "{\"iss\":\"https://broker.example/tenant/\",\"sub\":\"spiffe://enterprise.example/job\",\"aud\":\"https://partner.example/oauth\",\"jti\":\"two\",\"iat\":${now},\"exp\":${exp},\"platform_iss\":\"https://platform.example\"}",
+        )
+        let first_json = "{\"access_token\":\"${platform_jwt}\",\"token_type\":\"n_a\",\"issued_token_type\":\"urn:ietf:params:oauth:token-type:wag\",\"expires_in\":30,\"expires_at\":${exp},\"wif_product\":\"chatgpt\",\"chatgpt_account_id\":\"ws\"}"
+        let second_json = "{\"access_token\":\"${enterprise_jwt}\",\"token_type\":\"N_A\",\"issued_token_type\":\"urn:ietf:params:oauth:token-type:wag\",\"expires_in\":30}"
+
+        let mock = std.sync.Shared.new_mutex(GrantMockState {
+            first_body: first_json.clone(),
+            second_body: second_json.clone(),
+            calls: 0,
+            auth_req_body: "",
+            broker_req_body: "",
+        })
+        defer std.sync.Shared.release_mutex(move mock)
+        provide { GrantMockHttp(mock) } {
+        std.sys.Fs.write("/runtime-assertion", std.bytes.of_str("runtime.assertion+secret"))?
+
+        let wif_ctrl = codex_http_client.network_policy.NetworkPolicyController.new()
+        defer codex_http_client.network_policy.NetworkPolicyController.close(move wif_ctrl)
+        let wif_pol = wif_ctrl.policy()
+        defer codex_http_client.network_policy.NetworkPolicy.close(move wif_pol)
+        assert wif_ctrl.publish(wif_pol.revision(), .Unrestricted)
+
+        let broker_ctrl = codex_http_client.network_policy.NetworkPolicyController.new()
+        defer codex_http_client.network_policy.NetworkPolicyController.close(move broker_ctrl)
+        let broker_pol = broker_ctrl.policy()
+        defer codex_http_client.network_policy.NetworkPolicy.close(move broker_pol)
+        assert broker_ctrl.publish(broker_pol.revision(), .Unrestricted)
+
+        let wif_factory = codex_http_client.factory.HttpClientFactory.new(.ReqwestDefault).with_network_policy(wif_pol)
+        defer codex_http_client.factory.HttpClientFactory.close(move wif_factory)
+        let broker_factory = codex_http_client.factory.HttpClientFactory.new(.ReqwestDefault).with_network_policy(broker_pol)
+        defer codex_http_client.factory.HttpClientFactory.close(move broker_factory)
+
+        let cfg = WorkloadIdentityConfig.new("idpm_rule_one", .File("/runtime-assertion"), .Some("{\"instance_id\":\"build-one\"}"))?
+        let exchange = WorkloadIdentityExchange.new(cfg, std.url.parse("http://127.0.0.1:9100/oauth/token")?, wif_factory)?
+        defer WorkloadIdentityExchange.close(move exchange)
+
+        let route = WorkloadGrantRoute {
+            federation_rule_id: "idpm_rule_one",
+            workspace_id: "ws",
+            wif_token_endpoint: "HTTP://127.0.0.1:9100/oauth/token",
+            platform_issuer: "https://platform.example",
+            broker_issuer: "https://broker.example/tenant/",
+            broker_token_endpoint: "http://127.0.0.1:9200/oauth/token",
+            partner_issuer: "https://partner.example/oauth",
+        }
+        let grant = exchange.workload_grant(route, broker_factory)?
+        assert std.text.show(grant) == "WorkloadGrant([redacted])"
+        assert grant.assertion() == enterprise_jwt
+        assert std.json.encode(grant) == "{\"assertion\":\"${enterprise_jwt}\"}"
+        assert mock.with_mutex { mut s => s.calls } == 2
+        assert mock.with_mutex { mut s => s.auth_req_body.clone() }.contains("requested_token_type=urn%3Aietf%3Aparams%3Aoauth%3Atoken-type%3Awag")
+        assert mock.with_mutex { mut s => s.broker_req_body.clone() }.contains("grant_type=urn%3Aietf%3Aparams%3Aoauth%3Agrant-type%3Atoken-exchange")
+        }
+    }
+}

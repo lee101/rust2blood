@@ -1,0 +1,372 @@
+
+@derive(std.Eq)
+pub struct ChatToolIdentity {
+    pub name: str
+    pub ns: Option<str> = .None
+    pub custom: bool
+}
+
+@derive(std.Json)
+priv struct IncomingChatToolIdentity {
+    name: str
+    @std.Json(rename: "namespace") ns: Option<str> = .None
+    custom: bool
+}
+
+pub fn wire_tool_name(name: str, ns: Option<str>) -> str {
+    match ns {
+        .Some(prefix) => "${prefix}__${name}",
+        .None => name.clone(),
+    }
+}
+
+@derive(std.Json)
+priv struct CustomToolInputWire {
+    input: str
+}
+
+pub fn restore_tool_call(
+    mapping: Map<str, ChatToolIdentity>,
+    name: str,
+    arguments: str,
+    call_id: str,
+) -> @codex-protocol@.ResponseItem fails { ApiError } {
+    let identity = mapping.get_view(name)
+    let resolved_ns: Option<str> = match identity {
+        .Some(tool) => tool.ns.clone(),
+        .None => .None,
+    }
+    let resolved_name: str = match identity {
+        .Some(tool) => tool.name.clone(),
+        .None => name.clone(),
+    }
+    let is_custom = identity is .Some(tool) && tool.custom
+    if is_custom {
+        let parsed = std.json.decode<CustomToolInputWire>(arguments) catch {
+            _ => fail .Stream("invalid custom tool input from Chat Completions")
+        }
+        return .CustomToolCall {
+            encrypted_content: .None,
+            id: .None,
+            status: .None,
+            call_id: call_id.clone(),
+            name: move resolved_name,
+            ns: move resolved_ns,
+            input: move parsed.input,
+            internal_chat_message_metadata_passthrough: .None,
+        }
+    }
+    .FunctionCall {
+        encrypted_content: .None,
+        status: .None,
+        id: .None,
+        name: move resolved_name,
+        ns: move resolved_ns,
+        arguments: arguments.clone(),
+        encrypted_function_args: .None,
+        call_id: call_id.clone(),
+        internal_chat_message_metadata_passthrough: .None,
+    }
+}
+
+pub struct ChatRequest {
+    pub body: std.json.Value
+    pub headers: Vec<@codex-http-client@.request_body.Header>
+    pub tool_mapping: Map<str, ChatToolIdentity>
+}
+
+pub fn ChatRequest.new(
+    move body: std.json.Value,
+    move headers: Vec<@codex-http-client@.request_body.Header>,
+) -> ChatRequest {
+    ChatRequest {
+        body: move body,
+        headers: move headers,
+        tool_mapping: Map.new<str, ChatToolIdentity>(),
+    }
+}
+
+pub struct ChatRequestBuilder {
+    pub model: str
+    pub instructions: str
+    pub input: Vec<@codex-protocol@.ResponseItem>
+    pub tools: Vec<std.json.Value>
+    pub session_id: Option<str> = .None
+    pub reasoning_effort: Option<str> = .None
+    pub enable_thinking: bool = false
+}
+
+pub fn ChatRequestBuilder.new(
+    model: str,
+    instructions: str,
+    input: Vec<@codex-protocol@.ResponseItem>,
+    tools: Vec<std.json.Value>,
+) -> ChatRequestBuilder {
+    ChatRequestBuilder {
+        model: model.clone(),
+        instructions: instructions.clone(),
+        input: input.clone(),
+        tools: tools.clone(),
+    }
+}
+
+pub fn ChatRequestBuilder.session_id(move b: ChatRequestBuilder, session_id: Option<str>) -> ChatRequestBuilder {
+    b.session_id = session_id.clone()
+    move b
+}
+
+pub fn ChatRequestBuilder.reasoning(move b: ChatRequestBuilder, effort: Option<str>, enabled: bool) -> ChatRequestBuilder {
+    b.reasoning_effort = effort.clone()
+    b.enable_thinking = enabled
+    move b
+}
+
+priv fn remove_json_key(val: std.json.Value, target: str) -> (std.json.Value, Option<std.json.Value>) {
+    let .Object { keys, values } = val else { return (val.clone(), .None) }
+    let ks = std.buf.view_of(keys)
+    let vs = std.buf.view_of(values)
+    let removed: Option<std.json.Value> = .None
+    let obj = std.json.object()
+    for i in 0..ks.len() {
+        if ks[i] == target {
+            removed = .Some(vs[i].clone())
+        } else {
+            obj.push(ks[i].clone(), vs[i].clone())
+        }
+    }
+    (std.json.ObjectBuilder.finish(move obj), move removed)
+}
+
+priv fn push_chat_tool_output(
+    mut messages: Vec<std.json.Value>,
+    call_id: Option<str>,
+    output: @codex-protocol@.FunctionCallOutputPayload,
+) {
+    let content: str = match output.body {
+        .Text(t) => t.clone(),
+        .ContentItems(items) => {
+            let joined = ""
+            let first = true
+            for item in items {
+                if item is .InputText { text } {
+                    if !first { joined.push("\n") }
+                    joined.push(text)
+                    first = false
+                }
+            }
+            move joined
+        },
+    }
+    let cid: str = match call_id {
+        .Some(c) => c.clone(),
+        .None => "",
+    }
+    let msg = std.json.object()
+    msg.push("role", .Str { value: "tool" })
+    msg.push("tool_call_id", .Str { value: move cid })
+    msg.push("content", .Str { value: move content })
+    messages.push(std.json.ObjectBuilder.finish(move msg))
+}
+
+priv fn push_chat_tool_call(
+    mut messages: Vec<std.json.Value>,
+    call_id: str,
+    name: str,
+    arguments: str,
+    reasoning_content: Option<str>,
+) {
+    let func = std.json.object()
+    func.push("name", .Str { value: name.clone() })
+    func.push("arguments", .Str { value: arguments.clone() })
+    let tc = std.json.object()
+    tc.push("id", .Str { value: call_id.clone() })
+    tc.push("type", .Str { value: "function" })
+    tc.push("function", std.json.ObjectBuilder.finish(move func))
+    let tool_call_val = std.json.ObjectBuilder.finish(move tc)
+
+    // Merge consecutive tool calls onto the previous assistant tool-call message when content is null.
+    if !messages.is_empty() {
+        let last_idx = messages.len() - 1
+        let last = messages[last_idx]
+        if json_str_field(last, "role") == .Some("assistant")
+            && json_field(last, "content") is .Some(.Null)
+            && json_field(last, "tool_calls") is .Some(.List { .. })
+        {
+            if last is .Object { keys, values } {
+                let ks = std.buf.view_of(keys)
+                let vs = std.buf.view_of(values)
+                let rebuilt = std.json.object()
+                for i in 0..ks.len() {
+                    if ks[i] == "tool_calls" {
+                        if vs[i] is .List { items } {
+                            let next_calls = std.buf.new<std.json.Value>()
+                            for c in std.buf.view_of(items) { next_calls.push(c.clone()) }
+                            next_calls.push(tool_call_val.clone())
+                            rebuilt.push("tool_calls", .List { items: move next_calls })
+                        }
+                    } else {
+                        rebuilt.push(ks[i].clone(), vs[i].clone())
+                    }
+                }
+                messages[last_idx] = std.json.ObjectBuilder.finish(move rebuilt)
+                return
+            }
+        }
+    }
+
+    let calls_buf = std.buf.new<std.json.Value>()
+    calls_buf.push(move tool_call_val)
+    let msg = std.json.object()
+    msg.push("role", .Str { value: "assistant" })
+    msg.push("content", .Null)
+    msg.push("tool_calls", .List { items: move calls_buf })
+    if reasoning_content is .Some(rc) {
+        msg.push("reasoning_content", .Str { value: rc.clone() })
+    }
+    messages.push(std.json.ObjectBuilder.finish(move msg))
+}
+
+pub fn ChatRequestBuilder.build(
+    b: ChatRequestBuilder,
+    _provider: @codex-client@.Provider,
+) -> ChatRequest fails { ApiError } {
+    let tools_buf = std.buf.new<std.json.Value>()
+    let tool_mapping = Map.new<str, ChatToolIdentity>()
+    for tool in b.tools {
+        let (cleaned, meta_opt) = remove_json_key(tool, "x_codex")
+        if meta_opt is .Some(meta) {
+            let fn_name: str = match json_field(cleaned, "function") {
+                .Some(f) => json_str_field(f, "name") ?? "",
+                .None => "",
+            }
+            let incoming = std.json.decode<IncomingChatToolIdentity>(meta.encode()) catch {
+                _ => fail .Stream("invalid local Chat Completions tool metadata")
+            }
+            tool_mapping.insert(move fn_name, ChatToolIdentity {
+                name: move incoming.name,
+                ns: move incoming.ns,
+                custom: incoming.custom,
+            })
+        }
+        tools_buf.push(move cleaned)
+    }
+
+    let messages = Vec.new<std.json.Value>()
+    let sys_msg = std.json.object()
+    sys_msg.push("role", .Str { value: "system" })
+    sys_msg.push("content", .Str { value: b.instructions.clone() })
+    messages.push(std.json.ObjectBuilder.finish(move sys_msg))
+
+    let pending_reasoning = ""
+    for item in b.input {
+        match item {
+            .Message { role, content, .. } => {
+                let wire_role = if role == "developer" { "system" } else { role.clone() }
+                let text = ""
+                let parts = std.buf.new<std.json.Value>()
+                let multimodal = false
+                for part in content {
+                    match part {
+                        .InputText { text: val } => {
+                            text.push(val)
+                            let p = std.json.object()
+                            p.push("type", .Str { value: "text" })
+                            p.push("text", .Str { value: val.clone() })
+                            parts.push(std.json.ObjectBuilder.finish(move p))
+                        },
+                        .OutputText { text: val, .. } => {
+                            text.push(val)
+                            let p = std.json.object()
+                            p.push("type", .Str { value: "text" })
+                            p.push("text", .Str { value: val.clone() })
+                            parts.push(std.json.ObjectBuilder.finish(move p))
+                        },
+                        .InputImage { image, .. } => {
+                            if image is .Inline { image_url } {
+                                multimodal = true
+                                let iu = std.json.object()
+                                iu.push("url", .Str { value: image_url.clone() })
+                                let p = std.json.object()
+                                p.push("type", .Str { value: "image_url" })
+                                p.push("image_url", std.json.ObjectBuilder.finish(move iu))
+                                parts.push(std.json.ObjectBuilder.finish(move p))
+                            }
+                        },
+                        .InputAudio { .. } => {},
+                    }
+                }
+                let content_val: std.json.Value = if multimodal && wire_role != "assistant" {
+                    .List { items: move parts }
+                } else {
+                    .Str { value: move text }
+                }
+                let msg = std.json.object()
+                msg.push("role", .Str { value: wire_role.clone() })
+                msg.push("content", content_val)
+                if wire_role == "assistant" && !pending_reasoning.is_empty() {
+                    msg.push("reasoning_content", .Str { value: std.mem.take(mut pending_reasoning) })
+                }
+                messages.push(std.json.ObjectBuilder.finish(move msg))
+            },
+            .FunctionCall { name, ns, arguments, call_id, .. } => {
+                let rc: Option<str> = if !pending_reasoning.is_empty() {
+                    .Some(std.mem.take(mut pending_reasoning))
+                } else {
+                    .None
+                }
+                push_chat_tool_call(mut messages, call_id, wire_tool_name(name, ns), arguments, rc)
+            },
+            .CustomToolCall { name, ns, input, call_id, .. } => {
+                let rc: Option<str> = if !pending_reasoning.is_empty() {
+                    .Some(std.mem.take(mut pending_reasoning))
+                } else {
+                    .None
+                }
+                let arg_obj = std.json.object()
+                arg_obj.push("input", .Str { value: input.clone() })
+                let args_str = std.json.ObjectBuilder.finish(move arg_obj).encode()
+                push_chat_tool_call(mut messages, call_id, wire_tool_name(name, ns), args_str, rc)
+            },
+            .FunctionCallOutput { call_id, output, .. } => {
+                push_chat_tool_output(mut messages, call_id, output)
+            },
+            .CustomToolCallOutput { call_id, output, .. } => {
+                push_chat_tool_output(mut messages, .Some(call_id.clone()), output)
+            },
+            .Reasoning { content: .Some(items), .. } => {
+                for r in items {
+                    match r {
+                        .ReasoningText { text } => pending_reasoning.push(text),
+                        .Text { text } => pending_reasoning.push(text),
+                    }
+                }
+            },
+            _ => {},
+        }
+    }
+
+    let msgs_buf = std.buf.new<std.json.Value>()
+    for m in move messages { msgs_buf.push(move m) }
+
+    let body = std.json.object()
+    body.push("model", .Str { value: b.model.clone() })
+    body.push("messages", .List { items: move msgs_buf })
+    body.push("stream", .Bool { value: true })
+    if !b.tools.is_empty() {
+        body.push("tools", .List { items: move tools_buf })
+        body.push("tool_choice", .Str { value: "auto" })
+    }
+    if b.enable_thinking {
+        let th = std.json.object()
+        th.push("type", .Str { value: "enabled" })
+        body.push("thinking", std.json.ObjectBuilder.finish(move th))
+    }
+    if b.reasoning_effort is .Some(effort) {
+        body.push("reasoning_effort", .Str { value: effort.clone() })
+    }
+    ChatRequest {
+        body: std.json.ObjectBuilder.finish(move body),
+        headers: build_session_headers(b.session_id, .None),
+        tool_mapping: move tool_mapping,
+    }
+}

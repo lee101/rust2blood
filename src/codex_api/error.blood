@@ -1,0 +1,457 @@
+
+pub const STRONG_SESSION_REQUIRED: str = "daybreak_red_strong_session_required"
+pub const STRONG_SESSION_GUIDANCE: str = "Sign in again with a passkey or SSO, then reconnect the app and retry."
+
+pub enum ApiError {
+    Transport(@codex-http-client@.http_errors.TransportError),
+    Api { status: u16, message: str },
+    Stream(str),
+    WebsocketMessageTooLarge,
+    ContentFilter,
+    ResponseIncomplete(@codex-protocol@.ResponseIncompleteError),
+    ContextWindowExceeded,
+    QuotaExceeded,
+    SpendLimitExceeded(@codex-protocol@.SpendLimitScope),
+    UsageNotIncluded,
+    SessionBudgetExceeded,
+    Retryable { message: str, retry_after: Option<@codex-http-client@.retry_after.RetryAfter> },
+    RateLimitExceeded { message: str, retry_after: Option<@codex-http-client@.retry_after.RetryAfter> },
+    RateLimit(str),
+    InvalidRequest { message: str },
+    AccessProgramNotEnabled { message: str },
+    StrongSessionRequired { message: str },
+    InvalidAudioInput { message: str, kind: @codex-protocol@.AudioInputErrorKind },
+    ModelNotFound { message: str, status: Option<u16>, subreason: Option<@codex-protocol@.CodexErrorSubreason> },
+    InvalidPrompt { message: str },
+    InferenceHookDenied { message: str },
+    ContentPolicyViolation { message: str, status: Option<u16> },
+    CyberPolicy { message: str, context: @codex-protocol@.CyberPolicyContext },
+    BioPolicy { message: str },
+    MisalignmentPolicyViolation { message: str, misalignment: Option<@codex-protocol@.MisalignmentErrorDetails> },
+    FlexUnavailable,
+    PolicyCapacityUnavailable { retry_after: Option<@codex-http-client@.retry_after.RetryAfter> },
+    ServerOverloaded { retry_after: Option<@codex-http-client@.retry_after.RetryAfter> },
+}
+
+priv fn http_status_reason(status: u16) -> str {
+    match status {
+        100 => "Continue",
+        101 => "Switching Protocols",
+        102 => "Processing",
+        103 => "Early Hints",
+        200 => "OK",
+        201 => "Created",
+        202 => "Accepted",
+        203 => "Non Authoritative Information",
+        204 => "No Content",
+        205 => "Reset Content",
+        206 => "Partial Content",
+        207 => "Multi-Status",
+        208 => "Already Reported",
+        226 => "IM Used",
+        300 => "Multiple Choices",
+        301 => "Moved Permanently",
+        302 => "Found",
+        303 => "See Other",
+        304 => "Not Modified",
+        305 => "Use Proxy",
+        307 => "Temporary Redirect",
+        308 => "Permanent Redirect",
+        400 => "Bad Request",
+        401 => "Unauthorized",
+        402 => "Payment Required",
+        403 => "Forbidden",
+        404 => "Not Found",
+        405 => "Method Not Allowed",
+        406 => "Not Acceptable",
+        407 => "Proxy Authentication Required",
+        408 => "Request Timeout",
+        409 => "Conflict",
+        410 => "Gone",
+        411 => "Length Required",
+        412 => "Precondition Failed",
+        413 => "Payload Too Large",
+        414 => "URI Too Long",
+        415 => "Unsupported Media Type",
+        416 => "Range Not Satisfiable",
+        417 => "Expectation Failed",
+        418 => "I'm a teapot",
+        421 => "Misdirected Request",
+        422 => "Unprocessable Entity",
+        423 => "Locked",
+        424 => "Failed Dependency",
+        425 => "Too Early",
+        426 => "Upgrade Required",
+        428 => "Precondition Required",
+        429 => "Too Many Requests",
+        431 => "Request Header Fields Too Large",
+        451 => "Unavailable For Legal Reasons",
+        500 => "Internal Server Error",
+        501 => "Not Implemented",
+        502 => "Bad Gateway",
+        503 => "Service Unavailable",
+        504 => "Gateway Timeout",
+        505 => "HTTP Version Not Supported",
+        506 => "Variant Also Negotiates",
+        507 => "Insufficient Storage",
+        508 => "Loop Detected",
+        510 => "Not Extended",
+        511 => "Network Authentication Required",
+        _ => "<unknown status code>",
+    }
+}
+
+priv fn format_status_code(status: u16) -> str {
+    "${status} ${http_status_reason(status)}"
+}
+
+priv fn format_rust_debug_str(s: str) -> str {
+    let hex: [u8] = [48, 49, 50, 51, 52, 53, 54, 55, 56, 57, 97, 98, 99, 100, 101, 102]
+    let out = std.bytes.Bytes.with_capacity(s.len() + 2)
+    out.push_byte(34)
+    let bytes = std.bytes.of_str(s)
+    for b in bytes {
+        match b {
+            34 => { out.push_byte(92); out.push_byte(34) },
+            92 => { out.push_byte(92); out.push_byte(92) },
+            9 => { out.push_byte(92); out.push_byte(116) },
+            10 => { out.push_byte(92); out.push_byte(110) },
+            13 => { out.push_byte(92); out.push_byte(114) },
+            0 => { out.push_byte(92); out.push_byte(48) },
+            _ => {
+                if b < 32 || b == 127 {
+                    let hi = ((b >> 4) & 15).to_u64()
+                    let lo = (b & 15).to_u64()
+                    out.push_byte(92); out.push_byte(117); out.push_byte(123)
+                    if hi > 0 { out.push_byte(hex[hi]) }
+                    out.push_byte(hex[lo])
+                    out.push_byte(125)
+                } else {
+                    out.push_byte(b)
+                }
+            },
+        }
+    }
+    out.push_byte(34)
+    std.bytes.Bytes.into_str(move out) ?? "\"\""
+}
+
+priv fn format_route_aware_error(r: @codex-http-client@.http_errors.RouteAwareRequestError) -> str {
+    match r {
+        .Policy(denied) => std.text.show(denied),
+        .Request(rf) => rf.reason.clone(),
+        .Route(msg) => msg.clone(),
+        .Build(msg) => msg.clone(),
+        .UnsupportedRedirectScheme(s) => "redirect target uses unsupported URL scheme: ${s}",
+        .TooManyRedirects => "too many redirects",
+        .Timeout => "timeout",
+    }
+}
+
+priv fn format_transport_error_display(t: @codex-http-client@.http_errors.TransportError) -> str {
+    match t {
+        .Policy(denied) => std.text.show(denied),
+        .Http { status, body, .. } => {
+            let body_dbg = match body {
+                .Some(s) => "Some(${format_rust_debug_str(s)})",
+                .None => "None",
+            }
+            "http ${format_status_code(status.to_u16())}: ${body_dbg}"
+        },
+        .RetryLimit => "retry limit reached",
+        .Timeout => "timeout",
+        .Connection(r) => "connection failed: ${format_route_aware_error(r)}",
+        .Network(msg) => "network error: ${msg}",
+        .Build(msg) => "request build error: ${msg}",
+        .ResponseTooLarge { max_bytes } => "response body exceeds the ${max_bytes} byte limit",
+    }
+}
+
+impl std.Show for ApiError {
+    fn show(err: Self, mut out: str) {
+        match err {
+            .Transport(t) => out.push(format_transport_error_display(t)),
+            .Api { status, message } => out.push("api error ${format_status_code(status)}: ${message}"),
+            .Stream(msg) => out.push("stream error: ${msg}"),
+            .WebsocketMessageTooLarge => out.push("websocket request exceeds the peer's message size limit"),
+            .ContentFilter => out.push("stream error: Incomplete response returned, reason: content_filter"),
+            .ResponseIncomplete(inc) => out.push(std.text.show(inc)),
+            .ContextWindowExceeded => out.push("context window exceeded"),
+            .QuotaExceeded => out.push("quota exceeded"),
+            .SpendLimitExceeded(_) => out.push("spend limit exceeded"),
+            .UsageNotIncluded => out.push("usage not included"),
+            .SessionBudgetExceeded => out.push("session budget exceeded"),
+            .Retryable { message, .. } => out.push("retryable error: ${message}"),
+            .RateLimitExceeded { message, .. } => out.push("rate limit exceeded: ${message}"),
+            .RateLimit(msg) => out.push("rate limit: ${msg}"),
+            .InvalidRequest { message } => out.push("invalid request: ${message}"),
+            .AccessProgramNotEnabled { message } => out.push(message),
+            .StrongSessionRequired { message } => out.push(message),
+            .InvalidAudioInput { message, .. } => out.push(message),
+            .ModelNotFound { message, .. } => out.push(message),
+            .InvalidPrompt { message } => out.push("invalid prompt: ${message}"),
+            .InferenceHookDenied { message } => out.push(message),
+            .ContentPolicyViolation { message, .. } => out.push(message),
+            .CyberPolicy { message, .. } => out.push("cyber policy: ${message}"),
+            .BioPolicy { message } => out.push("bio policy: ${message}"),
+            .MisalignmentPolicyViolation { message, .. } => out.push("misalignment policy violation: ${message}"),
+            .FlexUnavailable => out.push("Flex capacity unavailable."),
+            .PolicyCapacityUnavailable { .. } => out.push("policy-restricted capacity unavailable"),
+            .ServerOverloaded { .. } => out.push("server overloaded"),
+        }
+    }
+}
+
+pub fn ApiError.from_rate_limit_error(err: RateLimitError) -> ApiError {
+    .RateLimit(err.message.clone())
+}
+
+pub fn ApiError.from_auth_error(move err: AuthError) -> ApiError {
+    .Transport(AuthError.into_transport_error(move err))
+}
+
+priv fn parse_positive_f64(s: str) -> Option<f64> {
+    let n = std.num.parse_f64(s) catch { _ => return .None }
+    if is_finite_f64(n) && n > 0.0 { .Some(n) } else { .None }
+}
+
+/// Responses uses the same code and parameter for per-recording and combined
+/// limits. Only its exact combined-limit message permits dropping history.
+pub fn audio_input_error_kind(code: str, message: Option<str>) -> @codex-protocol@.AudioInputErrorKind {
+    if code != "audio_too_large" {
+        return .Recording
+    }
+    let msg = match message {
+        .Some(s) => trim_str(s),
+        .None => "",
+    }
+    match msg {
+        "The combined audio input is too large." => return .CombinedTooLarge,
+        "The audio input is too long." => return .RecordingTooLong,
+        "The audio input is too large." => return .Recording,
+        _ => {},
+    }
+    let dur_prefix = "Audio duration "
+    let dur_sep = " exceeds maximum duration of "
+    if msg.starts_with(dur_prefix) && msg.ends_with(".") {
+        let inner = msg[dur_prefix.len()..msg.len() - 1]
+        if (try std.text.split_once(inner, dur_sep)) is .Ok(pair) {
+            if parse_positive_f64(pair.before) is .Some(duration)
+                && parse_positive_f64(pair.after) is .Some(limit)
+                && duration > limit
+            {
+                return .RecordingTooLong
+            }
+        }
+    }
+    let size_prefix = "Audio must be less than "
+    let size_suffix = " MB in size."
+    if msg.starts_with(size_prefix) && msg.ends_with(size_suffix)
+        && msg.len() >= size_prefix.len() + size_suffix.len()
+    {
+        let inner = msg[size_prefix.len()..msg.len() - size_suffix.len()]
+        if parse_positive_f64(inner) is .Some(_) {
+            return .Recording
+        }
+    }
+    .UnknownSizeLimit
+}
+
+pub fn ApiError.bind_cyber_failure(
+    mut err: ApiError,
+    id: Option<std.json.Value>,
+    ambiguous: bool,
+) {
+    if err is .CyberPolicy { message, context } {
+        let parsed_id: Option<str> = match id {
+            .Some(.Str { value }) => {
+                if !trim_str(value).is_empty() { .Some(value.clone()) } else { .None }
+            },
+            _ => .None,
+        }
+        let had_id = id is .Some(_)
+        let no_parsed = parsed_id is .None
+        let next_ctx = context.clone()
+        next_ctx.response_id = move parsed_id
+        if ambiguous || (had_id && no_parsed) {
+            next_ctx.fallback = .None
+        }
+        err = .CyberPolicy { message: message.clone(), context: move next_ctx }
+    }
+}
+
+/// HTTP errors and status-bearing WebSocket errors have the same envelope.
+/// Preserve an explicit response ID so stale failures cannot look anonymous.
+pub fn parse_http_provider_error(body: std.json.Value, status: u16) -> Option<ApiError> {
+    let error_obj = json_field(body, "error")
+    let err = parse_terminal_provider_error(error_obj, .Some(status))?
+    let ambiguous = json_has_key(body, "daybreak_recovery") || json_has_key(body, "response")
+    err.bind_cyber_failure(json_field(body, "response_id"), ambiguous)
+    .Some(move err)
+}
+
+pub fn parse_terminal_provider_error(
+    error_opt: Option<std.json.Value>,
+    status: Option<u16>,
+) -> Option<ApiError> {
+    let .Some(error) = error_opt else { return .None }
+    let code = json_str_field(error, "code")?
+    let raw_msg = json_str_field(error, "message")
+    let message: Option<str> = match raw_msg {
+        .Some(s) => if !trim_str(s).is_empty() { .Some(s.clone()) } else { .None },
+        .None => .None,
+    }
+    let is_none = status is .None
+    let is_400 = status == .Some(400u16)
+    let is_403 = status == .Some(403u16)
+    let is_404 = status == .Some(404u16)
+    let is_429 = status == .Some(429u16)
+
+    match code {
+        "insufficient_quota" | "credit_balance_exhausted" => {
+            if is_none { return .Some(.QuotaExceeded) }
+            .None
+        },
+        "usage_not_included" => {
+            if is_none { return .Some(.UsageNotIncluded) }
+            .None
+        },
+        "invalid_prompt" => {
+            if is_none {
+                let m = raw_msg ?? "Invalid request."
+                return .Some(.InvalidPrompt { message: move m })
+            }
+            .None
+        },
+        "misalignment_policy_violation" => {
+            if is_none {
+                let m = message ?? "This request was blocked due to a misalignment policy violation."
+                let details: Option<@codex-protocol@.MisalignmentErrorDetails> = match json_field(error, "misalignment") {
+                    .Some(d) => try std.json.decode<@codex-protocol@.MisalignmentErrorDetails>(d.encode()),
+                    .None => .None,
+                }
+                return .Some(.MisalignmentPolicyViolation {
+                    message: move m,
+                    misalignment: move details,
+                })
+            }
+            .None
+        },
+        "api_key_spend_limit_exceeded" => {
+            if is_none || is_429 { return .Some(.SpendLimitExceeded(.ApiKey)) }
+            .None
+        },
+        "project_spend_limit_exceeded" => {
+            if is_none || is_429 { return .Some(.SpendLimitExceeded(.Project)) }
+            .None
+        },
+        "organization_spend_limit_exceeded" => {
+            if is_none || is_429 { return .Some(.SpendLimitExceeded(.Organization)) }
+            .None
+        },
+        "inference_hook_denied" => {
+            if is_none || is_403 {
+                let m = message ?? "Your workspace inference hook blocked this request."
+                return .Some(.InferenceHookDenied { message: move m })
+            }
+            .None
+        },
+        "context_length_exceeded" => {
+            if is_none || is_400 { return .Some(.ContextWindowExceeded) }
+            .None
+        },
+        "invalid_access_program" | "unsupported_access_program" => {
+            if is_none {
+                let m = message ?? "The requested access program cannot be used with this model."
+                return .Some(.InvalidRequest { message: move m })
+            }
+            .None
+        },
+        "content_policy_violation" => {
+            if is_none || is_400 {
+                let m = message ?? "The input was rejected by the content policy."
+                return .Some(.ContentPolicyViolation { message: move m, status })
+            }
+            .None
+        },
+        "cyber_policy" => {
+            if is_none || is_400 {
+                let m = message ?? "This request has been flagged for possible cybersecurity risk."
+                let fallback_val = json_str_field(error, "codex_cyber_fallback")
+                let has_recovery = json_has_key(error, "daybreak_recovery")
+                let fb: Option<@codex-protocol@.CyberFallbackPolicy> = if fallback_val == .Some(@codex-protocol@.CyberFallbackPolicy.DaybreakBlueV1.as_str()) && !has_recovery {
+                    .Some(.DaybreakBlueV1)
+                } else {
+                    .None
+                }
+                return .Some(.CyberPolicy {
+                    message: move m,
+                    context: @codex-protocol@.CyberPolicyContext {
+                        fallback: fb,
+                        response_id: .None,
+                        resolved_program: .None,
+                        token_usage: .None,
+                    },
+                })
+            }
+            .None
+        },
+        "bio_policy" => {
+            if is_none {
+                let m = message ?? "This content was flagged for possible biological risk."
+                return .Some(.BioPolicy { message: move m })
+            }
+            .None
+        },
+        "daybreak_red_strong_session_required" => {
+            if is_none {
+                let m = message ?? STRONG_SESSION_GUIDANCE
+                return .Some(.StrongSessionRequired { message: move m })
+            }
+            .None
+        },
+        "access_program_not_enabled" => {
+            if is_none {
+                let m = message ?? "The requested access program is not enabled."
+                return .Some(.AccessProgramNotEnabled { message: move m })
+            }
+            .None
+        },
+        "budget_reached" => {
+            if is_none || is_400 { return .Some(.SessionBudgetExceeded) }
+            .None
+        },
+        "audio_too_large"
+        | "audio_too_short"
+        | "invalid_audio"
+        | "invalid_audio_data"
+        | "invalid_audio_format"
+        | "missing_audio_sample_rate" => {
+            if is_none || is_400 {
+                let kind = audio_input_error_kind(code, message)
+                let m = message ?? "Invalid audio input."
+                return .Some(.InvalidAudioInput { message: move m, kind })
+            }
+            .None
+        },
+        "flex_unavailable" => {
+            if is_none || is_429 { return .Some(.FlexUnavailable) }
+            .None
+        },
+        "model_not_found" => {
+            if is_none || is_400 || is_403 || is_404 {
+                let m = message ?? code.clone()
+                let sub: Option<@codex-protocol@.CodexErrorSubreason> = if is_400
+                    && json_str_field(error, "subreason") == .Some("model_not_in_accessible_catalog")
+                {
+                    .Some(.ModelNotInAccessibleCatalog)
+                } else {
+                    .None
+                }
+                return .Some(.ModelNotFound { message: move m, status, subreason: sub })
+            }
+            .None
+        },
+        _ => .None,
+    }
+}

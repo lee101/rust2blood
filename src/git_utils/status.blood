@@ -1,0 +1,137 @@
+/// The HEAD and worktree changes observed by the same Git status command.
+@derive(std.Eq, std.Json)
+pub struct GitWorktreeStatus {
+    pub head_commit_hash: Option<@codex-protocol@.GitSha>
+    pub has_changes: bool
+}
+
+priv const MAX_PROBE_DIRECTORIES: u64 = 4
+
+/// Reports repository changes without inspecting uncommitted submodule contents.
+pub fn get_has_changes_in_repo(cwd: str, repo_root: str) -> Option<bool> needs { std.sys.Env, std.sys.Fs, std.sys.Process } {
+    let status = get_worktree_status_in_repo(cwd, repo_root)?
+    .Some(status.has_changes)
+}
+
+/// Reads HEAD and worktree changes together, skipping uncommitted submodule contents.
+pub fn get_worktree_status_in_repo(cwd: str, _repo_root: str) -> Option<GitWorktreeStatus> needs { std.sys.Env, std.sys.Fs, std.sys.Process } {
+    let fsmonitor = detect_local_fsmonitor_override("git", cwd)
+    let .Some(output) = run_git_command_with_timeout_from(
+        "git",
+        [
+            "status",
+            "--porcelain=v2",
+            "--branch",
+            "--no-ahead-behind",
+            "--ignore-submodules=dirty",
+        ],
+        cwd,
+        fsmonitor,
+    ) else {
+        return .None
+    }
+    if !exit_success(output.status) { return .None }
+    parse_worktree_status(output.stdout)
+}
+
+priv struct ProbeDir {
+    modified_ns: i64
+    name: str
+}
+
+/// Returns a positive change observation from a few recently modified root directories.
+/// A clean, failed, or incomplete probe cannot establish that the complete worktree is
+/// clean and returns `None`.
+pub fn probe_worktree_changes(cwd: str, repo_root: str) -> Option<(str, GitWorktreeStatus)> needs { std.sys.Env, std.sys.Fs, std.sys.Process } {
+    let entries = std.sys.Fs.list(repo_root) catch { _ => { return .None } }
+    let dirs = Vec.new<ProbeDir>()
+    for entry in entries {
+        if entry.name == ".git" { continue }
+        if !(entry.kind is .Dir) { continue }
+        let full = std.path.join(repo_root, entry.name)
+        let st = std.sys.Fs.stat(full) catch { _ => { continue } }
+        dirs.push(ProbeDir { modified_ns: st.modified.ns, name: entry.name.clone() })
+    }
+    if dirs.is_empty() { return .None }
+
+    // Sort descending by mtime (then descending by name to match Rust BinaryHeap<Reverse<(mtime, name)>> top-K)
+    std.slice.sort_by(mut dirs, |a, b| {
+        if a.modified_ns != b.modified_ns {
+            b.modified_ns.cmp(a.modified_ns)
+        } else {
+            b.name.cmp(a.name)
+        }
+    })
+    let count = if dirs.len() < MAX_PROBE_DIRECTORIES { dirs.len() } else { MAX_PROBE_DIRECTORIES }
+
+    let args = Vec.with_capacity<str>(6 + count)
+    args.push("status")
+    args.push("--porcelain=v2")
+    args.push("--branch")
+    args.push("--no-ahead-behind")
+    args.push("--ignore-submodules=dirty")
+    args.push("--")
+    for i in 0..count {
+        let name = dirs[i].name
+        args.push(":(top,literal)$name")
+    }
+
+    let fsmonitor = detect_local_fsmonitor_override("git", cwd)
+    let .Some(output) = run_git_command_with_timeout_from("git", args, cwd, fsmonitor) else {
+        return .None
+    }
+    if !exit_success(output.status) { return .None }
+    let status = parse_worktree_status(output.stdout)?
+    if !status.has_changes { return .None }
+    .Some((repo_root.clone(), move status))
+}
+
+priv fn is_ascii_hex_byte(b: u8) -> bool {
+    (b >= 48 && b <= 57) || (b >= 65 && b <= 70) || (b >= 97 && b <= 102)
+}
+
+priv fn parse_worktree_status(output: [u8]) -> Option<GitWorktreeStatus> {
+    if output.len == 0 || output[output.len - 1] != 10u8 {
+        return .None
+    }
+    let body = output[0..output.len - 1]
+    let oid_prefix = str_to_bytes_vec("# branch.oid ")
+    let initial_val = str_to_bytes_vec("(initial)")
+    let oid_bytes: Option<Vec<u8>> = .None
+    let has_changes = false
+
+    let start: u64 = 0
+    for i in 0..body.len + 1 {
+        if i == body.len || body[i] == 10u8 {
+            let line_end = if i > start && body[i - 1] == 13u8 { i - 1 } else { i }
+            let line = body[start..line_end]
+            if bytes_starts_with(line, oid_prefix) {
+                if oid_bytes is .Some(_) { return .None }
+                oid_bytes = .Some(clone_bytes_slice(line[oid_prefix.len()..line.len]))
+            } else if line.len >= 2 && line[0] == 35 && line[1] == 32 {
+                // '# ' header line
+            } else if line.len >= 2 && line[1] == 32 && (line[0] == 49 || line[0] == 50 || line[0] == 117 || line[0] == 63) {
+                // '1 ', '2 ', 'u ', '? '
+                has_changes = true
+            } else {
+                return .None
+            }
+            start = i + 1
+        }
+    }
+
+    let .Some(oid) = oid_bytes else { return .None }
+    let head_commit_hash: Option<@codex-protocol@.GitSha> = if bytes_eq(oid, initial_val) {
+        .None
+    } else if oid.len() == 40 || oid.len() == 64 {
+        for b in oid {
+            if !is_ascii_hex_byte(b) { return .None }
+        }
+        let s = std.text.from_utf8_slice(oid) catch { _ => { return .None } }
+        .Some(@codex-protocol@.GitSha.new(s))
+    } else {
+        return .None
+    }
+
+    .Some(GitWorktreeStatus { head_commit_hash, has_changes })
+}

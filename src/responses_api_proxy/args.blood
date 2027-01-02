@@ -1,0 +1,178 @@
+
+pub const OPENAI_RESPONSES_URL: str = "https://api.openai.com/v1/responses"
+pub const OPENAI_TOKEN_URL: str = "https://auth.openai.com/oauth/token"
+
+@derive(std.Eq)
+pub enum ProxyError {
+    InvalidArgs(str),
+    Auth(str),
+    Io(str),
+    Upstream(str),
+    Protocol(str),
+}
+
+pub fn ProxyError.message(e: ProxyError) -> str {
+    match e {
+        .InvalidArgs(m) => m.clone(),
+        .Auth(m) => m.clone(),
+        .Io(m) => m.clone(),
+        .Upstream(m) => m.clone(),
+        .Protocol(m) => m.clone(),
+    }
+}
+
+@derive(std.Eq, std.Json)
+pub struct ServerInfo {
+    pub port: u16
+    pub pid: u32
+}
+
+@derive(std.Eq)
+pub struct Args {
+    pub port: Option<u16> = .None
+    pub server_info: Option<str> = .None
+    pub http_shutdown: bool = false
+    pub upstream_url: str = OPENAI_RESPONSES_URL
+    pub dump_dir: Option<str> = .None
+    pub github_oidc: bool = false
+    pub oidc_audience: Option<str> = .None
+    pub identity_provider_id: Option<str> = .None
+    pub service_account_id: Option<str> = .None
+    pub github_oidc_request_url: Option<str> = .None
+}
+
+priv fn parse_u16_arg(raw: str) -> Option<u16> {
+    if raw.is_empty() || raw.len() > 5 { return .None }
+    let n: u64 = 0
+    for i in 0u64..raw.len() {
+        let b = raw.byte(i)
+        if b < 48 || b > 57 { return .None }
+        n = n * 10 + (b - 48).to_u64()
+        if n > 65535 { return .None }
+    }
+    .Some(n.to_u16())
+}
+
+priv fn next_arg_value(argv: [str], i: u64, flag: str, inline_val: Option<str>) -> (str, u64) fails { ProxyError } {
+    if inline_val is .Some(v) { return (v.clone(), i) }
+    if i + 1 >= argv.len() { fail .InvalidArgs("missing value for $flag") }
+    (argv[i + 1].clone(), i + 1)
+}
+
+pub fn required_nonempty(value: Option<str>, name: str) -> str fails { ProxyError } {
+    let .Some(v) = value else {
+        fail .Auth("workload identity requires a nonempty $name")
+    }
+    if v.trim().is_empty() {
+        fail .Auth("workload identity requires a nonempty $name")
+    }
+    v.clone()
+}
+
+/// Parse CLI arguments matching `codex-responses-api-proxy`'s clap `Args`.
+/// `argv` includes the program name at index 0.
+pub fn Args.parse(argv: [str]) -> Args fails { ProxyError } {
+    let args = Args {}
+    let saw_port = false
+    let saw_server_info = false
+    let saw_upstream = false
+    let saw_dump_dir = false
+    let saw_audience = false
+    let saw_provider = false
+    let saw_sa = false
+    let saw_req_url = false
+    let i: u64 = 1
+    while i < argv.len() {
+        let tok = argv[i]
+        if !tok.starts_with("--") {
+            fail .InvalidArgs("unexpected argument: $tok")
+        }
+        let name = tok.clone()
+        let inline_val: Option<str> = .None
+        if (try std.text.split_once(tok, "=")) is .Ok(pair) {
+            name = pair.before.clone()
+            inline_val = .Some(pair.after.clone())
+        }
+        match name {
+            "--port" => {
+                if saw_port { fail .InvalidArgs("duplicate --port") }
+                saw_port = true
+                let (val, ni) = next_arg_value(argv, i, "--port", inline_val)?
+                i = ni
+                let .Some(p) = parse_u16_arg(val) else { fail .InvalidArgs("invalid --port") }
+                args.port = .Some(p)
+            },
+            "--server-info" => {
+                if saw_server_info { fail .InvalidArgs("duplicate --server-info") }
+                saw_server_info = true
+                let (val, ni) = next_arg_value(argv, i, "--server-info", inline_val)?
+                i = ni
+                args.server_info = .Some(move val)
+            },
+            "--http-shutdown" => {
+                if inline_val is .Some(_) { fail .InvalidArgs("--http-shutdown takes no value") }
+                args.http_shutdown = true
+            },
+            "--upstream-url" => {
+                if saw_upstream { fail .InvalidArgs("duplicate --upstream-url") }
+                saw_upstream = true
+                let (val, ni) = next_arg_value(argv, i, "--upstream-url", inline_val)?
+                i = ni
+                args.upstream_url = move val
+            },
+            "--dump-dir" => {
+                if saw_dump_dir { fail .InvalidArgs("duplicate --dump-dir") }
+                saw_dump_dir = true
+                let (val, ni) = next_arg_value(argv, i, "--dump-dir", inline_val)?
+                i = ni
+                args.dump_dir = .Some(move val)
+            },
+            "--github-oidc" => {
+                if inline_val is .Some(_) { fail .InvalidArgs("--github-oidc takes no value") }
+                args.github_oidc = true
+            },
+            "--oidc-audience" => {
+                if saw_audience { fail .InvalidArgs("duplicate --oidc-audience") }
+                saw_audience = true
+                let (val, ni) = next_arg_value(argv, i, "--oidc-audience", inline_val)?
+                i = ni
+                args.oidc_audience = .Some(move val)
+            },
+            "--identity-provider-id" => {
+                if saw_provider { fail .InvalidArgs("duplicate --identity-provider-id") }
+                saw_provider = true
+                let (val, ni) = next_arg_value(argv, i, "--identity-provider-id", inline_val)?
+                i = ni
+                args.identity_provider_id = .Some(move val)
+            },
+            "--service-account-id" => {
+                if saw_sa { fail .InvalidArgs("duplicate --service-account-id") }
+                saw_sa = true
+                let (val, ni) = next_arg_value(argv, i, "--service-account-id", inline_val)?
+                i = ni
+                args.service_account_id = .Some(move val)
+            },
+            "--github-oidc-request-url" => {
+                if saw_req_url { fail .InvalidArgs("duplicate --github-oidc-request-url") }
+                saw_req_url = true
+                let (val, ni) = next_arg_value(argv, i, "--github-oidc-request-url", inline_val)?
+                i = ni
+                args.github_oidc_request_url = .Some(move val)
+            },
+            _ => fail .InvalidArgs("unknown argument: $name"),
+        }
+        i += 1
+    }
+    if args.github_oidc {
+        if args.oidc_audience is .None { fail .InvalidArgs("--github-oidc requires --oidc-audience") }
+        if args.identity_provider_id is .None { fail .InvalidArgs("--github-oidc requires --identity-provider-id") }
+        if args.service_account_id is .None { fail .InvalidArgs("--github-oidc requires --service-account-id") }
+        if args.github_oidc_request_url is .None { fail .InvalidArgs("--github-oidc requires --github-oidc-request-url") }
+    } else {
+        if args.oidc_audience is .Some(_) { fail .InvalidArgs("--oidc-audience requires --github-oidc") }
+        if args.identity_provider_id is .Some(_) { fail .InvalidArgs("--identity-provider-id requires --github-oidc") }
+        if args.service_account_id is .Some(_) { fail .InvalidArgs("--service-account-id requires --github-oidc") }
+        if args.github_oidc_request_url is .Some(_) { fail .InvalidArgs("--github-oidc-request-url requires --github-oidc") }
+    }
+    move args
+}

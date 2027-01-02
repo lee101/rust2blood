@@ -1,0 +1,552 @@
+
+// Root request preparation, including legacy source matching and omission notices.
+
+priv const ROOT_CONTEXT_WINDOW: u64 = 3
+priv const MAX_ROOT_MESSAGE_TOKENS: u64 = 900
+priv const MAX_ROOT_MESSAGES: u64 = 16
+
+@derive(std.Eq, std.Json)
+pub struct RootMessageCandidate {
+    pub order: Option<@codex-history@.RetainedContextOrder> = .None,
+    pub message: GuardianRootMessage,
+}
+
+@derive(std.Eq)
+pub enum RootAssistantContent {
+    Text(Vec<@codex-protocol@.ContentItem>),
+    DeliveredCall { call_id: str },
+}
+
+@derive(std.Eq)
+pub struct RootAssistantCandidate {
+    pub message_id: Option<str> = .None,
+    pub order: Option<@codex-history@.RetainedContextOrder> = .None,
+    pub content: RootAssistantContent,
+}
+
+@derive(std.Eq)
+pub struct RootRetainedAssistant {
+    pub order: @codex-history@.RetainedContextOrder,
+    pub message: @codex-history@.RetainedUserMessage,
+    pub standalone_eligible: bool,
+}
+
+@derive(std.Eq)
+pub struct RootDeliveredMessage {
+    pub call_id: str,
+    pub text: str,
+}
+
+@derive(std.Eq)
+pub struct RootConversationCandidates {
+    pub user_messages: Vec<RootMessageCandidate> = [],
+    pub assistant_messages: Vec<RootAssistantCandidate> = [],
+    pub retained_assistants: Vec<RootRetainedAssistant> = [],
+    pub delivered_messages: Vec<RootDeliveredMessage> = [],
+    pub retained_user_sources: Vec<@codex-history@.RetainedUserMessage> = [],
+    pub latest_user_turn_id: Option<str> = .None,
+    pub missing_root_instructions: bool = false,
+    pub missing_assistant_context: bool = false,
+    pub missing_verified_answers: bool = false,
+}
+
+@derive(std.Eq)
+pub struct PreparedRootContext {
+    pub messages: Vec<GuardianRootMessage> = [],
+    pub missing_root_instructions: bool = false,
+    pub handoff_selection: Option<Vec<u64>> = .None,
+    pub latest_user_turn_id: Option<str> = .None,
+}
+
+@derive(std.Eq, std.Json)
+pub struct PreparedRootCandidates {
+    pub messages: Vec<RootMessageCandidate> = [],
+    pub legacy_messages: Vec<GuardianRootMessage> = [],
+    pub missing_root_instructions: bool = false,
+    pub missing_verified_answers: bool = false,
+    pub missing_assistant_context: bool = false,
+    pub latest_user_turn_id: Option<str> = .None,
+}
+
+@derive(std.Eq)
+pub struct RootConversationInput {
+    priv fixed: PreparedRootContext,
+    priv boundaries: Vec<@codex-history@.RetainedContextOrder>,
+    priv elastic: Option<PreparedRootCandidates>,
+}
+
+pub fn RootConversationInput.new(
+    fixed: PreparedRootCandidates,
+    boundaries: Vec<@codex-history@.RetainedContextOrder>,
+    elastic: Option<PreparedRootCandidates>,
+) -> RootConversationInput {
+    let fixed_ctx = select_root_context(move fixed.clone(), boundaries, .Fixed)
+    RootConversationInput {
+        fixed: move fixed_ctx,
+        boundaries: boundaries.clone(),
+        elastic: elastic.clone(),
+    }
+}
+
+priv fn is_root_assistant_msg(msg: GuardianRootMessage) -> bool {
+    msg is .Assistant(_) || msg is .UnorderedAssistant(_)
+}
+
+pub fn RootConversationInput.assistant_excerpt(input: RootConversationInput) -> Option<Vec<GuardianRootMessage>> {
+    let has_asst = false
+    for m in input.fixed.messages {
+        if is_root_assistant_msg(m) { has_asst = true; break }
+    }
+    if !has_asst { return .None }
+    let out = Vec.new<GuardianRootMessage>()
+    for m in input.fixed.messages {
+        if is_root_assistant_msg(m) || m == .IncompleteAssistantContext {
+            out.push(m.clone())
+        }
+    }
+    .Some(move out)
+}
+
+pub fn RootConversationInput.prepare(input: RootConversationInput, budgeting: ContextBudgeting) -> PreparedRootContext {
+    match budgeting {
+        .Fixed => input.fixed.clone(),
+        .Elastic => {
+            if input.elastic is .Some(cands) {
+                select_root_context(cands.clone(), input.boundaries, .Elastic)
+            } else {
+                input.fixed.clone()
+            }
+        },
+    }
+}
+
+priv fn cmp_opt_order_none_first(
+    a: Option<@codex-history@.RetainedContextOrder>,
+    b: Option<@codex-history@.RetainedContextOrder>,
+) -> std.Ordering {
+    match (a, b) {
+        (.None, .None) => .Equal,
+        (.None, .Some(_)) => .Less,
+        (.Some(_), .None) => .Greater,
+        (.Some(x), .Some(y)) => @codex-history@.RetainedContextOrder.cmp(x, y),
+    }
+}
+
+priv fn cmp_opt_order_none_last(
+    a: Option<@codex-history@.RetainedContextOrder>,
+    b: Option<@codex-history@.RetainedContextOrder>,
+) -> std.Ordering {
+    match (a, b) {
+        (.None, .None) => .Equal,
+        (.None, .Some(_)) => .Greater,
+        (.Some(_), .None) => .Less,
+        (.Some(x), .Some(y)) => @codex-history@.RetainedContextOrder.cmp(x, y),
+    }
+}
+
+priv fn order_le(
+    a: @codex-history@.RetainedContextOrder,
+    b: @codex-history@.RetainedContextOrder,
+) -> bool {
+    !(@codex-history@.RetainedContextOrder.cmp(a, b) is .Greater)
+}
+
+priv fn select_root_handoff_indices(
+    messages: [RootMessageCandidate],
+    boundaries: [@codex-history@.RetainedContextOrder],
+) -> Option<Vec<u64>> {
+    let selected = Set.new<u64>()
+    for boundary in boundaries {
+        let taken: u64 = 0
+        let i = messages.len()
+        while i > 0 && taken < ROOT_CONTEXT_WINDOW {
+            i -= 1
+            if messages[i].message is .UserInput(_) { continue }
+            if messages[i].order is .Some(ord) {
+                if order_le(ord, boundary) {
+                    selected.insert(i)
+                    taken += 1
+                }
+            }
+        }
+    }
+    if !selected.is_empty() {
+        let taken: u64 = 0
+        let i = messages.len()
+        while i > 0 && taken < ROOT_CONTEXT_WINDOW {
+            i -= 1
+            if messages[i].order is .Some(_) && !(messages[i].message is .UserInput(_)) {
+                selected.insert(i)
+                taken += 1
+            }
+        }
+        for idx in 0..messages.len() {
+            if messages[idx].order is .None
+                || (messages[idx].message is .User(_))
+                || (messages[idx].message is .UserInput(_))
+            {
+                selected.insert(idx)
+            }
+        }
+    }
+    if selected.is_empty() { return .None }
+    let sorted = Vec.new<u64>()
+    for idx in 0..messages.len() {
+        if selected.contains(idx) { sorted.push(idx) }
+    }
+    .Some(move sorted)
+}
+
+priv struct PreparedRootAssistants {
+    messages: Vec<RootMessageCandidate>,
+    missing_context: bool,
+}
+
+priv struct LiveRootMessage {
+    source_id: Option<str>,
+    candidate: RootMessageCandidate,
+}
+
+priv fn root_retained_assistant(
+    message: @codex-history@.RetainedUserMessage,
+    budgeting: ContextBudgeting,
+) -> Option<str> {
+    match budgeting {
+        .Fixed => {
+            if retained_assistant_message(message) is .Some(_) {
+                .Some(message.text.clone())
+            } else {
+                .None
+            }
+        },
+        .Elastic => if message.complete { .Some(message.text.clone()) } else { .None },
+    }
+}
+
+priv fn prepare_root_assistant_messages(
+    assistant_messages: [RootAssistantCandidate],
+    retained_assistants: [RootRetainedAssistant],
+    delivered_messages: [RootDeliveredMessage],
+    initial_missing_assistant_context: bool,
+    budgeting: ContextBudgeting,
+) -> PreparedRootAssistants {
+    let missing_assistant_context = initial_missing_assistant_context
+    let delivered = Map.new<str, str>()
+    for idx in 0..delivered_messages.len() {
+        if budgeting == .Fixed && idx >= MAX_ROOT_MESSAGES { break }
+        delivered.insert(delivered_messages[idx].call_id.clone(), delivered_messages[idx].text.clone())
+    }
+
+    let live = Vec.new<LiveRootMessage>()
+    for source in assistant_messages {
+        let maybe_text: Option<str> = match source.content {
+            .Text(content) => {
+                let joined = ""
+                for it in content {
+                    match it {
+                        .InputText { text } => joined.push(text),
+                        .OutputText { text, .. } => joined.push(text),
+                        _ => {},
+                    }
+                }
+                .Some(move joined)
+            },
+            .DeliveredCall { call_id } => {
+                match delivered.get_view(call_id) {
+                    .Some(t) => .Some(t.to_owned()),
+                    .None => .None,
+                }
+            },
+        }
+        let .Some(raw_text) = move maybe_text else { continue }
+
+        let matched_retained: Option<RootRetainedAssistant> = .None
+        if source.message_id is .Some(mid) {
+            for r in retained_assistants {
+                if r.message.message_id == .Some(mid.clone()) {
+                    matched_retained = .Some(r.clone())
+                    break
+                }
+            }
+        }
+        let order: Option<@codex-history@.RetainedContextOrder> = match matched_retained {
+            .Some(r) => .Some(r.order),
+            .None => source.order,
+        }
+        let final_text: str = ""
+        let from_retained = false
+        if matched_retained is .Some(r) {
+            if root_retained_assistant(r.message, budgeting) is .Some(t) {
+                final_text = move t
+                from_retained = true
+            }
+        }
+        if !from_retained {
+            match budgeting {
+                .Fixed => {
+                    let bounded = truncate_text(raw_text, MAX_ROOT_MESSAGE_TOKENS)
+                    if matched_retained is .Some(_) && bounded.len() < raw_text.len() {
+                        missing_assistant_context = true
+                    }
+                    final_text = move bounded
+                },
+                .Elastic => {
+                    final_text = move raw_text
+                },
+            }
+        }
+        let msg: GuardianRootMessage = if order is .Some(_) {
+            .Assistant(move final_text)
+        } else {
+            .UnorderedAssistant(move final_text)
+        }
+        live.push(LiveRootMessage {
+            source_id: source.message_id.clone(),
+            candidate: RootMessageCandidate { order, message: move msg },
+        })
+    }
+
+    let messages = Vec.new<RootMessageCandidate>()
+    for source in retained_assistants {
+        if !source.standalone_eligible { continue }
+        let in_live = false
+        if source.message.message_id is .Some(mid) {
+            for lm in live {
+                if lm.source_id == .Some(mid.clone()) {
+                    in_live = true
+                    break
+                }
+            }
+        }
+        if in_live { continue }
+        if root_retained_assistant(source.message, budgeting) is .Some(t) {
+            messages.push(RootMessageCandidate {
+                order: .Some(source.order),
+                message: .Assistant(move t),
+            })
+        } else {
+            missing_assistant_context = true
+        }
+    }
+    for lm in move live {
+        messages.push(move lm.candidate)
+    }
+    PreparedRootAssistants {
+        messages: move messages,
+        missing_context: missing_assistant_context,
+    }
+}
+
+priv struct IndexedRootCandidate {
+    orig_index: u64,
+    cand: RootMessageCandidate,
+}
+
+priv fn stable_sort_root_candidates(
+    move items: Vec<RootMessageCandidate>,
+    none_last: bool,
+) -> Vec<RootMessageCandidate> {
+    let indexed = Vec.with_capacity<IndexedRootCandidate>(items.len())
+    let idx: u64 = 0
+    for c in move items {
+        indexed.push(IndexedRootCandidate { orig_index: idx, cand: move c })
+        idx += 1
+    }
+    indexed.sort_by(|a: IndexedRootCandidate, b: IndexedRootCandidate| -> std.Ordering {
+        let ord = if none_last {
+            cmp_opt_order_none_last(a.cand.order, b.cand.order)
+        } else {
+            cmp_opt_order_none_first(a.cand.order, b.cand.order)
+        }
+        if !(ord is .Equal) { return ord }
+        if a.orig_index < b.orig_index { .Less } else if a.orig_index > b.orig_index { .Greater } else { .Equal }
+    })
+    let out = Vec.with_capacity<RootMessageCandidate>(indexed.len())
+    for row in move indexed { out.push(move row.cand) }
+    move out
+}
+
+pub fn prepare_root_candidates(
+    input: RootConversationCandidates,
+    legacy_candidates: [@codex-history@.RetainedUserMessage],
+    budgeting: ContextBudgeting,
+) -> PreparedRootCandidates {
+    let missing_root_instructions = input.missing_root_instructions
+    let missing_verified_answers = input.missing_verified_answers
+
+    let messages = Vec.new<RootMessageCandidate>()
+    for candidate in input.user_messages {
+        if candidate.message is .UserInput(text) {
+            if budgeting == .Fixed && !answer_fits(text.len()) {
+                continue
+            }
+        }
+        let msg: GuardianRootMessage = match candidate.message {
+            .User(text) => {
+                if budgeting == .Fixed {
+                    .User(truncate_text(text, MAX_ROOT_MESSAGE_TOKENS))
+                } else {
+                    .User(text.clone())
+                }
+            },
+            other => other.clone(),
+        }
+        messages.push(RootMessageCandidate { order: candidate.order, message: move msg })
+    }
+    if messages.len() != input.user_messages.len() {
+        missing_verified_answers = true
+    }
+
+    let legacy_capacity = std.u64.saturating_sub(MAX_ROOT_MESSAGES, messages.len())
+    let legacy_messages = Vec.new<GuardianRootMessage>()
+    let latest_legacy_turn_id: Option<str> = .None
+    if missing_root_instructions && (budgeting == .Elastic || legacy_capacity > 0) {
+        for candidate in legacy_candidates {
+            let retained_text = truncate_text(candidate.text, MAX_ROOT_MESSAGE_TOKENS)
+            let already_retained = false
+            for src in input.retained_user_sources {
+                if src.message_id is .Some(sid) {
+                    if candidate.message_id == .Some(sid.clone()) {
+                        already_retained = true
+                        break
+                    }
+                } else if candidate.turn_id == src.turn_id && retained_text == src.text {
+                    already_retained = true
+                    break
+                }
+            }
+            if already_retained { continue }
+            let text = match budgeting {
+                .Fixed => move retained_text,
+                .Elastic => candidate.text.clone(),
+            }
+            latest_legacy_turn_id = if !candidate.turn_id.is_empty() {
+                .Some(candidate.turn_id.clone())
+            } else {
+                .None
+            }
+            legacy_messages.push(.User(move text))
+            if budgeting == .Fixed && legacy_messages.len() > legacy_capacity {
+                let _ = try legacy_messages.remove(0)
+            }
+        }
+    }
+
+    let assistants = prepare_root_assistant_messages(
+        input.assistant_messages,
+        input.retained_assistants,
+        input.delivered_messages,
+        input.missing_assistant_context,
+        budgeting,
+    )
+    for m in move assistants.messages {
+        messages.push(move m)
+    }
+    messages = stable_sort_root_candidates(move messages, false)
+
+    let latest_turn: Option<str> = match input.latest_user_turn_id {
+        .Some(t) => .Some(t.clone()),
+        .None => move latest_legacy_turn_id,
+    }
+    PreparedRootCandidates {
+        messages: move messages,
+        legacy_messages: move legacy_messages,
+        missing_root_instructions,
+        missing_verified_answers,
+        missing_assistant_context: assistants.missing_context,
+        latest_user_turn_id: move latest_turn,
+    }
+}
+
+priv fn select_root_context(
+    move candidates: PreparedRootCandidates,
+    boundaries: [@codex-history@.RetainedContextOrder],
+    budgeting: ContextBudgeting,
+) -> PreparedRootContext {
+    let messages = move candidates.messages
+    let legacy_messages = move candidates.legacy_messages
+    let missing_root_instructions = candidates.missing_root_instructions
+    let missing_verified_answers = candidates.missing_verified_answers
+    let missing_assistant_context = candidates.missing_assistant_context
+    let latest_user_turn_id = move candidates.latest_user_turn_id
+
+    let handoff_selection: Option<Vec<u64>> = match budgeting {
+        .Fixed => select_root_handoff_indices(messages, boundaries),
+        .Elastic => .None,
+    }
+    if handoff_selection is .Some(selected) {
+        let sel_set = Set.new<u64>()
+        for idx in selected { sel_set.insert(idx) }
+        let kept = Vec.with_capacity<RootMessageCandidate>(selected.len())
+        for idx in 0..messages.len() {
+            if sel_set.contains(idx) {
+                kept.push(messages[idx].clone())
+            } else if is_root_assistant_msg(messages[idx].message) {
+                missing_assistant_context = true
+            }
+        }
+        messages = move kept
+    }
+
+    let removed = match budgeting {
+        .Fixed => std.u64.saturating_sub(messages.len(), MAX_ROOT_MESSAGES),
+        .Elastic => 0u64,
+    }
+    for i in 0..removed {
+        if messages[i].message is .User(_) || messages[i].message is .UserInput(_) {
+            missing_root_instructions = true
+        }
+        if is_root_assistant_msg(messages[i].message) {
+            missing_assistant_context = true
+        }
+    }
+    if removed > 0 {
+        let tail = Vec.with_capacity<RootMessageCandidate>(messages.len() - removed)
+        for i in removed..messages.len() {
+            tail.push(messages[i].clone())
+        }
+        messages = move tail
+    }
+
+    messages = stable_sort_root_candidates(move messages, true)
+
+    if budgeting == .Fixed {
+        let max_legacy = std.u64.saturating_sub(MAX_ROOT_MESSAGES, messages.len())
+        let drop_n = std.u64.saturating_sub(legacy_messages.len(), max_legacy)
+        if drop_n > 0 {
+            let kept_leg = Vec.with_capacity<GuardianRootMessage>(legacy_messages.len() - drop_n)
+            for i in drop_n..legacy_messages.len() {
+                kept_leg.push(legacy_messages[i].clone())
+            }
+            legacy_messages = move kept_leg
+        }
+    }
+
+    let final_msgs = Vec.with_capacity<GuardianRootMessage>(messages.len() + 4)
+    for m in move messages { final_msgs.push(move m.message) }
+    if missing_assistant_context {
+        let _ = try final_msgs.insert(0, .IncompleteAssistantContext)
+    }
+    if missing_verified_answers {
+        let _ = try final_msgs.insert(0, .IncompleteVerifiedAnswers)
+    }
+    if missing_root_instructions {
+        let _ = try final_msgs.insert(0, .IncompleteRootInstructions)
+    }
+    let _ = try final_msgs.insert(0, .RetainedContextScope)
+
+    if !legacy_messages.is_empty() {
+        let combined = Vec.with_capacity<GuardianRootMessage>(legacy_messages.len() + final_msgs.len() + 1)
+        combined.push(.LegacyContextScope)
+        for m in move legacy_messages { combined.push(move m) }
+        for m in move final_msgs { combined.push(move m) }
+        final_msgs = move combined
+    }
+
+    PreparedRootContext {
+        messages: move final_msgs,
+        missing_root_instructions,
+        handoff_selection: move handoff_selection,
+        latest_user_turn_id: move latest_user_turn_id,
+    }
+}

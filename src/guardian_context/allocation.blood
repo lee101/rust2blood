@@ -1,0 +1,633 @@
+
+// Funds fixed section minimums and scales only the headroom up to section maxima.
+
+priv const MESSAGE_ID_PREFIX: str = "msg"
+priv const ID_FIELD_FRAMING: str = ",\"id\":"
+
+@derive(Copy, std.Eq)
+priv struct Candidate {
+    section_index: u64,
+    item_index: u64,
+    cost: u64,
+}
+
+priv fn Candidate.cost_with_counts(c: Candidate, content_counts: [Option<u64>]) -> u64 {
+    let framing_add = match content_counts[c.section_index] {
+        .Some(count) => std.u64.saturating_sub(content_framing_tokens(count + 1), content_framing_tokens(count)),
+        .None => 0u64,
+    }
+    std.u64.saturating_add(c.cost, framing_add)
+}
+
+priv fn Candidate.select_with_counts(c: Candidate, mut content_counts: Vec<Option<u64>>) -> u64 {
+    let total = c.cost_with_counts(content_counts)
+    if content_counts[c.section_index] is .Some(count) {
+        content_counts[c.section_index] = .Some(count + 1)
+    }
+    total
+}
+
+priv fn quota_counts(counts: [Option<u64>]) -> Vec<Option<u64>> {
+    let out = Vec.with_capacity<Option<u64>>(counts.len())
+    for c in counts {
+        match c {
+            .Some(_) => out.push(.Some(1)),
+            .None => out.push(.None),
+        }
+    }
+    move out
+}
+
+priv struct SectionDemand {
+    required_items: Vec<Candidate> = [],
+    optional_items: Vec<Candidate> = [],
+    selected_items: Vec<Candidate> = [],
+    total_cost: u64 = 0,
+    maximum: u64 = 0,
+    quota: u64 = 0,
+    used: u64 = 0,
+}
+
+priv fn try_keep_demand_candidate(
+    mut demand: SectionDemand,
+    quota: u64,
+    mut remaining: u64,
+    mut counts: Vec<Option<u64>>,
+    mut q_counts: Vec<Option<u64>>,
+    mut selected: Set<str>,
+    item: Candidate,
+) -> bool {
+    let q_cost = item.cost_with_counts(q_counts)
+    let g_cost = item.cost_with_counts(counts)
+    if q_cost > quota - demand.used || g_cost > remaining {
+        return false
+    }
+    let cost = item.select_with_counts(mut counts)
+    demand.used += item.select_with_counts(mut q_counts)
+    remaining -= cost
+    let _ = selected.insert(key_pair(item.section_index, item.item_index))
+    demand.selected_items.push(item)
+    true
+}
+
+priv fn SectionDemand.allocate(
+    mut demand: SectionDemand,
+    quota: u64,
+    mut remaining: u64,
+    mut counts: Vec<Option<u64>>,
+    mut selected: Set<str>,
+    pinned: Set<str>,
+) fails { SectionError } {
+    for item in move std.mem.take(mut demand.selected_items) {
+        let _ = selected.remove(key_pair(item.section_index, item.item_index))
+        remaining += item.cost
+        if counts[item.section_index] is .Some(cnt) {
+            remaining += content_framing_tokens(cnt) - content_framing_tokens(cnt - 1)
+            counts[item.section_index] = .Some(cnt - 1)
+        }
+    }
+    demand.used = 0
+
+    let q_counts = quota_counts(counts)
+
+    for item in demand.required_items {
+        if pinned.contains(key_pair(item.section_index, item.item_index)) {
+            if !try_keep_demand_candidate(mut demand, quota, mut remaining, mut counts, mut q_counts, mut selected, item) {
+                fail .EvidenceLimitExceeded { section: "request_budget" }
+            }
+        }
+    }
+    let i = demand.required_items.len()
+    while i > 0 {
+        i -= 1
+        let item = demand.required_items[i]
+        if !pinned.contains(key_pair(item.section_index, item.item_index)) {
+            if !try_keep_demand_candidate(mut demand, quota, mut remaining, mut counts, mut q_counts, mut selected, item) {
+                break
+            }
+        }
+    }
+    let j = demand.optional_items.len()
+    while j > 0 {
+        j -= 1
+        let _ = try_keep_demand_candidate(mut demand, quota, mut remaining, mut counts, mut q_counts, mut selected, demand.optional_items[j])
+    }
+}
+
+priv fn allocation_section(section: str, retention: Retention) -> ElasticSection fails { SectionError } {
+    if section == "conversation_transcript" {
+        if retention == .Optional(.SelectedExecResult) {
+            return .TranscriptSelectedExecResults
+        }
+        if retention == .Optional(.AudioTranscript) {
+            return .TranscriptAudio
+        }
+        if retention == .Optional(.Tool) {
+            return .TranscriptTools
+        }
+        return .TranscriptMessages
+    }
+    match section {
+        "root_conversation" => .RootConversationMessages,
+        "retained_user_instructions" => .RetainedUserInstructions,
+        "trusted_user_answers" => .TrustedUserAnswers,
+        "sender_user_messages" => .SenderUserMessages,
+        "pending_action_intro" | "planned_action" => .PlannedAction,
+        "previous_reviews" => .PreviousReviews,
+        "trusted_tool" => .TrustedTools,
+        "trusted_skills" => .TrustedSkills,
+        "transcript_images" => .TranscriptImages,
+        "node_repl_evidence" => .NodeReplEvidence,
+        "permissions" => .PermissionContext,
+        _ => fail .UnsupportedDelivery { section: section.clone() },
+    }
+}
+
+pub struct PreparedElasticContext {
+    pub context: ComposedContext,
+    pub config: ElasticBudgetConfig,
+    pub delivered_omissions: Option<@codex-history@.GuardianRetainedOmissions> = .None,
+}
+
+pub fn PreparedElasticContext.prepare_delivery(
+    move prepared: PreparedElasticContext,
+    history: [@codex-history@.ResponseItemEnvelope],
+) -> PreparedElasticContext fails { SectionError } {
+    let delivered = Vec.new<@codex-history@.RetainedSource>()
+    for item in history {
+        if item.metadata is .Some(meta) {
+            for src in meta.guardian_delivery_sources() {
+                delivered.push(src.clone())
+            }
+        }
+    }
+    let _ = prepared.context.remove_delivered_instructions(delivered, .Elastic)
+    prepared.context.retain_new_native_messages(history)?
+    let prev: Option<@codex-history@.GuardianRetainedOmissions> = .None
+    let idx = history.len()
+    while idx > 0 {
+        idx -= 1
+        if history[idx].metadata is .Some(meta) {
+            if meta.guardian_retained_omissions is .Some(om) {
+                prev = .Some(om)
+                break
+            }
+        }
+    }
+    prepared.delivered_omissions = prev
+    move prepared
+}
+
+pub fn PreparedElasticContext.estimated_tokens(prepared: PreparedElasticContext) -> u64 {
+    prepared.context.estimated_tokens()
+}
+
+priv struct ContextDemand {
+    protected_tokens: u64,
+    sections: Map<ElasticSection, SectionDemand>,
+    content_counts: Vec<Option<u64>>,
+    minimums_fit: bool,
+}
+
+priv fn add_demand_candidate(
+    mut sections: Map<ElasticSection, SectionDemand>,
+    section_id: str,
+    section_index: u64,
+    item_index: u64,
+    retention: Retention,
+    cost: u64,
+) fails { SectionError } {
+    let group = allocation_section(section_id, retention)?
+    let d = if sections.get_view(group) is .Some(existing) {
+        existing.to_owned()
+    } else {
+        SectionDemand {}
+    }
+    let cand = Candidate { section_index, item_index, cost }
+    match retention {
+        .Optional(_) => d.optional_items.push(cand),
+        .Required | .Historical => d.required_items.push(cand),
+    }
+    sections.insert(group, move d)
+}
+
+priv fn collect_demand(context: ComposedContext) -> ContextDemand fails { SectionError } {
+    let protected_tokens: u64 = 0
+    let sections = Map.new<ElasticSection, SectionDemand>()
+    let content_counts = Vec.with_capacity<Option<u64>>(context.sections.len())
+
+    for section_index in 0..context.sections.len() {
+        let section = context.sections[section_index]
+        let protected_count: Option<u64> = match section.delivery {
+            .UserContent(items) => {
+                let cnt: u64 = 0
+                for it in items {
+                    if section.id == "intro" || it.protected { cnt += 1 }
+                }
+                .Some(cnt)
+            },
+            .Message(_) | .DeveloperEntries(_) => .None,
+        }
+        content_counts.push(protected_count)
+        if protected_count is .Some(pc) {
+            protected_tokens = std.u64.saturating_add(protected_tokens, content_framing_tokens(pc))
+        }
+
+        match section.delivery {
+            .DeveloperEntries(group) => {
+                let toks = group.entry_tokens()
+                for idx in 0..toks.len() {
+                    add_demand_candidate(mut sections, section.id, section_index, idx, .Required, toks[idx])?
+                }
+            },
+            .Message(msg) => {
+                let cost = section_tokens(section)
+                if msg.protected || section.id == "intro" {
+                    protected_tokens = std.u64.saturating_add(protected_tokens, cost)
+                } else {
+                    add_demand_candidate(mut sections, section.id, section_index, 0, msg.retention, cost)?
+                }
+            },
+            .UserContent(items) => {
+                for idx in 0..items.len() {
+                    let cost = section_content_tokens(items[idx].content)
+                    if section.id == "intro" || items[idx].protected {
+                        protected_tokens = std.u64.saturating_add(protected_tokens, cost)
+                    } else {
+                        add_demand_candidate(mut sections, section.id, section_index, idx, items[idx].retention, cost)?
+                    }
+                }
+            },
+        }
+    }
+
+    for sec in elastic_section_all() {
+        if sections.get_view(sec) is .Some(d_view) {
+            let d = d_view.to_owned()
+            let counts = quota_counts(content_counts)
+            let total: u64 = 0
+            for item in d.required_items {
+                total += item.select_with_counts(mut counts)
+            }
+            for item in d.optional_items {
+                total += item.select_with_counts(mut counts)
+            }
+            d.total_cost = total
+            sections.insert(sec, move d)
+        }
+    }
+
+    ContextDemand {
+        protected_tokens,
+        sections: move sections,
+        content_counts: move content_counts,
+        minimums_fit: false,
+    }
+}
+
+priv fn allocate_items(
+    mut demand: ContextDemand,
+    config: ElasticBudgetConfig,
+    allowance: u64,
+    pinned: Set<str>,
+) -> Set<str> fails { SectionError } {
+    let counts = demand.content_counts.clone()
+    let selected = Set.new<str>()
+    let remaining = allowance
+    let present_groups = Vec.new<ElasticSection>()
+
+    for group in elastic_section_all() {
+        if demand.sections.get_view(group) is .Some(d_view) {
+            present_groups.push(group)
+            let d = d_view.to_owned()
+            let limits = config.section_limits(group)
+            d.maximum = limits.max_total_section_tokens() ?? std.u64.MAX
+            let q_counts = quota_counts(counts)
+            for item in d.required_items {
+                let k = key_pair(item.section_index, item.item_index)
+                if pinned.contains(k) {
+                    let cost = item.select_with_counts(mut counts)
+                    if remaining < cost {
+                        fail .EvidenceLimitExceeded { section: "request_budget" }
+                    }
+                    remaining -= cost
+                    d.used += item.select_with_counts(mut q_counts)
+                    d.selected_items.push(item)
+                    selected.insert(move k)
+                }
+            }
+            if d.used > d.maximum {
+                fail .EvidenceLimitExceeded { section: "request_budget" }
+            }
+            let min_tok = limits.min_total_section_tokens()
+            let capped = if min_tok < d.total_cost { min_tok } else { d.total_cost }
+            d.quota = if capped > d.used { capped } else { d.used }
+            demand.sections.insert(group, move d)
+        }
+    }
+
+    let reserved = U128.zero()
+    let headroom = U128.zero()
+    for group in present_groups {
+        if demand.sections.get_view(group) is .Some(d) {
+            reserved = U128.add(reserved, U128.from_u64(d.quota - d.used))
+            let cap = if d.total_cost < d.maximum { d.total_cost } else { d.maximum }
+            headroom = U128.add(headroom, U128.from_u64(std.u64.saturating_sub(cap, d.quota)))
+        }
+    }
+
+    let remaining_u128 = U128.from_u64(remaining)
+    demand.minimums_fit = !(U128.cmp(reserved, remaining_u128) is .Greater)
+    let growth_budget = U128.saturating_sub(remaining_u128, reserved)
+    let effective_growth = U128.min(growth_budget, headroom)
+
+    for group in present_groups {
+        if demand.sections.get_view(group) is .Some(d_view) {
+            let d = d_view.to_owned()
+            let cap = if d.total_cost < d.maximum { d.total_cost } else { d.maximum }
+            let growth = std.u64.saturating_sub(cap, d.quota)
+            let num = U128.mul_u64(effective_growth, growth)
+            let add_quota: u64 = match U128.div_rem(num, headroom) {
+                .Some(qr) => qr.0.lo,
+                .None => 0u64,
+            }
+            d.quota += add_quota
+            d.allocate(d.quota, mut remaining, mut counts, mut selected, pinned)?
+            demand.sections.insert(group, move d)
+        }
+    }
+
+    let rounding_headroom: u64 = 0
+    for c in counts {
+        if c is .Some(_) { rounding_headroom += 1 }
+    }
+
+    while true {
+        let best_group: Option<ElasticSection> = .None
+        let best_used: u64 = std.u64.MAX
+        let best_new_quota: u64 = 0
+        for group in present_groups {
+            if demand.sections.get_view(group) is .Some(d) {
+                let candidate_q = std.u64.saturating_add(std.u64.saturating_add(d.used, remaining), rounding_headroom)
+                if candidate_q > d.maximum { candidate_q = d.maximum }
+                if candidate_q > d.total_cost { candidate_q = d.total_cost }
+                if d.quota < candidate_q {
+                    if best_group is .None || d.used < best_used {
+                        best_group = .Some(group)
+                        best_used = d.used
+                        best_new_quota = candidate_q
+                    }
+                }
+            }
+        }
+        let .Some(g) = best_group else { break }
+        if demand.sections.get_view(g) is .Some(d_view) {
+            let d = d_view.to_owned()
+            d.quota = best_new_quota
+            d.allocate(d.quota, mut remaining, mut counts, mut selected, pinned)?
+            demand.sections.insert(g, move d)
+        }
+    }
+
+    move selected
+}
+
+priv fn retain_selected(mut context: ComposedContext, selected: Set<str>) {
+    for section_index in 0..context.sections.len() {
+        if context.sections[section_index].id == "intro" { continue }
+        let sec = context.sections[section_index].clone()
+        match sec.delivery {
+            .DeveloperEntries(group) => {
+                if !selected.contains(key_pair(section_index, 0)) {
+                    let g = group.clone()
+                    let original_bytes = g.wire_bytes()
+                    g.retain_suffix(|idx: u64| -> bool { selected.contains(key_pair(section_index, idx)) })
+                    let retained_bytes = g.wire_bytes()
+                    context.truncated.record_budget(sec.id, .Required, original_bytes - retained_bytes)
+                    context.truncations.push(TruncationObservation {
+                        source: .None,
+                        component: sec.id.clone(),
+                        original_bytes,
+                        retained_bytes,
+                    })
+                    if retained_bytes == 0 {
+                        sec.delivery = .UserContent([])
+                    } else {
+                        sec.delivery = .DeveloperEntries(move g)
+                    }
+                }
+            },
+            .Message(msg) => {
+                if !msg.protected && !selected.contains(key_pair(section_index, 0)) {
+                    let original_bytes = byte_count_item(msg.content.item)
+                    context.truncated.record_budget(sec.id, msg.retention, original_bytes)
+                    context.truncations.push(TruncationObservation {
+                        source: msg.source.clone(),
+                        component: sec.id.clone(),
+                        original_bytes,
+                        retained_bytes: 0,
+                    })
+                    sec.delivery = .UserContent([])
+                }
+            },
+            .UserContent(items) => {
+                let keep_flags = Vec.with_capacity<bool>(items.len())
+                for idx in 0..items.len() {
+                    keep_flags.push(items[idx].protected || selected.contains(key_pair(section_index, idx)))
+                }
+                retain_content(mut sec, mut context.truncations, true, mut context.truncated, |idx: u64, mut _c: SectionContent| -> bool {
+                    keep_flags[idx]
+                })
+            },
+        }
+        context.sections[section_index] = move sec
+    }
+}
+
+pub fn PreparedElasticContext.enforce_budget(
+    move prepared: PreparedElasticContext,
+    budget: RequestBudget,
+    omission_notice: str,
+) -> ComposedContext fails { SectionError } {
+    prepared.config.validate()?
+    let context = move prepared.context
+    let config = move prepared.config
+    let delivered_omissions = prepared.delivered_omissions
+
+    let cleaned = Vec.with_capacity<SectionOutput>(context.sections.len())
+    for s in move context.sections {
+        if s.id != "budget_omission" { cleaned.push(move s) }
+    }
+    context.sections = move cleaned
+
+    if budget.max_input_tokens < budget.existing_context_tokens {
+        fail .EvidenceLimitExceeded { section: "request_budget" }
+    }
+    let remaining = budget.max_input_tokens - budget.existing_context_tokens
+    let notice = SectionOutput {
+        id: "budget_omission",
+        delivery: SectionDelivery.user_content([
+            Budgeted.protected(@codex-protocol@.ContentItem.InputText { text: omission_notice.clone() }),
+        ]),
+    }
+    context.prune_omission_notices(delivered_omissions)
+
+    let pinned = Set.new<str>()
+    let minimums_funded = false
+    let final_selected = Set.new<str>()
+    let final_needs_notice = false
+
+    while true {
+        let demand = collect_demand(context)?
+        let exceeds_maximum = false
+        for sec in elastic_section_all() {
+            if demand.sections.get_view(sec) is .Some(d) {
+                if config.section_limits(sec).max_total_section_tokens() is .Some(maximum) {
+                    if d.total_cost > maximum {
+                        exceeds_maximum = true
+                        break
+                    }
+                }
+            }
+        }
+        let needs_notice = !context.truncations.is_empty()
+            || exceeds_maximum
+            || context.estimated_tokens() > remaining
+        let notice_tokens = if needs_notice { section_tokens(notice) } else { 0u64 }
+        let fixed_need = std.u64.saturating_add(demand.protected_tokens, notice_tokens)
+        if remaining < fixed_need {
+            fail .EvidenceLimitExceeded { section: "request_budget" }
+        }
+        let allowance = remaining - fixed_need
+        let selected = allocate_items(mut demand, config, allowance, pinned)?
+        minimums_funded = minimums_funded || demand.minimums_fit
+        let sources = context.required_transcript_sources(|sec_i: u64, item_i: u64| -> bool {
+            selected.contains(key_pair(sec_i, item_i))
+        })
+        if !context.remove_delivered_instructions(sources, .Elastic) {
+            if !minimums_funded {
+                fail .EvidenceLimitExceeded { section: "request_budget" }
+            }
+            final_selected = move selected
+            final_needs_notice = needs_notice
+            break
+        }
+        for sec in [ElasticSection.TranscriptMessages, ElasticSection.TranscriptTools] {
+            if demand.sections.get_view(sec) is .Some(d) {
+                for item in d.required_items {
+                    let k = key_pair(item.section_index, item.item_index)
+                    if selected.contains(k) {
+                        pinned.insert(move k)
+                    }
+                }
+            }
+        }
+    }
+
+    retain_selected(mut context, final_selected)
+    context.retain_selected_instructions(delivered_omissions)
+    if final_needs_notice || !context.truncations.is_empty() {
+        context.sections.push(move notice)
+    }
+    if context.estimated_tokens() > remaining {
+        fail .EvidenceLimitExceeded { section: "request_budget" }
+    }
+    context.admit_enclosing_call(remaining, .Some(config.section_limits(.PlannedAction)))
+    move context
+}
+
+priv fn id_token_budget(id: @codex-protocol@.ResponseItemId) -> u64 {
+    let wire_bytes = std.u64.saturating_add(
+        std.json.encode(id.as_str().to_owned()).len(),
+        ID_FIELD_FRAMING.len(),
+    )
+    @codex-protocol@.TruncationPolicy.Bytes(wire_bytes).token_budget()
+}
+
+pub struct ReservedElasticItemIds {
+    priv by_prefix: Map<str, Vec<@codex-protocol@.ResponseItemId>>,
+    priv tokens: u64,
+}
+
+priv fn reserve_one_id(
+    mut by_prefix: Map<str, Vec<@codex-protocol@.ResponseItemId>>,
+    mut tokens: u64,
+    context_ids: @codex-thread-context-ids@.ThreadContextIds,
+    prefix: str,
+) needs { std.sys.Clock, std.sys.Random } fails { std.os.Errno } {
+    let id_str = context_ids.next_item(prefix)?
+    let id = @codex-protocol@.ResponseItemId.from_server(id_str)
+    tokens = std.u64.saturating_add(tokens, id_token_budget(id))
+    let list = if by_prefix.get_view(prefix) is .Some(v) { v.to_owned() } else { [] }
+    list.push(move id)
+    by_prefix.insert(prefix.clone(), move list)
+}
+
+pub fn ReservedElasticItemIds.reserve(
+    prepared: PreparedElasticContext,
+    context_ids: @codex-thread-context-ids@.ThreadContextIds,
+) -> ReservedElasticItemIds needs { std.sys.Clock, std.sys.Random } fails { std.os.Errno } {
+    let by_prefix = Map.new<str, Vec<@codex-protocol@.ResponseItemId>>()
+    let tokens: u64 = 0
+    let has_user_content = false
+
+    for section in prepared.context.sections {
+        match section.delivery {
+            .UserContent(items) => {
+                if !items.is_empty() || section.id == "retained_user_instructions" {
+                    has_user_content = true
+                }
+            },
+            .DeveloperEntries(_) => {
+                if has_user_content {
+                    has_user_content = false
+                    reserve_one_id(mut by_prefix, mut tokens, context_ids, MESSAGE_ID_PREFIX)?
+                }
+                reserve_one_id(mut by_prefix, mut tokens, context_ids, MESSAGE_ID_PREFIX)?
+            },
+            .Message(msg) => {
+                if has_user_content {
+                    has_user_content = false
+                    reserve_one_id(mut by_prefix, mut tokens, context_ids, MESSAGE_ID_PREFIX)?
+                }
+                let item = msg.content.item
+                if item.id() is .None {
+                    if item.id_prefix() is .Some(prefix) {
+                        reserve_one_id(mut by_prefix, mut tokens, context_ids, prefix)?
+                    }
+                }
+                if evidence_output(item) is .Some(out) {
+                    if out.id_prefix() is .Some(prefix) {
+                        reserve_one_id(mut by_prefix, mut tokens, context_ids, prefix)?
+                    }
+                }
+            },
+        }
+    }
+    reserve_one_id(mut by_prefix, mut tokens, context_ids, MESSAGE_ID_PREFIX)?
+    ReservedElasticItemIds { by_prefix: move by_prefix, tokens }
+}
+
+pub fn ReservedElasticItemIds.tokens(res: ReservedElasticItemIds) -> u64 { res.tokens }
+
+pub fn ReservedElasticItemIds.assign(
+    res: ReservedElasticItemIds,
+    mut suffix: Vec<@codex-history@.ResponseItemEnvelope>,
+) fails { SectionError } {
+    let cursors = Map.new<str, u64>()
+    for i in 0..suffix.len() {
+        if suffix[i].item.id() is .None {
+            if suffix[i].item.id_prefix() is .Some(prefix) {
+                let .Some(list) = res.by_prefix.get_view(prefix) else {
+                    fail .UnsupportedDelivery { section: "response_item_ids" }
+                }
+                let pos: u64 = if cursors.get_view(prefix) is .Some(v) { v.to_owned() } else { 0u64 }
+                if pos >= list.len() {
+                    fail .UnsupportedDelivery { section: "response_item_ids" }
+                }
+                suffix[i].item.set_id(.Some(list[pos].clone()))
+                cursors.insert(prefix.clone(), pos + 1)
+            }
+        }
+    }
+}

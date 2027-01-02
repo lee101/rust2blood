@@ -1,0 +1,398 @@
+
+pub struct ProxyAuth {
+    pub user: str
+    pub password: str
+}
+
+pub struct ProxyEndpoint {
+    pub host: str
+    pub port: u16
+    pub secure: bool
+    pub auth: Option<ProxyAuth>
+}
+
+pub struct Wire {
+    priv transport: http.Socket
+    priv origin: Option<tls.Session>
+    priv negotiated_alpn: Option<str>
+    priv rx: std.bytes.Bytes
+    priv tx: std.bytes.Bytes
+}
+
+pub fn Wire.alpn(w: Wire) -> Option<str> {
+    if w.negotiated_alpn is .Some(proto) { return .Some(proto.clone()) }
+    w.transport.alpn()
+}
+
+priv fn check_deadline(until: u64) needs { std.sys.Clock } fails { TunnelError } {
+    if std.tasks.scope_cancelled() { fail .Transport("cancelled") }
+    if std.sys.Clock.now() >= until { fail .Setup(.Timeout) }
+}
+
+priv fn drop_tls_session(move previous: Option<tls.Session>) {
+    if move previous is .Some(session) { tls.Session.abort(move session) }
+}
+
+pub fn Wire.close(move w: Wire) needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
+    let Wire { transport, origin, rx, tx, .. } = move w
+    rx.zeroize()
+    tx.zeroize()
+    drop_tls_session(move origin)
+    http.Socket.close_before(move transport, 0)
+}
+
+priv fn wire_flush_raw(mut socket: http.Socket, data: [u8], until: u64)
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { TunnelError } {
+    if data.len == 0 { return }
+    check_deadline(until)?
+    socket.write_all(data, until) catch { _ => { check_deadline(until)?; fail .Io("socket write failed") } }
+}
+
+priv fn wire_recv_raw(mut socket: http.Socket, mut out: std.bytes.Bytes, max_bytes: u64, until: u64) -> u64
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { TunnelError } {
+    check_deadline(until)?
+    socket.read(mut out, max_bytes, until) catch { _ => { check_deadline(until)?; fail .Io("socket read failed") } }
+}
+
+pub fn Wire.write_all(mut w: Wire, data: [u8], until: u64)
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { TunnelError } {
+    let .Some(session) = move w.origin.take() else {
+        return wire_flush_raw(mut w.transport, data, until)?
+    }
+    w.tx.clear()
+    w.tx.reserve(tls.sealed_len(data.len))
+    let res = session.seal(data, mut w.tx)
+    drop_tls_session(std.mem.replace(mut w.origin, .Some(move session)))
+    if res is .Err(_) { fail .Transport("TLS seal failed") }
+    wire_flush_raw(mut w.transport, w.tx, until)?
+}
+
+pub fn Wire.read_some(mut w: Wire, mut out: std.bytes.Bytes, max_bytes: u64, until: u64) -> u64
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { TunnelError } {
+    let start = out.len()
+    loop {
+        let .Some(session) = move w.origin.take() else {
+            return wire_recv_raw(mut w.transport, mut out, max_bytes, until)?
+        }
+        w.tx.clear()
+        let res = try session.open(mut w.rx, mut out, mut w.tx)
+        drop_tls_session(std.mem.replace(mut w.origin, .Some(move session)))
+        let .Ok(opened) = res else { fail .Transport("TLS open failed") }
+        wire_flush_raw(mut w.transport, w.tx, until)?
+        match opened {
+            .NeedMore => {
+                if wire_recv_raw(mut w.transport, mut w.rx, 16384, until)? == 0 {
+                    return 0
+                }
+            },
+            .PeerClosed => return 0,
+            .Data => if out.len() > start { return out.len() - start },
+            .Handled => {},
+        }
+    }
+}
+
+priv fn tls_seed() -> [u8; 32] needs { std.sys.Random } fails { TunnelError } {
+    let entropy = std.sys.Random.bytes(32) catch { _ => fail .Transport("random entropy unavailable") }
+    if entropy.len() != 32 { fail .Transport("random entropy short") }
+    let seed = tls.array32(entropy)
+    std.mem.volatile_zero(mut entropy)
+    seed
+}
+
+priv fn alpn_for_mode(mode: Mode) -> Vec<str> {
+    match mode {
+        .Auto => ["h2", "http/1.1"],
+        .Connect => ["h2"],
+        .Websocket => ["http/1.1"],
+    }
+}
+
+priv fn make_tls_client(host: str, roots: std.sync.Shared<tls.TrustStore>, move alpn: Vec<str>) -> tls.Client fails { TunnelError } {
+    let name = tls.ServerName.parse(strip_brackets(host)) catch { _ => fail .InvalidTarget("invalid proxy TLS server name") }
+    tls.Client.from_shared(move name, roots.share(), move alpn, [])
+}
+
+priv fn drain_fds(move fds: Vec<std.os.Fd>) needs { std.sys.Net } {
+    Vec.drain_with<std.os.Fd>(move fds, |move fd: std.os.Fd| { std.sys.Net.close_quiet(move fd) })
+}
+
+priv fn race_tcp_connect(addresses: [std.sys.SocketAddr], until: u64) -> std.os.Fd
+    needs { std.sys.Clock, std.sys.Net, std.sys.Poll } fails { TunnelError } {
+    if addresses.len == 0 { fail .Transport("proxy connection failed") }
+    let poll = std.sys.Poll.open() catch { _ => fail .Io("poll open failed") }
+    defer { std.sys.Poll.close(mut poll) ?? () }
+    let fds = Vec.new_linear<std.os.Fd>()
+    defer drain_fds(move fds)
+    let ids = Vec.new<u64>()
+    let ready = Vec.new<std.sys.PollEvent>()
+    let next: u64 = 0
+    let stagger: u64 = 0
+    loop {
+        check_deadline(until)?
+        let now = std.sys.Clock.now()
+        if next < addresses.len && (ids.is_empty() || now >= stagger) {
+            let id = next
+            next += 1
+            let started = std.sys.Net.connect_start(addresses[id]) catch { _ => { stagger = 0; continue } }
+            match move started {
+                .Connected { fd } => return move fd,
+                .InProgress { fd } => {
+                    let token = std.sys.Token { raw: id }
+                    std.sys.Poll.register_fd(mut poll, fd.borrow(), token, std.sys.Interest.of(.Writable)) catch { _ => {
+                        std.sys.Net.close_quiet(move fd)
+                        fail .Io("poll register failed")
+                    } }
+                    fds.push_linear(move fd)
+                    ids.push(id)
+                    stagger = std.u64.saturating_add(now, 100_000_000)
+                },
+            }
+        }
+        if ids.is_empty() { fail .Transport("proxy connection failed") }
+        let wake = if next < addresses.len && stagger < until { stagger } else { until }
+        let status = http.poll.wait_until(mut poll, mut ready, .Some(wake), .Some(10_000_000)) catch { _ => fail .Io("poll wait failed") }
+        if status is .Cancelled { fail .Transport("cancelled") }
+        if !(status is .Ready) { continue }
+        for ev in ready {
+            for idx in 0u64..ids.len() {
+                if ids[idx] != ev.token.raw { continue }
+                let _ = ids.swap_remove(idx) catch { _ => fail .Io("swap_remove failed") }
+                let fd = fds.swap_remove(idx) catch { _ => fail .Io("swap_remove fd failed") }
+                std.sys.Poll.deregister_fd(mut poll, fd.borrow()) ?? ()
+                std.sys.Net.connect_finish(fd) catch { _ => {
+                    std.sys.Net.close_quiet(move fd)
+                    stagger = 0
+                    break
+                } }
+                return move fd
+            }
+        }
+    }
+}
+
+priv fn resolve_addrs(host: str, port: u16) -> Vec<std.sys.SocketAddr>
+    needs { http.HostLookup } fails { TunnelError } {
+    let bare = strip_brackets(host)
+    if (try std.sys.SocketAddr.parse_ip(bare, port)) is .Ok(addr) {
+        return [addr]
+    }
+    let raw = http.HostLookup.resolve(bare) catch { _ => fail .Transport("proxy DNS lookup failed") }
+    let out = Vec.new<std.sys.SocketAddr>()
+    for item in raw {
+        if (try std.sys.SocketAddr.parse_ip(item, port)) is .Ok(addr) {
+            out.push(addr)
+        }
+    }
+    if out.is_empty() { fail .Transport("proxy DNS returned no addresses") }
+    move out
+}
+
+/// Parse an HTTP/HTTPS proxy URL from environment settings (`HTTPS_PROXY` / `https_proxy`).
+pub fn parse_proxy_endpoint(raw: str) -> ProxyEndpoint fails { TunnelError } {
+    let url = std.url.parse(raw.trim()) catch { _ => fail .InvalidTarget("invalid HTTPS proxy URL") }
+    if url.scheme != "http" && url.scheme != "https" {
+        fail .InvalidTarget("unsupported HTTPS proxy scheme")
+    }
+    let secure = url.scheme == "https"
+    let port: u16 = match url.port {
+        .Some(p) => p,
+        .None => if secure { 443 } else { 80 },
+    }
+    if port == 0 || url.host.is_empty() {
+        fail .InvalidTarget("invalid HTTPS proxy URL")
+    }
+    let auth: Option<ProxyAuth> = .None
+    if !url.userinfo.is_empty() {
+        let parts = std.text.splitn(url.userinfo, ":", 2)
+        let user = ""
+        std.url.decode_component(parts[0], mut user) catch { _ => fail .InvalidTarget("invalid proxy auth") }
+        let password = ""
+        if parts.len() == 2 {
+            std.url.decode_component(parts[1], mut password) catch { _ => fail .InvalidTarget("invalid proxy auth") }
+        }
+        auth = .Some(ProxyAuth { user, password })
+    }
+    ProxyEndpoint { host: strip_brackets(url.host), port, secure, auth }
+}
+
+priv fn host_matches_no_proxy(host: str, port: u16, no_proxy: str) -> bool {
+    let target_host = std.text.ascii_lower_str(strip_brackets(host))
+    for raw_entry in std.text.split(no_proxy, ",") {
+        let entry = std.text.ascii_lower_str(raw_entry.trim())
+        if entry.is_empty() { continue }
+        if entry == "*" { return true }
+        let entry_host = entry.clone()
+        if (try std.text.split_once(entry, ":")) is .Ok(pair) && !pair.after.contains(":") {
+            let .Some(p) = parse_u16_strict(pair.after) else { continue }
+            if p != port { continue }
+            entry_host = pair.before.clone()
+        }
+        if entry_host.starts_with(".") {
+            let suffix = entry_host[1..entry_host.len()]
+            if target_host == suffix || target_host.ends_with(entry_host) { return true }
+        } else if target_host == entry_host || target_host.ends_with(".$entry_host") {
+            return true
+        }
+    }
+    false
+}
+
+/// Resolve an HTTPS system proxy for the target, honoring `NO_PROXY` / `no_proxy`.
+pub fn system_proxy(target: ProxyTarget) -> Option<ProxyEndpoint> needs { std.sys.Env } fails { TunnelError } {
+    let no_proxy: Option<str> = if std.sys.Env.var_non_empty("NO_PROXY") is .Some(v) { .Some(v.clone()) } else { std.sys.Env.var_non_empty("no_proxy") }
+    if no_proxy is .Some(excl) && host_matches_no_proxy(target.host, target.port, excl) {
+        return .None
+    }
+    let raw: Option<str> = if std.sys.Env.var_non_empty("HTTPS_PROXY") is .Some(v) { .Some(v.clone()) } else { std.sys.Env.var_non_empty("https_proxy") }
+    let .Some(proxy_str) = raw else { return .None }
+    .Some(parse_proxy_endpoint(proxy_str)?)
+}
+
+priv fn format_proxy_connect(proxy: ProxyEndpoint, target: ProxyTarget) -> std.bytes.Bytes {
+    let dst = if target.host.contains(":") { "[${target.host}]:${target.port}" } else { "${target.host}:${target.port}" }
+    let req = std.bytes.Bytes.new()
+    req.push_str("CONNECT $dst HTTP/1.1\r\nHost: $dst\r\n")
+    if proxy.auth is .Some(cred) {
+        let raw_cred = "${cred.user}:${cred.password}"
+        let b64 = std.enc.base64_str(std.bytes.of_str(raw_cred).view_of(), .Standard)
+        req.push_str("Proxy-Authorization: Basic $b64\r\n")
+    }
+    req.push_str("\r\n")
+    move req
+}
+
+priv fn start_inner_tls(host: str, roots: std.sync.Shared<tls.TrustStore>, move alpn: Vec<str>, mut w: Wire, until: u64)
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random } fails { TunnelError } {
+    let seed = tls_seed()?
+    let client = make_tls_client(host, roots, move alpn)?
+    let hs = client.handshake(seed, std.sys.Clock.wall())
+    tls.Client.close(move client)
+    std.mem.volatile_zero(mut seed)
+    loop {
+        w.tx.clear()
+        let step = tls.TlsHandshake.step(move hs, mut w.rx, mut w.tx) catch { _ => fail .Transport("proxy certificate verification failed") }
+        match move step {
+            .NeedMore { hs: next_hs } => {
+                wire_flush_raw(mut w.transport, w.tx, until) catch { e => {
+                    let _ = tls.TlsHandshake.abort(move next_hs)
+                    fail move e
+                } }
+                let n = wire_recv_raw(mut w.transport, mut w.rx, 16384, until) catch { e => {
+                    let _ = tls.TlsHandshake.abort(move next_hs)
+                    fail move e
+                } }
+                if n == 0 {
+                    let _ = tls.TlsHandshake.abort(move next_hs)
+                    fail .Transport("proxy TLS closed during handshake")
+                }
+                hs = move next_hs
+            },
+            .Established { session, peer } => {
+                drop_tls_session(std.mem.replace(mut w.origin, .Some(move session)))
+                w.negotiated_alpn = peer.alpn.clone()
+                wire_flush_raw(mut w.transport, w.tx, until)?
+                return
+            },
+        }
+    }
+}
+
+priv fn read_proxy_connect_reply(mut w: Wire, until: u64)
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { TunnelError } {
+    let raw = std.bytes.Bytes.new()
+    let cursor: u64 = 0
+    while raw.len() < 8192 {
+        let n = w.read_some(mut raw, 4096, until)?
+        if n == 0 { fail .Transport("proxy closed during CONNECT") }
+        while cursor + 4 <= raw.len() && !std.bytes.eq(raw.view_of()[cursor..cursor + 4], b"\r\n\r\n") {
+            cursor += 1
+        }
+        if cursor + 4 > raw.len() { continue }
+        let head = http.parse_reply_head(raw, true) catch { _ => fail .Transport("invalid proxy CONNECT reply") }
+        if head.status < 200 || head.status >= 300 {
+            fail .Setup(.Rejected(head.status))
+        }
+        if head.body_start < raw.len() {
+            w.rx.push_bytes(raw.view_of()[head.body_start..raw.len()])
+        }
+        return
+    }
+    fail .Transport("proxy CONNECT reply too large")
+}
+
+/// Dial the verified gateway through an explicit HTTP/HTTPS proxy, keeping gateway credentials inside inner TLS.
+pub fn dial_through_proxy(
+    target: ProxyTarget,
+    roots: std.sync.Shared<tls.TrustStore>,
+    proxy: ProxyEndpoint,
+    mode: Mode,
+    until: u64,
+) -> Wire needs { http.HostLookup, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random } fails { TunnelError } {
+    let addrs = resolve_addrs(proxy.host, proxy.port)?
+    let fd = race_tcp_connect(addrs.view_of(), until)?
+    let outer: http.Socket = if proxy.secure {
+        let seed = tls_seed() catch { e => { std.sys.Net.close_quiet(move fd); fail move e } }
+        let pclient = make_tls_client(proxy.host, roots, []) catch { e => {
+            std.mem.volatile_zero(mut seed)
+            std.sys.Net.close_quiet(move fd)
+            fail move e
+        } }
+        let hs = tls.io.Handshake.from_client_manual(pclient, move fd, seed, std.sys.Clock.wall())
+        tls.Client.close(move pclient)
+        std.mem.volatile_zero(mut seed)
+        http.Socket.handshake(move hs, until) catch { _ => { check_deadline(until)?; fail .Transport("HTTPS proxy TLS failed") } }
+    } else {
+        http.Socket.from_fd(move fd) catch { _ => fail .Io("socket wrap failed") }
+    }
+    let w = Wire { transport: move outer, origin: .None, negotiated_alpn: .None, rx: std.bytes.Bytes.new(), tx: std.bytes.Bytes.new() }
+    let connect_req = format_proxy_connect(proxy, target)
+    let write_res = try w.write_all(connect_req, until)
+    connect_req.zeroize()
+    if write_res is .Err(e) { Wire.close(move w); fail move e }
+    let reply_res = try read_proxy_connect_reply(mut w, until)
+    if reply_res is .Err(e) { Wire.close(move w); fail move e }
+    let alpn_list = alpn_for_mode(mode)
+    let tls_res = try start_inner_tls(target.host, roots, move alpn_list, mut w, until)
+    if tls_res is .Err(e) { Wire.close(move w); fail move e }
+    move w
+}
+
+/// Dial the verified gateway directly over TCP + TLS with ALPN negotiation.
+pub fn dial_direct_addresses(
+    target: ProxyTarget,
+    roots: std.sync.Shared<tls.TrustStore>,
+    addresses: [std.sys.SocketAddr],
+    mode: Mode,
+    until: u64,
+) -> Wire needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random } fails { TunnelError } {
+    let seed = tls_seed()?
+    let client = make_tls_client(target.host, roots, alpn_for_mode(mode)) catch { e => {
+        std.mem.volatile_zero(mut seed)
+        fail move e
+    } }
+    let fd = race_tcp_connect(addresses, until) catch { e => {
+        tls.Client.close(move client)
+        std.mem.volatile_zero(mut seed)
+        fail move e
+    } }
+    let hs = tls.io.Handshake.from_client_manual(client, move fd, seed, std.sys.Clock.wall())
+    tls.Client.close(move client)
+    std.mem.volatile_zero(mut seed)
+    let sock = http.Socket.handshake(move hs, until) catch { _ => {
+        check_deadline(until)?
+        fail .Transport("proxy certificate verification failed")
+    } }
+    let alpn = sock.alpn()
+    Wire { transport: move sock, origin: .None, negotiated_alpn: move alpn, rx: std.bytes.Bytes.new(), tx: std.bytes.Bytes.new() }
+}
+
+pub fn dial_direct(
+    target: ProxyTarget,
+    roots: std.sync.Shared<tls.TrustStore>,
+    mode: Mode,
+    until: u64,
+) -> Wire needs { http.HostLookup, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random } fails { TunnelError } {
+    let addrs = resolve_addrs(target.host, target.port)?
+    dial_direct_addresses(target, roots, addrs.view_of(), mode, until)?
+}

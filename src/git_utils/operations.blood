@@ -1,0 +1,152 @@
+/// Decode one Git C-quoted path for a text-only command argument.
+/// Reject invalid UTF-8 instead of substituting a different filename.
+pub fn decode_git_path(line: str) -> Option<str> {
+    if line.is_empty() || line.byte(0) != 34 {
+        return .Some(line.clone())
+    }
+    let bytes = Vec.with_capacity<u8>(line.len())
+    let i: u64 = 1
+    let closed = false
+    while i < line.len() {
+        let b = line.byte(i)
+        if b == 34 {
+            i += 1
+            closed = true
+            break
+        }
+        if b != 92 {
+            bytes.push(b)
+            i += 1
+            continue
+        }
+        // Backslash escape
+        i += 1
+        if i >= line.len() { return .None }
+        let esc = line.byte(i)
+        i += 1
+        match esc {
+            97 => bytes.push(7u8),   // \a
+            98 => bytes.push(8u8),   // \b
+            102 => bytes.push(12u8), // \f
+            110 => bytes.push(10u8), // \n
+            114 => bytes.push(13u8), // \r
+            116 => bytes.push(9u8),  // \t
+            118 => bytes.push(11u8), // \v
+            92 => bytes.push(92u8),  // \\
+            34 => bytes.push(34u8),  // \"
+            _ => {
+                // Octal escape: exactly 3 octal digits representing a byte 0..=255
+                if esc < 48 || esc > 55 { return .None }
+                if i + 2 > line.len() { return .None }
+                let d1 = line.byte(i)
+                let d2 = line.byte(i + 1)
+                if d1 < 48 || d1 > 55 || d2 < 48 || d2 > 55 { return .None }
+                let val: u32 = (esc - 48).to_u32() * 64 + (d1 - 48).to_u32() * 8 + (d2 - 48).to_u32()
+                if val > 255 { return .None }
+                bytes.push(val.to_u8())
+                i += 2
+            },
+        }
+    }
+    if !closed || i != line.len() {
+        return .None
+    }
+    let decoded = std.text.from_utf8_slice(bytes) catch { _ => { return .None } }
+    .Some(move decoded)
+}
+
+/// Encodes Git overrides without treating equals signs in keys as separators.
+pub fn git_config_override_env(overrides: [(str, str)]) -> Vec<(str, str)> {
+    if overrides.is_empty() {
+        return Vec.new<(str, str)>()
+    }
+    let env = Vec.with_capacity<(str, str)>(1 + overrides.len() * 2)
+    env.push(("GIT_CONFIG_COUNT", "${overrides.len()}"))
+    for i in 0..overrides.len() {
+        env.push(("GIT_CONFIG_KEY_$i", overrides[i].0.clone()))
+        env.push(("GIT_CONFIG_VALUE_$i", overrides[i].1.clone()))
+    }
+    move env
+}
+
+priv struct GitRun {
+    command: str
+    output: std.sys.BytesOutput
+}
+
+priv fn build_command_string(args: [str]) -> str {
+    if args.is_empty() {
+        return "git"
+    }
+    let out = "git"
+    for a in args {
+        out.push(" ")
+        out.push(a)
+    }
+    move out
+}
+
+priv fn run_git_ops(dir: str, args: [str], env: Option<[(str, str)]>) -> GitRun needs { std.sys.Env, std.sys.Process } fails { GitToolingError } {
+    let full_args = Vec.with_capacity<str>(args.len + 4)
+    full_args.push("-c")
+    full_args.push(SAFE_BARE_REPOSITORY_CONFIG.clone())
+    full_args.push("-c")
+    let hooks = disabled_hooks_path()
+    full_args.push("core.hooksPath=$hooks")
+    for a in args { full_args.push(a.clone()) }
+    let command_string = build_command_string(full_args)
+    let extra_env = Vec.new<(str, str)>()
+    if env is .Some(pairs) {
+        for p in pairs { extra_env.push((p.0.clone(), p.1.clone())) }
+    }
+    let cmd = build_git_command("git", full_args, dir, extra_env, [], 0)
+    let output = std.sys.run_bytes(cmd, GIT_OUTPUT_LIMIT) catch {
+        error => fail .Io { error }
+    }
+    if output.spawn is .Some(error) {
+        fail .Io { error: error.clone() }
+    }
+    if !exit_success(output.status) {
+        let stderr = std.text.from_utf8_lossy(output.stderr).trim()
+        fail .GitCommand { command: command_string, status: output.status, stderr }
+    }
+    GitRun { command: command_string, output: move output }
+}
+
+priv fn run_git_for_status(dir: str, args: [str], env: Option<[(str, str)]>) needs { std.sys.Env, std.sys.Process } fails { GitToolingError } {
+    let _ = run_git_ops(dir, args, env)?
+}
+
+priv fn run_git_for_stdout(dir: str, args: [str], env: Option<[(str, str)]>) -> str needs { std.sys.Env, std.sys.Process } fails { GitToolingError } {
+    let run = run_git_ops(dir, args, env)?
+    let text = std.text.from_utf8_slice(run.output.stdout) catch {
+        _ => fail .GitOutputUtf8 { command: run.command, message: "invalid utf-8" }
+    }
+    text.trim()
+}
+
+priv fn ensure_git_repository(path: str) needs { std.sys.Env, std.sys.Process } fails { GitToolingError } {
+    let res = try run_git_for_stdout(path, ["rev-parse", "--is-inside-work-tree"], .None)
+    match res {
+        .Ok(out) => {
+            if out.trim() == "true" { return }
+            fail .NotAGitRepository { path: path.clone() }
+        },
+        .Err(.GitCommand { status: .Code { code: 128 }, .. }) => {
+            fail .NotAGitRepository { path: path.clone() }
+        },
+        .Err(err) => fail err,
+    }
+}
+
+priv fn resolve_head(path: str) -> Option<str> needs { std.sys.Env, std.sys.Process } fails { GitToolingError } {
+    let sha = run_git_for_stdout(path, ["rev-parse", "--verify", "HEAD"], .None) catch {
+        GitToolingError.GitCommand { status: .Code { code: 128 }, .. } => { return .None },
+        err => fail err,
+    }
+    .Some(move sha)
+}
+
+priv fn resolve_repository_root(path: str) -> str needs { std.sys.Env, std.sys.Process } fails { GitToolingError } {
+    run_git_for_stdout(path, ["rev-parse", "--show-toplevel"], .None)?
+}

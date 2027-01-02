@@ -1,0 +1,1142 @@
+// Command classification into Read / ListFiles / Search / Unknown (parse_command.rs).
+
+pub fn tokenize_powershell_command(command: str) -> Vec<str> {
+    let normalized = command.replace("\\", "/")
+    let tokens = shlex_split(normalized) ?? split_whitespace_vec(normalized)
+    if !tokens.is_empty() {
+        let lower = to_ascii_lowercase(tokens[0])
+        if lower == "get-content" || lower == "gc" || lower == "type" {
+            tokens[0] = "Get-Content"
+            for i in 1..tokens.len() {
+                if !normalized.contains(tokens[i]) {
+                    return Vec.new()
+                }
+            }
+        }
+    }
+    move tokens
+}
+
+pub fn extract_shell_command(command: [str]) -> Option<(str, str)> {
+    match extract_bash_command(command) {
+        .Some(pair) => .Some(move pair),
+        .None => extract_powershell_command(command),
+    }
+}
+
+pub fn parse_command(command: [str]) -> Vec<@codex-protocol@.ParsedCommand> {
+    let parsed = parse_command_impl(command)
+    let deduped = Vec.with_capacity<@codex-protocol@.ParsedCommand>(parsed.len())
+    for cmd in move parsed {
+        let same_as_prev = if deduped.is_empty() {
+            false
+        } else {
+            deduped[deduped.len() - 1] == cmd
+        }
+        if !same_as_prev {
+            deduped.push(move cmd)
+        }
+    }
+    let has_unknown = false
+    for i in 0..deduped.len() {
+        if deduped[i] is .Unknown { .. } {
+            has_unknown = true
+            break
+        }
+    }
+    if has_unknown {
+        [single_unknown_for_command(command)]
+    } else {
+        move deduped
+    }
+}
+
+priv fn single_unknown_for_command(command: [str]) -> @codex-protocol@.ParsedCommand {
+    if extract_shell_command(command) is .Some((_, shell_command)) {
+        .Unknown { cmd: move shell_command }
+    } else {
+        .Unknown { cmd: shlex_join(command) }
+    }
+}
+
+pub fn parse_command_impl(command: [str]) -> Vec<@codex-protocol@.ParsedCommand> {
+    if parse_shell_lc_commands(command) is .Some(cmds) {
+        return move cmds
+    }
+
+    let ps_cmd_opt: Option<Vec<str>> = if command.len > 0 && command[0].contains("\\") {
+        let norm = Vec.with_capacity<str>(command.len)
+        let base = rsplit_last_slash(command[0], true) ?? command[0].clone()
+        norm.push(move base)
+        for i in 1..command.len { norm.push(command[i].clone()) }
+        .Some(move norm)
+    } else { .None }
+
+    let ps_extracted = match ps_cmd_opt {
+        .Some(ref_cmd) => extract_powershell_command(ref_cmd.view_of()),
+        .None => extract_powershell_command(command),
+    }
+
+    if ps_extracted is .Some((_, script)) {
+        let tokens = tokenize_powershell_command(script)
+        if !tokens.is_empty() && tokens[0] == "Get-Content" {
+            let inner = parse_command_impl(tokens.view_of())
+            if inner.len() == 1 {
+                if inner[0] is .Read { name, path, .. } {
+                    return [.Read { cmd: script.clone(), name: name.clone(), path: path.clone() }]
+                }
+            }
+        }
+        return [.Unknown { cmd: move script }]
+    }
+
+    let normalized = normalize_tokens(command)
+    let parts: Vec<Vec<str>> = if contains_connectors(normalized.view_of()) {
+        split_on_connectors(normalized.view_of())
+    } else {
+        [move normalized]
+    }
+
+    let commands = Vec.new<@codex-protocol@.ParsedCommand>()
+    let cwd: Option<str> = .None
+    for i in 0..parts.len() {
+        let tokens = parts[i].view_of()
+        if tokens.len > 0 && tokens[0] == "cd" {
+            if cd_target(tokens[1..tokens.len]) is .Some(dir) {
+                cwd = match cwd {
+                    .Some(base) => .Some(join_paths(base, dir)),
+                    .None => .Some(move dir),
+                }
+            }
+            continue
+        }
+        let parsed = summarize_main_tokens(tokens)
+        let adjusted: @codex-protocol@.ParsedCommand = match move parsed {
+            .Read { cmd, name, path } => match cwd {
+                .Some(base) => .Read { cmd: move cmd, name: move name, path: join_paths(base, path) },
+                .None => .Read { cmd: move cmd, name: move name, path: move path },
+            },
+            other => move other,
+        }
+        commands.push(move adjusted)
+    }
+
+    loop {
+        match simplify_once(commands.view_of()) {
+            .Some(next) => { commands = move next },
+            .None => break,
+        }
+    }
+
+    move commands
+}
+
+priv fn remove_at_parsed(commands: [@codex-protocol@.ParsedCommand], idx: u64) -> Vec<@codex-protocol@.ParsedCommand> {
+    let out = Vec.with_capacity<@codex-protocol@.ParsedCommand>(commands.len - 1)
+    for i in 0..commands.len {
+        if i != idx { out.push(commands[i].clone()) }
+    }
+    move out
+}
+
+priv fn simplify_once(commands: [@codex-protocol@.ParsedCommand]) -> Option<Vec<@codex-protocol@.ParsedCommand>> {
+    if commands.len <= 1 { return .None }
+
+    // echo ... && ...rest => ...rest
+    if commands[0] is .Unknown { cmd } {
+        if shlex_split(cmd) is .Some(t) {
+            if !t.is_empty() && t[0] == "echo" {
+                return .Some(remove_at_parsed(commands, 0))
+            }
+        }
+    }
+
+    // cd foo && [any command] => [any command]
+    for i in 0..commands.len {
+        if commands[i] is .Unknown { cmd } {
+            if shlex_split(cmd) is .Some(t) {
+                if !t.is_empty() && t[0] == "cd" {
+                    if commands.len > i + 1 {
+                        return .Some(remove_at_parsed(commands, i))
+                    }
+                    break
+                }
+            }
+        }
+    }
+
+    // cmd || true => cmd
+    for i in 0..commands.len {
+        if commands[i] is .Unknown { cmd } {
+            if cmd == "true" {
+                return .Some(remove_at_parsed(commands, i))
+            }
+        }
+    }
+
+    // nl -[any_flags] && ...rest => ...rest
+    for i in 0..commands.len {
+        if commands[i] is .Unknown { cmd } {
+            if shlex_split(cmd) is .Some(tokens) {
+                if !tokens.is_empty() && tokens[0] == "nl" {
+                    let all_flags = true
+                    for j in 1..tokens.len() {
+                        if !tokens[j].starts_with("-") { all_flags = false; break }
+                    }
+                    if all_flags {
+                        return .Some(remove_at_parsed(commands, i))
+                    }
+                }
+            }
+        }
+    }
+
+    .None
+}
+
+priv fn is_valid_sed_n_arg(arg: Option<str>) -> bool {
+    let .Some(s) = arg else { return false }
+    if !s.ends_with("p") { return false }
+    let core = s[0..(s.len() - 1)]
+    if core.is_empty() { return false }
+    match try core.find(",") {
+        .Err(_) => all_ascii_digits(core),
+        .Ok(comma) => {
+            let a = core[0..comma]
+            let b = core[(comma + 1)..core.len()]
+            !a.is_empty() && !b.is_empty() && !b.contains(",") && all_ascii_digits(a) && all_ascii_digits(b)
+        },
+    }
+}
+
+priv fn sed_read_path(args: [str]) -> Option<str> {
+    let args_no_conn = trim_at_connector(args)
+    if sed_has_in_place_flag(args_no_conn.view_of()) { return .None }
+    let has_n = false
+    for a in args_no_conn.view_of() {
+        if a == "-n" { has_n = true; break }
+    }
+    if !has_n { return .None }
+
+    let has_range_script = false
+    let i: u64 = 0
+    while i < args_no_conn.len() {
+        let arg = args_no_conn[i]
+        if arg == "-e" || arg == "--expression" {
+            let next: Option<str> = if i + 1 < args_no_conn.len() { .Some(args_no_conn[i + 1].clone()) } else { .None }
+            if is_valid_sed_n_arg(next) { has_range_script = true }
+            i += 2
+            continue
+        }
+        if arg == "-f" || arg == "--file" {
+            i += 2
+            continue
+        }
+        i += 1
+    }
+    if !has_range_script {
+        for a in args_no_conn.view_of() {
+            if !a.starts_with("-") && is_valid_sed_n_arg(.Some(a.clone())) {
+                has_range_script = true
+                break
+            }
+        }
+    }
+    if !has_range_script { return .None }
+
+    let candidates = skip_flag_values(args_no_conn.view_of(), ["-e", "-f", "--expression", "--file"])
+    let non_flags = Vec.new<str>()
+    for c in candidates.view_of() {
+        if !c.starts_with("-") { non_flags.push(c.clone()) }
+    }
+    if non_flags.is_empty() { return .None }
+    if is_valid_sed_n_arg(.Some(non_flags[0].clone())) {
+        if non_flags.len() >= 2 { .Some(non_flags[1].clone()) } else { .None }
+    } else {
+        .Some(non_flags[0].clone())
+    }
+}
+
+priv fn normalize_tokens(cmd: [str]) -> Vec<str> {
+    if cmd.len >= 2 && (cmd[0] == "yes" || cmd[0] == "y" || cmd[0] == "no" || cmd[0] == "n") && cmd[1] == "|" {
+        let out = Vec.with_capacity<str>(cmd.len - 2)
+        for i in 2..cmd.len { out.push(cmd[i].clone()) }
+        return move out
+    }
+    if cmd.len == 3 && (cmd[0] == "bash" || cmd[0] == "zsh") && (cmd[1] == "-c" || cmd[1] == "-lc") {
+        if shlex_split(cmd[2]) is .Some(split) {
+            return move split
+        }
+    }
+    let out = Vec.with_capacity<str>(cmd.len)
+    for c in cmd { out.push(c.clone()) }
+    move out
+}
+
+priv fn is_connector(t: str) -> bool {
+    t == "&&" || t == "||" || t == "|" || t == ";"
+}
+
+priv fn contains_connectors(tokens: [str]) -> bool {
+    for t in tokens {
+        if is_connector(t) { return true }
+    }
+    false
+}
+
+priv fn split_on_connectors(tokens: [str]) -> Vec<Vec<str>> {
+    let out = Vec.new<Vec<str>>()
+    let cur = Vec.new<str>()
+    for t in tokens {
+        if is_connector(t) {
+            if !cur.is_empty() {
+                out.push(move cur)
+                cur = Vec.new()
+            }
+        } else {
+            cur.push(t.clone())
+        }
+    }
+    if !cur.is_empty() {
+        out.push(move cur)
+    }
+    move out
+}
+
+priv fn trim_at_connector(tokens: [str]) -> Vec<str> {
+    let end = tokens.len
+    for i in 0..tokens.len {
+        if is_connector(tokens[i]) {
+            end = i
+            break
+        }
+    }
+    let out = Vec.with_capacity<str>(end)
+    for i in 0..end { out.push(tokens[i].clone()) }
+    move out
+}
+
+priv fn short_display_path(path: str) -> str {
+    let normalized = path.replace("\\", "/")
+    let end = normalized.len()
+    while end > 0 && normalized.byte(end - 1) == 47 {
+        end -= 1
+    }
+    let trimmed = normalized[0..end]
+    // Scan components in reverse
+    let pos = trimmed.len()
+    while pos > 0 {
+        let start = pos
+        while start > 0 && trimmed.byte(start - 1) != 47 {
+            start -= 1
+        }
+        let part = trimmed[start..pos]
+        if !part.is_empty() && part != "build" && part != "dist" && part != "node_modules" && part != "src" {
+            return part.clone()
+        }
+        pos = if start > 0 { start - 1 } else { 0 }
+    }
+    trimmed.clone()
+}
+
+priv fn list_contains_str(list: [str], needle: str) -> bool {
+    for item in list {
+        if item == needle { return true }
+    }
+    false
+}
+
+priv fn skip_flag_values(args: [str], flags_with_vals: [str]) -> Vec<str> {
+    let out = Vec.new<str>()
+    let skip_next = false
+    for i in 0..args.len {
+        let a = args[i]
+        if skip_next {
+            skip_next = false
+            continue
+        }
+        if a == "--" {
+            for j in (i + 1)..args.len { out.push(args[j].clone()) }
+            break
+        }
+        if a.starts_with("--") && a.contains("=") {
+            continue
+        }
+        if list_contains_str(flags_with_vals, a) {
+            if i + 1 < args.len { skip_next = true }
+            continue
+        }
+        out.push(a.clone())
+    }
+    move out
+}
+
+priv fn positional_operands_with_list(args: [str], flags_with_vals: [str]) -> Vec<str> {
+    let out = Vec.new<str>()
+    let after_dd = false
+    let skip_next = false
+    for i in 0..args.len {
+        let arg = args[i]
+        if skip_next { skip_next = false; continue }
+        if after_dd { out.push(arg.clone()); continue }
+        if arg == "--" { after_dd = true; continue }
+        if arg.starts_with("--") && arg.contains("=") { continue }
+        if list_contains_str(flags_with_vals, arg) {
+            if i + 1 < args.len { skip_next = true }
+            continue
+        }
+        if arg.starts_with("-") { continue }
+        out.push(arg.clone())
+    }
+    move out
+}
+
+priv fn first_non_flag_operand(args: [str], flags_with_vals: [str]) -> Option<str> {
+    let ops = positional_operands_with_list(args, flags_with_vals)
+    if ops.is_empty() { .None } else { .Some(ops[0].clone()) }
+}
+
+priv fn single_non_flag_operand(args: [str], flags_with_vals: [str]) -> Option<str> {
+    let ops = positional_operands_with_list(args, flags_with_vals)
+    if ops.len() == 1 { .Some(ops[0].clone()) } else { .None }
+}
+
+priv fn parse_grep_like(main_cmd: [str], args: [str]) -> @codex-protocol@.ParsedCommand {
+    let args_no_conn = trim_at_connector(args)
+    let operands = Vec.new<str>()
+    let pattern: Option<str> = .None
+    let after_dd = false
+    let i: u64 = 0
+    while i < args_no_conn.len() {
+        let arg = args_no_conn[i]
+        i += 1
+        if after_dd {
+            operands.push(arg.clone())
+            continue
+        }
+        if arg == "--" {
+            after_dd = true
+            continue
+        }
+        if arg == "-e" || arg == "--regexp" || arg == "-f" || arg == "--file" {
+            if i < args_no_conn.len() {
+                if pattern is .None {
+                    pattern = .Some(args_no_conn[i].clone())
+                }
+                i += 1
+            }
+            continue
+        }
+        if arg == "-m" || arg == "--max-count" || arg == "-C" || arg == "--context"
+            || arg == "-A" || arg == "--after-context" || arg == "-B" || arg == "--before-context"
+        {
+            if i < args_no_conn.len() { i += 1 }
+            continue
+        }
+        if arg.starts_with("-") { continue }
+        operands.push(arg.clone())
+    }
+    let has_pattern = pattern is .Some(_)
+    let query: Option<str> = match move pattern {
+        .Some(p) => .Some(move p),
+        .None => if !operands.is_empty() { .Some(operands[0].clone()) } else { .None },
+    }
+    let path_idx: u64 = if has_pattern { 0 } else { 1 }
+    let path: Option<str> = if path_idx < operands.len() {
+        .Some(short_display_path(operands[path_idx]))
+    } else { .None }
+    .Search {
+        cmd: shlex_join(main_cmd),
+        query: move query,
+        path: move path,
+    }
+}
+
+priv fn awk_data_file_operand(args: [str]) -> Option<str> {
+    if args.len == 0 { return .None }
+    let args_no_conn = trim_at_connector(args)
+    let has_script_file = false
+    for a in args_no_conn.view_of() {
+        if a == "-f" || a == "--file" { has_script_file = true; break }
+    }
+    let candidates = skip_flag_values(
+        args_no_conn.view_of(),
+        ["-F", "-v", "-f", "--field-separator", "--assign", "--file"],
+    )
+    let non_flags = Vec.new<str>()
+    for c in candidates.view_of() {
+        if !c.starts_with("-") { non_flags.push(c.clone()) }
+    }
+    if has_script_file {
+        return if !non_flags.is_empty() { .Some(non_flags[0].clone()) } else { .None }
+    }
+    if non_flags.len() >= 2 {
+        return .Some(non_flags[1].clone())
+    }
+    .None
+}
+
+priv fn python_walks_files(args: [str]) -> bool {
+    let args_no_conn = trim_at_connector(args)
+    let i: u64 = 0
+    while i < args_no_conn.len() {
+        if args_no_conn[i] == "-c" && i + 1 < args_no_conn.len() {
+            let script = args_no_conn[i + 1]
+            return script.contains("os.walk")
+                || script.contains("os.listdir")
+                || script.contains("os.scandir")
+                || script.contains("glob.glob")
+                || script.contains("glob.iglob")
+                || script.contains("pathlib.Path")
+                || script.contains(".rglob(")
+        }
+        i += 1
+    }
+    false
+}
+
+priv fn is_python_command(cmd: str) -> bool {
+    cmd == "python" || cmd == "python2" || cmd == "python3"
+        || cmd.starts_with("python2.") || cmd.starts_with("python3.")
+}
+
+priv fn cd_target(args: [str]) -> Option<str> {
+    if args.len == 0 { return .None }
+    let i: u64 = 0
+    let target: Option<str> = .None
+    while i < args.len {
+        let arg = args[i]
+        if arg == "--" {
+            return if i + 1 < args.len { .Some(args[i + 1].clone()) } else { .None }
+        }
+        if arg == "-L" || arg == "-P" || arg.starts_with("-") {
+            i += 1
+            continue
+        }
+        target = .Some(arg.clone())
+        i += 1
+    }
+    move target
+}
+
+pub fn is_pathish(s: str) -> bool {
+    s == "." || s == ".." || s.starts_with("./") || s.starts_with("../")
+        || s.contains("/") || s.contains("\\")
+}
+
+priv fn fd_flag_takes_value(arg: str) -> bool {
+    if arg.starts_with("--") {
+        let long = arg[2..arg.len()]
+        return match long {
+            "type" | "extension" | "exclude" | "max-depth" | "maxdepth"
+            | "min-depth" | "mindepth" | "exact-depth" | "search-path" => true,
+            _ => false,
+        }
+    }
+    if arg.len() >= 2 && arg.byte(0) == 45 {
+        let short = arg[1..arg.len()]
+        let start: u64 = 0
+        while start < short.len() {
+            let b = short.byte(start)
+            let is_switch = b == 72 || b == 73 || b == 117 || b == 115 || b == 105
+                || b == 103 || b == 70 || b == 97 || b == 108 || b == 76
+                || b == 112 || b == 48 || b == 49 || b == 113
+            if !is_switch { break }
+            start += 1
+        }
+        let option = short[start..short.len()]
+        return option == "d" || option == "t" || option == "e" || option == "E"
+    }
+    false
+}
+
+priv fn parse_fd_query_and_path(tail: [str]) -> (Option<str>, Option<str>) {
+    let args = trim_at_connector(tail)
+    let operands = Vec.new<str>()
+    let after_dd = false
+    let skip_next = false
+    for i in 0..args.len() {
+        let arg = args[i]
+        if skip_next { skip_next = false; continue }
+        if after_dd { operands.push(arg.clone()); continue }
+        if arg == "--" { after_dd = true; continue }
+        if arg.starts_with("--") && arg.contains("=") { continue }
+        if fd_flag_takes_value(arg) {
+            if i + 1 < args.len() { skip_next = true }
+            continue
+        }
+        if arg.starts_with("-") { continue }
+        operands.push(arg.clone())
+    }
+    if operands.len() == 1 {
+        let one = operands[0]
+        if is_pathish(one) {
+            (.None, .Some(short_display_path(one)))
+        } else {
+            (.Some(one.clone()), .None)
+        }
+    } else if operands.len() >= 2 {
+        (.Some(operands[0].clone()), .Some(short_display_path(operands[1])))
+    } else {
+        (.None, .None)
+    }
+}
+
+priv fn parse_find_query_and_path(tail: [str]) -> (Option<str>, Option<str>) {
+    let args_no_conn = trim_at_connector(tail)
+    let path: Option<str> = .None
+    for a in args_no_conn.view_of() {
+        if !a.starts_with("-") && a != "!" && a != "(" && a != ")" {
+            path = .Some(short_display_path(a))
+            break
+        }
+    }
+    let query: Option<str> = .None
+    let i: u64 = 0
+    while i < args_no_conn.len() {
+        let a = args_no_conn[i]
+        if a == "-name" || a == "-iname" || a == "-path" || a == "-regex" {
+            if i + 1 < args_no_conn.len() {
+                query = .Some(args_no_conn[i + 1].clone())
+            }
+            break
+        }
+        i += 1
+    }
+    (move query, move path)
+}
+
+priv fn parse_shell_lc_commands(original: [str]) -> Option<Vec<@codex-protocol@.ParsedCommand>> {
+    let .Some((_, script)) = extract_bash_command(original) else { return .None }
+    .Some(parse_shell_script(script))
+}
+
+pub fn parse_shell_script(script: str) -> Vec<@codex-protocol@.ParsedCommand> {
+    if parse_shell_script_into_commands(script) is .Some(all_commands) {
+        if !all_commands.is_empty() {
+            let script_tokens = shlex_split(script) ?? [script.clone()]
+            let had_multiple = all_commands.len() > 1
+            let filtered = drop_small_formatting_commands(move all_commands)
+            if filtered.is_empty() {
+                return [.Unknown { cmd: script.clone() }]
+            }
+            let commands = Vec.new<@codex-protocol@.ParsedCommand>()
+            let cwd: Option<str> = .None
+            for i in 0..filtered.len() {
+                let tokens = filtered[i].view_of()
+                if tokens.len > 0 && tokens[0] == "cd" {
+                    if cd_target(tokens[1..tokens.len]) is .Some(dir) {
+                        cwd = match cwd {
+                            .Some(base) => .Some(join_paths(base, dir)),
+                            .None => .Some(move dir),
+                        }
+                    }
+                    continue
+                }
+                let parsed = summarize_main_tokens(tokens)
+                let adjusted: @codex-protocol@.ParsedCommand = match move parsed {
+                    .Read { cmd, name, path } => match cwd {
+                        .Some(base) => .Read { cmd: move cmd, name: move name, path: join_paths(base, path) },
+                        .None => .Read { cmd: move cmd, name: move name, path: move path },
+                    },
+                    other => move other,
+                }
+                commands.push(move adjusted)
+            }
+
+            if commands.len() > 1 {
+                let kept = Vec.with_capacity<@codex-protocol@.ParsedCommand>(commands.len())
+                for c in move commands {
+                    let is_true = match c {
+                        .Unknown { cmd } => cmd == "true",
+                        _ => false,
+                    }
+                    if !is_true { kept.push(move c) }
+                }
+                commands = move kept
+                loop {
+                    match simplify_once(commands.view_of()) {
+                        .Some(next) => { commands = move next },
+                        .None => break,
+                    }
+                }
+            }
+
+            if commands.len() == 1 {
+                let has_script_conn = contains_connectors(script_tokens.view_of())
+                let had_connectors = had_multiple || has_script_conn
+                let single = commands.pop() ?? @codex-protocol@.ParsedCommand.Unknown { cmd: script.clone() }
+                let mapped: @codex-protocol@.ParsedCommand = match move single {
+                    .Read { name, cmd, path } => {
+                        if had_connectors {
+                            let has_pipe = false
+                            let has_sed_n = false
+                            for k in 0..script_tokens.len() {
+                                if script_tokens[k] == "|" { has_pipe = true }
+                                if script_tokens[k] == "sed" && k + 1 < script_tokens.len() && script_tokens[k + 1] == "-n" {
+                                    has_sed_n = true
+                                }
+                            }
+                            if has_pipe && has_sed_n {
+                                .Read { cmd: script.clone(), name: move name, path: move path }
+                            } else {
+                                .Read { cmd: move cmd, name: move name, path: move path }
+                            }
+                        } else {
+                            .Read { cmd: shlex_join(script_tokens.view_of()), name: move name, path: move path }
+                        }
+                    },
+                    .ListFiles { path, cmd } => {
+                        if had_connectors {
+                            .ListFiles { cmd: move cmd, path: move path }
+                        } else {
+                            .ListFiles { cmd: shlex_join(script_tokens.view_of()), path: move path }
+                        }
+                    },
+                    .Search { query, path, cmd } => {
+                        if had_connectors {
+                            .Search { cmd: move cmd, query: move query, path: move path }
+                        } else {
+                            .Search { cmd: shlex_join(script_tokens.view_of()), query: move query, path: move path }
+                        }
+                    },
+                    other => move other,
+                }
+                return [move mapped]
+            }
+            return move commands
+        }
+    }
+    [.Unknown { cmd: script.clone() }]
+}
+
+priv fn is_small_formatting_command(tokens: [str]) -> bool {
+    if tokens.len == 0 { return false }
+    let cmd = tokens[0]
+    match cmd {
+        "wc" | "tr" | "cut" | "sort" | "uniq" | "tee" | "column" | "yes" | "printf" => true,
+        "xargs" => !is_mutating_xargs_command(tokens),
+        "awk" => awk_data_file_operand(tokens[1..tokens.len]) is .None,
+        "head" => {
+            if tokens.len == 1 { return true }
+            if tokens.len == 2 { return tokens[1].starts_with("-") }
+            if tokens.len == 3 && (tokens[1] == "-n" || tokens[1] == "-c") && all_ascii_digits(tokens[2]) {
+                return true
+            }
+            false
+        },
+        "tail" => {
+            if tokens.len == 1 { return true }
+            if tokens.len == 2 { return tokens[1].starts_with("-") }
+            if tokens.len == 3 && (tokens[1] == "-n" || tokens[1] == "-c") {
+                let c = tokens[2]
+                let digits_ok = if c.starts_with("+") {
+                    all_ascii_digits(c[1..c.len()])
+                } else {
+                    all_ascii_digits(c)
+                }
+                return digits_ok
+            }
+            false
+        },
+        "sed" => {
+            let args = tokens[1..tokens.len]
+            !sed_has_in_place_flag(args) && sed_read_path(args) is .None
+        },
+        _ => false,
+    }
+}
+
+priv fn is_mutating_xargs_command(tokens: [str]) -> bool {
+    let .Some(start) = xargs_subcommand_start(tokens) else { return false }
+    xargs_is_mutating_subcommand(tokens[start..tokens.len])
+}
+
+priv fn xargs_subcommand_start(tokens: [str]) -> Option<u64> {
+    if tokens.len == 0 || tokens[0] != "xargs" { return .None }
+    let i: u64 = 1
+    while i < tokens.len {
+        let tok = tokens[i]
+        if tok == "--" {
+            return if i + 1 < tokens.len { .Some(i + 1) } else { .None }
+        }
+        if !tok.starts_with("-") {
+            return .Some(i)
+        }
+        let takes_val = tok == "-E" || tok == "-e" || tok == "-I" || tok == "-L"
+            || tok == "-n" || tok == "-P" || tok == "-s"
+        if takes_val && tok.len() == 2 {
+            i += 2
+        } else {
+            i += 1
+        }
+    }
+    .None
+}
+
+priv fn xargs_is_mutating_subcommand(tokens: [str]) -> bool {
+    if tokens.len == 0 { return false }
+    let head = tokens[0]
+    let tail = tokens[1..tokens.len]
+    match head {
+        "perl" | "ruby" => has_in_place_flag(tail),
+        "sed" => sed_has_in_place_flag(tail),
+        "rg" => {
+            for t in tail { if t == "--replace" { return true } }
+            false
+        },
+        _ => false,
+    }
+}
+
+priv fn has_in_place_flag(tokens: [str]) -> bool {
+    for tok in tokens {
+        if tok == "-i" || tok.starts_with("-i")
+            || tok == "-pi" || tok.starts_with("-pi")
+            || tok == "--in-place" || tok.starts_with("--in-place=")
+        {
+            return true
+        }
+    }
+    false
+}
+
+priv fn sed_has_in_place_flag(tokens: [str]) -> bool {
+    let i: u64 = 0
+    while i < tokens.len {
+        let tok = tokens[i]
+        i += 1
+        if tok == "--" { break }
+        if tok == "-e" || tok == "-f" || tok == "--expression" || tok == "--file" {
+            if i < tokens.len { i += 1 }
+            continue
+        }
+        if tok == "--in-place" || tok.starts_with("--in-place=") { return true }
+        if tok.starts_with("--") { continue }
+        if tok.len() >= 2 && tok.byte(0) == 45 {
+            let short = tok[1..tok.len()]
+            let k: u64 = 0
+            while k < short.len() {
+                let b = short.byte(k)
+                if b == 105 { return true } // 'i'
+                if b == 101 || b == 102 { // 'e' or 'f'
+                    if k + 1 == short.len() && i < tokens.len {
+                        i += 1
+                    }
+                    break
+                }
+                k += utf8_char_len(b)
+            }
+        }
+    }
+    false
+}
+
+priv fn drop_small_formatting_commands(move commands: Vec<Vec<str>>) -> Vec<Vec<str>> {
+    let out = Vec.with_capacity<Vec<str>>(commands.len())
+    for c in move commands {
+        if !is_small_formatting_command(c.view_of()) {
+            out.push(move c)
+        }
+    }
+    move out
+}
+
+priv fn is_ps_safe_path_char(b: u8) -> bool {
+    is_ascii_alnum(b) || b == 32 || b == 47 || b == 92 || b == 46 || b == 45 || b == 95 || b == 58 || b >= 128
+}
+
+priv fn is_valid_tail_num(s: str) -> bool {
+    let core = if s.starts_with("+") { s[1..s.len()] } else { s }
+    !core.is_empty() && all_ascii_digits(core)
+}
+
+priv fn summarize_main_tokens(main_cmd: [str]) -> @codex-protocol@.ParsedCommand {
+    if main_cmd.len == 0 {
+        return .Unknown { cmd: "" }
+    }
+    let head = main_cmd[0]
+    let tail = main_cmd[1..main_cmd.len]
+
+    if head == "ls" || head == "eza" || head == "exa" {
+        let path_opt = if head == "ls" {
+            first_non_flag_operand(tail, ["-I", "-w", "--block-size", "--format", "--time-style", "--color", "--quoting-style"])
+        } else {
+            first_non_flag_operand(tail, ["-I", "--ignore-glob", "--color", "--sort", "--time-style", "--time"])
+        }
+        let path: Option<str> = match path_opt {
+            .Some(p) => .Some(short_display_path(p)),
+            .None => .None,
+        }
+        return .ListFiles { cmd: shlex_join(main_cmd), path: move path }
+    }
+
+    if head == "tree" {
+        let path: Option<str> = match first_non_flag_operand(tail, ["-L", "-P", "-I", "--charset", "--filelimit", "--sort"]) {
+            .Some(p) => .Some(short_display_path(p)),
+            .None => .None,
+        }
+        return .ListFiles { cmd: shlex_join(main_cmd), path: move path }
+    }
+
+    if head == "du" {
+        let path: Option<str> = match first_non_flag_operand(tail, ["-d", "--max-depth", "-B", "--block-size", "--exclude", "--time-style"]) {
+            .Some(p) => .Some(short_display_path(p)),
+            .None => .None,
+        }
+        return .ListFiles { cmd: shlex_join(main_cmd), path: move path }
+    }
+
+    if head == "rg" || head == "rga" || head == "ripgrep-all" {
+        let args_no_conn = trim_at_connector(tail)
+        let has_files_flag = false
+        for a in args_no_conn.view_of() {
+            if a == "--files" { has_files_flag = true; break }
+        }
+        let candidates = skip_flag_values(
+            args_no_conn.view_of(),
+            ["-g", "--glob", "--iglob", "-t", "--type", "--type-add", "--type-not",
+             "-m", "--max-count", "-A", "-B", "-C", "--context", "--max-depth"],
+        )
+        let non_flags = Vec.new<str>()
+        for c in candidates.view_of() {
+            if !c.starts_with("-") { non_flags.push(c.clone()) }
+        }
+        if has_files_flag {
+            let path: Option<str> = if !non_flags.is_empty() { .Some(short_display_path(non_flags[0])) } else { .None }
+            return .ListFiles { cmd: shlex_join(main_cmd), path: move path }
+        } else {
+            let query: Option<str> = if !non_flags.is_empty() { .Some(non_flags[0].clone()) } else { .None }
+            let path: Option<str> = if non_flags.len() >= 2 { .Some(short_display_path(non_flags[1])) } else { .None }
+            return .Search { cmd: shlex_join(main_cmd), query: move query, path: move path }
+        }
+    }
+
+    if head == "git" {
+        if tail.len > 0 && tail[0] == "grep" {
+            return parse_grep_like(main_cmd, tail[1..tail.len])
+        }
+        if tail.len > 0 && tail[0] == "ls-files" {
+            let path: Option<str> = match first_non_flag_operand(tail[1..tail.len], ["--exclude", "--exclude-from", "--pathspec-from-file"]) {
+                .Some(p) => .Some(short_display_path(p)),
+                .None => .None,
+            }
+            return .ListFiles { cmd: shlex_join(main_cmd), path: move path }
+        }
+        return .Unknown { cmd: shlex_join(main_cmd) }
+    }
+
+    if head == "fd" {
+        let (query, path) = parse_fd_query_and_path(tail)
+        if query is .Some(_) {
+            return .Search { cmd: shlex_join(main_cmd), query: move query, path: move path }
+        } else {
+            return .ListFiles { cmd: shlex_join(main_cmd), path: move path }
+        }
+    }
+
+    if head == "find" {
+        let (query, path) = parse_find_query_and_path(tail)
+        if query is .Some(_) {
+            return .Search { cmd: shlex_join(main_cmd), query: move query, path: move path }
+        } else {
+            return .ListFiles { cmd: shlex_join(main_cmd), path: move path }
+        }
+    }
+
+    if head == "grep" || head == "egrep" || head == "fgrep" {
+        return parse_grep_like(main_cmd, tail)
+    }
+
+    if head == "ag" || head == "ack" || head == "pt" {
+        let args_no_conn = trim_at_connector(tail)
+        let candidates = skip_flag_values(
+            args_no_conn.view_of(),
+            ["-G", "-g", "--file-search-regex", "--ignore-dir", "--ignore-file", "--path-to-ignore"],
+        )
+        let non_flags = Vec.new<str>()
+        for c in candidates.view_of() {
+            if !c.starts_with("-") { non_flags.push(c.clone()) }
+        }
+        let query: Option<str> = if !non_flags.is_empty() { .Some(non_flags[0].clone()) } else { .None }
+        let path: Option<str> = if non_flags.len() >= 2 { .Some(short_display_path(non_flags[1])) } else { .None }
+        return .Search { cmd: shlex_join(main_cmd), query: move query, path: move path }
+    }
+
+    if head == "cat" || eq_ignore_ascii_case(head, "Get-Content") {
+        let path_opt: Option<str> = if head == "cat" {
+            single_non_flag_operand(tail, [])
+        } else {
+            let flags_ok = true
+            for arg in tail {
+                if arg.starts_with("-")
+                    && !eq_ignore_ascii_case(arg, "-Raw")
+                    && !eq_ignore_ascii_case(arg, "-Path")
+                    && !eq_ignore_ascii_case(arg, "-LiteralPath")
+                {
+                    flags_ok = false
+                    break
+                }
+            }
+            if flags_ok {
+                match single_non_flag_operand(tail, []) {
+                    .Some(p) => {
+                        let valid = !p.is_empty() && !p.starts_with("-")
+                        if valid {
+                            for i in 0..p.len() {
+                                if !is_ps_safe_path_char(p.byte(i)) { valid = false; break }
+                            }
+                        }
+                        if valid { .Some(move p) } else { .None }
+                    },
+                    .None => .None,
+                }
+            } else { .None }
+        }
+        if path_opt is .Some(path) {
+            let name = short_display_path(path)
+            return .Read { cmd: shlex_join(main_cmd), name: move name, path: move path }
+        }
+        return .Unknown { cmd: shlex_join(main_cmd) }
+    }
+
+    if head == "bat" || head == "batcat" {
+        if single_non_flag_operand(tail, ["--theme", "--language", "--style", "--terminal-width", "--tabs", "--line-range", "--map-syntax"]) is .Some(path) {
+            let name = short_display_path(path)
+            return .Read { cmd: shlex_join(main_cmd), name: move name, path: move path }
+        }
+        return .Unknown { cmd: shlex_join(main_cmd) }
+    }
+
+    if head == "less" {
+        if single_non_flag_operand(tail, ["-p", "-P", "-x", "-y", "-z", "-j", "--pattern", "--prompt", "--tabs", "--shift", "--jump-target"]) is .Some(path) {
+            let name = short_display_path(path)
+            return .Read { cmd: shlex_join(main_cmd), name: move name, path: move path }
+        }
+        return .Unknown { cmd: shlex_join(main_cmd) }
+    }
+
+    if head == "more" {
+        if single_non_flag_operand(tail, []) is .Some(path) {
+            let name = short_display_path(path)
+            return .Read { cmd: shlex_join(main_cmd), name: move name, path: move path }
+        }
+        return .Unknown { cmd: shlex_join(main_cmd) }
+    }
+
+    if head == "head" {
+        let has_valid_n = if tail.len >= 2 && tail[0] == "-n" && all_ascii_digits(tail[1]) {
+            true
+        } else if tail.len >= 1 && tail[0].starts_with("-n") && all_ascii_digits(tail[0][2..tail[0].len()]) {
+            true
+        } else { false }
+        if has_valid_n {
+            let i: u64 = 0
+            while i < tail.len {
+                if i == 0 && tail[i] == "-n" && i + 1 < tail.len && all_ascii_digits(tail[i + 1]) {
+                    i += 2
+                    continue
+                }
+                if !tail[i].starts_with("-") {
+                    let path = tail[i].clone()
+                    let name = short_display_path(path)
+                    return .Read { cmd: shlex_join(main_cmd), name: move name, path: move path }
+                }
+                i += 1
+            }
+        }
+        if tail.len == 1 && !tail[0].starts_with("-") {
+            let path = tail[0].clone()
+            let name = short_display_path(path)
+            return .Read { cmd: shlex_join(main_cmd), name: move name, path: move path }
+        }
+        return .Unknown { cmd: shlex_join(main_cmd) }
+    }
+
+    if head == "tail" {
+        let has_valid_n = if tail.len >= 2 && tail[0] == "-n" && is_valid_tail_num(tail[1]) {
+            true
+        } else if tail.len >= 1 && tail[0].starts_with("-n") && is_valid_tail_num(tail[0][2..tail[0].len()]) {
+            true
+        } else { false }
+        if has_valid_n {
+            let i: u64 = 0
+            while i < tail.len {
+                if i == 0 && tail[i] == "-n" && i + 1 < tail.len && is_valid_tail_num(tail[i + 1]) {
+                    i += 2
+                    continue
+                }
+                if !tail[i].starts_with("-") {
+                    let path = tail[i].clone()
+                    let name = short_display_path(path)
+                    return .Read { cmd: shlex_join(main_cmd), name: move name, path: move path }
+                }
+                i += 1
+            }
+        }
+        if tail.len == 1 && !tail[0].starts_with("-") {
+            let path = tail[0].clone()
+            let name = short_display_path(path)
+            return .Read { cmd: shlex_join(main_cmd), name: move name, path: move path }
+        }
+        return .Unknown { cmd: shlex_join(main_cmd) }
+    }
+
+    if head == "awk" {
+        if awk_data_file_operand(tail) is .Some(path) {
+            let name = short_display_path(path)
+            return .Read { cmd: shlex_join(main_cmd), name: move name, path: move path }
+        }
+        return .Unknown { cmd: shlex_join(main_cmd) }
+    }
+
+    if head == "nl" {
+        let candidates = skip_flag_values(tail, ["-s", "-w", "-v", "-i", "-b"])
+        for c in candidates.view_of() {
+            if !c.starts_with("-") {
+                let path = c.clone()
+                let name = short_display_path(path)
+                return .Read { cmd: shlex_join(main_cmd), name: move name, path: move path }
+            }
+        }
+        return .Unknown { cmd: shlex_join(main_cmd) }
+    }
+
+    if head == "sed" {
+        if sed_read_path(tail) is .Some(path) {
+            let name = short_display_path(path)
+            return .Read { cmd: shlex_join(main_cmd), name: move name, path: move path }
+        }
+        return .Unknown { cmd: shlex_join(main_cmd) }
+    }
+
+    if is_python_command(head) {
+        if python_walks_files(tail) {
+            return .ListFiles { cmd: shlex_join(main_cmd), path: .None }
+        }
+        return .Unknown { cmd: shlex_join(main_cmd) }
+    }
+
+    .Unknown { cmd: shlex_join(main_cmd) }
+}
+
+priv fn is_abs_like(path: str) -> bool {
+    if path.starts_with("/") { return true }
+    if path.len() >= 3 && is_ascii_alpha(path.byte(0)) && path.byte(1) == 58 && path.byte(2) == 92 {
+        return true
+    }
+    if path.len() >= 2 && path.byte(0) == 92 && path.byte(1) == 92 {
+        return true
+    }
+    false
+}
+
+priv fn join_paths(base: str, rel: str) -> str {
+    if is_abs_like(rel) { return rel.clone() }
+    if base.is_empty() { return rel.clone() }
+    if base.ends_with("/") {
+        "$base$rel"
+    } else {
+        "$base/$rel"
+    }
+}

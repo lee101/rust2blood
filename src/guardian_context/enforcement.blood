@@ -1,0 +1,605 @@
+
+// Fits newly composed evidence into the remaining complete-request allowance.
+
+priv const MIN_HISTORICAL_TEXT_TOKENS: u64 = 32
+
+@derive(Copy, std.Eq)
+pub enum BudgetPriority {
+    ToolDescription,
+    Commentary,
+    Tool,
+    SelectedExecResult,
+    AudioTranscript,
+    Image,
+}
+
+priv fn BudgetPriority.rank(p: BudgetPriority) -> u64 {
+    match p {
+        .ToolDescription => 0,
+        .Commentary => 1,
+        .Tool => 2,
+        .SelectedExecResult => 3,
+        .AudioTranscript => 4,
+        .Image => 5,
+    }
+}
+
+@derive(Copy, std.Eq)
+pub enum Retention {
+    Required,
+    Historical,
+    Optional(BudgetPriority),
+}
+
+@derive(std.Eq)
+pub struct Budgeted<T> {
+    pub content: T,
+    pub protected: bool = false,
+    pub verified_answer: bool = false,
+    pub source: Option<@codex-history@.RetainedSource> = .None,
+    pub retention: Retention = .Required,
+}
+
+pub fn Budgeted.required<T>(move content: T) -> Budgeted<T> {
+    Budgeted {
+        content: move content,
+        protected: false,
+        verified_answer: false,
+        source: .None,
+        retention: .Required,
+    }
+}
+
+pub fn Budgeted.protected<T>(move content: T) -> Budgeted<T> {
+    Budgeted {
+        content: move content,
+        protected: true,
+        verified_answer: false,
+        source: .None,
+        retention: .Required,
+    }
+}
+
+pub fn Budgeted.verified_answer<T>(move content: T) -> Budgeted<T> {
+    Budgeted {
+        content: move content,
+        protected: false,
+        verified_answer: true,
+        source: .None,
+        retention: .Required,
+    }
+}
+
+pub fn Budgeted.historical<T>(move content: T) -> Budgeted<T> {
+    Budgeted {
+        content: move content,
+        protected: false,
+        verified_answer: false,
+        source: .None,
+        retention: .Historical,
+    }
+}
+
+pub fn Budgeted.optional<T>(move content: T, priority: BudgetPriority) -> Budgeted<T> {
+    Budgeted {
+        content: move content,
+        protected: false,
+        verified_answer: false,
+        source: .None,
+        retention: .Optional(priority),
+    }
+}
+
+@derive(Copy, std.Eq)
+pub enum HistoryTruncation {
+    Preserve,
+    Allow,
+}
+
+pub fn ComposedContext.planned_action_content_index(ctx: ComposedContext) -> Option<u64> {
+    for i in 0..ctx.sections.len() {
+        if ctx.sections[i].id == "planned_action" && ctx.sections[i].delivery is .UserContent(_) {
+            return .Some(i)
+        }
+    }
+    .None
+}
+
+pub fn ComposedContext.admit_enclosing_call(
+    mut ctx: ComposedContext,
+    remaining: u64,
+    limits: Option<ElasticSectionLimits>,
+) {
+    let .Some(pending) = move ctx.enclosing_call.take() else { return }
+    let obj = std.json.object()
+    obj.push("arguments", .Str { value: pending.call.arguments.clone() })
+    obj.push("tool", .Str { value: pending.call.tool.clone() })
+    let call_json = json_value_sorted_compact(std.json.ObjectBuilder.finish(move obj))
+    let text = "Enclosing call for this review: ${call_json}\n"
+    if text.len() > pending.call.max_bytes { return }
+
+    let item = Budgeted.optional(SectionContent.from_str(move text), .ToolDescription)
+    let available = std.u64.saturating_sub(remaining, ctx.estimated_tokens())
+    let .Some(pa_idx) = ctx.planned_action_content_index() else { return }
+
+    let tokens = section_content_tokens(item.content)
+    let items_len: u64 = 0
+    let limits_ok = true
+    let insert_pos: Option<u64> = .None
+    if ctx.sections[pa_idx].delivery is .UserContent(items) {
+        items_len = items.len()
+        if limits is .Some(lim) {
+            let supporting_tokens: u64 = 0
+            let supporting_count: u64 = 0
+            for it in items {
+                if !it.protected {
+                    supporting_tokens = std.u64.saturating_add(supporting_tokens, section_content_tokens(it.content))
+                    supporting_count += 1
+                }
+            }
+            let combined = std.u64.saturating_sub(
+                std.u64.saturating_add(
+                    std.u64.saturating_add(supporting_tokens, tokens),
+                    content_framing_tokens(supporting_count + 2),
+                ),
+                content_framing_tokens(1),
+            )
+            let single_ok = std.u64.saturating_add(tokens, content_framing_tokens(1)) <= lim.max_section_entry_tokens()
+            let total_ok = match lim.max_total_section_tokens() {
+                .Some(maximum) => combined <= maximum,
+                .None => true,
+            }
+            limits_ok = single_ok && total_ok
+        }
+        for i in 0..items.len() {
+            if items[i].protected {
+                if items[i].content is .Other(.InputText { text: t }) {
+                    if t == APPROVAL_REQUEST_START {
+                        insert_pos = .Some(i)
+                        break
+                    }
+                }
+            }
+        }
+    }
+    let framing_delta = content_framing_tokens(items_len + 1) - content_framing_tokens(items_len)
+    if std.u64.saturating_add(tokens, framing_delta) <= available && limits_ok {
+        if insert_pos is .Some(idx) {
+            if ctx.sections[pa_idx].delivery is .UserContent(items) {
+                let list = items.clone()
+                let _ = try list.insert(idx + 1, move item)
+                ctx.sections[pa_idx].delivery = .UserContent(move list)
+            }
+            if pending.fixed_image_budget is .Some(budget) {
+                let has_images = false
+                for pair in ctx.section_costs() {
+                    if pair.1.image_count > 0 { has_images = true; break }
+                }
+                if has_images {
+                    let prompt_tokens: i64 = 0
+                    for msg in ctx.clone().into_messages() {
+                        prompt_tokens = std.i64.saturating_add(prompt_tokens, estimate_input_tokens(msg).to_i64())
+                    }
+                    if prompt_tokens > budget.max_prompt_tokens {
+                        if ctx.sections[pa_idx].delivery is .UserContent(items) {
+                            let list = items.clone()
+                            let _ = try list.remove(idx + 1)
+                            ctx.sections[pa_idx].delivery = .UserContent(move list)
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+priv struct NativeMessagePayload {
+    author: str,
+    recipient: str,
+    content: Vec<@codex-protocol@.AgentMessageInputContent>,
+}
+
+priv struct NativeCallPayload {
+    name: str,
+    ns: Option<str>,
+    arguments: str,
+    encrypted_content: Option<str>,
+    encrypted_function_args: Option<Vec<str>>,
+}
+
+priv fn native_msg_payload_eq(a: NativeMessagePayload, b: NativeMessagePayload) -> bool {
+    a.author == b.author && a.recipient == b.recipient && a.content == b.content
+}
+
+priv fn native_call_payload_eq(a: NativeCallPayload, b: NativeCallPayload) -> bool {
+    a.name == b.name
+        && a.ns == b.ns
+        && a.arguments == b.arguments
+        && a.encrypted_content == b.encrypted_content
+        && a.encrypted_function_args == b.encrypted_function_args
+}
+
+priv fn check_native_item(
+    mut seen_messages: Map<str, NativeMessagePayload>,
+    mut seen_calls: Map<str, NativeCallPayload>,
+    mut duplicates: Set<u64>,
+    index_opt: Option<u64>,
+    item: @codex-protocol@.ResponseItem,
+) fails { SectionError } {
+    let dup: Option<bool> = .None
+    match item {
+        .AgentMessage { id: .Some(wid), author, recipient, content, .. } => {
+            let id_str = wid.as_str().to_owned()
+            if !id_str.is_empty() {
+                let payload = NativeMessagePayload {
+                    author: author.clone(),
+                    recipient: recipient.clone(),
+                    content: content.clone(),
+                }
+                if seen_messages.get_view(id_str) is .Some(prev) {
+                    dup = .Some(native_msg_payload_eq(prev.to_owned(), payload))
+                } else {
+                    seen_messages.insert(move id_str, move payload)
+                }
+            }
+        },
+        .FunctionCall { call_id, name, ns, arguments, encrypted_content, encrypted_function_args, .. } => {
+            let payload = NativeCallPayload {
+                name: name.clone(),
+                ns: ns.clone(),
+                arguments: arguments.clone(),
+                encrypted_content: encrypted_content.clone(),
+                encrypted_function_args: encrypted_function_args.clone(),
+            }
+            if seen_calls.get_view(call_id) is .Some(prev) {
+                dup = .Some(native_call_payload_eq(prev.to_owned(), payload))
+            } else {
+                seen_calls.insert(call_id.clone(), move payload)
+            }
+        },
+        _ => {},
+    }
+    match dup {
+        .Some(false) => fail .ConflictingNativeMessage,
+        .Some(true) => {
+            if index_opt is .Some(i) { let _ = duplicates.insert(i) }
+        },
+        .None => {},
+    }
+}
+
+pub fn ComposedContext.retain_new_native_messages(
+    mut ctx: ComposedContext,
+    reviewer_history: [@codex-history@.ResponseItemEnvelope],
+) fails { SectionError } {
+    let has_native = false
+    for sec in ctx.sections {
+        if sec.delivery is .Message(msg) {
+            if msg.content.item is .AgentMessage { .. } || msg.content.item is .FunctionCall { .. } {
+                has_native = true
+                break
+            }
+        }
+    }
+    if !has_native { return }
+
+    let seen_messages = Map.new<str, NativeMessagePayload>()
+    let seen_calls = Map.new<str, NativeCallPayload>()
+    let duplicates = Set.new<u64>()
+
+    // Sort pending Message sections stably by (is_optional, !protected) using O(n log n) sort_by.
+    let pending = Vec.new<(u64, u64, u64)>()
+    for idx in 0..ctx.sections.len() {
+        if ctx.sections[idx].delivery is .Message(msg) {
+            let k0: u64 = if msg.retention is .Optional(_) { 1 } else { 0 }
+            let k1: u64 = if msg.protected { 0 } else { 1 }
+            pending.push((k0, k1, idx))
+        }
+    }
+    pending.sort_by(|a: (u64, u64, u64), b: (u64, u64, u64)| -> std.Ordering {
+        if a.0 != b.0 { return if a.0 < b.0 { .Less } else { .Greater } }
+        if a.1 != b.1 { return if a.1 < b.1 { .Less } else { .Greater } }
+        if a.2 < b.2 { .Less } else if a.2 > b.2 { .Greater } else { .Equal }
+    })
+
+    for env in reviewer_history {
+        check_native_item(mut seen_messages, mut seen_calls, mut duplicates, .None, env.item)?
+    }
+    for row in pending {
+        let idx = row.2
+        if ctx.sections[idx].delivery is .Message(msg) {
+            check_native_item(mut seen_messages, mut seen_calls, mut duplicates, .Some(idx), msg.content.item)?
+        }
+    }
+
+    let kept = Vec.with_capacity<SectionOutput>(ctx.sections.len())
+    for idx in 0..ctx.sections.len() {
+        if !duplicates.contains(idx) {
+            kept.push(ctx.sections[idx].clone())
+        }
+    }
+    ctx.sections = move kept
+    if ctx.frame_native_agent_actions {
+        ctx.frame_native_agent_actions = false
+        ctx.frame_native_agent_action()
+    }
+}
+
+pub fn ComposedContext.retain_images(
+    mut ctx: ComposedContext,
+    admit: (@codex-protocol@.ImageReference, mut Option<@codex-protocol@.ImageDetail>) -> bool,
+) {
+    for i in 0..ctx.sections.len() {
+        let sec = ctx.sections[i].clone()
+        retain_content(mut sec, mut ctx.truncations, false, mut ctx.truncated, |_idx: u64, mut item: SectionContent| -> bool {
+            if item is .Other(.InputImage { image, detail }) {
+                let d = detail
+                let keep = admit(image, mut d)
+                if keep {
+                    item = .Other(.InputImage { image: image.clone(), detail: d })
+                }
+                return keep
+            }
+            true
+        })
+        ctx.sections[i] = move sec
+    }
+}
+
+priv struct EvictCandidate {
+    priority_rank: u64,
+    section_index: u64,
+    item_index: u64,
+    tokens: u64,
+}
+
+priv fn key_pair(section_index: u64, item_index: u64) -> str {
+    "${section_index}:${item_index}"
+}
+
+priv fn remove_evict_candidate(
+    sections: [SectionOutput],
+    mut removed: Set<str>,
+    mut remaining_items: Vec<u64>,
+    section_index: u64,
+    index: u64,
+    tokens: u64,
+) -> u64 {
+    let key = key_pair(section_index, index)
+    if removed.contains(key) { return 0 }
+    let _ = removed.insert(move key)
+    if sections[section_index].delivery is .Message(_) {
+        return tokens
+    }
+    let count = remaining_items[section_index]
+    let framing = content_framing_tokens(count)
+    remaining_items[section_index] = count - 1
+    std.u64.saturating_add(
+        tokens,
+        std.u64.saturating_sub(framing, content_framing_tokens(count - 1)),
+    )
+}
+
+pub fn ComposedContext.enforce_budget(
+    move ctx: ComposedContext,
+    budget: RequestBudget,
+    omission_notice: str,
+    history_truncation: HistoryTruncation,
+) -> ComposedContext fails { SectionError } {
+    if budget.max_input_tokens < budget.existing_context_tokens {
+        fail .EvidenceLimitExceeded { section: "request_budget" }
+    }
+    let remaining = budget.max_input_tokens - budget.existing_context_tokens
+    let current = ctx.estimated_tokens()
+    if current <= remaining {
+        ctx.admit_enclosing_call(remaining, .None)
+        return move ctx
+    }
+
+    let notice = SectionOutput {
+        id: "budget_omission",
+        delivery: SectionDelivery.user_content([
+            Budgeted.required(@codex-protocol@.ContentItem.InputText { text: omission_notice.clone() }),
+        ]),
+    }
+    let required_tokens = std.u64.saturating_add(current, section_tokens(notice))
+    let needed = std.u64.saturating_sub(required_tokens, remaining)
+    let candidates = Vec.new<EvictCandidate>()
+    let remaining_items = Vec.with_capacity<u64>(ctx.sections.len())
+    let candidate_framing = Vec.with_capacity<u64>(ctx.sections.len())
+    for _ in 0..ctx.sections.len() {
+        remaining_items.push(0)
+        candidate_framing.push(0)
+    }
+
+    for section_index in 0..ctx.sections.len() {
+        let section = ctx.sections[section_index]
+        match section.delivery {
+            .Message(msg) => {
+                if msg.retention is .Optional(prio) {
+                    let tokens = section_tokens(section)
+                    required_tokens = std.u64.saturating_sub(required_tokens, tokens)
+                    candidates.push(EvictCandidate {
+                        priority_rank: prio.rank(),
+                        section_index,
+                        item_index: 0,
+                        tokens,
+                    })
+                    remaining_items[section_index] = 1
+                }
+            },
+            .UserContent(content) => {
+                let required_items = content.len()
+                for index in 0..content.len() {
+                    if content[index].retention is .Optional(prio) {
+                        required_items -= 1
+                        let tokens = section_content_tokens(content[index].content)
+                        required_tokens = std.u64.saturating_sub(required_tokens, tokens)
+                        candidates.push(EvictCandidate {
+                            priority_rank: prio.rank(),
+                            section_index,
+                            item_index: index,
+                            tokens,
+                        })
+                    }
+                }
+                let required_framing = content_framing_tokens(required_items)
+                let framing_drop = std.u64.saturating_sub(content_framing_tokens(content.len()), required_framing)
+                required_tokens = std.u64.saturating_sub(required_tokens, framing_drop)
+                candidate_framing[section_index] =
+                    std.u64.saturating_sub(content_framing_tokens(required_items + 1), required_framing)
+                remaining_items[section_index] = content.len()
+            },
+            .DeveloperEntries(_) => {},
+        }
+    }
+
+    let history_truncated = false
+    if history_truncation == .Allow && required_tokens > remaining {
+        let done = false
+        for s_idx in 0..ctx.sections.len() {
+            if done { break }
+            let sec_id = ctx.sections[s_idx].id.clone()
+            if ctx.sections[s_idx].delivery is .UserContent(content_view) {
+                let content = content_view.clone()
+                for i in 0..content.len() {
+                    if done { break }
+                    if content[i].retention != .Historical { continue }
+                    let original_tokens = section_content_tokens(content[i].content)
+                    let original_bytes = content[i].content.evidence_bytes()
+                    let target = std.u64.saturating_sub(original_tokens, required_tokens - remaining)
+                    let c = content[i].content.clone()
+                    let _ = truncate_content_to_fit(mut c, target, MIN_HISTORICAL_TEXT_TOKENS)
+                    let new_tokens = section_content_tokens(c)
+                    let saved = std.u64.saturating_sub(original_tokens, new_tokens)
+                    if saved == 0 { continue }
+                    let retained_bytes = c.evidence_bytes()
+                    content[i].content = move c
+                    ctx.truncated.record_budget(
+                        sec_id,
+                        content[i].retention,
+                        std.u64.saturating_sub(original_bytes, retained_bytes),
+                    )
+                    ctx.truncations.push(TruncationObservation {
+                        source: .None,
+                        component: sec_id.clone(),
+                        original_bytes,
+                        retained_bytes,
+                    })
+                    history_truncated = true
+                    required_tokens = std.u64.saturating_sub(required_tokens, saved)
+                    needed = std.u64.saturating_sub(needed, saved)
+                    if required_tokens <= remaining {
+                        done = true
+                    }
+                }
+                ctx.sections[s_idx].delivery = .UserContent(move content)
+            }
+        }
+    }
+
+    if remaining < required_tokens {
+        fail .EvidenceLimitExceeded { section: "request_budget" }
+    }
+    let optional_allowance = remaining - required_tokens
+    let removed = Set.new<str>()
+
+    let kept_candidates = Vec.with_capacity<EvictCandidate>(candidates.len())
+    for cand in move candidates {
+        if std.u64.saturating_add(cand.tokens, candidate_framing[cand.section_index]) <= optional_allowance {
+            kept_candidates.push(move cand)
+        } else {
+            needed = std.u64.saturating_sub(
+                needed,
+                remove_evict_candidate(ctx.sections, mut removed, mut remaining_items, cand.section_index, cand.item_index, cand.tokens),
+            )
+        }
+    }
+
+    // O(n log n) sort matching Rust's tuple ordering (priority, section_index, item_index, tokens)
+    kept_candidates.sort_by(|a: EvictCandidate, b: EvictCandidate| -> std.Ordering {
+        if a.priority_rank != b.priority_rank {
+            return if a.priority_rank < b.priority_rank { .Less } else { .Greater }
+        }
+        if a.section_index != b.section_index {
+            return if a.section_index < b.section_index { .Less } else { .Greater }
+        }
+        if a.item_index != b.item_index {
+            return if a.item_index < b.item_index { .Less } else { .Greater }
+        }
+        if a.tokens < b.tokens { .Less } else if a.tokens > b.tokens { .Greater } else { .Equal }
+    })
+
+    for cand in kept_candidates {
+        if needed == 0 { break }
+        needed = std.u64.saturating_sub(
+            needed,
+            remove_evict_candidate(ctx.sections, mut removed, mut remaining_items, cand.section_index, cand.item_index, cand.tokens),
+        )
+    }
+
+    if removed.is_empty() && !history_truncated {
+        fail .EvidenceLimitExceeded { section: "request_budget" }
+    }
+
+    for section_index in 0..ctx.sections.len() {
+        let sec = ctx.sections[section_index].clone()
+        if sec.delivery is .Message(msg) {
+            if removed.contains(key_pair(section_index, 0)) {
+                let original_bytes = std.json.encode(msg.content.item).len()
+                ctx.truncated.record_budget(sec.id, msg.retention, original_bytes)
+                ctx.truncations.push(TruncationObservation {
+                    source: .None,
+                    component: sec.id.clone(),
+                    original_bytes,
+                    retained_bytes: 0,
+                })
+                sec.delivery = .UserContent([])
+            }
+        }
+        retain_content(mut sec, mut ctx.truncations, true, mut ctx.truncated, |idx: u64, mut _c: SectionContent| -> bool {
+            !removed.contains(key_pair(section_index, idx))
+        })
+        ctx.sections[section_index] = move sec
+    }
+
+    ctx.sections.push(move notice)
+    if ctx.estimated_tokens() > remaining {
+        fail .EvidenceLimitExceeded { section: "request_budget" }
+    }
+    ctx.admit_enclosing_call(remaining, .None)
+    move ctx
+}
+
+priv fn retain_content(
+    mut section: SectionOutput,
+    mut truncations: Vec<TruncationObservation>,
+    record_budget: bool,
+    mut budget: TruncatedBytes,
+    retain: (u64, mut SectionContent) -> bool,
+) {
+    if section.delivery is .UserContent(content) {
+        let kept = Vec.with_capacity<Budgeted<SectionContent>>(content.len())
+        for idx in 0..content.len() {
+            let item = content[idx].clone()
+            let c = item.content.clone()
+            let keep = retain(idx, mut c)
+            if keep {
+                item.content = move c
+                kept.push(move item)
+            } else {
+                let original_bytes = item.content.evidence_bytes()
+                if record_budget {
+                    budget.record_budget(section.id, item.retention, original_bytes)
+                }
+                truncations.push(TruncationObservation {
+                    source: .None,
+                    component: section.id.clone(),
+                    original_bytes,
+                    retained_bytes: 0,
+                })
+            }
+        }
+        section.delivery = .UserContent(move kept)
+    }
+}

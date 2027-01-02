@@ -24,28 +24,54 @@ priv fn credentials_file_path() -> Option<str> needs { std.sys.Env } {
     aws_home_path(".aws/credentials")
 }
 
-priv fn parse_ini_sections(text:str, is_config:bool, mut out:Map<str, Map<str, str>>) {
+priv struct LoadedAwsFiles {
+    profiles:Map<str, Map<str, str>>
+    sso_sessions:Map<str, Map<str, str>>
+}
+
+priv fn parse_ini_sections(
+    text:str,
+    is_config:bool,
+    mut profiles:Map<str, Map<str, str>>,
+    mut sso_sessions:Map<str, Map<str, str>>,
+) fails { AwsAuthError } {
     let current:Option<str> = .None
+    let current_is_sso = false
     for raw_line in text.lines() {
         let line = raw_line.trim()
         if line.is_empty() || line.starts_with("#") || line.starts_with(";") { continue }
-        if line.starts_with("[") && line.ends_with("]") && line.len() >= 2 {
+        if line.starts_with("[") {
+            if !line.ends_with("]") || line.len() < 2 {
+                fail .ProfileLoad { message:"unclosed INI section header: $line" }
+            }
             let header = line[1..line.len() - 1].trim().clone()
+            current = .None
+            current_is_sso = false
             if is_config {
                 if header == "default" {
                     current = .Some("default")
                 } else if header.starts_with("profile ") {
                     let pname = header[8..header.len()].trim().clone()
-                    if !pname.is_empty() { current = .Some(move pname) } else { current = .None }
-                } else {
-                    current = .None
+                    if !pname.is_empty() { current = .Some(move pname) }
+                } else if header.starts_with("sso-session ") {
+                    let sname = header[12..header.len()].trim().clone()
+                    if !sname.is_empty() {
+                        current = .Some(move sname)
+                        current_is_sso = true
+                    }
                 }
             } else {
-                if !header.is_empty() { current = .Some(move header) } else { current = .None }
+                if !header.is_empty() { current = .Some(move header) }
             }
             if current is .Some(name) {
-                if out.get_view(name) is .None {
-                    out.insert(name.clone(), Map.new<str, str>())
+                if current_is_sso {
+                    if sso_sessions.get_view(name) is .None {
+                        sso_sessions.insert(name.clone(), Map.new<str, str>())
+                    }
+                } else {
+                    if profiles.get_view(name) is .None {
+                        profiles.insert(name.clone(), Map.new<str, str>())
+                    }
                 }
             }
             continue
@@ -55,9 +81,15 @@ priv fn parse_ini_sections(text:str, is_config:bool, mut out:Map<str, Map<str, s
             let k = pair.before.trim().clone()
             let v = pair.after.trim().clone()
             if !k.is_empty() {
-                let sec = out.get(sec_name) catch { _ => Map.new<str, str>() }
-                sec.insert(move k, move v)
-                out.insert(sec_name.clone(), move sec)
+                if current_is_sso {
+                    let sec = sso_sessions.get(sec_name) catch { _ => Map.new<str, str>() }
+                    sec.insert(move k, move v)
+                    sso_sessions.insert(sec_name.clone(), move sec)
+                } else {
+                    let sec = profiles.get(sec_name) catch { _ => Map.new<str, str>() }
+                    sec.insert(move k, move v)
+                    profiles.insert(sec_name.clone(), move sec)
+                }
             }
         }
     }
@@ -68,19 +100,20 @@ priv fn read_text_opt(path:str) -> Option<str> needs { std.sys.Fs } {
     .Some(move text)
 }
 
-priv fn load_profile_map() -> Map<str, Map<str, str>> needs { std.sys.Env, std.sys.Fs } {
-    let sections = Map.new<str, Map<str, str>>()
+priv fn load_aws_files() -> LoadedAwsFiles needs { std.sys.Env, std.sys.Fs } fails { AwsAuthError } {
+    let profiles = Map.new<str, Map<str, str>>()
+    let sso_sessions = Map.new<str, Map<str, str>>()
     if config_file_path() is .Some(cfg) {
         if read_text_opt(cfg) is .Some(text) {
-            parse_ini_sections(text, true, mut sections)
+            parse_ini_sections(text, true, mut profiles, mut sso_sessions)?
         }
     }
     if credentials_file_path() is .Some(cred) {
         if read_text_opt(cred) is .Some(text) {
-            parse_ini_sections(text, false, mut sections)
+            parse_ini_sections(text, false, mut profiles, mut sso_sessions)?
         }
     }
-    sections
+    LoadedAwsFiles { profiles:move profiles, sso_sessions:move sso_sessions }
 }
 
 priv fn selected_profile_name() -> str needs { std.sys.Env } {
@@ -91,46 +124,45 @@ priv fn selected_profile_name() -> str needs { std.sys.Env } {
 
 /// Discovers AWS profiles from shared config and credentials files.
 pub fn discover_aws_profiles() -> Vec<AwsProfile> needs { std.sys.Env, std.sys.Fs } fails { AwsAuthError } {
-    let sections = load_profile_map()
+    let files = load_aws_files()?
     let selected = selected_profile_name()
-    let names = Vec.new<str>()
-    for name in sections.keys_view() { names.push(name.clone()) }
+    let names = Vec.with_capacity<str>(files.profiles.len())
+    for name in files.profiles.keys_view() { names.push(name.clone()) }
     std.Vec.sort(mut names)
-    let out = Vec.new<AwsProfile>()
+    let out = Vec.with_capacity<AwsProfile>(names.len())
     for name in names {
         if name == selected {
-            let reg:Option<str> = if sections.get_view(name) is .Some(sec) { map_get_opt(sec, "region") } else { .None }
+            let reg:Option<str> = if files.profiles.get_view(name) is .Some(sec) { map_get_opt(sec, "region") } else { .None }
             out.push(AwsProfile { name:name.clone(), r#region:move reg })
         }
     }
     for name in names {
         if name != selected {
-            let reg:Option<str> = if sections.get_view(name) is .Some(sec) { map_get_opt(sec, "region") } else { .None }
+            let reg:Option<str> = if files.profiles.get_view(name) is .Some(sec) { map_get_opt(sec, "region") } else { .None }
             out.push(AwsProfile { name:name.clone(), r#region:move reg })
         }
     }
     out
 }
 
-priv fn profile_keys(profile:str) -> AwsAccessKeys needs { std.sys.Env, std.sys.Fs } fails { AwsAuthError } {
-    let sections = load_profile_map()
-    let .Some(sec) = sections.get_view(profile) else {
-        fail .Credentials { message:"profile '$profile' not found", retryable:false }
-    }
-    let .Some(ak) = map_get_opt(sec, "aws_access_key_id") else {
-        fail .Credentials { message:"profile '$profile' missing aws_access_key_id", retryable:false }
-    }
-    let .Some(sk) = map_get_opt(sec, "aws_secret_access_key") else {
-        fail .Credentials { message:"profile '$profile' missing aws_secret_access_key", retryable:false }
-    }
-    if ak.is_empty() || sk.is_empty() {
-        fail .Credentials { message:"profile '$profile' has empty credentials", retryable:false }
-    }
-    AwsAccessKeys {
+priv fn extract_static_profile_keys(sec:view Map<str, str>) -> Option<AwsAccessKeys> {
+    let .Some(ak) = map_get_opt(sec, "aws_access_key_id") else { return .None }
+    let .Some(sk) = map_get_opt(sec, "aws_secret_access_key") else { return .None }
+    if ak.is_empty() || sk.is_empty() { return .None }
+    .Some(AwsAccessKeys {
         access_key_id:move ak,
         secret_access_key:move sk,
         session_token:map_get_opt(sec, "aws_session_token"),
+    })
+}
+
+priv fn profile_keys(profile:str) -> AwsAccessKeys needs { std.sys.Env, std.sys.Fs } fails { AwsAuthError } {
+    let files = load_aws_files()?
+    let .Some(sec) = files.profiles.get_view(profile) else {
+        fail .Credentials { message:"profile '$profile' not found", retryable:false }
     }
+    if extract_static_profile_keys(sec) is .Some(keys) { return keys }
+    fail .Credentials { message:"profile '$profile' missing valid credentials", retryable:false }
 }
 
 priv fn env_keys() -> Option<AwsAccessKeys> needs { std.sys.Env } {
@@ -147,14 +179,120 @@ priv fn resolve_default_region(profile:Option<str>) -> Option<str> needs { std.s
     if env_nonempty("AWS_REGION") is .Some(r) { return .Some(move r) }
     if env_nonempty("AWS_DEFAULT_REGION") is .Some(r) { return .Some(move r) }
     let pname = profile ?? selected_profile_name()
-    let sections = load_profile_map()
-    if sections.get_view(pname) is .Some(sec) {
+    let .Ok(files) = try load_aws_files() else { return .None }
+    if files.profiles.get_view(pname) is .Some(sec) {
         if map_get_opt(sec, "region") is .Some(r) && !r.is_empty() { return .Some(move r) }
     }
     .None
 }
 
-/// Validates that credentials can be loaded for the selected AWS profile.
-pub fn validate_aws_profile(profile:str, _aws_region:str, _factory:@codex-http-client@.factory.HttpClientFactory) needs { std.sys.Env, std.sys.Fs } fails { AwsAuthError } {
-    let _ = profile_keys(profile)?
+priv fn check_network_endpoint(
+    policy:@codex-http-client@.network_policy.NetworkPolicy,
+    endpoint_url:str,
+) fails { AwsAuthError } {
+    let parsed = std.url.parse(endpoint_url) catch {
+        _ => fail .InvalidUrl { message:endpoint_url.clone() }
+    }
+    let permit = policy.acquire(parsed) catch {
+        denied => fail .Policy(denied)
+    }
+    defer @codex-http-client@.network_policy.NetworkPermit.close(move permit)
+    permit.check() catch { denied => fail .Policy(denied) }
+}
+
+priv fn validate_profile_chain(
+    files:LoadedAwsFiles,
+    profile:str,
+    aws_region:str,
+    policy:@codex-http-client@.network_policy.NetworkPolicy,
+    mut visited:Set<str>,
+) needs { std.sys.Fs } fails { AwsAuthError } {
+    if visited.contains(profile) {
+        fail .Credentials { message:"cyclic source_profile reference at '$profile'", retryable:false }
+    }
+    visited.insert(profile.clone())
+    let .Some(sec) = files.profiles.get_view(profile) else {
+        fail .Credentials { message:"profile '$profile' not found", retryable:false }
+    }
+
+    // 1. Direct static access keys
+    if extract_static_profile_keys(sec) is .Some(_) { return }
+
+    // 2. AssumeRole via source_profile + role_arn
+    if map_get_opt(sec, "role_arn") is .Some(role_arn) {
+        if role_arn.is_empty() || !role_arn.starts_with("arn:") {
+            fail .Credentials { message:"profile '$profile' has invalid role_arn", retryable:false }
+        }
+        if map_get_opt(sec, "web_identity_token_file") is .Some(token_path) {
+            if token_path.is_empty() {
+                fail .Credentials { message:"profile '$profile' has empty web_identity_token_file", retryable:false }
+            }
+            let token_text = read_text_opt(token_path) ?? ""
+            if token_text.trim().is_empty() {
+                fail .Credentials { message:"profile '$profile' web_identity_token_file '$token_path' is missing or empty", retryable:false }
+            }
+            check_network_endpoint(policy, "https://sts.$aws_region.amazonaws.com/")?
+            return
+        }
+        if map_get_opt(sec, "source_profile") is .Some(src) && !src.is_empty() {
+            validate_profile_chain(files, src, aws_region, policy, mut visited)?
+            check_network_endpoint(policy, "https://sts.$aws_region.amazonaws.com/")?
+            return
+        }
+        fail .Credentials { message:"profile '$profile' defines role_arn without source_profile or web_identity_token_file", retryable:false }
+    }
+
+    // 3. AWS SSO (sso_session or legacy sso_start_url)
+    let sso_start_url:Option<str> = map_get_opt(sec, "sso_start_url")
+    if sso_start_url is .None {
+        if map_get_opt(sec, "sso_session") is .Some(sess_name) && !sess_name.is_empty() {
+            let .Some(sess) = files.sso_sessions.get_view(sess_name) else {
+                fail .Credentials { message:"profile '$profile' references unknown sso_session '$sess_name'", retryable:false }
+            }
+            sso_start_url = map_get_opt(sess, "sso_start_url")
+        }
+    }
+    if sso_start_url is .Some(url) {
+        let account_id = map_get_opt(sec, "sso_account_id") ?? ""
+        let role_name = map_get_opt(sec, "sso_role_name") ?? ""
+        if url.is_empty() || account_id.is_empty() || role_name.is_empty() {
+            fail .Credentials { message:"profile '$profile' has incomplete SSO configuration", retryable:false }
+        }
+        check_network_endpoint(policy, url)?
+        return
+    }
+
+    // 4. External credential_process (runs outside shared HTTP transport -> requires unrestricted network policy)
+    if map_get_opt(sec, "credential_process") is .Some(cmd) {
+        if cmd.trim().is_empty() {
+            fail .Credentials { message:"profile '$profile' has empty credential_process", retryable:false }
+        }
+        let permit = policy.acquire_for_unsupported_sdk() catch {
+            denied => fail .Policy(denied)
+        }
+        defer @codex-http-client@.network_policy.NetworkPermit.close(move permit)
+        permit.check() catch { denied => fail .Policy(denied) }
+        return
+    }
+
+    fail .Credentials { message:"profile '$profile' has no configured credentials", retryable:false }
+}
+
+/// Validates that credentials can be loaded for the selected AWS profile using the shared HTTP client factory.
+pub fn validate_aws_profile(
+    profile:str,
+    aws_region:str,
+    factory:@codex-http-client@.factory.HttpClientFactory,
+) needs { std.sys.Env, std.sys.Fs } fails { AwsAuthError } {
+    let trimmed_profile = profile.trim()
+    if trimmed_profile.is_empty() { fail .MissingProfile }
+    let trimmed_region = aws_region.trim()
+    if trimmed_region.is_empty() { fail .MissingRegion }
+    let transport = build_credential_transport_config(factory, .None, .None)
+    defer AwsCredentialTransportConfig.close(move transport)
+    let policy = transport.network_policy()
+    defer @codex-http-client@.network_policy.NetworkPolicy.close(move policy)
+    let files = load_aws_files()?
+    let visited = Set.new<str>()
+    validate_profile_chain(files, trimmed_profile, trimmed_region, policy, mut visited)?
 }

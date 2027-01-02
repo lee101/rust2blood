@@ -1,0 +1,126 @@
+// Print TypeScript unions and intersections with the parentheses their nesting requires.
+
+@derive(std.Eq)
+priv enum TypeExpression {
+    Atom(str),
+    AnnotatedAtom { ty: str, annotation: str },
+    Union(Vec<TypeExpression>),
+    Intersection(Vec<TypeExpression>),
+}
+
+priv fn te_atom(source: str) -> TypeExpression {
+    .Atom(source.clone())
+}
+
+priv fn te_unknown() -> TypeExpression {
+    .Atom("unknown")
+}
+
+priv fn te_is_unknown(expr: TypeExpression) -> bool {
+    match expr {
+        .Atom(s) => s == "unknown",
+        _ => false,
+    }
+}
+
+priv fn te_includes(expr: TypeExpression, base: TypeExpression) -> bool {
+    match expr {
+        .AnnotatedAtom { ty, .. } => match base {
+            .Atom(b) => ty == b,
+            _ => expr == base,
+        },
+        _ => expr == base,
+    }
+}
+
+priv fn te_union(move terms: Vec<TypeExpression>) -> TypeExpression {
+    if terms.len() == 1 {
+        return terms.pop() ?? te_unknown()
+    }
+    .Union(move terms)
+}
+
+priv fn te_intersection(move terms: Vec<TypeExpression>) -> TypeExpression {
+    if terms.len() == 1 {
+        return terms.pop() ?? te_unknown()
+    }
+    .Intersection(move terms)
+}
+
+priv fn saturating_add_u64(a: u64, b: u64) -> u64 {
+    let max: u64 = 18446744073709551615u64
+    if a > max - b { return max }
+    a + b
+}
+
+priv fn saturating_mul_u64(a: u64, b: u64) -> u64 {
+    let max: u64 = 18446744073709551615u64
+    if a == 0 || b == 0 { return 0 }
+    if a > max / b { return max }
+    a * b
+}
+
+priv fn te_rendered_len(expr: TypeExpression) -> u64 {
+    match expr {
+        .Atom(source) => source.len(),
+        .AnnotatedAtom { ty, annotation } => {
+            saturating_add_u64(saturating_add_u64(ty.len(), annotation.len()), 7)
+        },
+        .Union(terms) => {
+            let total: u64 = 0
+            for i in 0..terms.len() {
+                if i > 0 { total = saturating_add_u64(total, 3) }
+                total = saturating_add_u64(total, te_rendered_len(terms[i]))
+            }
+            total
+        },
+        .Intersection(terms) => {
+            let total: u64 = 0
+            for i in 0..terms.len() {
+                if i > 0 { total = saturating_add_u64(total, 3) }
+                let wrap = terms[i] is .Union(_)
+                if wrap { total = saturating_add_u64(total, 2) }
+                total = saturating_add_u64(total, te_rendered_len(terms[i]))
+            }
+            total
+        },
+    }
+}
+
+priv fn te_write_to(expr: TypeExpression, mut b: std.text.Builder) {
+    match expr {
+        .Atom(source) => {
+            b.push_str(source)
+        },
+        .AnnotatedAtom { ty, annotation } => {
+            b.push_str(ty)
+            b.push_str(" /* ")
+            b.push_str(annotation)
+            b.push_str(" */")
+        },
+        .Union(terms) => {
+            for i in 0..terms.len() {
+                if i > 0 { b.push_str(" | ") }
+                te_write_to(terms[i], mut b)
+            }
+        },
+        .Intersection(terms) => {
+            for i in 0..terms.len() {
+                if i > 0 { b.push_str(" & ") }
+                if terms[i] is .Union(_) {
+                    b.push_str("(")
+                    te_write_to(terms[i], mut b)
+                    b.push_str(")")
+                } else {
+                    te_write_to(terms[i], mut b)
+                }
+            }
+        },
+    }
+}
+
+priv fn te_render_string(expr: TypeExpression) -> str {
+    let b = std.text.Builder.new()
+    te_write_to(expr, mut b)
+    b.finish()
+}

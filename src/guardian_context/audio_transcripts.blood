@@ -1,0 +1,57 @@
+
+// Converts completed audio transcripts into ordinary, source-attributed conversation evidence.
+
+@derive(std.Eq)
+pub enum AudioTranscript {
+    UserInput { turn_id: str, text: str },
+    UnavailableUserInput { turn_id: str },
+    ToolOutput { call_id: str, text: Option<str> },
+    StandaloneToolOutput { ns: Option<str>, tool_name: str, text: Option<str> },
+}
+
+priv fn collect_audio_transcript(
+    transcript: AudioTranscript,
+    options: ConversationTranscriptOptions,
+) -> Option<ConversationTranscriptEntry> {
+    let kind: ConversationTranscriptEntryKind = .User
+    let maybe_text: Option<str> = .None
+    match transcript {
+        .UserInput { turn_id, text } => {
+            let q = debug_quote_str(turn_id)
+            kind = .UserAudioTranscript("audio transcript (recording submitted on user turn ${q})")
+            maybe_text = .Some(text.clone())
+        },
+        .UnavailableUserInput { turn_id } => {
+            let q = debug_quote_str(turn_id)
+            kind = .UserAudioTranscript("audio unavailable (recording submitted on user turn ${q})")
+            maybe_text = .Some("At least one recording on this turn has no transcript.")
+        },
+        .ToolOutput { call_id, text } => {
+            if !options.include_tool_outputs { return .None }
+            let q = debug_quote_str(call_id)
+            kind = .ToolAudioTranscript("tool audio transcript (call ${q})")
+            maybe_text = text.clone()
+        },
+        .StandaloneToolOutput { ns, tool_name, text } => {
+            if !options.include_tool_outputs { return .None }
+            let qualified_name = match ns {
+                .Some(n) => "${n}.${tool_name}",
+                .None => tool_name.clone(),
+            }
+            let q = debug_quote_str(qualified_name)
+            kind = .ToolAudioTranscript("tool audio transcript (tool ${q})")
+            maybe_text = text.clone()
+        },
+    }
+    let final_text = maybe_text ?? "[Transcript omitted for additional tool audio because the result reached its transcript budget.]"
+    if is_trimmed_empty(final_text) {
+        return .None
+    }
+    let original_bytes = final_text.len()
+    .Some(ConversationTranscriptEntry {
+        kind: move kind,
+        original_bytes,
+        content: .Text(move final_text),
+        retained_source: .None,
+    })
+}

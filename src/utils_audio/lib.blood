@@ -4,9 +4,97 @@ priv const AUDIO_TOO_LARGE_PLACEHOLDER:str = "audio content omitted because it e
 priv const UNSUPPORTED_AUDIO_FORMAT_PLACEHOLDER:str = "audio content omitted because its format is not supported; use wav, mp3, m4a, webm, or ogg"
 
 priv const MAX_PROMPT_AUDIO_BASE64_BYTES:u64 = ((@codex-protocol@.MAX_PROMPT_AUDIO_INPUT_BYTES + 2) / 3) * 4
+priv const AUDIO_DURATION_CACHE_SIZE:u64 = 128
 priv const AUDIO_TOKENS_PER_SECOND:u64 = 10
 pub const MAX_AUDIO_SECONDS:u64 = 1200
 pub const RESPONSES_SAMPLE_RATE:u64 = 24000
+
+// Keep the source of the duration so a context estimate cannot change which
+// audio survives tool truncation when a rollout is replayed.
+@derive(Copy, std.Eq)
+pub enum AudioSamples {
+    Probed(u64),
+    Recovered(u64),
+}
+
+/// Bounded LRU cache of inline audio durations keyed by SHA-1 digest of the data URL.
+pub struct AudioDurationCache {
+    priv entries:@codex-utils-cache@.BlockingLruCache<@codex-utils-cache@.DigestKey, @codex-utils-cache@.OnceCell<Option<AudioSamples>>>
+    priv hits:std.sync.Atomic<u64>
+    priv misses:std.sync.Atomic<u64>
+}
+
+pub fn AudioDurationCache.new() -> AudioDurationCache {
+    AudioDurationCache {
+        entries:@codex-utils-cache@.BlockingLruCache.new<@codex-utils-cache@.DigestKey, @codex-utils-cache@.OnceCell<Option<AudioSamples>>>(AUDIO_DURATION_CACHE_SIZE),
+        hits:std.sync.Atomic.new(0u64),
+        misses:std.sync.Atomic.new(0u64),
+    }
+}
+
+pub fn AudioDurationCache.with_capacity(capacity:u64) -> AudioDurationCache requires capacity > 0 {
+    AudioDurationCache {
+        entries:@codex-utils-cache@.BlockingLruCache.new<@codex-utils-cache@.DigestKey, @codex-utils-cache@.OnceCell<Option<AudioSamples>>>(capacity),
+        hits:std.sync.Atomic.new(0u64),
+        misses:std.sync.Atomic.new(0u64),
+    }
+}
+
+pub fn AudioDurationCache.close(move cache:AudioDurationCache) {
+    @codex-utils-cache@.BlockingLruCache.close_once(move cache.entries)
+}
+
+pub fn AudioDurationCache.hits(cache:AudioDurationCache) -> u64 {
+    cache.hits.load(.Acquire)
+}
+
+pub fn AudioDurationCache.misses(cache:AudioDurationCache) -> u64 {
+    cache.misses.load(.Acquire)
+}
+
+pub fn AudioDurationCache.clear(cache:AudioDurationCache) {
+    cache.entries.clear_once(.Active)
+}
+
+priv fn compute_audio_samples(audio_url:str) -> Option<AudioSamples> {
+    let .Ok(pair) = try decode_audio(audio_url) else { return .None }
+    if decoded_sample_count(pair.0, pair.1) is .Some(samples) {
+        return .Some(.Probed(samples))
+    }
+    if pair.0 == "audio/wav" {
+        if short_pcm16_riff_samples(pair.1) is .Some(samples) {
+            return .Some(.Recovered(samples))
+        }
+    }
+    .None
+}
+
+pub fn AudioDurationCache.get_or_compute(cache:AudioDurationCache, audio_url:str) -> Option<AudioSamples> {
+    let key = @codex-utils-cache@.digest_key(std.bytes.of_str(audio_url))
+    if cache.entries.get_cell(.Active, key) is .Some(cell) {
+        defer @codex-utils-cache@.OnceCell.close(move cell)
+        if cell.get() is .Some(existing) {
+            let _ = cache.hits.fetch_add(1u64, .AcqRel)
+            return existing
+        }
+    }
+    cache.entries.get_or_init(.Active, key) {
+        let _ = cache.misses.fetch_add(1u64, .AcqRel)
+        compute_audio_samples(audio_url)
+    }
+}
+
+/// Capability providing a bounded duration cache for inline audio URLs.
+pub shareable service AudioCache {
+    fn cached_samples(audio_url:str) -> Option<AudioSamples>;
+}
+
+/// Backs `AudioCache` with a real bounded `AudioDurationCache` (`BlockingLruCache`).
+pub layer CachedAudio(cache:AudioDurationCache): AudioCache {
+    fn cached_samples(audio_url:str) -> Option<AudioSamples> {
+        cache.get_or_compute(audio_url)
+    }
+}
 
 @derive(std.Eq)
 pub enum AudioPreparationError {
@@ -150,28 +238,24 @@ pub fn audio_sample_count(audio_url:str) -> Option<u64> {
     decoded_sample_count(pair.0, pair.1)
 }
 
-pub fn cached_audio_sample_count(audio_url:str) -> Option<u64> {
-    let _digest = @codex-utils-cache@.sha1_digest(std.bytes.of_str(audio_url))
-    audio_sample_count(audio_url)
+pub fn cached_audio_sample_count(audio_url:str) -> Option<u64> needs { AudioCache } {
+    match AudioCache.cached_samples(audio_url) {
+        .Some(.Probed(samples)) => .Some(samples),
+        .Some(.Recovered(_)) => .None,
+        .None => .None,
+    }
 }
 
-pub fn estimate_inline_audio_context_tokens(audio_url:str) -> u64 {
-    let .Ok(pair) = try decode_audio(audio_url) else {
-        let cap = estimate_file_audio_tokens(.None)
-        let approx = @codex-utils-string@.approx_token_count(audio_url)
-        return if approx < cap { approx } else { cap }
+pub fn estimate_inline_audio_context_tokens(audio_url:str) -> u64 needs { AudioCache } {
+    match AudioCache.cached_samples(audio_url) {
+        .Some(.Probed(samples)) => tokens_for_samples(samples),
+        .Some(.Recovered(samples)) => tokens_for_samples(samples),
+        .None => {
+            let cap = estimate_file_audio_tokens(.None)
+            let approx = @codex-utils-string@.approx_token_count(audio_url)
+            if approx < cap { approx } else { cap }
+        },
     }
-    if decoded_sample_count(pair.0, pair.1) is .Some(samples) {
-        return tokens_for_samples(samples)
-    }
-    if pair.0 == "audio/wav" {
-        if short_pcm16_riff_samples(pair.1) is .Some(samples) {
-            return tokens_for_samples(samples)
-        }
-    }
-    let cap = estimate_file_audio_tokens(.None)
-    let approx = @codex-utils-string@.approx_token_count(audio_url)
-    if approx < cap { approx } else { cap }
 }
 
 pub fn estimate_tool_audio_tokens_without_cache(audio:@codex-protocol@.AudioReference) -> u64 {
@@ -181,7 +265,7 @@ pub fn estimate_tool_audio_tokens_without_cache(audio:@codex-protocol@.AudioRefe
     }
 }
 
-pub fn estimate_tool_audio_tokens(audio:@codex-protocol@.AudioReference) -> u64 {
+pub fn estimate_tool_audio_tokens(audio:@codex-protocol@.AudioReference) -> u64 needs { AudioCache } {
     match audio {
         .Inline { audio_url } => token_count_from_samples(audio_url, cached_audio_sample_count(audio_url)),
         .File { .. } => estimate_file_audio_tokens(.None),

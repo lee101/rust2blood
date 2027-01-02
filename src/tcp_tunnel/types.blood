@@ -1,0 +1,467 @@
+
+pub const PUBLIC_GATEWAY: str = "https://codex-portals.api.openai.com"
+pub const PROXY_CONNECT_TIMEOUT_MS: u64 = 10_000
+pub const PROXY_CONNECT_TIMEOUT_NS: u64 = 10_000_000_000
+pub const MAX_FIELD_SECTION_SIZE: u64 = 65_536
+pub const MAX_TOKEN_BYTES: u64 = 65_536
+pub const COPY_BUFFER_SIZE: u64 = 65_536
+pub const WS_PROTOCOL: str = "portals-tcp-v1"
+pub const QUIC_HEAD_START_MS: u64 = 250
+
+@derive(Copy, std.Eq)
+pub enum Mode {
+    Auto,
+    Connect,
+    Websocket,
+}
+
+pub fn Mode.parse(value: str) -> Mode fails { TunnelError } {
+    match value {
+        "auto" => .Auto,
+        "connect" => .Connect,
+        "websocket" => .Websocket,
+        _ => fail .InvalidArgs("invalid transport mode: $value"),
+    }
+}
+
+pub fn Mode.as_str(m: Mode) -> str {
+    match m {
+        .Auto => "auto",
+        .Connect => "connect",
+        .Websocket => "websocket",
+    }
+}
+
+@derive(std.Eq)
+pub enum SetupError {
+    Timeout,
+    Rejected(u16),
+    ConnectBlocked(u16),
+    UpgradeRejected(u16),
+}
+
+pub fn SetupError.connect_rejection(status: u16, server_header: Option<str>) -> SetupError {
+    // An ordinary 403 is an admission decision. Only retry an unsupported
+    // method or the recognizable intermediary block response.
+    if status == 405 || status == 501 {
+        return .ConnectBlocked(status)
+    }
+    if status == 403 && server_header is .Some(server) && server.starts_with("Zscaler/") {
+        return .ConnectBlocked(status)
+    }
+    .Rejected(status)
+}
+
+pub fn SetupError.display(e: SetupError) -> str {
+    match e {
+        .Timeout => "SSH tunnel setup timed out",
+        .UpgradeRejected(status) => "WebSocket upgrade rejected with status $status",
+        .Rejected(status) => "CONNECT rejected with status $status",
+        .ConnectBlocked(status) => "CONNECT rejected with status $status",
+    }
+}
+
+@derive(std.Eq)
+pub enum TunnelError {
+    Setup(SetupError),
+    InvalidArgs(str),
+    InvalidTarget(str),
+    InvalidCredential(str),
+    Transport(str),
+    Io(str),
+}
+
+pub fn TunnelError.message(e: TunnelError) -> str {
+    match e {
+        .Setup(s) => s.display(),
+        .InvalidArgs(msg) => msg.clone(),
+        .InvalidTarget(msg) => msg.clone(),
+        .InvalidCredential(msg) => msg.clone(),
+        .Transport(msg) => msg.clone(),
+        .Io(msg) => msg.clone(),
+    }
+}
+
+/// Sanitize peer errors so arbitrary remote close reasons or debug text never reach diagnostics.
+pub fn safe_tunnel_error(err: TunnelError) -> TunnelError {
+    match err {
+        .Setup(.Rejected(status)) => .Setup(.Rejected(status)),
+        .Setup(.ConnectBlocked(status)) => .Setup(.Rejected(status)),
+        .Setup(.Timeout) => .Setup(.Timeout),
+        .Setup(.UpgradeRejected(status)) => .Setup(.UpgradeRejected(status)),
+        _ => .Transport("SSH tunnel stream failed"),
+    }
+}
+
+@derive(std.Eq)
+pub struct Args {
+    pub proxy_url: str = PUBLIC_GATEWAY
+    pub environment_id: Option<str> = .None
+    pub port: Option<u16> = .None
+    pub target: Option<str> = .None
+    pub token_file: Option<str> = .None
+    pub transport: Mode = .Auto
+}
+
+priv fn parse_u16_strict(raw: str) -> Option<u16> {
+    if raw.is_empty() || raw.len() > 5 { return .None }
+    let n: u64 = 0
+    for i in 0u64..raw.len() {
+        let b = raw.byte(i)
+        if b < 48 || b > 57 { return .None }
+        n = n * 10 + (b - 48).to_u64()
+        if n > 65535 { return .None }
+    }
+    .Some(n.to_u16())
+}
+
+priv fn parse_socket_addr_canonical(raw: str) -> Option<(str, bool, u16)> {
+    if raw.starts_with("[") {
+        let close = std.text.find(raw, "]") catch { _ => return .None }
+        if close + 2 >= raw.len() || raw.byte(close + 1) != 58 { return .None }
+        let ip_part = raw[1..close]
+        let port_part = raw[close + 2..raw.len()]
+        let .Some(port) = parse_u16_strict(port_part) else { return .None }
+        let v6 = std.sys.Ipv6Addr.parse(ip_part) catch { _ => return .None }
+        let canonical = "[${std.text.show(v6)}]:$port"
+        return .Some((move canonical, false, port))
+    }
+    let pair = std.text.split_once(raw, ":") catch { _ => return .None }
+    if pair.after.contains(":") { return .None }
+    let .Some(port) = parse_u16_strict(pair.after) else { return .None }
+    let v4 = std.sys.Ipv4Addr.parse(pair.before) catch { _ => return .None }
+    let octs = v4.octets()
+    let canonical = "${octs[0]}.${octs[1]}.${octs[2]}.${octs[3]}:$port"
+    .Some((move canonical, true, port))
+}
+
+priv fn next_flag_value(argv: [str], i: u64, flag: str, inline_val: Option<str>) -> (str, u64) fails { TunnelError } {
+    if inline_val is .Some(v) { return (v.clone(), i) }
+    if i + 1 >= argv.len() { fail .InvalidArgs("missing value for $flag") }
+    (argv[i + 1].clone(), i + 1)
+}
+
+/// Parse CLI arguments matching `codex-tcp-tunnel`'s clap `Args`.
+/// `argv` includes the program name at index 0.
+pub fn Args.parse(argv: [str]) -> Args fails { TunnelError } {
+    let args = Args {}
+    let saw_proxy = false
+    let saw_env = false
+    let saw_port = false
+    let saw_target = false
+    let saw_token_file = false
+    let saw_transport = false
+    let i: u64 = 1
+    while i < argv.len() {
+        let tok = argv[i]
+        if !tok.starts_with("--") {
+            fail .InvalidArgs("unexpected argument: $tok")
+        }
+        let name = tok.clone()
+        let inline_val: Option<str> = .None
+        if (try std.text.split_once(tok, "=")) is .Ok(pair) {
+            name = pair.before.clone()
+            inline_val = .Some(pair.after.clone())
+        }
+        match name {
+            "--proxy-url" => {
+                if saw_proxy { fail .InvalidArgs("duplicate --proxy-url") }
+                saw_proxy = true
+                let (val, ni) = next_flag_value(argv, i, "--proxy-url", inline_val)?
+                i = ni
+                let parsed = std.url.parse(val) catch { _ => fail .InvalidArgs("invalid --proxy-url") }
+                args.proxy_url = parsed.href()
+            },
+            "--environment-id" => {
+                if saw_env { fail .InvalidArgs("duplicate --environment-id") }
+                saw_env = true
+                let (val, ni) = next_flag_value(argv, i, "--environment-id", inline_val)?
+                i = ni
+                args.environment_id = .Some(move val)
+            },
+            "--port" => {
+                if saw_port { fail .InvalidArgs("duplicate --port") }
+                saw_port = true
+                let (val, ni) = next_flag_value(argv, i, "--port", inline_val)?
+                i = ni
+                let .Some(p) = parse_u16_strict(val) else { fail .InvalidArgs("invalid --port") }
+                if p == 0 { fail .InvalidArgs("--port must be nonzero") }
+                args.port = .Some(p)
+            },
+            "--target" => {
+                if saw_target { fail .InvalidArgs("duplicate --target") }
+                saw_target = true
+                let (val, ni) = next_flag_value(argv, i, "--target", inline_val)?
+                i = ni
+                let .Some((canon, _, _)) = parse_socket_addr_canonical(val) else {
+                    fail .InvalidArgs("invalid --target socket address")
+                }
+                args.target = .Some(move canon)
+            },
+            "--token-file" => {
+                if saw_token_file { fail .InvalidArgs("duplicate --token-file") }
+                saw_token_file = true
+                let (val, ni) = next_flag_value(argv, i, "--token-file", inline_val)?
+                i = ni
+                args.token_file = .Some(move val)
+            },
+            "--transport" => {
+                if saw_transport { fail .InvalidArgs("duplicate --transport") }
+                saw_transport = true
+                let (val, ni) = next_flag_value(argv, i, "--transport", inline_val)?
+                i = ni
+                args.transport = Mode.parse(val)?
+            },
+            _ => fail .InvalidArgs("unknown argument: $name"),
+        }
+        i += 1
+    }
+    if args.environment_id is .Some(_) && args.target is .Some(_) {
+        fail .InvalidArgs("--environment-id cannot be used with --target")
+    }
+    if args.environment_id is .None && args.target is .None {
+        fail .InvalidArgs("either --environment-id or --target is required")
+    }
+    if args.target is .Some(_) && args.token_file is .None {
+        fail .InvalidArgs("--target requires --token-file")
+    }
+    move args
+}
+
+@derive(std.Eq)
+pub struct ProxyTarget {
+    pub host: str
+    pub port: u16
+    pub authority: str
+}
+
+@derive(std.Eq)
+pub struct HeaderEntry {
+    pub name: str
+    pub value: str
+    pub sensitive: bool = false
+}
+
+@derive(std.Eq)
+pub struct ConnectRequest {
+    pub method: str
+    pub authority: str
+    pub headers: Vec<HeaderEntry>
+}
+
+pub fn ConnectRequest.header(req: ConnectRequest, name: str) -> Option<str> {
+    for h in req.headers {
+        if std.text.eq_ignore_ascii_case(h.name, name) {
+            return .Some(h.value.clone())
+        }
+    }
+    .None
+}
+
+pub fn ConnectRequest.is_header_sensitive(req: ConnectRequest, name: str) -> bool {
+    for h in req.headers {
+        if std.text.eq_ignore_ascii_case(h.name, name) {
+            return h.sensitive
+        }
+    }
+    false
+}
+
+priv fn is_ascii_alnum(b: u8) -> bool {
+    (b >= 48 && b <= 57) || (b >= 65 && b <= 90) || (b >= 97 && b <= 122)
+}
+
+priv fn is_valid_authority_host(host: str) -> bool {
+    if host.is_empty() { return false }
+    if host.starts_with("[") {
+        if !host.ends_with("]") || host.len() < 3 { return false }
+        let inner = host[1..host.len() - 1]
+        for i in 0u64..inner.len() {
+            let b = inner.byte(i)
+            let ok = is_ascii_alnum(b) || b == 58 || b == 46
+            if !ok { return false }
+        }
+        return true
+    }
+    for i in 0u64..host.len() {
+        let b = host.byte(i)
+        // RFC 3986 reg-name / IPv4 chars allowed in http::uri::Authority host
+        let ok = is_ascii_alnum(b) || b == 45 || b == 46 || b == 95 || b == 126 || b == 37
+        if !ok { return false }
+    }
+    true
+}
+
+priv fn parse_authority(target: str) -> str fails { TunnelError } {
+    if target.contains("@") {
+        fail .InvalidTarget("CONNECT target must not contain credentials")
+    }
+    if target.is_empty() || target.contains("/") || target.contains("?") || target.contains("#") || target.contains(" ") {
+        fail .InvalidTarget("invalid CONNECT target")
+    }
+    let host_str = ""
+    let port_str = ""
+    if target.starts_with("[") {
+        let close = std.text.find(target, "]") catch { _ => fail .InvalidTarget("invalid CONNECT target") }
+        host_str = target[0..close + 1].clone()
+        if close + 1 >= target.len() || target.byte(close + 1) != 58 {
+            fail .InvalidTarget("CONNECT target must include a nonzero port")
+        }
+        port_str = target[close + 2..target.len()].clone()
+    } else {
+        let colon = std.text.find(target, ":") catch { _ => fail .InvalidTarget("CONNECT target must include a nonzero port") }
+        host_str = target[0..colon].clone()
+        port_str = target[colon + 1..target.len()].clone()
+        if port_str.contains(":") {
+            fail .InvalidTarget("invalid CONNECT target")
+        }
+    }
+    if !is_valid_authority_host(host_str) {
+        fail .InvalidTarget("invalid CONNECT target")
+    }
+    let .Some(port) = parse_u16_strict(port_str) else {
+        fail .InvalidTarget("invalid CONNECT target")
+    }
+    if port == 0 {
+        fail .InvalidTarget("CONNECT target must include a nonzero port")
+    }
+    target.clone()
+}
+
+priv fn strip_brackets(host: str) -> str {
+    if host.len() >= 2 && host.starts_with("[") && host.ends_with("]") {
+        return host[1..host.len() - 1].clone()
+    }
+    host.clone()
+}
+
+/// Validate proxy origin and CONNECT authority matching `ProxyTarget::parse`.
+pub fn ProxyTarget.parse(proxy_url: str, trusted_origins: [str], target: str) -> ProxyTarget fails { TunnelError } {
+    let url = std.url.parse(proxy_url) catch { _ => fail .InvalidTarget("invalid proxy URL") }
+    if url.scheme != "https" {
+        fail .InvalidTarget("proxy URL must use HTTPS")
+    }
+    let norm_path = if url.path.is_empty() { "/" } else { url.path }
+    if !url.userinfo.is_empty() || url.query is .Some(_) || url.fragment is .Some(_) || norm_path != "/" {
+        fail .InvalidTarget("proxy URL must be an HTTPS origin")
+    }
+    let origin = url.origin()
+    let trusted = false
+    for allowed in trusted_origins {
+        if allowed == origin {
+            trusted = true
+            break
+        }
+    }
+    if !trusted {
+        fail .InvalidTarget("proxy URL origin is not trusted")
+    }
+    if url.host.is_empty() {
+        fail .InvalidTarget("proxy URL has no host")
+    }
+    let authority = parse_authority(target)?
+    let host = strip_brackets(url.host)
+    let port: u16 = url.port ?? 443
+    ProxyTarget { host, port, authority }
+}
+
+pub fn ProxyTarget.gateway_uri(t: ProxyTarget) -> str {
+    if t.host.contains(":") {
+        return "https://[${t.host}]:${t.port}/"
+    }
+    "https://${t.host}:${t.port}/"
+}
+
+pub fn ProxyTarget.build_request(t: ProxyTarget, headers: Vec<(str, str)>, bearer: str) -> ConnectRequest {
+    let out = Vec.new<HeaderEntry>()
+    let replaced = false
+    for pair in headers {
+        if std.text.eq_ignore_ascii_case(pair.0, "authorization") {
+            out.push(HeaderEntry { name: "authorization", value: bearer.clone(), sensitive: true })
+            replaced = true
+        } else {
+            out.push(HeaderEntry { name: std.text.ascii_lower_str(pair.0), value: pair.1.clone(), sensitive: false })
+        }
+    }
+    if !replaced {
+        out.push(HeaderEntry { name: "authorization", value: bearer.clone(), sensitive: true })
+    }
+    ConnectRequest {
+        method: "CONNECT",
+        authority: t.authority.clone(),
+        headers: move out,
+    }
+}
+
+/// Validate OAuth bearer token matching `ssh::oauth_bearer`.
+pub fn oauth_bearer(token: str) -> str fails { TunnelError } {
+    if token.len() >= MAX_TOKEN_BYTES {
+        fail .InvalidCredential("invalid access token")
+    }
+    let end = token.len()
+    while end > 0 && token.byte(end - 1) == 61 {
+        end -= 1
+    }
+    if end == 0 {
+        fail .InvalidCredential("invalid access token")
+    }
+    for i in 0u64..end {
+        let b = token.byte(i)
+        let ok = is_ascii_alnum(b) || b == 45 || b == 46 || b == 95 || b == 126 || b == 43 || b == 47
+        if !ok {
+            fail .InvalidCredential("invalid access token")
+        }
+    }
+    "Bearer $token"
+}
+
+/// Validate CLI arguments and compute the CONNECT target and portal headers matching `Args::ssh_destination`.
+pub fn Args.ssh_destination(args: Args) -> (ProxyTarget, Vec<(str, str)>) fails { TunnelError } {
+    let trusted: [str; 1] = [PUBLIC_GATEWAY]
+    if args.target is .Some(raw_target) {
+        let .Some((canon, is_v4, port)) = parse_socket_addr_canonical(raw_target) else {
+            fail .InvalidTarget("invalid legacy CONNECT target")
+        }
+        if !is_v4 || port == 0 || args.token_file is .None {
+            fail .InvalidTarget("invalid legacy CONNECT target")
+        }
+        let target = ProxyTarget.parse(args.proxy_url, trusted, canon)?
+        return (move target, Vec.new<(str, str)>())
+    }
+    let .Some(env_id) = args.environment_id else {
+        fail .InvalidTarget("missing environment ID")
+    }
+    if env_id.is_empty() || env_id.len() > 256 {
+        fail .InvalidTarget("invalid environment ID")
+    }
+    for i in 0u64..env_id.len() {
+        let b = env_id.byte(i)
+        if !(is_ascii_alnum(b) || b == 45 || b == 95) {
+            fail .InvalidTarget("invalid environment ID")
+        }
+    }
+    let url = std.url.parse(args.proxy_url) catch { _ => fail .InvalidTarget("invalid proxy URL") }
+    if url.host.is_empty() {
+        fail .InvalidTarget("missing gateway host")
+    }
+    let gw_port: u16 = url.port ?? 443
+    let authority = "${url.host}:$gw_port"
+    let target = ProxyTarget.parse(args.proxy_url, trusted, authority)?
+    let ssh_port: u16 = args.port ?? 22
+    let headers = Vec.new<(str, str)>()
+    headers.push(("x-portals-auth-mode", "oauth"))
+    headers.push(("x-portals-environment-id", env_id.clone()))
+    headers.push(("x-portals-port", "$ssh_port"))
+    (move target, move headers)
+}
+
+/// Select the effective tunnel transport mode matching `ssh::run_ssh_proxy`.
+pub fn select_transport_mode(args: Args) -> Mode fails { TunnelError } {
+    if args.target is .Some(_) {
+        if args.transport is .Websocket {
+            fail .InvalidArgs("WebSocket requires native OAuth")
+        }
+        return .Connect
+    }
+    args.transport
+}

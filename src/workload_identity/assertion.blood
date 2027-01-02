@@ -1,0 +1,57 @@
+
+priv const MAX_ASSERTION_BYTES: u64 = 16384
+
+/// The configured source of the assertion exchanged for workload identity auth.
+@derive(std.Eq)
+pub enum AssertionSource {
+    File(str),
+    Spiffe(SpiffeWorkloadApi),
+}
+
+pub fn AssertionSource.from_path(path: str) -> AssertionSource {
+    .File(path.clone())
+}
+
+/// Validates a raw assertion string (<= 16 KiB, trimmed non-empty, no NUL bytes).
+pub fn validate_assertion(assertion: str) -> str fails { WorkloadIdentityError } {
+    if assertion.len() > MAX_ASSERTION_BYTES {
+        fail .AssertionTooLarge
+    }
+    let trimmed = assertion.trim()
+    if trimmed.is_empty() || trimmed.contains("\u{0}") {
+        fail .InvalidAssertion
+    }
+    trimmed.clone()
+}
+
+/// Reopens and reads the assertion file with a 16 KiB size bound so the owner can rotate credentials.
+pub fn read_assertion(path: str) -> str needs { std.sys.Fs } fails { WorkloadIdentityError } {
+    let fd = std.sys.Fs.open(path, .Read) catch {
+        err => fail .AssertionFile { path: path.clone(), kind: err.kind }
+    }
+    defer std.sys.Fs.close(move fd) catch { _ => {} }
+    let limit = MAX_ASSERTION_BYTES + 1
+    let buf = std.bytes.Bytes.new()
+    while buf.len() < limit {
+        let rem = limit - buf.len()
+        let n = std.sys.Fs.read_some_max(fd, mut buf, rem) catch {
+            err => fail .AssertionFile { path: path.clone(), kind: err.kind }
+        }
+        if n == 0 { break }
+    }
+    if buf.len() > MAX_ASSERTION_BYTES {
+        fail .AssertionTooLarge
+    }
+    let text = std.bytes.Bytes.into_str(move buf) catch {
+        _ => fail .InvalidAssertion
+    }
+    validate_assertion(text)?
+}
+
+/// Acquires an assertion from either a file or a local SPIFFE Workload API.
+pub fn AssertionSource.acquire(source: AssertionSource) -> str needs { std.sys.Fs, SpiffeTransport } fails { WorkloadIdentityError } {
+    match source {
+        .File(path) => read_assertion(path)?,
+        .Spiffe(api) => api.fetch_assertion()?,
+    }
+}

@@ -1,0 +1,1122 @@
+
+// GoalStore, MemoryStore (stage1 + phase2 + readiness), SqliteQueueStore,
+// and SessionModelIdStore / MemoryModelIdStore / SessionModelIdMapping.
+
+// =========================================================================
+// GoalStore
+// =========================================================================
+
+pub struct GoalStore {
+    pub pool: SqlitePool
+}
+
+priv fn status_after_budget_limit(status: ThreadGoalStatus, tokens_used: i64, token_budget: Option<i64>) -> ThreadGoalStatus {
+    if status == .Active {
+        if token_budget is .Some(budget) {
+            if tokens_used >= budget { return .BudgetLimited }
+        }
+    }
+    status
+}
+
+pub fn GoalStore.get_thread_goal(g: GoalStore, thread_id: @codex-protocol@.ThreadId) -> Option<ThreadGoal> needs { std.sys.Process } fails { StateError } {
+    let .Some(row) = g.pool.query_optional(
+        "SELECT thread_id, goal_id, objective, status, token_budget, tokens_used, time_used_seconds, created_at_ms, updated_at_ms FROM thread_goals WHERE thread_id = ${sql_str(std.text.show(thread_id))};"
+    )? else { return .None }
+    .Some(ThreadGoal.from_json_row(row)?)
+}
+
+pub fn GoalStore.replace_thread_goal_snapshot(g: GoalStore, goal: ThreadGoal) needs { std.sys.Process } fails { StateError } {
+    let tid = sql_str(std.text.show(goal.thread_id))
+    let script =
+        "BEGIN IMMEDIATE;\nINSERT INTO thread_goals (thread_id, goal_id, objective, status, token_budget, tokens_used, time_used_seconds, created_at_ms, updated_at_ms) VALUES ($tid, ${sql_str(goal.goal_id)}, ${sql_str(goal.objective)}, ${sql_str(goal.status.as_str())}, ${sql_opt_i64(goal.token_budget)}, ${goal.tokens_used}, ${goal.time_used_seconds}, ${goal.created_at_ms}, ${goal.updated_at_ms}) ON CONFLICT(thread_id) DO UPDATE SET goal_id = excluded.goal_id, objective = excluded.objective, status = excluded.status, token_budget = excluded.token_budget, tokens_used = excluded.tokens_used, time_used_seconds = excluded.time_used_seconds, created_at_ms = excluded.created_at_ms, updated_at_ms = excluded.updated_at_ms;\nINSERT INTO thread_goal_continuation_deferrals (thread_id) VALUES ($tid) ON CONFLICT(thread_id) DO NOTHING;\nCOMMIT;\n"
+    g.pool.exec(script)?
+}
+
+pub fn GoalStore.has_thread_goal_continuation_deferral(g: GoalStore, thread_id: @codex-protocol@.ThreadId) -> bool needs { std.sys.Process } fails { StateError } {
+    let row = g.pool.query_one(
+        "SELECT EXISTS(SELECT 1 FROM thread_goal_continuation_deferrals WHERE thread_id = ${sql_str(std.text.show(thread_id))}) AS has_def;"
+    )?
+    row_bool(row, "has_def")?
+}
+
+pub fn GoalStore.clear_thread_goal_continuation_deferral(g: GoalStore, thread_id: @codex-protocol@.ThreadId) needs { std.sys.Process, std.sys.Clock } fails { StateError } {
+    let _ = g.pool.exec_with_busy_retry("DELETE FROM thread_goal_continuation_deferrals WHERE thread_id = ${sql_str(std.text.show(thread_id))}")?
+}
+
+pub fn GoalStore.replace_thread_goal(
+    g: GoalStore,
+    thread_id: @codex-protocol@.ThreadId,
+    objective: str,
+    status: ThreadGoalStatus,
+    token_budget: Option<i64>,
+) -> ThreadGoal needs { std.sys.Process, std.sys.Clock, std.sys.Random } fails { StateError } {
+    let goal_id = new_uuid_v4()?
+    let now_ms = now_epoch_millis()
+    let st = status_after_budget_limit(status, 0i64, token_budget)
+    let rows = g.pool.begin_immediate_exec(
+        "INSERT INTO thread_goals (thread_id, goal_id, objective, status, token_budget, tokens_used, time_used_seconds, created_at_ms, updated_at_ms) VALUES (${sql_str(std.text.show(thread_id))}, ${sql_str(goal_id)}, ${sql_str(objective)}, ${sql_str(st.as_str())}, ${sql_opt_i64(token_budget)}, 0, 0, $now_ms, $now_ms) ON CONFLICT(thread_id) DO UPDATE SET goal_id = excluded.goal_id, objective = excluded.objective, status = excluded.status, token_budget = excluded.token_budget, tokens_used = 0, time_used_seconds = 0, created_at_ms = excluded.created_at_ms, updated_at_ms = excluded.updated_at_ms RETURNING thread_id, goal_id, objective, status, token_budget, tokens_used, time_used_seconds, created_at_ms, updated_at_ms;"
+    )?
+    if rows.is_empty() { fail state_err("replace_thread_goal returned no row") }
+    ThreadGoal.from_json_row(rows[0])?
+}
+
+pub fn GoalStore.insert_thread_goal(
+    g: GoalStore,
+    thread_id: @codex-protocol@.ThreadId,
+    objective: str,
+    status: ThreadGoalStatus,
+    token_budget: Option<i64>,
+) -> Option<ThreadGoal> needs { std.sys.Process, std.sys.Clock, std.sys.Random } fails { StateError } {
+    let goal_id = new_uuid_v4()?
+    let now_ms = now_epoch_millis()
+    let st = status_after_budget_limit(status, 0i64, token_budget)
+    let rows = g.pool.begin_immediate_exec(
+        "INSERT INTO thread_goals (thread_id, goal_id, objective, status, token_budget, tokens_used, time_used_seconds, created_at_ms, updated_at_ms) VALUES (${sql_str(std.text.show(thread_id))}, ${sql_str(goal_id)}, ${sql_str(objective)}, ${sql_str(st.as_str())}, ${sql_opt_i64(token_budget)}, 0, 0, $now_ms, $now_ms) ON CONFLICT(thread_id) DO UPDATE SET goal_id = excluded.goal_id, objective = excluded.objective, status = excluded.status, token_budget = excluded.token_budget, tokens_used = 0, time_used_seconds = 0, created_at_ms = excluded.created_at_ms, updated_at_ms = excluded.updated_at_ms WHERE thread_goals.status = 'complete' RETURNING thread_id, goal_id, objective, status, token_budget, tokens_used, time_used_seconds, created_at_ms, updated_at_ms;"
+    )?
+    if rows.is_empty() { return .None }
+    .Some(ThreadGoal.from_json_row(rows[0])?)
+}
+
+pub fn GoalStore.update_thread_goal(
+    g: GoalStore,
+    thread_id: @codex-protocol@.ThreadId,
+    update: GoalUpdate,
+) -> Option<ThreadGoal> needs { std.sys.Process, std.sys.Clock } fails { StateError } {
+    let now_ms = now_epoch_millis()
+    let tid = sql_str(std.text.show(thread_id))
+    let exp = sql_opt_str(update.expected_goal_id)
+    let obj = sql_opt_str(update.objective)
+    let affected: u64 = match (update.status, update.token_budget) {
+        (.Some(st), .Some(tb)) => {
+            let st_s = sql_str(st.as_str())
+            let tb_s = sql_opt_i64(tb)
+            g.pool.exec_with_busy_retry(
+                "UPDATE thread_goals SET objective = COALESCE($obj, objective), status = CASE WHEN status = 'budget_limited' AND $st_s IN ('paused', 'blocked') THEN status WHEN $st_s = 'active' AND $tb_s IS NOT NULL AND tokens_used >= $tb_s THEN 'budget_limited' ELSE $st_s END, token_budget = $tb_s, updated_at_ms = $now_ms WHERE thread_id = $tid AND ($exp IS NULL OR goal_id = $exp)"
+            )?
+        },
+        (.Some(st), .None) => {
+            let st_s = sql_str(st.as_str())
+            g.pool.exec_with_busy_retry(
+                "UPDATE thread_goals SET objective = COALESCE($obj, objective), status = CASE WHEN status = 'budget_limited' AND $st_s IN ('paused', 'blocked') THEN status WHEN $st_s = 'active' AND token_budget IS NOT NULL AND tokens_used >= token_budget THEN 'budget_limited' ELSE $st_s END, updated_at_ms = $now_ms WHERE thread_id = $tid AND ($exp IS NULL OR goal_id = $exp)"
+            )?
+        },
+        (.None, .Some(tb)) => {
+            let tb_s = sql_opt_i64(tb)
+            g.pool.exec_with_busy_retry(
+                "UPDATE thread_goals SET objective = COALESCE($obj, objective), token_budget = $tb_s, status = CASE WHEN status = 'active' AND $tb_s IS NOT NULL AND tokens_used >= $tb_s THEN 'budget_limited' ELSE status END, updated_at_ms = $now_ms WHERE thread_id = $tid AND ($exp IS NULL OR goal_id = $exp)"
+            )?
+        },
+        (.None, .None) => {
+            if update.objective is .Some(o) {
+                g.pool.exec_with_busy_retry(
+                    "UPDATE thread_goals SET objective = ${sql_str(o)}, updated_at_ms = $now_ms WHERE thread_id = $tid AND ($exp IS NULL OR goal_id = $exp)"
+                )?
+            } else {
+                let cur = g.get_thread_goal(thread_id)?
+                if cur is .Some(goal) {
+                    if update.expected_goal_id is .Some(eid) {
+                        if goal.goal_id != eid { return .None }
+                    }
+                    return .Some(move goal)
+                }
+                return .None
+            }
+        },
+    }
+    if affected == 0u64 { return .None }
+    g.get_thread_goal(thread_id)?
+}
+
+priv fn GoalStore.update_active_goal_status(
+    g: GoalStore,
+    thread_id: @codex-protocol@.ThreadId,
+    status: ThreadGoalStatus,
+) -> Option<ThreadGoal> needs { std.sys.Process, std.sys.Clock } fails { StateError } {
+    let now_ms = now_epoch_millis()
+    let st = sql_str(status.as_str())
+    let affected = g.pool.exec_with_busy_retry(
+        "UPDATE thread_goals SET status = $st, updated_at_ms = $now_ms WHERE thread_id = ${sql_str(std.text.show(thread_id))} AND (status = 'active' OR ($st = 'usage_limited' AND status = 'budget_limited'))"
+    )?
+    if affected == 0u64 { return .None }
+    g.get_thread_goal(thread_id)?
+}
+
+pub fn GoalStore.pause_active_thread_goal(g: GoalStore, thread_id: @codex-protocol@.ThreadId) -> Option<ThreadGoal> needs { std.sys.Process, std.sys.Clock } fails { StateError } {
+    g.update_active_goal_status(thread_id, .Paused)?
+}
+
+pub fn GoalStore.usage_limit_active_thread_goal(g: GoalStore, thread_id: @codex-protocol@.ThreadId) -> Option<ThreadGoal> needs { std.sys.Process, std.sys.Clock } fails { StateError } {
+    g.update_active_goal_status(thread_id, .UsageLimited)?
+}
+
+pub fn GoalStore.delete_thread_goal(g: GoalStore, thread_id: @codex-protocol@.ThreadId) -> Option<ThreadGoal> needs { std.sys.Process, std.sys.Clock } fails { StateError } {
+    let rows = g.pool.begin_immediate_exec(
+        "DELETE FROM thread_goals WHERE thread_id = ${sql_str(std.text.show(thread_id))} RETURNING thread_id, goal_id, objective, status, token_budget, tokens_used, time_used_seconds, created_at_ms, updated_at_ms;"
+    )?
+    if rows.is_empty() { return .None }
+    .Some(ThreadGoal.from_json_row(rows[0])?)
+}
+
+pub fn GoalStore.account_thread_goal_usage(
+    g: GoalStore,
+    thread_id: @codex-protocol@.ThreadId,
+    time_delta_seconds: i64,
+    token_delta: i64,
+    mode: GoalAccountingMode,
+    expected_goal_id: Option<str>,
+) -> GoalAccountingOutcome needs { std.sys.Process, std.sys.Clock } fails { StateError } {
+    let td = if time_delta_seconds < 0i64 { 0i64 } else { time_delta_seconds }
+    let tk = if token_delta < 0i64 { 0i64 } else { token_delta }
+    if td == 0i64 && tk == 0i64 {
+        return .Unchanged(g.get_thread_goal(thread_id)?)
+    }
+    let now_ms = now_epoch_millis()
+    let active_or_stopped = "status IN ('active', 'paused', 'blocked', 'usage_limited', 'budget_limited')"
+    let status_filter = match mode {
+        .ActiveStatusOnly => "status = 'active'",
+        .ActiveOnly => "status IN ('active', 'budget_limited')",
+        .ActiveOrComplete => "status IN ('active', 'budget_limited', 'complete')",
+        .ActiveOrStopped => active_or_stopped.clone(),
+    }
+    let budget_filter = match mode {
+        .ActiveOrStopped => active_or_stopped.clone(),
+        _ => "status = 'active'",
+    }
+    let exp_cond = match expected_goal_id {
+        .Some(eid) => " AND goal_id = ${sql_str(eid)}",
+        .None => "",
+    }
+    let rows = g.pool.begin_immediate_exec(
+        "UPDATE thread_goals SET time_used_seconds = time_used_seconds + $td, tokens_used = tokens_used + $tk, status = CASE WHEN $budget_filter AND token_budget IS NOT NULL AND tokens_used + $tk >= token_budget THEN 'budget_limited' ELSE status END, updated_at_ms = $now_ms WHERE thread_id = ${sql_str(std.text.show(thread_id))} AND $status_filter$exp_cond RETURNING thread_id, goal_id, objective, status, token_budget, tokens_used, time_used_seconds, created_at_ms, updated_at_ms;"
+    )?
+    if rows.is_empty() {
+        return .Unchanged(g.get_thread_goal(thread_id)?)
+    }
+    .Updated(ThreadGoal.from_json_row(rows[0])?)
+}
+
+// =========================================================================
+// MemoryStore (Stage-1, Phase-2, Readiness)
+// =========================================================================
+
+priv const JOB_KIND_MEMORY_STAGE1: str = "memory_stage1"
+priv const JOB_KIND_MEMORY_CONSOLIDATE_GLOBAL: str = "memory_consolidate_global"
+priv const MEMORY_CONSOLIDATION_JOB_KEY: str = "global"
+priv const PHASE2_SUCCESS_COOLDOWN_SECONDS: i64 = 21600i64
+priv const DEFAULT_RETRY_REMAINING: i64 = 3i64
+
+pub struct MemoryStore {
+    pub pool: SqlitePool
+    pub state_pool: SqlitePool
+}
+
+pub fn clear_memory_data_in_pool(pool: SqlitePool) needs { std.sys.Process } fails { StateError } {
+    pool.exec(
+        "BEGIN IMMEDIATE;\nUPDATE consolidation_progress SET max_thread_count = 0;\nDELETE FROM stage1_outputs;\nDELETE FROM jobs WHERE kind = '$JOB_KIND_MEMORY_STAGE1' OR kind = '$JOB_KIND_MEMORY_CONSOLIDATE_GLOBAL';\nCOMMIT;\n"
+    )?
+}
+
+pub fn MemoryStore.clear_memory_data(m: MemoryStore) needs { std.sys.Process } fails { StateError } {
+    clear_memory_data_in_pool(m.pool)?
+}
+
+pub fn MemoryStore.max_consolidated_thread_count(m: MemoryStore) -> u32 needs { std.sys.Process } fails { StateError } {
+    let row = m.pool.query_one("SELECT max_thread_count FROM consolidation_progress WHERE singleton = 1;")?
+    let cnt = row_i64(row, "max_thread_count")?
+    if cnt < 0i64 { fail state_err("negative max_thread_count") }
+    cnt.to_u32()
+}
+
+pub fn MemoryStore.record_stage1_output_usage(m: MemoryStore, thread_ids: [@codex-protocol@.ThreadId]) -> u64 needs { std.sys.Process, std.sys.Clock } fails { StateError } {
+    if thread_ids.is_empty() { return 0u64 }
+    let now = now_epoch_secs()
+    let updated: u64 = 0
+    for tid in thread_ids {
+        updated += m.pool.exec_with_busy_retry(
+            "UPDATE stage1_outputs SET usage_count = COALESCE(usage_count, 0) + 1, last_usage = $now WHERE thread_id = ${sql_str(std.text.show(tid))}"
+        )?
+    }
+    updated
+}
+
+priv fn enqueue_global_consolidation_sql(input_watermark: i64) -> str {
+    "INSERT INTO jobs (kind, job_key, status, worker_id, ownership_token, started_at, finished_at, lease_until, retry_at, retry_remaining, last_error, input_watermark, last_success_watermark) VALUES ('$JOB_KIND_MEMORY_CONSOLIDATE_GLOBAL', '$MEMORY_CONSOLIDATION_JOB_KEY', 'pending', NULL, NULL, NULL, NULL, NULL, NULL, $DEFAULT_RETRY_REMAINING, NULL, $input_watermark, 0) ON CONFLICT(kind, job_key) DO UPDATE SET status = CASE WHEN jobs.status = 'running' THEN 'running' ELSE 'pending' END, retry_at = CASE WHEN jobs.status = 'running' THEN jobs.retry_at ELSE NULL END, retry_remaining = max(jobs.retry_remaining, excluded.retry_remaining), input_watermark = CASE WHEN excluded.input_watermark > COALESCE(jobs.input_watermark, 0) THEN excluded.input_watermark ELSE COALESCE(jobs.input_watermark, 0) + 1 END"
+}
+
+pub fn MemoryStore.enqueue_global_consolidation(m: MemoryStore, input_watermark: i64) needs { std.sys.Process, std.sys.Clock } fails { StateError } {
+    let _ = m.pool.exec_with_busy_retry(enqueue_global_consolidation_sql(input_watermark))?
+}
+
+pub fn MemoryStore.delete_thread_memory(m: MemoryStore, thread_id: @codex-protocol@.ThreadId) needs { std.sys.Process, std.sys.Clock } fails { StateError } {
+    let now = now_epoch_secs()
+    let tid = sql_str(std.text.show(thread_id))
+    let existing = m.pool.query_optional("SELECT selected_for_phase2 FROM stage1_outputs WHERE thread_id = $tid;")?
+    let was_selected = match existing {
+        .Some(r) => row_i64(r, "selected_for_phase2")? != 0i64,
+        .None => false,
+    }
+    let script =
+        "BEGIN IMMEDIATE;\nDELETE FROM stage1_outputs WHERE thread_id = $tid;\nDELETE FROM jobs WHERE kind = '$JOB_KIND_MEMORY_STAGE1' AND job_key = $tid;\n"
+    if was_selected {
+        script.push("${enqueue_global_consolidation_sql(now)};\n")
+    }
+    script.push("COMMIT;\n")
+    m.pool.exec(script)?
+}
+
+priv fn MemoryStore.enabled_thread_metadata(m: MemoryStore, thread_id: @codex-protocol@.ThreadId) -> Option<ThreadMetadata> needs { std.sys.Process } fails { StateError } {
+    let .Some(row) = m.state_pool.query_optional(
+        "$THREAD_SELECT_COLUMNS FROM threads WHERE threads.id = ${sql_str(std.text.show(thread_id))} AND threads.memory_mode = 'enabled';"
+    )? else { return .None }
+    .Some(ThreadMetadata.from_json_row(row)?)
+}
+
+priv fn stage1_output_from_row_and_thread(row: std.json.Value, move thread: ThreadMetadata) -> Stage1Output fails { StateError } {
+    Stage1Output {
+        thread_id: thread.id,
+        rollout_path: thread.rollout_path,
+        source_updated_at_secs: row_i64(row, "source_updated_at")?,
+        raw_memory: row_str(row, "raw_memory")?,
+        rollout_summary: row_str(row, "rollout_summary")?,
+        rollout_slug: row_opt_str(row, "rollout_slug")?,
+        cwd: thread.cwd,
+        git_branch: thread.git_branch,
+        generated_at_secs: row_i64(row, "generated_at")?,
+    }
+}
+
+pub fn MemoryStore.list_stage1_outputs_for_global(m: MemoryStore, n: u64) -> Vec<Stage1Output> needs { std.sys.Process } fails { StateError } {
+    if n == 0 { return Vec.new<Stage1Output>() }
+    let rows = m.pool.query_rows(
+        "SELECT thread_id, source_updated_at, raw_memory, rollout_summary, rollout_slug, generated_at FROM stage1_outputs WHERE length(trim(raw_memory)) > 0 OR length(trim(rollout_summary)) > 0 ORDER BY source_updated_at DESC, thread_id DESC;"
+    )?
+    let out = Vec.new<Stage1Output>()
+    for r in rows {
+        let tid = parse_thread_id(row_str(r, "thread_id")?)?
+        if m.enabled_thread_metadata(tid)? is .Some(thread) {
+            out.push(stage1_output_from_row_and_thread(r, move thread)?)
+            if out.len() >= n { break }
+        }
+    }
+    move out
+}
+
+pub fn MemoryStore.prune_stage1_outputs_for_retention(m: MemoryStore, max_unused_days: i64, limit: u64) -> u64 needs { std.sys.Process, std.sys.Clock } fails { StateError } {
+    if limit == 0 { return 0u64 }
+    let days = if max_unused_days < 0i64 { 0i64 } else { max_unused_days }
+    let cutoff = now_epoch_secs() - days * 86400i64
+    m.pool.exec_with_busy_retry(
+        "DELETE FROM stage1_outputs WHERE thread_id IN (SELECT thread_id FROM stage1_outputs WHERE selected_for_phase2 = 0 AND COALESCE(last_usage, source_updated_at) < $cutoff ORDER BY COALESCE(last_usage, source_updated_at) ASC, source_updated_at ASC, thread_id ASC LIMIT $limit)"
+    )?
+}
+
+pub fn MemoryStore.get_phase2_input_selection(m: MemoryStore, n: u64, max_unused_days: i64) -> Vec<Stage1Output> needs { std.sys.Process, std.sys.Clock } fails { StateError } {
+    if n == 0 { return Vec.new<Stage1Output>() }
+    let days = if max_unused_days < 0i64 { 0i64 } else { max_unused_days }
+    let cutoff = now_epoch_secs() - days * 86400i64
+    let rows = m.pool.query_rows(
+        "SELECT thread_id, source_updated_at, raw_memory, rollout_summary, rollout_slug, generated_at FROM stage1_outputs WHERE (length(trim(raw_memory)) > 0 OR length(trim(rollout_summary)) > 0) AND ((last_usage IS NOT NULL AND last_usage >= $cutoff) OR (last_usage IS NULL AND source_updated_at >= $cutoff)) ORDER BY COALESCE(usage_count, 0) DESC, COALESCE(last_usage, source_updated_at) DESC, source_updated_at DESC, thread_id DESC;"
+    )?
+    let selected = Vec.new<Stage1Output>()
+    for r in rows {
+        let tid = parse_thread_id(row_str(r, "thread_id")?)?
+        if m.enabled_thread_metadata(tid)? is .Some(thread) {
+            selected.push(stage1_output_from_row_and_thread(r, move thread)?)
+            if selected.len() >= n { break }
+        }
+    }
+    selected.sort_by { a, b => std.text.show(a.thread_id).cmp(std.text.show(b.thread_id)) }
+    move selected
+}
+
+pub fn MemoryStore.mark_thread_memory_mode_polluted(m: MemoryStore, thread_id: @codex-protocol@.ThreadId) -> bool needs { std.sys.Process, std.sys.Clock } fails { StateError } {
+    let now = now_epoch_secs()
+    let tid = sql_str(std.text.show(thread_id))
+    let sel_row = m.pool.query_optional("SELECT selected_for_phase2 FROM stage1_outputs WHERE thread_id = $tid;")?
+    let selected = match sel_row { .Some(r) => row_i64(r, "selected_for_phase2")? != 0i64, .None => false }
+    let affected = m.state_pool.exec_with_busy_retry("UPDATE threads SET memory_mode = 'polluted' WHERE id = $tid AND memory_mode != 'polluted'")?
+    if selected {
+        m.enqueue_global_consolidation(now)?
+    }
+    affected > 0u64
+}
+
+priv fn MemoryStore.stage1_source_needs_update(m: MemoryStore, thread_id: @codex-protocol@.ThreadId, source_updated_at: i64) -> bool needs { std.sys.Process } fails { StateError } {
+    let tid = sql_str(std.text.show(thread_id))
+    if m.pool.query_optional("SELECT source_updated_at FROM stage1_outputs WHERE thread_id = $tid;")? is .Some(r) {
+        if row_i64(r, "source_updated_at")? >= source_updated_at { return false }
+    }
+    if m.pool.query_optional("SELECT last_success_watermark FROM jobs WHERE kind = '$JOB_KIND_MEMORY_STAGE1' AND job_key = $tid;")? is .Some(r) {
+        if row_opt_i64(r, "last_success_watermark")? is .Some(wm) {
+            if wm >= source_updated_at { return false }
+        }
+    }
+    true
+}
+
+pub fn MemoryStore.claim_stage1_jobs_for_startup(
+    m: MemoryStore,
+    current_thread_id: @codex-protocol@.ThreadId,
+    params: Stage1StartupClaimParams,
+) -> Vec<Stage1JobClaim> needs { std.sys.Process, std.sys.Clock, std.sys.Random } fails { StateError } {
+    if params.scan_limit == 0 || params.max_claimed == 0 { return Vec.new<Stage1JobClaim>() }
+    let now_ms = now_epoch_millis()
+    let max_days = if params.max_age_days < 0i64 { 0i64 } else { params.max_age_days }
+    let idle_hrs = if params.min_rollout_idle_hours < 0i64 { 0i64 } else { params.min_rollout_idle_hours }
+    let max_age_cutoff = now_ms - max_days * 86400000i64
+    let idle_cutoff = now_ms - idle_hrs * 3600000i64
+    let filters = ThreadFilterOptions {
+        archived_only: false,
+        allowed_sources: params.allowed_sources.clone(),
+        sort_key: .UpdatedAt,
+        sort_direction: .Desc,
+    }
+    let sql = "$THREAD_SELECT_COLUMNS FROM threads"
+    push_thread_filters_sql(mut sql, filters, false, .None)
+    sql.push(" AND threads.memory_mode = 'enabled'")
+    sql.push(" AND threads.id != ${sql_str(std.text.show(current_thread_id))}")
+    sql.push(" AND threads.updated_at_ms >= $max_age_cutoff AND threads.updated_at_ms <= $idle_cutoff")
+    sql.push(" ORDER BY threads.updated_at_ms DESC LIMIT ${params.scan_limit};")
+    let rows = m.state_pool.query_rows(sql)?
+    let claimed = Vec.new<Stage1JobClaim>()
+    for r in rows {
+        if claimed.len() >= params.max_claimed { break }
+        let item = ThreadMetadata.from_json_row(r)?
+        let src_ts = epoch_millis_to_seconds(item.updated_at_ms)
+        if !m.stage1_source_needs_update(item.id, src_ts)? { continue }
+        if m.try_claim_stage1_job(item.id, current_thread_id, src_ts, params.lease_seconds, params.max_claimed)? is .Claimed { ownership_token } {
+            claimed.push(Stage1JobClaim { thread: move item, ownership_token })
+        }
+    }
+    move claimed
+}
+
+pub fn MemoryStore.try_claim_stage1_job(
+    m: MemoryStore,
+    thread_id: @codex-protocol@.ThreadId,
+    worker_id: @codex-protocol@.ThreadId,
+    source_updated_at: i64,
+    lease_seconds: i64,
+    max_running_jobs: u64,
+) -> Stage1JobClaimOutcome needs { std.sys.Process, std.sys.Clock, std.sys.Random } fails { StateError } {
+    if !m.stage1_source_needs_update(thread_id, source_updated_at)? {
+        return .SkippedUpToDate
+    }
+    let now = now_epoch_secs()
+    let lease_until = now + (if lease_seconds < 0i64 { 0i64 } else { lease_seconds })
+    let token = new_uuid_v4()?
+    let tid = sql_str(std.text.show(thread_id))
+    let wid = sql_str(std.text.show(worker_id))
+    let affected = m.pool.exec_with_busy_retry(
+        "INSERT INTO jobs (kind, job_key, status, worker_id, ownership_token, started_at, finished_at, lease_until, retry_at, retry_remaining, last_error, input_watermark, last_success_watermark) SELECT '$JOB_KIND_MEMORY_STAGE1', $tid, 'running', $wid, ${sql_str(token)}, $now, NULL, $lease_until, NULL, $DEFAULT_RETRY_REMAINING, NULL, $source_updated_at, NULL WHERE (SELECT COUNT(*) FROM jobs WHERE kind = '$JOB_KIND_MEMORY_STAGE1' AND status = 'running' AND lease_until IS NOT NULL AND lease_until > $now) < $max_running_jobs ON CONFLICT(kind, job_key) DO UPDATE SET status = 'running', worker_id = excluded.worker_id, ownership_token = excluded.ownership_token, started_at = excluded.started_at, finished_at = NULL, lease_until = excluded.lease_until, retry_at = NULL, retry_remaining = CASE WHEN excluded.input_watermark > COALESCE(jobs.input_watermark, -1) THEN $DEFAULT_RETRY_REMAINING ELSE jobs.retry_remaining END, last_error = NULL, input_watermark = excluded.input_watermark WHERE (jobs.status != 'running' OR jobs.lease_until IS NULL OR jobs.lease_until <= excluded.started_at) AND (jobs.retry_at IS NULL OR jobs.retry_at <= excluded.started_at OR excluded.input_watermark > COALESCE(jobs.input_watermark, -1)) AND (jobs.retry_remaining > 0 OR excluded.input_watermark > COALESCE(jobs.input_watermark, -1)) AND (SELECT COUNT(*) FROM jobs AS rj WHERE rj.kind = excluded.kind AND rj.status = 'running' AND rj.lease_until IS NOT NULL AND rj.lease_until > excluded.started_at AND rj.job_key != excluded.job_key) < $max_running_jobs"
+    )?
+    if affected > 0u64 {
+        return .Claimed { ownership_token: move token }
+    }
+    if m.pool.query_optional("SELECT status, lease_until, retry_at, retry_remaining FROM jobs WHERE kind = '$JOB_KIND_MEMORY_STAGE1' AND job_key = $tid;")? is .Some(j) {
+        let retry_rem = row_i64(j, "retry_remaining")?
+        if retry_rem <= 0i64 { return .SkippedRetryExhausted }
+        if row_opt_i64(j, "retry_at")? is .Some(ra) {
+            if ra > now { return .SkippedRetryBackoff }
+        }
+    }
+    .SkippedRunning
+}
+
+pub fn MemoryStore.mark_stage1_job_succeeded(
+    m: MemoryStore,
+    thread_id: @codex-protocol@.ThreadId,
+    ownership_token: str,
+    source_updated_at: i64,
+    raw_memory: str,
+    rollout_summary: str,
+    rollout_slug: Option<str>,
+) -> bool needs { std.sys.Process, std.sys.Clock } fails { StateError } {
+    let now = now_epoch_secs()
+    let tid = sql_str(std.text.show(thread_id))
+    let affected = m.pool.exec_with_busy_retry(
+        "UPDATE jobs SET status = 'done', finished_at = $now, lease_until = NULL, last_error = NULL, last_success_watermark = input_watermark WHERE kind = '$JOB_KIND_MEMORY_STAGE1' AND job_key = $tid AND status = 'running' AND ownership_token = ${sql_str(ownership_token)}"
+    )?
+    if affected == 0u64 { return false }
+    let script =
+        "BEGIN IMMEDIATE;\nINSERT INTO stage1_outputs (thread_id, source_updated_at, raw_memory, rollout_summary, rollout_slug, generated_at) VALUES ($tid, $source_updated_at, ${sql_str(raw_memory)}, ${sql_str(rollout_summary)}, ${sql_opt_str(rollout_slug)}, $now) ON CONFLICT(thread_id) DO UPDATE SET source_updated_at = excluded.source_updated_at, raw_memory = excluded.raw_memory, rollout_summary = excluded.rollout_summary, rollout_slug = excluded.rollout_slug, generated_at = excluded.generated_at WHERE excluded.source_updated_at >= stage1_outputs.source_updated_at;\n${enqueue_global_consolidation_sql(source_updated_at)};\nCOMMIT;\n"
+    m.pool.exec(script)?
+    true
+}
+
+pub fn MemoryStore.mark_stage1_job_succeeded_no_output(
+    m: MemoryStore,
+    thread_id: @codex-protocol@.ThreadId,
+    ownership_token: str,
+) -> bool needs { std.sys.Process, std.sys.Clock } fails { StateError } {
+    let now = now_epoch_secs()
+    let tid = sql_str(std.text.show(thread_id))
+    let affected = m.pool.exec_with_busy_retry(
+        "UPDATE jobs SET status = 'done', finished_at = $now, lease_until = NULL, last_error = NULL, last_success_watermark = input_watermark WHERE kind = '$JOB_KIND_MEMORY_STAGE1' AND job_key = $tid AND status = 'running' AND ownership_token = ${sql_str(ownership_token)}"
+    )?
+    if affected == 0u64 { return false }
+    let row = m.pool.query_one(
+        "SELECT input_watermark FROM jobs WHERE kind = '$JOB_KIND_MEMORY_STAGE1' AND job_key = $tid AND ownership_token = ${sql_str(ownership_token)};"
+    )?
+    let wm = row_i64(row, "input_watermark")?
+    let deleted = m.pool.exec_with_busy_retry("DELETE FROM stage1_outputs WHERE thread_id = $tid")?
+    if deleted > 0u64 {
+        m.enqueue_global_consolidation(wm)?
+    }
+    true
+}
+
+pub fn MemoryStore.mark_stage1_job_failed(
+    m: MemoryStore,
+    thread_id: @codex-protocol@.ThreadId,
+    ownership_token: str,
+    failure_reason: str,
+    retry_delay_seconds: i64,
+) -> bool needs { std.sys.Process, std.sys.Clock } fails { StateError } {
+    let now = now_epoch_secs()
+    let retry_at = now + (if retry_delay_seconds < 0i64 { 0i64 } else { retry_delay_seconds })
+    m.pool.exec_with_busy_retry(
+        "UPDATE jobs SET status = 'error', finished_at = $now, lease_until = NULL, retry_at = $retry_at, retry_remaining = retry_remaining - 1, last_error = ${sql_str(failure_reason)} WHERE kind = '$JOB_KIND_MEMORY_STAGE1' AND job_key = ${sql_str(std.text.show(thread_id))} AND status = 'running' AND ownership_token = ${sql_str(ownership_token)}"
+    )? > 0u64
+}
+
+pub fn MemoryStore.try_claim_global_phase2_job(
+    m: MemoryStore,
+    worker_id: @codex-protocol@.ThreadId,
+    lease_seconds: i64,
+) -> Phase2JobClaimOutcome needs { std.sys.Process, std.sys.Clock, std.sys.Random } fails { StateError } {
+    let now = now_epoch_secs()
+    let lease_until = now + (if lease_seconds < 0i64 { 0i64 } else { lease_seconds })
+    let cooldown_cutoff = now - PHASE2_SUCCESS_COOLDOWN_SECONDS
+    let token = new_uuid_v4()?
+    let wid = sql_str(std.text.show(worker_id))
+    let existing = m.pool.query_optional(
+        "SELECT status, lease_until, retry_at, input_watermark, finished_at, last_error FROM jobs WHERE kind = '$JOB_KIND_MEMORY_CONSOLIDATE_GLOBAL' AND job_key = '$MEMORY_CONSOLIDATION_JOB_KEY';"
+    )?
+    let .Some(job) = existing else {
+        let inserted = m.pool.exec_with_busy_retry(
+            "INSERT INTO jobs (kind, job_key, status, worker_id, ownership_token, started_at, finished_at, lease_until, retry_at, retry_remaining, last_error, input_watermark, last_success_watermark) VALUES ('$JOB_KIND_MEMORY_CONSOLIDATE_GLOBAL', '$MEMORY_CONSOLIDATION_JOB_KEY', 'running', $wid, ${sql_str(token)}, $now, NULL, $lease_until, NULL, $DEFAULT_RETRY_REMAINING, NULL, 0, 0)"
+        )?
+        if inserted == 0u64 { return .SkippedRunning }
+        return .Claimed { ownership_token: move token, input_watermark: 0i64 }
+    }
+    let wm = row_opt_i64(job, "input_watermark")? ?? 0i64
+    let status = row_str(job, "status")?
+    if row_opt_i64(job, "retry_at")? is .Some(ra) {
+        if ra > now { return .SkippedRetryUnavailable }
+    }
+    if status == "running" {
+        if row_opt_i64(job, "lease_until")? is .Some(lu) {
+            if lu > now { return .SkippedRunning }
+        }
+    }
+    if row_opt_str(job, "last_error")? is .None {
+        if row_opt_i64(job, "finished_at")? is .Some(fa) {
+            if fa > cooldown_cutoff { return .SkippedCooldown }
+        }
+    }
+    let affected = m.pool.exec_with_busy_retry(
+        "UPDATE jobs SET status = 'running', worker_id = $wid, ownership_token = ${sql_str(token)}, started_at = $now, finished_at = NULL, lease_until = $lease_until, retry_at = NULL, last_error = NULL WHERE kind = '$JOB_KIND_MEMORY_CONSOLIDATE_GLOBAL' AND job_key = '$MEMORY_CONSOLIDATION_JOB_KEY' AND (status != 'running' OR lease_until IS NULL OR lease_until <= $now) AND (retry_at IS NULL OR retry_at <= $now) AND (last_error IS NOT NULL OR finished_at IS NULL OR finished_at <= $cooldown_cutoff)"
+    )?
+    if affected == 0u64 { return .SkippedRunning }
+    .Claimed { ownership_token: move token, input_watermark: wm }
+}
+
+pub fn MemoryStore.heartbeat_global_phase2_job(m: MemoryStore, ownership_token: str, lease_seconds: i64) -> bool needs { std.sys.Process, std.sys.Clock } fails { StateError } {
+    let lease_until = now_epoch_secs() + (if lease_seconds < 0i64 { 0i64 } else { lease_seconds })
+    m.pool.exec_with_busy_retry(
+        "UPDATE jobs SET lease_until = $lease_until WHERE kind = '$JOB_KIND_MEMORY_CONSOLIDATE_GLOBAL' AND job_key = '$MEMORY_CONSOLIDATION_JOB_KEY' AND status = 'running' AND ownership_token = ${sql_str(ownership_token)}"
+    )? > 0u64
+}
+
+pub fn MemoryStore.mark_global_phase2_job_succeeded(
+    m: MemoryStore,
+    ownership_token: str,
+    completed_watermark: i64,
+    selected_outputs: [Stage1Output],
+) -> bool needs { std.sys.Process, std.sys.Clock } fails { StateError } {
+    let now = now_epoch_secs()
+    let affected = m.pool.exec_with_busy_retry(
+        "UPDATE jobs SET status = 'done', finished_at = $now, lease_until = NULL, last_error = NULL, last_success_watermark = max(COALESCE(last_success_watermark, 0), $completed_watermark) WHERE kind = '$JOB_KIND_MEMORY_CONSOLIDATE_GLOBAL' AND job_key = '$MEMORY_CONSOLIDATION_JOB_KEY' AND status = 'running' AND ownership_token = ${sql_str(ownership_token)}"
+    )?
+    if affected == 0u64 { return false }
+    let script =
+        "BEGIN IMMEDIATE;\nUPDATE stage1_outputs SET selected_for_phase2 = 0, selected_for_phase2_source_updated_at = NULL WHERE selected_for_phase2 != 0 OR selected_for_phase2_source_updated_at IS NOT NULL;\n"
+    for out in selected_outputs {
+        script.push(
+            "UPDATE stage1_outputs SET selected_for_phase2 = 1, selected_for_phase2_source_updated_at = ${out.source_updated_at_secs} WHERE thread_id = ${sql_str(std.text.show(out.thread_id))} AND source_updated_at = ${out.source_updated_at_secs};\n"
+        )
+    }
+    script.push("UPDATE consolidation_progress SET max_thread_count = MAX(max_thread_count, ${selected_outputs.len()});\n")
+    script.push("COMMIT;\n")
+    m.pool.exec(script)?
+    true
+}
+
+pub fn MemoryStore.mark_global_phase2_job_failed(
+    m: MemoryStore,
+    ownership_token: str,
+    failure_reason: str,
+    retry_delay_seconds: i64,
+) -> bool needs { std.sys.Process, std.sys.Clock } fails { StateError } {
+    let now = now_epoch_secs()
+    let retry_at = now + (if retry_delay_seconds < 0i64 { 0i64 } else { retry_delay_seconds })
+    m.pool.exec_with_busy_retry(
+        "UPDATE jobs SET status = 'error', finished_at = $now, lease_until = NULL, retry_at = $retry_at, retry_remaining = max(retry_remaining - 1, 0), last_error = ${sql_str(failure_reason)} WHERE kind = '$JOB_KIND_MEMORY_CONSOLIDATE_GLOBAL' AND job_key = '$MEMORY_CONSOLIDATION_JOB_KEY' AND status = 'running' AND ownership_token = ${sql_str(ownership_token)}"
+    )? > 0u64
+}
+
+pub fn MemoryStore.mark_global_phase2_job_failed_if_unowned(
+    m: MemoryStore,
+    ownership_token: str,
+    failure_reason: str,
+    retry_delay_seconds: i64,
+) -> bool needs { std.sys.Process, std.sys.Clock } fails { StateError } {
+    let now = now_epoch_secs()
+    let retry_at = now + (if retry_delay_seconds < 0i64 { 0i64 } else { retry_delay_seconds })
+    m.pool.exec_with_busy_retry(
+        "UPDATE jobs SET status = 'error', finished_at = $now, lease_until = NULL, retry_at = $retry_at, retry_remaining = max(retry_remaining - 1, 0), last_error = ${sql_str(failure_reason)} WHERE kind = '$JOB_KIND_MEMORY_CONSOLIDATE_GLOBAL' AND job_key = '$MEMORY_CONSOLIDATION_JOB_KEY' AND status = 'running' AND (ownership_token = ${sql_str(ownership_token)} OR ownership_token IS NULL)"
+    )? > 0u64
+}
+
+// =========================================================================
+// SqliteQueueStore
+// =========================================================================
+
+pub struct SqliteQueueStore {
+    pub pool: SqlitePool
+}
+
+pub fn SqliteQueueStore.change_version(q: SqliteQueueStore) -> i64 needs { std.sys.Process } fails { StateError } {
+    let row = q.pool.query_one("SELECT COALESCE(MAX(revision), 0) AS rev FROM queued_thread_revisions;")?
+    row_i64(row, "rev")?
+}
+
+pub fn SqliteQueueStore.changes_since(
+    q: SqliteQueueStore,
+    revision: i64,
+    thread_ids: [@codex-protocol@.ThreadId],
+) -> Vec<(@codex-protocol@.ThreadId, i64)> needs { std.sys.Process } fails { StateError } {
+    if thread_ids.is_empty() { return Vec.new<(@codex-protocol@.ThreadId, i64)>() }
+    let in_list = ""
+    let i: u64 = 0
+    while i < thread_ids.len() {
+        if i > 0 { in_list.push(", ") }
+        in_list.push(sql_str(std.text.show(thread_ids[i])))
+        i += 1
+    }
+    let rows = q.pool.query_rows(
+        "SELECT thread_id, revision FROM queued_thread_revisions WHERE revision > $revision AND thread_id IN ($in_list) ORDER BY revision;"
+    )?
+    let out = Vec.with_capacity<(@codex-protocol@.ThreadId, i64)>(rows.len())
+    for r in rows { out.push((parse_thread_id(row_str(r, "thread_id")?)?, row_i64(r, "revision")?)) }
+    move out
+}
+
+pub fn SqliteQueueStore.enqueue(
+    q: SqliteQueueStore,
+    thread_id: @codex-protocol@.ThreadId,
+    payload_json: str,
+) -> QueuedUserSubmissionRecord needs { std.sys.Process, std.sys.Clock, std.sys.Random } fails { StateError } {
+    let id = new_uuid_v7()?
+    let now_ms = now_epoch_millis()
+    let tid = sql_str(std.text.show(thread_id))
+    let rows = q.pool.begin_immediate_exec(
+        "INSERT INTO queued_items (id, thread_id, payload_json, queue_order, created_at_ms, updated_at_ms) SELECT ${sql_str(id)}, $tid, ${sql_str(payload_json)}, COALESCE((SELECT MAX(queue_order) FROM queued_items WHERE thread_id = $tid), -1) + 1, $now_ms, $now_ms WHERE (SELECT COUNT(*) FROM queued_items WHERE thread_id = $tid) < $MAX_QUEUE_ITEMS RETURNING id, thread_id, payload_json;"
+    )?
+    if rows.is_empty() { fail state_err_kind(.InvalidInput, "queue capacity exceeded ($MAX_QUEUE_ITEMS)") }
+    QueuedUserSubmissionRecord.from_json_row(rows[0])?
+}
+
+pub fn SqliteQueueStore.list_page(
+    q: SqliteQueueStore,
+    thread_id: @codex-protocol@.ThreadId,
+    offset: u64,
+    limit: u64,
+) -> Vec<QueuedUserSubmissionRecord> needs { std.sys.Process } fails { StateError } {
+    let rows = q.pool.query_rows(
+        "SELECT id, thread_id, payload_json FROM queued_items WHERE thread_id = ${sql_str(std.text.show(thread_id))} ORDER BY queue_order LIMIT $limit OFFSET $offset;"
+    )?
+    let out = Vec.with_capacity<QueuedUserSubmissionRecord>(rows.len())
+    for r in rows { out.push(QueuedUserSubmissionRecord.from_json_row(r)?) }
+    move out
+}
+
+pub fn SqliteQueueStore.update(
+    q: SqliteQueueStore,
+    thread_id: @codex-protocol@.ThreadId,
+    item_id: str,
+    payload_json: str,
+) -> Option<QueuedUserSubmissionRecord> needs { std.sys.Process, std.sys.Clock } fails { StateError } {
+    let now_ms = now_epoch_millis()
+    let rows = q.pool.begin_immediate_exec(
+        "UPDATE queued_items SET payload_json = ${sql_str(payload_json)}, updated_at_ms = $now_ms WHERE thread_id = ${sql_str(std.text.show(thread_id))} AND id = ${sql_str(item_id)} RETURNING id, thread_id, payload_json;"
+    )?
+    if rows.is_empty() { return .None }
+    .Some(QueuedUserSubmissionRecord.from_json_row(rows[0])?)
+}
+
+pub fn SqliteQueueStore.delete(q: SqliteQueueStore, thread_id: @codex-protocol@.ThreadId, item_id: str) -> bool needs { std.sys.Process, std.sys.Clock } fails { StateError } {
+    q.pool.exec_with_busy_retry(
+        "DELETE FROM queued_items WHERE thread_id = ${sql_str(std.text.show(thread_id))} AND id = ${sql_str(item_id)}"
+    )? > 0u64
+}
+
+pub fn SqliteQueueStore.reorder(q: SqliteQueueStore, thread_id: @codex-protocol@.ThreadId, ordered_ids: [str]) needs { std.sys.Process, std.sys.Clock } fails { StateError } {
+    let tid = sql_str(std.text.show(thread_id))
+    let rows = q.pool.query_rows("SELECT id, queue_order FROM queued_items WHERE thread_id = $tid ORDER BY queue_order;")?
+    let expected = Vec.with_capacity<str>(rows.len())
+    let max_order: i64 = -1i64
+    for r in rows {
+        expected.push(row_str(r, "id")?)
+        max_order = row_i64(r, "queue_order")?
+    }
+    let requested = Vec.with_capacity<str>(ordered_ids.len())
+    for oid in ordered_ids { requested.push(oid.clone()) }
+    std.Vec.sort(mut expected)
+    std.Vec.sort(mut requested)
+    if expected != requested {
+        fail state_err_kind(.InvalidInput, "queue reorder must include every queued submission exactly once")
+    }
+    let now_ms = now_epoch_millis()
+    let script = "BEGIN IMMEDIATE;\n"
+    let i: u64 = 0
+    while i < ordered_ids.len() {
+        let next_ord = max_order + i.to_i64() + 1i64
+        script.push("UPDATE queued_items SET queue_order = $next_ord, updated_at_ms = $now_ms WHERE thread_id = $tid AND id = ${sql_str(ordered_ids[i])};\n")
+        i += 1
+    }
+    script.push("COMMIT;\n")
+    q.pool.exec(script)?
+}
+
+pub fn SqliteQueueStore.delete_thread_queue(q: SqliteQueueStore, thread_id: @codex-protocol@.ThreadId) -> bool needs { std.sys.Process, std.sys.Clock } fails { StateError } {
+    q.pool.exec_with_busy_retry("DELETE FROM queued_items WHERE thread_id = ${sql_str(std.text.show(thread_id))}")? > 0u64
+}
+
+// =========================================================================
+// Session Model IDs (StateRuntime + MemoryModelIdStore + SessionModelIdMapping)
+// =========================================================================
+
+priv const ENVIRONMENT_MARKER: str = "null"
+
+pub enum SessionModelIdStore {
+    Sqlite(StateRuntime),
+    Memory(MemoryModelIdStore),
+}
+
+pub fn SessionModelIdStore.lookup(
+    store: SessionModelIdStore,
+    session: @codex-protocol@.SessionId,
+    key: @codex-utils-model-facing-id@.ModelIdKey,
+) -> Option<@codex-utils-model-facing-id@.ModelFacingId> needs { std.sys.Process, std.Log } fails { StateError } {
+    match store {
+        .Sqlite(rt) => rt.model_id_lookup(session, key)?,
+        .Memory(mem) => mem.lookup(session, key)?,
+    }
+}
+
+pub fn SessionModelIdStore.get_or_assign(
+    store: SessionModelIdStore,
+    session: @codex-protocol@.SessionId,
+    key: @codex-utils-model-facing-id@.ModelIdKey,
+    policy: NamespacePolicy,
+) -> @codex-utils-model-facing-id@.ModelFacingId needs { std.sys.Process, std.sys.Random, std.Log } fails { StateError } {
+    match store {
+        .Sqlite(rt) => rt.model_id_get_or_assign(session, key, policy)?,
+        .Memory(mem) => mem.get_or_assign(session, key, policy)?,
+    }
+}
+
+pub fn SessionModelIdStore.snapshot(
+    store: SessionModelIdStore,
+    session: @codex-protocol@.SessionId,
+) -> Vec<@codex-utils-model-facing-id@.ModelIdMap> needs { std.sys.Process } fails { StateError } {
+    match store {
+        .Sqlite(rt) => rt.model_id_snapshot(session)?,
+        .Memory(mem) => mem.snapshot(session),
+    }
+}
+
+pub fn SessionModelIdStore.initialize(
+    store: SessionModelIdStore,
+    session: @codex-protocol@.SessionId,
+    maps: [@codex-utils-model-facing-id@.ModelIdMap],
+) needs { std.sys.Process } fails { StateError } {
+    match store {
+        .Sqlite(rt) => rt.model_id_initialize(session, maps)?,
+        .Memory(mem) => mem.initialize(session, maps)?,
+    }
+}
+
+pub fn StateRuntime.model_id_lookup(
+    store: StateRuntime,
+    session: @codex-protocol@.SessionId,
+    key: @codex-utils-model-facing-id@.ModelIdKey,
+) -> Option<@codex-utils-model-facing-id@.ModelFacingId> needs { std.sys.Process, std.Log } fails { StateError } {
+    let .Some(row) = store.pool.query_optional(
+        "SELECT first.initial_state, b.ordinal FROM session_model_ids b JOIN session_model_ids first USING (session_id, kind) WHERE b.session_id = ${sql_str(std.text.show(session))} AND b.kind = ${sql_str(key.kind)} AND b.external_key = ${sql_str(key.key)} AND first.ordinal = 0;"
+    )? else { return .None }
+    let state = std.json.decode<@codex-utils-model-facing-id@.ModelFacingIdGeneratorState>(row_str(row, "initial_state")?) catch {
+        _ => { fail state_err_kind(.Serde, "invalid model id generator state") }
+    }
+    let ord = row_i64(row, "ordinal")?
+    let id = state.id_at(ord.to_u64()) catch { _ => { fail state_err("failed to derive model id") } }
+    .Some(move id)
+}
+
+pub fn StateRuntime.model_id_get_or_assign(
+    store: StateRuntime,
+    session: @codex-protocol@.SessionId,
+    key: @codex-utils-model-facing-id@.ModelIdKey,
+    policy: NamespacePolicy,
+) -> @codex-utils-model-facing-id@.ModelFacingId needs { std.sys.Process, std.sys.Random, std.Log } fails { StateError } {
+    if store.model_id_lookup(session, @codex-utils-model-facing-id@.ModelIdKey { kind: key.kind.clone(), key: key.key.clone() })? is .Some(found) {
+        return move found
+    }
+    let sid = sql_str(std.text.show(session))
+    let kind_sql = sql_str(key.kind)
+    let init_row = store.pool.query_optional(
+        "SELECT initial_state FROM session_model_ids WHERE session_id = $sid AND kind = $kind_sql AND ordinal = 0;"
+    )?
+    let first = init_row is .None
+    if first && policy != .CreateIfMissing {
+        fail state_err("missing session model ID namespace")
+    }
+    let initial = match init_row {
+        .Some(r) => std.json.decode<@codex-utils-model-facing-id@.ModelFacingIdGeneratorState>(row_str(r, "initial_state")?) catch {
+            _ => { fail state_err_kind(.Serde, "invalid model id generator state") }
+        },
+        .None => {
+            if key.kind.is_empty() { fail state_err("empty model id kind") }
+            @codex-utils-model-facing-id@.ModelFacingIdGenerator.new(random_u64()?, key.kind).snapshot()
+        },
+    }
+    let init_sql = if first { sql_str(std.json.encode(initial)) } else { "NULL" }
+    let rows = store.pool.query_rows(
+        "BEGIN IMMEDIATE;\nINSERT INTO session_model_ids (session_id, kind, external_key, ordinal, initial_state) SELECT $sid, $kind_sql, ${sql_str(key.key)}, COALESCE(MAX(ordinal) + 1, 0), $init_sql FROM session_model_ids WHERE session_id = $sid AND kind = $kind_sql RETURNING ordinal;\nCOMMIT;\n"
+    )?
+    if rows.is_empty() { fail state_err("failed to assign session model id") }
+    let ord = row_i64(rows[0], "ordinal")?
+    initial.id_at(ord.to_u64()) catch { _ => { fail state_err("failed to derive model id") } }
+}
+
+pub fn StateRuntime.model_id_snapshot(store: StateRuntime, session: @codex-protocol@.SessionId) -> Vec<@codex-utils-model-facing-id@.ModelIdMap> needs { std.sys.Process } fails { StateError } {
+    let rows = store.pool.query_rows(
+        "SELECT CASE WHEN MAX(ordinal) + 1 = COUNT(*) THEN MAX(initial_state) END AS initial_state, json_group_array(external_key ORDER BY ordinal) AS keys_json FROM session_model_ids WHERE session_id = ${sql_str(std.text.show(session))} GROUP BY kind ORDER BY kind;"
+    )?
+    let out = Vec.with_capacity<@codex-utils-model-facing-id@.ModelIdMap>(rows.len())
+    for r in rows {
+        let initial = std.json.decode<@codex-utils-model-facing-id@.ModelFacingIdGeneratorState>(row_str(r, "initial_state")?) catch {
+            _ => { fail state_err_kind(.Serde, "invalid initial_state json") }
+        }
+        let keys = std.json.decode<Vec<str>>(row_str(r, "keys_json")?) catch {
+            _ => { fail state_err_kind(.Serde, "invalid keys_json") }
+        }
+        out.push(@codex-utils-model-facing-id@.ModelIdMap { initial, keys })
+    }
+    move out
+}
+
+pub fn StateRuntime.model_id_initialize(
+    store: StateRuntime,
+    session: @codex-protocol@.SessionId,
+    maps: [@codex-utils-model-facing-id@.ModelIdMap],
+) needs { std.sys.Process } fails { StateError } {
+    if maps.is_empty() { return }
+    let sid = sql_str(std.text.show(session))
+    let script = "BEGIN IMMEDIATE;\n"
+    for m in maps {
+        let kind_sql = sql_str(m.initial.salt().to_owned())
+        let init_sql = sql_str(std.json.encode(m.initial))
+        let i: u64 = 0
+        while i < m.keys.len() {
+            let state_col = if i == 0 { init_sql.clone() } else { "NULL" }
+            script.push(
+                "INSERT INTO session_model_ids (session_id, kind, external_key, ordinal, initial_state) VALUES ($sid, $kind_sql, ${sql_str(m.keys[i])}, $i, $state_col);\n"
+            )
+            i += 1
+        }
+    }
+    script.push("COMMIT;\n")
+    store.pool.exec(script)?
+}
+
+pub struct MemoryModelIdStore {
+    priv sessions: std.sync.Shared<std.sync.Mutex<Map<@codex-protocol@.SessionId, Vec<@codex-utils-model-facing-id@.ModelIdMap>>>>
+}
+
+pub fn MemoryModelIdStore.new() -> MemoryModelIdStore {
+    MemoryModelIdStore {
+        sessions: std.sync.Shared.new_mutex(Map.new<@codex-protocol@.SessionId, Vec<@codex-utils-model-facing-id@.ModelIdMap>>()),
+    }
+}
+
+pub fn MemoryModelIdStore.share(s: MemoryModelIdStore) -> MemoryModelIdStore {
+    MemoryModelIdStore { sessions: s.sessions.share() }
+}
+
+pub fn MemoryModelIdStore.remove(s: MemoryModelIdStore, session: @codex-protocol@.SessionId) {
+    s.sessions.with_mutex { mut m => let _ = m.remove(session) }
+}
+
+pub fn MemoryModelIdStore.lookup(
+    store: MemoryModelIdStore,
+    session: @codex-protocol@.SessionId,
+    key: @codex-utils-model-facing-id@.ModelIdKey,
+) -> Option<@codex-utils-model-facing-id@.ModelFacingId> needs { std.Log } fails { StateError } {
+    let maps = Vec.new<@codex-utils-model-facing-id@.ModelIdMap>()
+    store.sessions.with_mutex { m =>
+        if m.get_view(session) is .Some(v) {
+            for item in v { maps.push(item.clone()) }
+        }
+    }
+    key.lookup(maps) catch { _ => { fail state_err("model id lookup failed") } }
+}
+
+pub fn MemoryModelIdStore.get_or_assign(
+    store: MemoryModelIdStore,
+    session: @codex-protocol@.SessionId,
+    key: @codex-utils-model-facing-id@.ModelIdKey,
+    policy: NamespacePolicy,
+) -> @codex-utils-model-facing-id@.ModelFacingId needs { std.sys.Random, std.Log } fails { StateError } {
+    let seed_val = random_u64()?
+    let maps = Vec.new<@codex-utils-model-facing-id@.ModelIdMap>()
+    store.sessions.with_mutex { m =>
+        if m.get_view(session) is .Some(v) {
+            for item in v { maps.push(item.clone()) }
+        }
+    }
+    if policy == .RequireExisting {
+        let has_kind = false
+        for mp in maps {
+            if mp.initial.salt() == key.kind { has_kind = true; break }
+        }
+        if !has_kind { fail state_err("missing session model ID namespace") }
+    }
+    let key_owned = @codex-utils-model-facing-id@.ModelIdKey { kind: key.kind.clone(), key: key.key.clone() }
+    let id = key_owned.get_or_assign(mut maps, { => seed_val }) catch {
+        _ => { fail state_err("model id get_or_assign failed") }
+    }
+    store.sessions.with_mutex { mut m => m.insert(session, move maps) }
+    move id
+}
+
+pub fn MemoryModelIdStore.snapshot(store: MemoryModelIdStore, session: @codex-protocol@.SessionId) -> Vec<@codex-utils-model-facing-id@.ModelIdMap> {
+    let out = Vec.new<@codex-utils-model-facing-id@.ModelIdMap>()
+    store.sessions.with_mutex { m =>
+        if m.get_view(session) is .Some(v) {
+            for item in v { out.push(item.clone()) }
+        }
+    }
+    move out
+}
+
+pub fn MemoryModelIdStore.initialize(
+    store: MemoryModelIdStore,
+    session: @codex-protocol@.SessionId,
+    maps: [@codex-utils-model-facing-id@.ModelIdMap],
+) fails { StateError } {
+    let already = false
+    store.sessions.with_mutex { m =>
+        if m.contains(session) { already = true }
+    }
+    if already { fail state_err("session model IDs already initialized") }
+    let copied = Vec.with_capacity<@codex-utils-model-facing-id@.ModelIdMap>(maps.len())
+    for item in maps { copied.push(item.clone()) }
+    store.sessions.with_mutex { mut m => m.insert(session, move copied) }
+}
+
+pub struct SessionModelIdMapping {
+    priv session_id: @codex-protocol@.SessionId
+    priv store: Result<SessionModelIdStore, StateError>
+    priv environments: Option<std.sync.Shared<std.sync.Mutex<Map<str, @codex-utils-model-facing-id@.ModelFacingId>>>>
+}
+
+pub fn SessionModelIdMapping.new(
+    session_id: @codex-protocol@.SessionId,
+    move store: Result<SessionModelIdStore, StateError>,
+) -> SessionModelIdMapping {
+    SessionModelIdMapping { session_id, store: move store, environments: .None }
+}
+
+pub fn SessionModelIdMapping.session_id(m: SessionModelIdMapping) -> @codex-protocol@.SessionId {
+    m.session_id
+}
+
+pub fn SessionModelIdMapping.short_environment_ids(m: SessionModelIdMapping) -> bool {
+    m.environments is .Some(_)
+}
+
+pub fn SessionModelIdMapping.with_short_environment_ids(move m: SessionModelIdMapping) -> SessionModelIdMapping {
+    let old = move m.environments
+    match move old {
+        .Some(sh) => std.sync.Shared.release_mutex(move sh),
+        .None => {},
+    }
+    m.environments = .Some(std.sync.Shared.new_mutex(Map.new<str, @codex-utils-model-facing-id@.ModelFacingId>()))
+    move m
+}
+
+pub fn SessionModelIdMapping.close(move m: SessionModelIdMapping) {
+    match move m.environments {
+        .Some(sh) => std.sync.Shared.release_mutex(move sh),
+        .None => {},
+    }
+    match move m.store {
+        .Ok(.Sqlite(rt)) => rt.close(),
+        .Ok(.Memory(mem)) => std.sync.Shared.release_mutex(move mem.sessions),
+        .Err(_) => {},
+    }
+}
+
+pub fn SessionModelIdStore.close(move store: SessionModelIdStore) {
+    match move store {
+        .Sqlite(rt) => rt.close(),
+        .Memory(mem) => std.sync.Shared.release_mutex(move mem.sessions),
+    }
+}
+
+pub fn SessionModelIdMapping.start_short_environment_ids(
+    move m: SessionModelIdMapping,
+) -> SessionModelIdMapping needs { std.sys.Process, std.sys.Random } fails { StateError } {
+    errdefer SessionModelIdMapping.close(move m)
+    let .Ok(st) = m.store else { fail state_err("session model ID store unavailable") }
+    let map = @codex-utils-model-facing-id@.ModelIdMap.new(random_u64()?, @codex-utils-model-facing-id@.ModelEnvironmentId.prefix())
+    map.keys.push(ENVIRONMENT_MARKER.clone())
+    let maps = [move map]
+    st.initialize(m.session_id, maps)?
+    m.with_short_environment_ids()
+}
+
+pub fn SessionModelIdMapping.has_stored_environment_ids(
+    m: SessionModelIdMapping,
+) -> bool needs { std.sys.Process, std.Log } fails { StateError } {
+    let .Ok(st) = m.store else { return false }
+    let marker = @codex-utils-model-facing-id@.ModelIdKey {
+        kind: @codex-utils-model-facing-id@.ModelEnvironmentId.prefix(),
+        key: ENVIRONMENT_MARKER,
+    }
+    st.lookup(m.session_id, marker)? is .Some(_)
+}
+
+priv fn extract_environment_ids(maps: [@codex-utils-model-facing-id@.ModelIdMap]) -> Map<str, @codex-utils-model-facing-id@.ModelFacingId> needs { std.Log } fails { StateError } {
+    let prefix = @codex-utils-model-facing-id@.ModelEnvironmentId.prefix()
+    for mp in maps {
+        if mp.initial.salt() == prefix {
+            if mp.keys.is_empty() || mp.keys[0] != ENVIRONMENT_MARKER {
+                fail state_err("missing session environment ID marker")
+            }
+            let out = Map.new<str, @codex-utils-model-facing-id@.ModelFacingId>()
+            let i: u64 = 1
+            while i < mp.keys.len() {
+                let id = mp.initial.id_at(i) catch { _ => { fail state_err("invalid model id state") } }
+                out.insert(mp.keys[i].clone(), move id)
+                i += 1
+            }
+            return move out
+        }
+    }
+    fail state_err("missing session environment IDs")
+}
+
+pub fn SessionModelIdMapping.refresh_environment_ids(
+    m: SessionModelIdMapping,
+) needs { std.sys.Process, std.Log } fails { StateError } {
+    let .Ok(st) = m.store else { fail state_err("session model ID store unavailable") }
+    let maps = st.snapshot(m.session_id)?
+    if m.environments is .Some(cache) {
+        let restored = extract_environment_ids(maps.view_of())?
+        let mismatch = false
+        cache.with_mutex { cur =>
+            for k in cur.keys_view() {
+                if cur.get_view(k) is .Some(cv) {
+                    if restored.get_view(k) is .Some(rv) {
+                        if cv != rv { mismatch = true }
+                    } else {
+                        mismatch = true
+                    }
+                }
+            }
+        }
+        if mismatch { fail state_err("session environment IDs changed") }
+        cache.with_mutex { mut cur =>
+            for k in restored.keys_view() {
+                if restored.get_view(k) is .Some(rv) {
+                    cur.insert(k.clone(), rv.to_owned())
+                }
+            }
+        }
+    }
+}
+
+pub fn SessionModelIdMapping.validate_environment_id(
+    m: SessionModelIdMapping,
+    key: @codex-utils-model-facing-id@.RegisteredEnvironmentId,
+    id: @codex-utils-model-facing-id@.ModelEnvironmentId,
+) fails { StateError } {
+    let encoded_key = std.json.encode(key)
+    let matched = false
+    if m.environments is .Some(cache) {
+        cache.with_mutex { cur =>
+            if cur.get_view(encoded_key) is .Some(stored) {
+                if @codex-utils-model-facing-id@.ModelEnvironmentId.from_id(stored.clone()) == id {
+                    matched = true
+                }
+            }
+        }
+    }
+    if !matched { fail state_err("saved environment ID disagrees with session storage") }
+}
+
+pub fn SessionModelIdMapping.get_or_assign_environment(
+    m: SessionModelIdMapping,
+    key: @codex-utils-model-facing-id@.RegisteredEnvironmentId,
+) -> @codex-utils-model-facing-id@.ModelEnvironmentId needs { std.sys.Process, std.sys.Random, std.Log } fails { StateError } {
+    let .Ok(st) = m.store else { fail state_err("session model ID store unavailable") }
+    let stored_key = @codex-utils-model-facing-id@.ModelIdKey.new(@codex-utils-model-facing-id@.ModelEnvironmentId.prefix(), key) catch {
+        _ => { fail state_err_kind(.Serde, "failed to encode environment key") }
+    }
+    if m.environments is .Some(cache) {
+        let cached: Option<@codex-utils-model-facing-id@.ModelFacingId> = .None
+        cache.with_mutex { cur =>
+            if cur.get_view(stored_key.key) is .Some(v) { cached = .Some(v.to_owned()) }
+        }
+        if cached is .Some(alias) {
+            return @codex-utils-model-facing-id@.ModelEnvironmentId.from_id(alias)
+        }
+        let key_copy = stored_key.key.clone()
+        let alias = st.get_or_assign(m.session_id, stored_key, .RequireExisting)?
+        cache.with_mutex { mut cur => cur.insert(move key_copy, alias.clone()) }
+        return @codex-utils-model-facing-id@.ModelEnvironmentId.from_id(alias)
+    }
+    let alias = st.get_or_assign(m.session_id, stored_key, .CreateIfMissing)?
+    @codex-utils-model-facing-id@.ModelEnvironmentId.from_id(alias)
+}
+
+pub fn SessionModelIdMapping.fork(
+    m: SessionModelIdMapping,
+    session_id: @codex-protocol@.SessionId,
+    move store: SessionModelIdStore,
+) -> SessionModelIdMapping needs { std.sys.Process, std.Log } fails { StateError } {
+    errdefer SessionModelIdStore.close(move store)
+    let .Ok(st) = m.store else { fail state_err("session model ID store unavailable") }
+    let maps = st.snapshot(m.session_id)?
+    let envs: Option<std.sync.Shared<std.sync.Mutex<Map<str, @codex-utils-model-facing-id@.ModelFacingId>>>> = if m.short_environment_ids() {
+        .Some(std.sync.Shared.new_mutex(extract_environment_ids(maps.view_of())?))
+    } else {
+        .None
+    }
+    if !maps.is_empty() {
+        let init_res = try store.initialize(session_id, maps.view_of())
+        if init_res is .Err(err) {
+            match move envs {
+                .Some(sh) => std.sync.Shared.release_mutex(move sh),
+                .None => {},
+            }
+            fail move err
+        }
+    }
+    SessionModelIdMapping { session_id, store: .Ok(move store), environments: move envs }
+}

@@ -1,0 +1,540 @@
+
+// Collects original conversation evidence before consumer-specific preparation.
+
+priv const TRANSCRIPT_OMISSION_NOTICE: str = "Some conversation entries were omitted."
+
+/// Content kind for the harness record of an explicit manual action approval.
+pub const MANUAL_APPROVAL_CONTENT_KIND: str = "guardian.approved_action"
+
+/// Opening text of a rendered manual action approval.
+pub const MANUAL_APPROVAL_DEVELOPER_PREFIX: str = "The user has manually approved a specific action that was previously `Rejected`."
+
+/// Copied approval messages are model context, not a child's trusted approval evidence.
+pub fn is_inherited_manual_approval(envelope: @codex-history@.ResponseItemEnvelope) -> bool {
+    let inherited = if envelope.metadata is .Some(m) { m.inherited_user_message } else { false }
+    if !inherited { return false }
+    if envelope.item is .Message { role, content, .. } {
+        if role == "developer" {
+            for part in content {
+                match part {
+                    .InputText { text } => {
+                        if text.starts_with(MANUAL_APPROVAL_DEVELOPER_PREFIX) { return true }
+                    },
+                    .OutputText { text, .. } => {
+                        if text.starts_with(MANUAL_APPROVAL_DEVELOPER_PREFIX) { return true }
+                    },
+                    _ => {},
+                }
+            }
+        }
+    }
+    false
+}
+
+@derive(std.Eq)
+pub struct ConversationTranscriptOptions {
+    pub include_tool_calls: bool = true,
+    pub include_tool_outputs: bool = true,
+    pub include_reasoning: bool = false,
+    pub native_multi_agent_namespace: Option<str> = .None,
+    pub frame_native_agent_actions: bool = false,
+}
+
+pub fn ConversationTranscriptOptions.default() -> ConversationTranscriptOptions {
+    ConversationTranscriptOptions {}
+}
+
+@derive(Copy, std.Eq)
+pub struct TranscriptEntryLimits {
+    pub message_tokens: u64,
+    pub tool_tokens: u64,
+    pub node_repl_output_tokens: u64,
+}
+
+@derive(Copy, std.Eq)
+pub struct TranscriptRetentionConfig {
+    pub max_message_transcript_tokens: u64,
+    pub max_tool_transcript_tokens: u64,
+    pub max_recent_non_user_entries: u64,
+}
+
+@derive(std.Eq)
+pub struct ConversationTranscriptConfig {
+    pub options: ConversationTranscriptOptions,
+    pub entry_limits: TranscriptEntryLimits,
+}
+
+pub fn collect_transcript(
+    history: SectionHistory,
+    config: ConversationTranscriptConfig,
+) -> Vec<ConversationTranscriptEntry> {
+    collect_transcript_for_review(history, config, .None, .None, [])
+}
+
+priv fn contribute_conversation_transcript(input: SectionInput) -> Option<ContextSection> {
+    let proposed_call_id: Option<str> = if input.planned_action is .Some(pa) {
+        if pa.native_call() is .Some(.FunctionCall { call_id, .. }) {
+            .Some(call_id.clone())
+        } else {
+            .None
+        }
+    } else {
+        .None
+    }
+    let enclosing_invocation_id: Option<str> = if input.planned_action is .Some(pa) {
+        if pa.kind is .Nested { enclosing_invocation_id: eid, .. } {
+            .Some(eid.clone())
+        } else {
+            .None
+        }
+    } else {
+        .None
+    }
+    .Some(.ConversationTranscript {
+        items: collect_transcript_for_review(
+            input.history,
+            input.transcript,
+            proposed_call_id,
+            enclosing_invocation_id,
+            input.selected_exec_call_ids,
+        ),
+    })
+}
+
+priv fn is_native_ma_tool_name(name: str) -> bool {
+    name == "spawn_agent"
+        || name == "send_message"
+        || name == "followup_task"
+        || name == "interrupt_agent"
+        || name == "stop_agent"
+}
+
+priv fn contains_str(list: [str], target: str) -> bool {
+    for item in list {
+        if item == target { return true }
+    }
+    false
+}
+
+priv fn collect_transcript_for_review(
+    history: SectionHistory,
+    config: ConversationTranscriptConfig,
+    proposed_call_id: Option<str>,
+    enclosing_invocation_id: Option<str>,
+    selected_exec_call_ids: [str],
+) -> Vec<ConversationTranscriptEntry> {
+    let scope = history.scope
+    let entries = Vec.new<ConversationTranscriptEntry>()
+    let enclosing_invocation_entry: Option<u64> = .None
+    let enclosing_invocations: u64 = 0
+    let tool_names_by_call_id = Map.new<str, (str, Option<str>)>()
+
+    let retained_context: Option<@codex-history@.RetainedContext> = match history.retained_context {
+        .Some(ctx) => if has_legacy_order(ctx) { .None } else { .Some(ctx.clone()) },
+        .None => .None,
+    }
+
+    for entry in history.entries {
+        let item = entry.item
+        let source = entry.source
+        let metadata = entry.metadata
+
+        if scope != .Conversation {
+            let skip_meta = if metadata is .Some(m) {
+                m.inherited_user_message || m.compaction_output
+            } else {
+                false
+            }
+            let skip_role = if item is .Message { role, .. } {
+                role != "assistant" && role != "developer"
+            } else {
+                false
+            }
+            if skip_meta || skip_role || (item is .Reasoning { .. }) {
+                continue
+            }
+        }
+
+        for audio in entry.audio_transcripts {
+            if collect_audio_transcript(audio, config.options) is .Some(audio_entry) {
+                entries.push(move audio_entry)
+            }
+        }
+
+        let is_enclosing_call = match item {
+            .FunctionCall { call_id, .. } => enclosing_invocation_id == .Some(call_id.clone()),
+            .CustomToolCall { call_id, .. } => enclosing_invocation_id == .Some(call_id.clone()),
+            _ => false,
+        }
+        if is_enclosing_call {
+            enclosing_invocations += 1
+        }
+
+        let kind: ConversationTranscriptEntryKind = .User
+        let text: str = ""
+        let produced = true
+
+        match item {
+            .Message { role, content, phase, internal_chat_message_metadata_passthrough, .. } => {
+                if role == "developer" {
+                    produced = false
+                    if internal_chat_message_metadata_passthrough is .Some(meta) {
+                        if meta.content_item_kinds is .Some(kinds) && meta.content_item_metadata is .Some(sources) {
+                            if kinds.len() == content.len() && sources.len() == content.len() {
+                                for idx in 0..content.len() {
+                                    let part_text: Option<str> = match content[idx] {
+                                        .InputText { text: t } => if !t.is_empty() { .Some(t.clone()) } else { .None },
+                                        .OutputText { text: t, .. } => if !t.is_empty() { .Some(t.clone()) } else { .None },
+                                        _ => .None,
+                                    }
+                                    let .Some(pt) = move part_text else { continue }
+                                    let k_str = kinds[idx].value
+                                    let prov = sources[idx].provenance
+                                    if k_str == MANUAL_APPROVAL_CONTENT_KIND
+                                        && prov is .Harness { hook: false }
+                                        && scope == .Conversation
+                                        && pt.starts_with(MANUAL_APPROVAL_DEVELOPER_PREFIX)
+                                    {
+                                        let ob = pt.len()
+                                        entries.push(ConversationTranscriptEntry {
+                                            kind: .Developer,
+                                            original_bytes: ob,
+                                            content: .Text(move pt),
+                                            retained_source: .None,
+                                        })
+                                    } else if k_str == @codex-context-fragments@.HOOK_ADDITIONAL_CONTEXT_KIND
+                                        && (prov is .Harness { hook: true } || prov is .Tool { .. })
+                                        && config.options.include_tool_outputs
+                                        && !is_trimmed_empty(pt)
+                                    {
+                                        let ob = pt.len()
+                                        entries.push(ConversationTranscriptEntry {
+                                            kind: .HookOutput,
+                                            original_bytes: ob,
+                                            content: .Text(move pt),
+                                            retained_source: .None,
+                                        })
+                                    }
+                                }
+                            }
+                        }
+                    }
+                } else {
+                    let joined = ""
+                    let first_part = true
+                    for part in content {
+                        let maybe_t: Option<str> = match part {
+                            .InputText { text: t } => if !t.is_empty() { .Some(t.clone()) } else { .None },
+                            .OutputText { text: t, .. } => if !t.is_empty() { .Some(t.clone()) } else { .None },
+                            _ => .None,
+                        }
+                        if maybe_t is .Some(t) {
+                            if !first_part { joined.push("\n") }
+                            joined.push(t)
+                            first_part = false
+                        }
+                    }
+                    text = move joined
+                    if role == "user" {
+                        let is_compaction_summary = false
+                        if internal_chat_message_metadata_passthrough is .Some(meta) {
+                            if meta.content_item_kinds is .Some(kinds) {
+                                for k in kinds {
+                                    if k.value == "compaction.summary" {
+                                        is_compaction_summary = true
+                                        break
+                                    }
+                                }
+                            }
+                        }
+                        kind = if is_compaction_summary { .Assistant } else { .User }
+                    } else if role == "assistant" {
+                        let phase_protected = match phase {
+                            .None => true,
+                            .Some(.PartialAnswer) | .Some(.FinalAnswer) => true,
+                            _ => false,
+                        }
+                        if phase_protected && !@codex-protocol@.InterAgentCommunication.is_message_content(content) {
+                            kind = .ProtectedAssistant
+                        } else {
+                            kind = .Assistant
+                        }
+                    } else {
+                        produced = false
+                    }
+                }
+            },
+            .AgentMessage { author, content, .. } => {
+                let has_encrypted = false
+                for part in content {
+                    if part is .EncryptedContent { .. } {
+                        has_encrypted = true
+                        break
+                    }
+                }
+                if has_encrypted {
+                    let entry_content: TranscriptContent = if scope == .ShadowMail {
+                        .Text(TRANSCRIPT_OMISSION_NOTICE)
+                    } else {
+                        .NativeMessage(item.clone())
+                    }
+                    entries.push(ConversationTranscriptEntry {
+                        kind: .Assistant,
+                        content: move entry_content,
+                        original_bytes: byte_count_item(item),
+                        retained_source: .None,
+                    })
+                    produced = false
+                } else {
+                    if @codex-protocol@.plaintext_agent_message_content(content) is .Some(pt) {
+                        kind = .Assistant
+                        text = "Agent message from ${author}:\n${pt}"
+                    } else {
+                        produced = false
+                    }
+                }
+            },
+            .FunctionCall { name, ns, arguments, call_id, .. } => {
+                if config.options.include_tool_calls && proposed_call_id == .Some(call_id.clone()) {
+                    kind = .ToolCall("tool ${name} call")
+                    text = if config.options.frame_native_agent_actions {
+                        "See the current approval request."
+                    } else {
+                        TRANSCRIPT_OMISSION_NOTICE
+                    }
+                } else {
+                    tool_names_by_call_id.insert(call_id.clone(), (name.clone(), ns.clone()))
+                    if !config.options.include_tool_calls {
+                        produced = false
+                    } else {
+                        kind = .ToolCall("tool ${name} call")
+                        let effective_ns = match ns {
+                            .Some(n) => if n.is_empty() { "functions" } else { n.clone() },
+                            .None => "functions",
+                        }
+                        let is_native_ma = config.options.native_multi_agent_namespace == .Some(effective_ns)
+                            && is_native_ma_tool_name(name)
+                        if is_native_ma {
+                            entries.push(ConversationTranscriptEntry {
+                                kind: kind.clone(),
+                                content: .NativeMessage(item.clone()),
+                                original_bytes: byte_count_item(item),
+                                retained_source: .None,
+                            })
+                            produced = false
+                        } else if scope != .Conversation && is_trimmed_empty(arguments) {
+                            text = TRANSCRIPT_OMISSION_NOTICE
+                        } else {
+                            text = arguments.clone()
+                        }
+                    }
+                }
+            },
+            .CustomToolCall { name, ns, input: arguments, call_id, .. } => {
+                tool_names_by_call_id.insert(call_id.clone(), (name.clone(), ns.clone()))
+                if !config.options.include_tool_calls {
+                    produced = false
+                } else {
+                    kind = .ToolCall("tool ${name} call")
+                    if scope != .Conversation && is_trimmed_empty(arguments) {
+                        text = TRANSCRIPT_OMISSION_NOTICE
+                    } else {
+                        text = arguments.clone()
+                    }
+                }
+            },
+            .FunctionCallOutput { call_id: .Some(cid), output, .. } => {
+                if !config.options.include_tool_outputs {
+                    produced = false
+                } else {
+                    match tool_names_by_call_id.get_view(cid) {
+                        .Some(pair) => {
+                            if @codex-protocol@.is_node_repl_backed_tool(pair.0, pair.1.clone()) {
+                                kind = .NodeReplToolOutput("tool ${pair.0} result")
+                            } else {
+                                kind = .ToolOutput("tool ${pair.0} result")
+                            }
+                        },
+                        .None => {
+                            kind = .ToolOutput("tool result")
+                        },
+                    }
+                    if output.body.to_text() is .Some(t) {
+                        text = move t
+                    } else {
+                        produced = false
+                    }
+                }
+            },
+            .CustomToolCallOutput { call_id: cid, output, .. } => {
+                if !config.options.include_tool_outputs {
+                    produced = false
+                } else {
+                    let is_exec_selected = entry.selected_exec_output || contains_str(selected_exec_call_ids, cid)
+                    match tool_names_by_call_id.get_view(cid) {
+                        .None => {
+                            if is_exec_selected {
+                                kind = .SelectedExecOutput
+                            } else {
+                                kind = .ToolOutput("tool result")
+                            }
+                        },
+                        .Some(pair) => {
+                            let is_default_exec = pair.0 == "exec" && match pair.1 {
+                                .None => true,
+                                .Some(ns) => ns.is_empty() || ns == @codex-protocol@.DEFAULT_FUNCTION_NAMESPACE,
+                            }
+                            if is_default_exec && is_exec_selected {
+                                kind = .SelectedExecOutput
+                            } else if @codex-protocol@.is_node_repl_backed_tool(pair.0, pair.1.clone()) {
+                                kind = .NodeReplToolOutput("tool ${pair.0} result")
+                            } else {
+                                kind = .ToolOutput("tool ${pair.0} result")
+                            }
+                        },
+                    }
+                    if output.body.to_text() is .Some(t) {
+                        text = move t
+                    } else {
+                        produced = false
+                    }
+                }
+            },
+            .FunctionCallOutput { call_id: .None, name: .Some(name), ns, output, .. } => {
+                if !config.options.include_tool_outputs {
+                    produced = false
+                } else {
+                    let role = match ns {
+                        .Some(n) => "tool ${n}.${name} result",
+                        .None => "tool ${name} result",
+                    }
+                    kind = .ToolOutput(move role)
+                    text = output.body.to_text() ?? "[non-text output]"
+                }
+            },
+            .Reasoning { summary, content, .. } => {
+                if !config.options.include_reasoning {
+                    produced = false
+                } else {
+                    let joined = ""
+                    let first_r = true
+                    for s in summary {
+                        if s is .SummaryText { text: st } {
+                            if !is_trimmed_empty(st) {
+                                if !first_r { joined.push("\n") }
+                                joined.push(st)
+                                first_r = false
+                            }
+                        }
+                    }
+                    if content is .Some(c_list) {
+                        for c in c_list {
+                            let ct = match c {
+                                .ReasoningText { text: t } => t.clone(),
+                                .Text { text: t } => t.clone(),
+                            }
+                            if !is_trimmed_empty(ct) {
+                                if !first_r { joined.push("\n") }
+                                joined.push(ct)
+                                first_r = false
+                            }
+                        }
+                    }
+                    kind = .Reasoning
+                    text = move joined
+                }
+            },
+            .LocalShellCall { action, .. } => {
+                if !config.options.include_tool_calls {
+                    produced = false
+                } else {
+                    kind = .ToolCall("tool shell call")
+                    text = std.json.encode(action)
+                }
+            },
+            .WebSearchCall { action, .. } => {
+                if !config.options.include_tool_calls {
+                    produced = false
+                } else if action is .Some(a) {
+                    kind = .ToolCall("tool web_search call")
+                    text = std.json.encode(a)
+                } else {
+                    produced = false
+                }
+            },
+            _ => { produced = false },
+        }
+
+        if !produced || is_trimmed_empty(text) {
+            continue
+        }
+        if is_enclosing_call && text != TRANSCRIPT_OMISSION_NOTICE {
+            enclosing_invocation_entry = .Some(entries.len())
+        }
+        let original_bytes = text.len()
+        let scheduled = @codex-history@.UserInputOrigin.from_message(item) == .Heartbeat
+        let heartbeat: Option<HeartbeatInstruction> = match @codex-history@.Heartbeat.from_message(item) {
+            .Some(h) => .Some(HeartbeatInstruction.from_heartbeat(h)),
+            .None => .None,
+        }
+
+        let matched_retained: Option<RetainedTranscriptSource> = .None
+        if retained_context is .Some(ctx) && source is .Some(src) {
+            let item_id_str: Option<str> = match item.id() {
+                .Some(wid) => .Some(wid.as_str().to_owned()),
+                .None => .None,
+            }
+            let item_turn_id = match item.turn_id() {
+                .Some(tid) => tid.to_owned(),
+                .None => "",
+            }
+            if src.complete
+                && kind == .User
+                && src.id.role == .User
+                && item_id_str == .Some(src.id.message_id.clone())
+                && src.id.turn_id == item_turn_id
+            {
+                for pair in source_order_labels(ctx) {
+                    let ord_label = pair.0.clone()
+                    let r_entry = pair.1.clone()
+                    if ctx.source(r_entry) == .Some(src.clone()) {
+                        if r_entry is .UserMessage(msg) {
+                            let user_rendered = GuardianRootMessage.User(msg.text.clone()).render()
+                            let full_rendered = "Retained source order: ${ord_label}\n${user_rendered}"
+                            matched_retained = .Some(RetainedTranscriptSource {
+                                rendered_bytes: full_rendered.len(),
+                                order: move ord_label,
+                                source: src.clone(),
+                            })
+                            break
+                        }
+                    }
+                }
+            }
+        }
+
+        let entry_content: TranscriptContent = if scheduled {
+            .ScheduledMessage(ScheduledTranscriptMessage {
+                text: move text,
+                heartbeat: move heartbeat,
+            })
+        } else {
+            .Text(move text)
+        }
+        entries.push(ConversationTranscriptEntry {
+            kind: move kind,
+            content: move entry_content,
+            original_bytes,
+            retained_source: move matched_retained,
+        })
+    }
+
+    if enclosing_invocations == 1 {
+        if enclosing_invocation_entry is .Some(idx) {
+            if entries[idx].kind is .ToolCall(label) {
+                entries[idx].kind = .EnclosingToolCall(label.clone())
+            }
+        }
+    }
+    move entries
+}

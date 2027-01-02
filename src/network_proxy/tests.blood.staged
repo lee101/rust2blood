@@ -1,0 +1,680 @@
+namespace codex_network_proxy
+
+test "normalize_host and IP/CIDR/NAT64 non-public classification" {
+    assert normalize_host("  Example.COM.:443  ") == "example.com"
+    assert normalize_host("[::1]:8080") == "::1"
+    assert normalize_host("[FE80::1%25lo0]") == "fe80::1%lo0"
+    assert normalize_host("2001:db8::1") == "2001:db8::1"
+
+    for ip_str in [
+        "127.0.0.1", "10.0.0.1", "172.16.5.4", "192.168.0.1", "169.254.169.254",
+        "100.64.0.1", "192.0.0.1", "192.0.2.1", "198.18.0.1", "198.51.100.1",
+        "203.0.113.1", "240.0.0.1", "0.1.2.3", "224.0.0.1", "255.255.255.255",
+        "::ffff:127.0.0.1", "::ffff:10.0.0.1", "64:ff9b:1::8.8.8.8",
+        "64:ff9b::169.254.169.254", "::1", "fe80::1", "fc00::1", "::",
+    ] {
+        let .Some(ip) = IpAddr.parse(ip_str) else { assert false; return }
+        assert is_non_public_ip(ip)
+    }
+    for pub_str in ["8.8.8.8", "1.1.1.1", "::ffff:8.8.8.8", "64:ff9b::8.8.8.8", "2606:4700:4700::1111"] {
+        let .Some(ip) = IpAddr.parse(pub_str) else { assert false; return }
+        assert !is_non_public_ip(ip)
+    }
+}
+
+test "numeric_host_address decodes standard, hex, decimal, octal, and shortened IPv4" {
+    assert numeric_host_address("127.0.0.1") == .Some(IpAddr.v4(127, 0, 0, 1))
+    assert numeric_host_address("0x7f000001") == .Some(IpAddr.v4(127, 0, 0, 1))
+    assert numeric_host_address("2130706433") == .Some(IpAddr.v4(127, 0, 0, 1))
+    assert numeric_host_address("0177.0.0.1") == .Some(IpAddr.v4(127, 0, 0, 1))
+    assert numeric_host_address("127.1") == .Some(IpAddr.v4(127, 0, 0, 1))
+    assert numeric_host_address("example.com") is .None
+}
+
+test "DomainPatternSet wildcards, canonical patterns, and NAT64 IP restrictions" {
+    let allow = compile_allowlist(["*.example.com", "**.apex.test", "api?.svc.io", "region*.v2.argotunnel.com"])?
+    assert allow.is_match("sub.example.com")
+    assert !allow.is_match("example.com")
+    assert allow.is_match("apex.test")
+    assert allow.is_match("a.b.apex.test")
+    assert allow.is_match("api1.svc.io")
+    assert !allow.is_match("api12.svc.io")
+    assert allow.is_match("region.v2.argotunnel.com")
+    assert allow.is_match("region1.v2.argotunnel.com")
+    assert !allow.is_match("xregion1.v2.argotunnel.com")
+
+    assert (try compile_denylist(["*"])) is .Err(_)
+    assert (try compile_allowlist(["*"])) is .Ok(_)
+    assert canonical_allow_pattern("?*.example.com")? == "*.example.com"
+    assert canonical_allow_pattern("127.0.0.1:*")? == "127.0.0.1:*"
+    assert canonical_deny_pattern("[0:0:0:0:0:0:0:1]")? == "::1"
+    assert canonical_review_pattern("*")? == "*"
+
+    let deny_ip = compile_denylist(["8.8.8.8"])?
+    assert deny_ip.may_restrict_ip()
+    let .Some(nat64) = IpAddr.parse("64:ff9b::8.8.8.8") else { assert false; return }
+    let .Some(mapped) = IpAddr.parse("::ffff:8.8.8.8") else { assert false; return }
+    assert deny_ip.restricts_ip(nat64)
+    assert deny_ip.restricts_ip(mapped)
+}
+
+test "config address parsing, non-loopback clamping, and managed proxy ports" {
+    assert host_and_port_from_network_addr("", 1234) == "<missing>"
+    assert host_and_port_from_network_addr("http://[::1]:8080", 3128) == "[::1]:8080"
+    assert host_and_port_from_network_addr("2001:db8::1", 3128) == "[2001:db8::1]:3128"
+    assert host_and_port_from_network_addr("http://user:pass@host.example:5555", 3128) == "host.example:5555"
+
+    let cfg = NetworkProxyConfig.default()
+    cfg.dangerously_allow_non_loopback_proxy = true
+    cfg.set_allow_unix_sockets(["/tmp/docker.sock"])
+    let ext = EndpointAddr { ip: IpAddr.v4(0, 0, 0, 0), port: 3128 }
+    let clamped = clamp_bind_addrs(ext, ext, cfg)
+    assert clamped.0.ip == IpAddr.v4(127, 0, 0, 1)
+    assert clamped.1.ip == IpAddr.v4(127, 0, 0, 1)
+
+    let pcfg = NetworkProxyConfig.default()
+    pcfg.proxy_url = "http://127.0.0.1:0"
+    assert (try managed_proxy_ports(pcfg)) is .Err(_)
+    pcfg.proxy_url = "http://127.0.0.1:3128"
+    pcfg.socks_url = "socks5h://127.0.0.1:48081"
+    assert managed_proxy_ports(pcfg)? == [3128u16, 48081u16]
+}
+
+test "executor-specific unix socket absolute path validation across platforms" {
+    assert socket_path_is_absolute(.Linux, "/tmp/a.sock")
+    assert !socket_path_is_absolute(.Linux, "C:\\a.sock")
+    assert socket_path_is_absolute(.Windows, "C:\\a.sock")
+    assert socket_path_is_absolute(.Windows, "\\\\server\\share\\a.sock")
+    assert socket_path_is_absolute(.Windows, "\\\\.\\pipe\\a")
+    assert !socket_path_is_absolute(.Windows, "C:relative.sock")
+    assert !socket_path_is_absolute(.Windows, "\\\\server")
+    assert socket_path_is_absolute(.Unknown, "C:/a.sock")
+}
+
+test "StaticNetworkProxyConfig strict vs relaxed parsing and constraint validation" {
+    let raw = r##"{"network":{"enabled":true,"mode":"limited","allow_upstream_proxy":false,"domains":{"*.example.com":"allow","blocked.example.com":"deny"}},"constraints":{"enabled":true,"allow_upstream_proxy":false,"allowed_domains":["*.example.com"],"allowlist_expansion_enabled":false,"denied_domains":["blocked.example.com"],"denylist_expansion_enabled":true}}"##
+    let parsed = StaticNetworkProxyConfig.from_slice_strict(std.bytes.of_str(raw).view_of())?
+    assert parsed.network.mitm
+    assert (try validate_policy_against_constraints(parsed.network, parsed.constraints)) is .Ok(_)
+
+    let weakened = parsed.network.clone()
+    weakened.allow_upstream_proxy = true
+    assert (try validate_policy_against_constraints(weakened, parsed.constraints)) is .Err(_)
+
+    let with_meta = r##"{"network":{"enabled":true},"constraints":{},"metadata":{"producer_version":2}}"##
+    assert (try StaticNetworkProxyConfig.from_slice(std.bytes.of_str(with_meta).view_of())) is .Ok(_)
+    assert (try StaticNetworkProxyConfig.from_slice_strict(std.bytes.of_str(with_meta).view_of())) is .Err(_)
+
+    let trailing = r##"{"network":{},"constraints":{}} {}"##
+    assert (try StaticNetworkProxyConfig.from_slice(std.bytes.of_str(trailing).view_of())) is .Err(_)
+    assert (try StaticNetworkProxyConfig.from_slice_strict(std.bytes.of_str(trailing).view_of())) is .Err(_)
+}
+
+test "environment policy projection and intersection composition" {
+    let cfg = NetworkProxyConfig.default()
+    cfg.enabled = true
+    cfg.set_denied_domains(["evil.example"])
+    cfg.set_allowed_domains(["good.example"])
+    cfg.allow_upstream_proxy = true
+    cfg.allow_local_binding = .Some(true)
+
+    let env_pol = environment_policy_from_config(cfg, true)
+    assert env_pol.f_requires_proxy
+    assert env_pol.f_managed_allowed_domains_only
+
+    let owner_cfg = NetworkProxyConfig.default()
+    owner_cfg.set_allowed_domains(["other.example"])
+    owner_cfg.allow_upstream_proxy = false
+    owner_cfg.allow_local_binding = .Some(false)
+    let owner_pol = environment_policy_from_config(owner_cfg, false)
+
+    apply_environment_policy(owner_pol, mut cfg)
+    assert cfg.denied_domains() == .Some(["evil.example"])
+    assert cfg.allowed_domains() == .Some(["other.example"])
+    assert !cfg.allow_upstream_proxy
+    assert cfg.allow_local_binding == .Some(false)
+}
+
+test "authorization path safety and HttpTransaction fingerprinting" {
+    assert is_safe_for_authorization("/v1/repos/openai/codex")
+    assert !is_safe_for_authorization("/v1/../secret")
+    assert !is_safe_for_authorization("/v1/%2e%2e/secret")
+    assert !is_safe_for_authorization("/v1/%2fsecret")
+    assert !is_safe_for_authorization("/v1/%5csecret")
+    assert !is_safe_for_authorization("/v1/foo;bar")
+    assert !is_safe_for_authorization("/v1/%252e/secret")
+
+    let tx = capture_http_transaction(
+        "POST",
+        "/v1/items?a=1",
+        [("Host", "api.example.com"), ("Content-Length", "5")],
+        b"hello",
+    )?
+    assert tx.is_valid()
+    assert tx.body_bytes == 5
+    assert tx.body_sha256 == "2cf24dba5fb0a30e26e83b2ac5b9e29e1b161e5c1fa7425e73043362938b9824"
+    assert (try capture_http_transaction("GET", "/ws", [("Upgrade", "websocket")], b"")) is .Err(_)
+}
+
+test "attribution frame write and parse roundtrip" {
+    let frame = write_attribution_frame("exec-tok-123")?
+    assert frame.len() == 22
+    let parsed = parse_attribution_frame(frame)?
+    assert parsed.0 == .Some("exec-tok-123")
+    assert parsed.1 == 22
+    let plain = parse_attribution_frame(b"GET / HTTP/1.1\r\n")?
+    assert plain.0 is .None
+    assert plain.1 == 0
+    assert (try write_attribution_frame("")) is .Err(_)
+}
+
+test "body budget checks and byte-exact secret substitution" {
+    provide { std.sys.SystemFs } {
+        assert supported_transfer_framing([("Transfer-Encoding", "chunked")])
+        assert !supported_transfer_framing([("Transfer-Encoding", "chunked"), ("Content-Length", "4")])
+        assert is_amazon_event_stream([("Content-Type", "application/vnd.amazon.eventstream; charset=utf-8")])
+        assert content_length_matches([("Content-Length", "10")], 10)
+        assert !content_length_matches([("Content-Length", "10")], 9)
+
+        let cfg = BodySecretSubstitutionConfig {
+            replacements: [BodySecretReplacement {
+                placeholder: "PLACEHOLDER_TOKEN_16",
+                secret: .EnvVar("SYNTH_SECRET"),
+            }],
+            port: 443,
+            max_body_bytes: 1024,
+        }
+        let env = Map.new<str, str>()
+        env.insert("SYNTH_SECRET", "real-synth-val")
+        let sub = cfg.compile(env)?
+        let out = sub.apply_bytes("https", 443, [("Content-Length", "27")], b"prefix:PLACEHOLDER_TOKEN_16")?
+        assert std.text.from_utf8_lossy(out) == "prefix:real-synth-val"
+        assert (try sub.apply_bytes("http", 443, [], b"PLACEHOLDER_TOKEN_16")) is .Err(_)
+        assert (try sub.apply_bytes("https", 443, [("Content-MD5", "abc")], b"PLACEHOLDER_TOKEN_16")) is .Err(_)
+    }
+}
+
+test "AWS SigV4 config validation and canonical request signing" {
+    provide { std.sys.SystemFs } {
+        let cfg = AwsSigV4Config {
+            placeholder_access_key_id: "AKIAPLACEHOLDER123",
+            r#region: "us-east-1",
+            service: "s3",
+            access_key_id: .EnvVar("AWS_AK"),
+            secret_access_key: .EnvVar("AWS_SK"),
+        }
+        let env = Map.new<str, str>()
+        env.insert("AWS_AK", "AKIAIOSFODNN7EXAMPLE")
+        env.insert("AWS_SK", "wJalrXUtnFEMI/K7MDENG/bPxRfiCYEXAMPLEKEY")
+        let signer = cfg.compile(env)?
+        let empty_hash = sha256_hex_str("")
+        let auth = signer.sign_request(
+            "GET",
+            "/test.txt",
+            "",
+            "20130524T000000Z",
+            ["host", "x-amz-content-sha256", "x-amz-date"],
+            [
+                ("host", "examplebucket.s3.amazonaws.com"),
+                ("x-amz-content-sha256", empty_hash.clone()),
+                ("x-amz-date", "20130524T000000Z"),
+            ],
+            empty_hash,
+        )?
+        assert auth == "AWS4-HMAC-SHA256 Credential=AKIAIOSFODNN7EXAMPLE/20130524/us-east-1/s3/aws4_request, SignedHeaders=host;x-amz-content-sha256;x-amz-date, Signature=df548e2ce037944d03f3e68682813b093763996d597cf890ca3d9037fd231eb4"
+    }
+}
+
+test "MITM hooks compilation, wildcard segment safety, query disambiguation, and User-Agent rejection" {
+    provide { std.sys.SystemFs } {
+        let q = Map.new<str, Vec<str>>()
+        q.insert("state", ["pattern:op*"])
+        let h = Map.new<str, Vec<str>>()
+        h.insert("x-github-api-version", ["2022-11-28"])
+        let hook = MitmHookConfig {
+            host: "api.github.com",
+            matcher: MitmHookMatchConfig {
+                schemes: ["https"],
+                ports: [443u16],
+                methods: ["post"],
+                path_prefixes: ["pattern:/repos/*/codex/issues*"],
+                query: move q,
+                headers: move h,
+                body: .None,
+            },
+            actions: MitmHookActionsConfig {
+                strip_request_headers: ["authorization"],
+                inject_request_headers: [InjectedHeaderConfig {
+                    name: "authorization",
+                    secret_env_var: .Some("GH_TOK"),
+                    prefix: .Some("Bearer "),
+                }],
+            },
+        }
+        let env = Map.new<str, str>()
+        env.insert("GH_TOK", "synth-gh-tok")
+        let compiled = compile_mitm_hooks_with_env(true, [hook], env)?
+        let origin = MitmHookOrigin { scheme: "https", port: 443 }
+        let res = evaluate_mitm_hooks(
+            compiled,
+            "api.github.com",
+            "POST",
+            "/repos/openai/codex/issues",
+            "state=open",
+            [("x-github-api-version", "2022-11-28")],
+            origin,
+        )
+        assert res is .Matched { .. }
+        let nested = evaluate_mitm_hooks(
+            compiled,
+            "api.github.com",
+            "POST",
+            "/repos/openai/private/codex/issues",
+            "state=open",
+            [("x-github-api-version", "2022-11-28")],
+            origin,
+        )
+        assert nested == .HookedHostNoMatch
+        let dup_q = evaluate_mitm_hooks(
+            compiled,
+            "api.github.com",
+            "POST",
+            "/repos/openai/codex/issues",
+            "state=open&state=closed",
+            [("x-github-api-version", "2022-11-28")],
+            origin,
+        )
+        assert dup_q == .HookedHostNoMatch
+
+        let ua_hook = MitmHookConfig {
+            host: "api.example.com",
+            matcher: MitmHookMatchConfig { methods: ["GET"], path_prefixes: ["/"] },
+            actions: MitmHookActionsConfig {
+                inject_request_headers: [InjectedHeaderConfig {
+                    name: "User-Agent",
+                    secret_env_var: .Some("GH_TOK"),
+                }],
+            },
+        }
+        assert (try validate_mitm_hook_configs(true, [ua_hook])) is .Err(_)
+    }
+}
+
+test "JWT presentation validation and JwtBearerGrant lifecycle" {
+    provide { std.sys.Random.Live } {
+        let hdr = std.enc.base64_str(b"{\"alg\":\"RS256\"}", .UrlNoPad)
+        let pay = std.enc.base64_str(b"{\"exp\":2000000000,\"sub\":\"user-1\"}", .UrlNoPad)
+        let sig = std.enc.base64_str(b"sig", .UrlNoPad)
+        let token = "$hdr.$pay.$sig"
+
+        assert parse_source_jwt(token, ["sub"], 1700000000) is .Some(_)
+        let bad_hdr = std.enc.base64_str(b"{\"alg\":\"none\"}", .UrlNoPad)
+        assert parse_source_jwt("$bad_hdr.$pay.$sig", [], 1700000000) is .None
+        let dup_pay = std.enc.base64_str(b"{\"exp\":2000000000,\"sub\":\"a\",\"sub\":\"b\"}", .UrlNoPad)
+        assert parse_source_jwt("$hdr.$dup_pay.$sig", ["sub"], 1700000000) is .None
+
+        let grant = JwtBearerGrant.new(token, ["sub"], 1700000000)?
+        defer JwtBearerGrant.close(move grant)
+        assert grant.is_active()
+        assert grant.resolve_cached(1700000000) == .Some("Bearer $token")
+        grant.invalidate_access_token()
+        assert grant.is_active()
+        assert grant.resolve_cached(1700000000) is .None
+        grant.revoke()
+        assert !grant.is_active()
+    }
+}
+
+test "credential provider validation, destination matching, and auth header translation" {
+    let dest = CredentialDestination.parse("127.0.0.1:8080/api")?
+    assert dest.scheme == .Http
+    assert dest.port == 8080
+    assert dest.matches_request_url("http://127.0.0.1:8080/api/v1")
+    assert !dest.matches_request_url("http://127.0.0.1:8080/api-other")
+
+    let https_dest = CredentialDestination.parse("*.example.com/v1")?
+    assert https_dest.scheme == .Https
+    assert https_dest.wildcard
+    assert https_dest.matches_request_url("https://api.example.com/v1/items")
+    assert !https_dest.matches_request_url("https://example.com/v1/items")
+    assert (try CredentialDestination.parse("http://example.com")) is .Err(_)
+
+    let prov = codex_network_policy_types.CredentialProviderConfig {
+        f_env: ["MY_CUSTOM_API_TOKEN"],
+        f_patterns: ["myk_[A-Za-z0-9]{16}"],
+        f_url_prefixes: ["https://api.myservice.example/v1"],
+        f_url_prefix_from_env: .None,
+        f_auth: [.VHeader],
+        f_header: .Some("x-api-key"),
+        f_prefix: .Some("Key "),
+    }
+    validate_credential_provider("myservice", prov)?
+    let bad_prov = prov.clone()
+    bad_prov.f_env = ["OPENAI_API_KEY"]
+    assert (try validate_credential_provider("overlap", bad_prov)) is .Err(_)
+
+    assert translate_standard_auth_header("Bearer dummy-tok", "dummy-tok", "real-tok") == .Some("Bearer real-tok")
+    assert translate_standard_auth_header("token dummy-tok", "dummy-tok", "real-tok") == .Some("token real-tok")
+    let basic_in = "Basic ${std.enc.base64_str(b"x-access-token:dummy-tok", .Standard)}"
+    let basic_exp = "Basic ${std.enc.base64_str(b"x-access-token:real-tok", .Standard)}"
+    assert translate_standard_auth_header(basic_in, "dummy-tok", "real-tok") == .Some(basic_exp)
+}
+
+test "host policy evaluation order and DNS rebinding defense" {
+    provide { std.sys.SystemFs } {
+        let cfg = NetworkProxyConfig.default()
+        cfg.enabled = true
+        cfg.set_allowed_domains(["*.example.com", "127.0.0.1"])
+        cfg.set_denied_domains(["blocked.example.com"])
+        cfg.review_domains = ["review.example.com"]
+        let cs = ConfigState.new(cfg, NetworkProxyConstraints.default(), .Linux)?
+        let st = NetworkProxyState.from_static_config(cs, NetworkProxyAuditMetadata.default(), .DefaultFalse)
+
+        let pub_ip = [IpAddr.v4(93, 184, 216, 34)]
+        let priv_ip = [IpAddr.v4(10, 0, 0, 5)]
+
+        assert st.host_blocked_offline("api.example.com", .Some(pub_ip)) == .Allowed
+        assert st.host_blocked_offline("blocked.example.com", .Some(pub_ip)) == .Blocked(.Denied)
+        assert st.host_blocked_offline("review.example.com", .Some(pub_ip)) == .Blocked(.NotAllowed)
+        assert st.host_blocked_offline("unknown.test", .Some(pub_ip)) == .Blocked(.NotAllowed)
+        assert st.host_blocked_offline("api.example.com", .Some(priv_ip)) == .Blocked(.NotAllowedLocal)
+        assert st.host_blocked_offline("127.0.0.1", .None) == .Allowed
+        assert st.host_blocked_offline("10.0.0.1", .None) == .Blocked(.NotAllowedLocal)
+    }
+}
+
+test "proxy env preparation, stripping, and RemoteNetworkProxyConfig JSON roundtrip" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Stdio.Capture } {
+        let cfg = NetworkProxyConfig.default()
+        cfg.enabled = true
+        cfg.set_allowed_domains(["api.example.com"])
+        let remote = RemoteNetworkProxyConfig.from_effective_config(cfg)?
+        let json_str = std.json.encode(remote)
+        let decoded = std.json.decode<RemoteNetworkProxyConfig>(json_str)?
+        assert decoded == remote
+
+        let cs = ConfigState.new(cfg, NetworkProxyConstraints.default(), .Linux)?
+        let st = NetworkProxyState.from_static_config(cs, NetworkProxyAuditMetadata.default(), .DefaultFalse)
+        let proxy = NetworkProxy.builder().state(st).build_standalone()?
+        let env = Map.new<str, str>()
+        env.insert("KEEP_ME", "yes")
+        let prepared = proxy.prepare_for_optional_environment(env)?
+        assert prepared.env.lookup("HTTP_PROXY") == .Some("http://127.0.0.1:3128")
+        assert prepared.env.lookup("ALL_PROXY") == .Some("socks5h://127.0.0.1:8081")
+        assert has_proxy_url_env_vars(prepared.env)
+        assert prepared.sandbox_context.portable.loopback_ports == [3128u16, 8081u16]
+        let clean = prepared.env.clone()
+        strip_managed_proxy_env(mut clean)
+        assert !has_proxy_url_env_vars(clean)
+        assert clean.lookup("KEEP_ME") == .Some("yes")
+    }
+}
+
+test "live loopback 127.0.0.1 HTTP and CONNECT proxy policy enforcement" {
+    provide { std.sys.Clock.Test, std.sys.SystemFs, std.sys.Net.Live } {
+        let cfg = NetworkProxyConfig.default()
+        cfg.enabled = true
+        cfg.mode = .Limited
+        cfg.set_allowed_domains(["api.example.com", "127.0.0.1"])
+        cfg.set_denied_domains(["evil.example.com"])
+        let cs = ConfigState.new(cfg, NetworkProxyConstraints.default(), .Linux)?
+        let st = NetworkProxyState.from_static_config(cs, NetworkProxyAuditMetadata.default(), .DefaultFalse)
+
+        let (listener, port) = bind_loopback_proxy_listener(.None)?
+        defer std.sys.Net.close_quiet(move listener)
+        let addr = std.sys.SocketAddr.v4(std.sys.Ipv4Addr.LOCALHOST, port)
+        let pub_ip = [IpAddr.v4(93, 184, 216, 34)]
+
+        // 1) Denied domain -> 403 + blocked-by-denylist
+        let c1 = std.sys.Net.connect(addr, .None)?
+        defer std.sys.Net.close_quiet(move c1)
+        let _ = std.sys.Net.send(c1, b"GET http://evil.example.com/ HTTP/1.1\r\nHost: evil.example.com\r\n\r\n")?
+        let s1 = std.sys.Net.accept(listener)?
+        defer std.sys.Net.close_quiet(move s1)
+        handle_http_proxy_connection(s1, mut st, .Some(pub_ip))?
+        let rep1 = std.bytes.Bytes.new()
+        let _ = std.sys.Net.recv_upto(c1, mut rep1, 4096)?
+        let rep1_s = std.text.from_utf8_lossy(rep1.view_of())
+        assert rep1_s.contains("403 Forbidden")
+        assert rep1_s.contains("blocked-by-denylist")
+
+        // 2) Limited mode blocks POST to allowed domain -> blocked-by-method-policy
+        let c2 = std.sys.Net.connect(addr, .None)?
+        defer std.sys.Net.close_quiet(move c2)
+        let _ = std.sys.Net.send(c2, b"POST http://api.example.com/items HTTP/1.1\r\nHost: api.example.com\r\n\r\n")?
+        let s2 = std.sys.Net.accept(listener)?
+        defer std.sys.Net.close_quiet(move s2)
+        handle_http_proxy_connection(s2, mut st, .Some(pub_ip))?
+        let rep2 = std.bytes.Bytes.new()
+        let _ = std.sys.Net.recv_upto(c2, mut rep2, 4096)?
+        let rep2_s = std.text.from_utf8_lossy(rep2.view_of())
+        assert rep2_s.contains("403 Forbidden")
+        assert rep2_s.contains("blocked-by-method-policy")
+
+        // 3) Limited mode CONNECT without MITM -> blocked-by-mitm-required
+        let c3 = std.sys.Net.connect(addr, .None)?
+        defer std.sys.Net.close_quiet(move c3)
+        let _ = std.sys.Net.send(c3, b"CONNECT api.example.com:443 HTTP/1.1\r\nHost: api.example.com:443\r\n\r\n")?
+        let s3 = std.sys.Net.accept(listener)?
+        defer std.sys.Net.close_quiet(move s3)
+        handle_http_proxy_connection(s3, mut st, .Some(pub_ip))?
+        let rep3 = std.bytes.Bytes.new()
+        let _ = std.sys.Net.recv_upto(c3, mut rep3, 4096)?
+        let rep3_s = std.text.from_utf8_lossy(rep3.view_of())
+        assert rep3_s.contains("403 Forbidden")
+        assert rep3_s.contains("blocked-by-mitm-required")
+
+        // 4) Mismatched Host header -> 400 Bad Request
+        let c4 = std.sys.Net.connect(addr, .None)?
+        defer std.sys.Net.close_quiet(move c4)
+        let _ = std.sys.Net.send(c4, b"GET http://api.example.com/ HTTP/1.1\r\nHost: other.example.com\r\n\r\n")?
+        let s4 = std.sys.Net.accept(listener)?
+        defer std.sys.Net.close_quiet(move s4)
+        handle_http_proxy_connection(s4, mut st, .Some(pub_ip))?
+        let rep4 = std.bytes.Bytes.new()
+        let _ = std.sys.Net.recv_upto(c4, mut rep4, 4096)?
+        assert std.text.from_utf8_lossy(rep4.view_of()).contains("400 Bad Request")
+
+        assert st.blocked_snapshot().len() == 3
+    }
+}
+
+test "live loopback 127.0.0.1 SOCKS5 handshake and policy enforcement" {
+    provide { std.sys.Clock.Test, std.sys.SystemFs, std.sys.Net.Live } {
+        let cfg = NetworkProxyConfig.default()
+        cfg.enabled = true
+        cfg.mode = .Full
+        cfg.set_allowed_domains(["api.example.com"])
+        let cs = ConfigState.new(cfg, NetworkProxyConstraints.default(), .Linux)?
+        let st = NetworkProxyState.from_static_config(cs, NetworkProxyAuditMetadata.default(), .DefaultFalse)
+
+        let (listener, port) = bind_loopback_proxy_listener(.None)?
+        defer std.sys.Net.close_quiet(move listener)
+        let addr = std.sys.SocketAddr.v4(std.sys.Ipv4Addr.LOCALHOST, port)
+        let pub_ip = [IpAddr.v4(93, 184, 216, 34)]
+
+        // 1) Allowed domain -> SOCKS5 REP=0x00
+        let c1 = std.sys.Net.connect(addr, .None)?
+        defer std.sys.Net.close_quiet(move c1)
+        let msg1 = Vec.new<u8>()
+        for b in [5u8, 1u8, 0u8, 5u8, 1u8, 0u8, 3u8, 15u8] { msg1.push(b) }
+        for i in 0u64..15u64 { msg1.push("api.example.com".byte(i)) }
+        msg1.push(1u8)
+        msg1.push(187u8)
+        let _ = std.sys.Net.send(c1, msg1)?
+        let s1 = std.sys.Net.accept(listener)?
+        defer std.sys.Net.close_quiet(move s1)
+        handle_socks5_connection(s1, mut st, .Some(pub_ip))?
+        let rep1 = std.bytes.Bytes.new()
+        while rep1.len() < 12 {
+            let n = std.sys.Net.recv_upto(c1, mut rep1, 64)?
+            if n == 0 { break }
+        }
+        assert rep1.len() >= 12
+        assert rep1.byte(0) == 5 && rep1.byte(1) == 0 && rep1.byte(2) == 5 && rep1.byte(3) == 0
+
+        // 2) Blocked private IPv4 10.0.0.1:80 -> SOCKS5 REP=0x02
+        let c2 = std.sys.Net.connect(addr, .None)?
+        defer std.sys.Net.close_quiet(move c2)
+        let _ = std.sys.Net.send(c2, [5u8, 1u8, 0u8, 5u8, 1u8, 0u8, 1u8, 10u8, 0u8, 0u8, 1u8, 0u8, 80u8])?
+        let s2 = std.sys.Net.accept(listener)?
+        defer std.sys.Net.close_quiet(move s2)
+        handle_socks5_connection(s2, mut st, .Some(pub_ip))?
+        let rep2 = std.bytes.Bytes.new()
+        while rep2.len() < 12 {
+            let n = std.sys.Net.recv_upto(c2, mut rep2, 64)?
+            if n == 0 { break }
+        }
+        assert rep2.len() >= 12
+        assert rep2.byte(2) == 5 && rep2.byte(3) == 2
+    }
+}
+
+test "tunnel protocol detection, hop-by-hop header removal, and TcpUpstreamProxy validation" {
+    provide { std.sys.SystemFs } {
+        let protos = BrokeredProtocols { tls: true, http: true }
+        assert detect_tunnel_protocol([0x16u8, 0x03u8, 0x01u8, 0x00u8, 0x20u8], protos) == .Tls
+        assert detect_tunnel_protocol(b"GET /v1 HTTP/1.1\r\nHost: a\r\n\r\n", protos) == .Http
+        assert detect_tunnel_protocol(b"SSH-2.0-OpenSSH_9.0\r\n", protos) == .Opaque
+
+        let filtered = remove_hop_by_hop_request_headers([
+            ("Connection", "keep-alive, x-custom-hop"),
+            ("x-custom-hop", "drop"),
+            ("Proxy-Authorization", "secret"),
+            ("Authorization", "Bearer keep"),
+            ("TE", "trailers"),
+        ])
+        assert filtered.len() == 1
+        assert filtered[0].0 == "Authorization"
+
+        let up = TcpUpstreamProxy.parse("127.0.0.1:9999")?
+        assert up.host == "127.0.0.1" && up.port == 9999
+        assert (try TcpUpstreamProxy.parse("127.0.0.1:0")) is .Err(_)
+        let cfg = NetworkProxyConfig.default()
+        cfg.enabled = true
+        cfg.allow_upstream_proxy = true
+        let cs = ConfigState.new(cfg, NetworkProxyConstraints.default(), .Linux)?
+        let st = NetworkProxyState.from_static_config(cs, NetworkProxyAuditMetadata.default(), .DefaultFalse)
+        // Loopback self-tunnel rejected
+        assert (try up.validate_target(st, "127.0.0.1", 9999, .Approved)) is .Err(_)
+        // Public IP literal accepted
+        assert up.validate_target(st, "8.8.8.8", 443, .Approved)? == "8.8.8.8:443"
+    }
+}
+
+test "credential broker env key helpers, shell startup classification, and whole-file masking" {
+    provide { std.sys.Random.Live } {
+        assert is_credential_broker_provider_env_key("OPENAI_API_KEY")
+        assert is_credential_broker_provider_env_key("GH_TOKEN")
+        assert is_credential_broker_provider_env_key("GH_HOST")
+        assert !is_credential_broker_provider_env_key("HOME")
+
+        let env = Map.new<str, str>()
+        env.insert(CREDENTIAL_BROKER_ACTIVE_ENV_KEY.clone(), "1")
+        env.insert("GH_TOKEN", "ghp_masked0123456789abcdefghijkl")
+        env.insert("GH_ENTERPRISE_TOKEN", "ghp_masked_ent_0123456789abcdef")
+        env.insert("GH_HOST", "ghe.internal.example")
+        env.insert("MY_ALIAS", "prefix-ghp_masked0123456789abcdefghijkl")
+        env.insert(
+            BROKERED_CREDENTIALS_ENV_KEY.clone(),
+            r##"[["GH_TOKEN","ghp_masked0123456789abcdefghijkl"],["GH_ENTERPRISE_TOKEN","ghp_masked_ent_0123456789abcdef"],["@alias:MY_ALIAS","ghp_masked0123456789abcdefghijkl"]]"##,
+        )
+        let dummies = brokered_credential_dummy_env_keys(env)
+        // Context-bound GH_ENTERPRISE_TOKEN comes before unbound GH_TOKEN
+        assert dummies == ["GH_ENTERPRISE_TOKEN", "GH_TOKEN"]
+        assert brokered_credential_binding_env_keys(env) == ["GH_HOST"]
+        let markers = brokered_credential_marker_env_keys(env)
+        assert markers == ["GH_ENTERPRISE_TOKEN", "GH_TOKEN", "MY_ALIAS"]
+        let val_keys = brokered_credential_value_env_keys(env)
+        assert val_keys == ["GH_ENTERPRISE_TOKEN", "GH_TOKEN", "MY_ALIAS"]
+
+        assert ShellStartupCredentials.supports_snapshot(["/bin/zsh", "-lc", "echo hi"], .None, "zsh", "/bin/zsh")
+        assert !ShellStartupCredentials.supports_snapshot(["/bin/bash", "-c", "echo hi"], .None, "zsh", "/bin/zsh")
+        assert ShellStartupCredentials.for_command(["/bin/bash", "-c", "echo hi"], .None, .None, Map.new<str, str>()) == .MaskedCommand
+
+        let masked = mask_whole_credential_file(b"super-secret-token-value\r\n")?
+        let .Some(res) = masked else { assert false; return }
+        assert res.1 == "super-secret-token-value"
+        assert res.2.len() == 24
+        assert res.2 != res.1
+        assert std.text.from_utf8_lossy(res.0).ends_with("\r\n")
+    }
+}
+
+test "request cancellation, disconnect tracking, and execution token scoping" {
+    provide { std.sys.SystemFs } {
+        let cancel = NetworkRequestCancellation.default()
+        defer NetworkRequestCancellation.close(move cancel)
+        assert cancel.reason() is .None
+        cancel.record(.TimedOut)
+        // First cause wins; subsequent calls cannot overwrite it.
+        cancel.record(.ConnectionClosed)
+        assert cancel.reason() == .Some(.TimedOut)
+
+        let disc = NetworkRequestDisconnect.default()
+        defer NetworkRequestDisconnect.close(move disc)
+        assert disc.elapsed_ns() is .None
+        disc.record_elapsed_ns(42_000_000)
+        disc.record_elapsed_ns(99_000_000)
+        assert disc.elapsed_ns() == .Some(42_000_000)
+
+        let cfg = NetworkProxyConfig.default()
+        cfg.enabled = true
+        let cs = ConfigState.new(cfg, NetworkProxyConstraints.default(), .Linux)?
+        let st = NetworkProxyState.from_static_config(cs, NetworkProxyAuditMetadata.default(), .DefaultFalse)
+        st.register_execution("tok-1", "env-a", "exec-1")?
+        // Duplicate token rejected
+        assert (try st.register_execution("tok-1", "env-a", "exec-2")) is .Err(_)
+        let scoped = st.for_execution_token("tok-1")
+        let .Some(s) = scoped else { assert false; return }
+        assert s.environment_id == .Some("env-a")
+        assert s.execution_id == .Some("exec-1")
+        st.unregister_execution("tok-1")
+        assert st.for_execution_token("tok-1") is .None
+    }
+}
+
+test "standalone binary CliArgs parsing, loopback enforcement, and overrides" {
+    // Reject non-loopback overrides
+    assert (try parse_loopback_endpoint("0.0.0.0:3128")) is .Err(_)
+    assert (try parse_loopback_endpoint("10.0.0.1:3128")) is .Err(_)
+    assert (try parse_loopback_endpoint("[::]:3128")) is .Err(_)
+    assert parse_loopback_endpoint("127.0.0.1:3128")? == EndpointAddr { ip: IpAddr.v4(127, 0, 0, 1), port: 3128 }
+    let v6_lo = parse_loopback_endpoint("[::1]:8081")?
+    assert v6_lo.ip.is_loopback() && v6_lo.port == 8081
+
+    // Flag conflicts and requirements
+    assert (try CliArgs.parse(["codex-network-proxy"])) is .Err(_)
+    assert (try CliArgs.parse(["codex-network-proxy", "--policy-session", "--config", "/tmp/a.json"])) is .Err(_)
+    assert (try CliArgs.parse(["codex-network-proxy", "--config", "/tmp/a.json", "--policy-socket", "/tmp/p.sock"])) is .Err(_)
+    assert (try CliArgs.parse(["codex-network-proxy", "--config", "/tmp/a.json", "--mitm-ca-certificate", "/tmp/c.pem"])) is .Err(_)
+
+    // Valid strict + policy-socket + overrides
+    let cli = CliArgs.parse([
+        "codex-network-proxy",
+        "--config", "/tmp/net.json",
+        "--strict",
+        "--policy-socket", "/tmp/pol.sock",
+        "--review-requests",
+        "--http-addr", "127.0.0.1:0",
+        "--ignore-proxy-env",
+        "--ready-file", "/tmp/ready.json",
+        "--mitm-ca-certificate", "/tmp/ca.pem",
+        "--mitm-ca-key", "/tmp/ca.key",
+    ])?
+    assert cli.strict && cli.review_requests && cli.ignore_proxy_env
+    let raw = r##"{"network":{"enabled":true,"mitm":true,"allow_upstream_proxy":true},"constraints":{"allowlist_expansion_enabled":true}}"##
+    let parsed = cli.parse_config(std.bytes.of_str(raw).view_of())?
+    let final_cfg = cli.apply_overrides(parsed)?
+    assert !final_cfg.network.allow_upstream_proxy
+    assert final_cfg.network.mitm_ca == .Some(NetworkMitmCaConfig {
+        certificate_file: "/tmp/ca.pem",
+        private_key_file: "/tmp/ca.key",
+    })
+
+    // Disabled proxy cannot publish readiness
+    let raw_off = r##"{"network":{"enabled":false},"constraints":{"allowlist_expansion_enabled":true}}"##
+    let parsed_off = cli.parse_config(std.bytes.of_str(raw_off).view_of())?
+    assert (try cli.apply_overrides(parsed_off)) is .Err(_)
+}
+

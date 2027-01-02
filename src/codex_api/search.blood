@@ -1,0 +1,663 @@
+
+pub const SEARCH_MCP_CONNECTOR_ID: str = "connector_openai_search_service"
+pub const SEARCH_MCP_CONTEXT_KEY: str = "openai/search_context"
+
+/// Returns the action in an ordinary Search connector resource URI, using the Apps route shape.
+pub fn search_mcp_resource_action(uri: str) -> Option<str> {
+    let start: u64 = 0
+    let end = uri.len()
+    while start < end && uri.byte(start) == 47 { start += 1 }
+    while end > start && uri.byte(end - 1) == 47 { end -= 1 }
+    let trimmed = uri[start..end]
+    let parts = Vec.new<str>()
+    let seg_start: u64 = 0
+    for i in 0..trimmed.len() {
+        if trimmed.byte(i) == 47 {
+            parts.push(trimmed[seg_start..i].clone())
+            seg_start = i + 1
+        }
+    }
+    parts.push(trimmed[seg_start..trimmed.len()].clone())
+    if parts.len() != 3 { return .None }
+    if parts[0] != SEARCH_MCP_CONNECTOR_ID || parts[1].is_empty() || parts[2].is_empty() {
+        return .None
+    }
+    .Some(parts[2].clone())
+}
+
+@derive(std.Eq)
+pub enum SearchInput {
+    Text(str),
+    Items(Vec<@codex-protocol@.ResponseItem>),
+}
+
+impl std.Json for SearchInput {
+    fn to_json(x: Self, mut out: [u8], mut at: u64) {
+        match x {
+            .Text(s) => s.to_json(mut out, mut at),
+            .Items(items) => items.to_json(mut out, mut at),
+        }
+    }
+    fn from_json(_bytes: [u8], mut _at: u64) -> Self fails { std.json.Bad } {
+        fail json_bad(0, "SearchInput")
+    }
+    fn from_json_at(_bytes: [u8], mut _at: u64, _depth: u64) -> Self fails { std.json.Bad } {
+        fail json_bad(0, "SearchInput")
+    }
+    fn absent() -> Self fails { std.json.Bad } { fail json_bad(0, "SearchInput") }
+}
+
+@derive(std.Eq)
+pub struct SearchQuery {
+    pub q: str
+    pub recency: Option<u64> = .None
+    pub domains: Option<Vec<str>> = .None
+}
+
+impl std.Json for SearchQuery {
+    fn to_json(x: Self, mut out: [u8], mut at: u64) {
+        std.json.put(mut out, mut at, "{\"q\":")
+        x.q.to_json(mut out, mut at)
+        if x.recency is .Some(r) {
+            std.json.put(mut out, mut at, ",\"recency\":")
+            r.to_json(mut out, mut at)
+        }
+        if x.domains is .Some(d) {
+            std.json.put(mut out, mut at, ",\"domains\":")
+            d.to_json(mut out, mut at)
+        }
+        std.json.put(mut out, mut at, "}")
+    }
+    fn from_json(bytes: [u8], mut at: u64) -> Self fails { std.json.Bad } {
+        SearchQuery.from_json_at(bytes, mut at, 0)?
+    }
+    fn from_json_at(bytes: [u8], mut at: u64, depth: u64) -> Self fails { std.json.Bad } {
+        let v = std.json.Value.from_json_at(bytes, mut at, depth)?
+        let .Some(q) = json_str_field(v, "q") else { fail json_bad(at, "SearchQuery.q") }
+        let recency = json_u64_field(v, "recency")
+        let domains: Option<Vec<str>> = match json_field(v, "domains") {
+            .Some(.Null) | .None => .None,
+            .Some(d) => .Some(std.json.decode<Vec<str>>(d.encode())?),
+        }
+        SearchQuery { q: move q, recency, domains: move domains }
+    }
+    fn absent() -> Self fails { std.json.Bad } { fail json_bad(0, "SearchQuery") }
+}
+
+@derive(std.Eq)
+pub struct OpenOperation {
+    pub ref_id: str
+    pub lineno: Option<u64> = .None
+}
+
+impl std.Json for OpenOperation {
+    fn to_json(x: Self, mut out: [u8], mut at: u64) {
+        std.json.put(mut out, mut at, "{\"ref_id\":")
+        x.ref_id.to_json(mut out, mut at)
+        if x.lineno is .Some(l) {
+            std.json.put(mut out, mut at, ",\"lineno\":")
+            l.to_json(mut out, mut at)
+        }
+        std.json.put(mut out, mut at, "}")
+    }
+    fn from_json(bytes: [u8], mut at: u64) -> Self fails { std.json.Bad } {
+        OpenOperation.from_json_at(bytes, mut at, 0)?
+    }
+    fn from_json_at(bytes: [u8], mut at: u64, depth: u64) -> Self fails { std.json.Bad } {
+        let v = std.json.Value.from_json_at(bytes, mut at, depth)?
+        let .Some(ref_id) = json_str_field(v, "ref_id") else { fail json_bad(at, "OpenOperation.ref_id") }
+        OpenOperation { ref_id: move ref_id, lineno: json_u64_field(v, "lineno") }
+    }
+    fn absent() -> Self fails { std.json.Bad } { fail json_bad(0, "OpenOperation") }
+}
+
+@derive(std.Eq, std.Json)
+pub struct ClickOperation {
+    pub ref_id: str
+    pub id: u64
+}
+
+@derive(std.Eq, std.Json)
+pub struct FindOperation {
+    pub ref_id: str
+    pub pattern: str
+}
+
+@derive(std.Eq, std.Json)
+pub struct ScreenshotOperation {
+    pub ref_id: str
+    pub pageno: u64
+}
+
+@derive(std.Eq, Copy)
+pub enum FinanceAssetType {
+    Equity,
+    Fund,
+    Crypto,
+    Index,
+}
+
+impl std.Json for FinanceAssetType {
+    fn to_json(x: Self, mut out: [u8], mut at: u64) {
+        let s: str = match x { .Equity => "equity", .Fund => "fund", .Crypto => "crypto", .Index => "index" }
+        s.to_json(mut out, mut at)
+    }
+    fn from_json(bytes: [u8], mut at: u64) -> Self fails { std.json.Bad } { FinanceAssetType.from_json_at(bytes, mut at, 0)? }
+    fn from_json_at(bytes: [u8], mut at: u64, depth: u64) -> Self fails { std.json.Bad } {
+        let s = std.Json.from_json_at<str>(bytes, mut at, depth)?
+        match s {
+            "equity" => .Equity, "fund" => .Fund, "crypto" => .Crypto, "index" => .Index,
+            _ => fail json_bad(at, "FinanceAssetType"),
+        }
+    }
+    fn absent() -> Self fails { std.json.Bad } { fail json_bad(0, "FinanceAssetType") }
+}
+
+@derive(std.Eq)
+pub struct FinanceOperation {
+    pub ticker: str
+    pub r#type: FinanceAssetType
+    pub market: Option<str> = .None
+}
+
+impl std.Json for FinanceOperation {
+    fn to_json(x: Self, mut out: [u8], mut at: u64) {
+        std.json.put(mut out, mut at, "{\"ticker\":")
+        x.ticker.to_json(mut out, mut at)
+        std.json.put(mut out, mut at, ",\"type\":")
+        x.r#type.to_json(mut out, mut at)
+        if x.market is .Some(m) {
+            std.json.put(mut out, mut at, ",\"market\":")
+            m.to_json(mut out, mut at)
+        }
+        std.json.put(mut out, mut at, "}")
+    }
+    fn from_json(bytes: [u8], mut at: u64) -> Self fails { std.json.Bad } { FinanceOperation.from_json_at(bytes, mut at, 0)? }
+    fn from_json_at(bytes: [u8], mut at: u64, depth: u64) -> Self fails { std.json.Bad } {
+        let v = std.json.Value.from_json_at(bytes, mut at, depth)?
+        let .Some(ticker) = json_str_field(v, "ticker") else { fail json_bad(at, "ticker") }
+        let .Some(tv) = json_field(v, "type") else { fail json_bad(at, "type") }
+        let r#type = std.json.decode<FinanceAssetType>(tv.encode())?
+        FinanceOperation { ticker: move ticker, r#type, market: json_str_field(v, "market") }
+    }
+    fn absent() -> Self fails { std.json.Bad } { fail json_bad(0, "FinanceOperation") }
+}
+
+@derive(std.Eq)
+pub struct WeatherOperation {
+    pub location: str
+    pub start: Option<str> = .None
+    pub duration: Option<u64> = .None
+}
+
+impl std.Json for WeatherOperation {
+    fn to_json(x: Self, mut out: [u8], mut at: u64) {
+        std.json.put(mut out, mut at, "{\"location\":")
+        x.location.to_json(mut out, mut at)
+        if x.start is .Some(s) { std.json.put(mut out, mut at, ",\"start\":"); s.to_json(mut out, mut at) }
+        if x.duration is .Some(d) { std.json.put(mut out, mut at, ",\"duration\":"); d.to_json(mut out, mut at) }
+        std.json.put(mut out, mut at, "}")
+    }
+    fn from_json(bytes: [u8], mut at: u64) -> Self fails { std.json.Bad } { WeatherOperation.from_json_at(bytes, mut at, 0)? }
+    fn from_json_at(bytes: [u8], mut at: u64, depth: u64) -> Self fails { std.json.Bad } {
+        let v = std.json.Value.from_json_at(bytes, mut at, depth)?
+        let .Some(location) = json_str_field(v, "location") else { fail json_bad(at, "location") }
+        WeatherOperation { location: move location, start: json_str_field(v, "start"), duration: json_u64_field(v, "duration") }
+    }
+    fn absent() -> Self fails { std.json.Bad } { fail json_bad(0, "WeatherOperation") }
+}
+
+@derive(std.Eq, Copy)
+pub enum SportsToolName { Sports }
+
+impl std.Json for SportsToolName {
+    fn to_json(_x: Self, mut out: [u8], mut at: u64) { std.json.put(mut out, mut at, "\"sports\"") }
+    fn from_json(bytes: [u8], mut at: u64) -> Self fails { std.json.Bad } { SportsToolName.from_json_at(bytes, mut at, 0)? }
+    fn from_json_at(bytes: [u8], mut at: u64, depth: u64) -> Self fails { std.json.Bad } {
+        let s = std.Json.from_json_at<str>(bytes, mut at, depth)?
+        if s == "sports" { return .Sports }
+        fail json_bad(at, "SportsToolName")
+    }
+    fn absent() -> Self fails { std.json.Bad } { fail json_bad(0, "SportsToolName") }
+}
+
+@derive(std.Eq, Copy)
+pub enum SportsFunction { Schedule, Standings }
+
+impl std.Json for SportsFunction {
+    fn to_json(x: Self, mut out: [u8], mut at: u64) {
+        let s: str = match x { .Schedule => "schedule", .Standings => "standings" }
+        s.to_json(mut out, mut at)
+    }
+    fn from_json(bytes: [u8], mut at: u64) -> Self fails { std.json.Bad } { SportsFunction.from_json_at(bytes, mut at, 0)? }
+    fn from_json_at(bytes: [u8], mut at: u64, depth: u64) -> Self fails { std.json.Bad } {
+        let s = std.Json.from_json_at<str>(bytes, mut at, depth)?
+        match s { "schedule" => .Schedule, "standings" => .Standings, _ => fail json_bad(at, "SportsFunction") }
+    }
+    fn absent() -> Self fails { std.json.Bad } { fail json_bad(0, "SportsFunction") }
+}
+
+@derive(std.Eq, Copy)
+pub enum SportsLeague { Nba, Wnba, Nfl, Nhl, Mlb, Epl, Ncaamb, Ncaawb, Ipl }
+
+impl std.Json for SportsLeague {
+    fn to_json(x: Self, mut out: [u8], mut at: u64) {
+        let s: str = match x {
+            .Nba => "nba", .Wnba => "wnba", .Nfl => "nfl", .Nhl => "nhl",
+            .Mlb => "mlb", .Epl => "epl", .Ncaamb => "ncaamb", .Ncaawb => "ncaawb", .Ipl => "ipl",
+        }
+        s.to_json(mut out, mut at)
+    }
+    fn from_json(bytes: [u8], mut at: u64) -> Self fails { std.json.Bad } { SportsLeague.from_json_at(bytes, mut at, 0)? }
+    fn from_json_at(bytes: [u8], mut at: u64, depth: u64) -> Self fails { std.json.Bad } {
+        let s = std.Json.from_json_at<str>(bytes, mut at, depth)?
+        match s {
+            "nba" => .Nba, "wnba" => .Wnba, "nfl" => .Nfl, "nhl" => .Nhl,
+            "mlb" => .Mlb, "epl" => .Epl, "ncaamb" => .Ncaamb, "ncaawb" => .Ncaawb, "ipl" => .Ipl,
+            _ => fail json_bad(at, "SportsLeague"),
+        }
+    }
+    fn absent() -> Self fails { std.json.Bad } { fail json_bad(0, "SportsLeague") }
+}
+
+@derive(std.Eq)
+pub struct SportsOperation {
+    pub tool: Option<SportsToolName> = .None
+    pub r#fn: SportsFunction
+    pub league: SportsLeague
+    pub team: Option<str> = .None
+    pub opponent: Option<str> = .None
+    pub date_from: Option<str> = .None
+    pub date_to: Option<str> = .None
+    pub num_games: Option<u64> = .None
+    pub locale: Option<str> = .None
+}
+
+impl std.Json for SportsOperation {
+    fn to_json(x: Self, mut out: [u8], mut at: u64) {
+        std.json.put(mut out, mut at, "{")
+        let comma = false
+        if x.tool is .Some(t) { std.json.put(mut out, mut at, "\"tool\":"); t.to_json(mut out, mut at); comma = true }
+        if comma { std.json.put(mut out, mut at, ",") }
+        std.json.put(mut out, mut at, "\"fn\":")
+        x.r#fn.to_json(mut out, mut at)
+        std.json.put(mut out, mut at, ",\"league\":")
+        x.league.to_json(mut out, mut at)
+        if x.team is .Some(t) { std.json.put(mut out, mut at, ",\"team\":"); t.to_json(mut out, mut at) }
+        if x.opponent is .Some(o) { std.json.put(mut out, mut at, ",\"opponent\":"); o.to_json(mut out, mut at) }
+        if x.date_from is .Some(df) { std.json.put(mut out, mut at, ",\"date_from\":"); df.to_json(mut out, mut at) }
+        if x.date_to is .Some(dt) { std.json.put(mut out, mut at, ",\"date_to\":"); dt.to_json(mut out, mut at) }
+        if x.num_games is .Some(ng) { std.json.put(mut out, mut at, ",\"num_games\":"); ng.to_json(mut out, mut at) }
+        if x.locale is .Some(l) { std.json.put(mut out, mut at, ",\"locale\":"); l.to_json(mut out, mut at) }
+        std.json.put(mut out, mut at, "}")
+    }
+    fn from_json(bytes: [u8], mut at: u64) -> Self fails { std.json.Bad } { SportsOperation.from_json_at(bytes, mut at, 0)? }
+    fn from_json_at(bytes: [u8], mut at: u64, depth: u64) -> Self fails { std.json.Bad } {
+        let v = std.json.Value.from_json_at(bytes, mut at, depth)?
+        let tool: Option<SportsToolName> = match json_field(v, "tool") {
+            .Some(.Null) | .None => .None,
+            .Some(tv) => .Some(std.json.decode<SportsToolName>(tv.encode())?),
+        }
+        let .Some(fv) = json_field(v, "fn") else { fail json_bad(at, "fn") }
+        let r#fn = std.json.decode<SportsFunction>(fv.encode())?
+        let .Some(lv) = json_field(v, "league") else { fail json_bad(at, "league") }
+        let league = std.json.decode<SportsLeague>(lv.encode())?
+        SportsOperation {
+            tool,
+            r#fn,
+            league,
+            team: json_str_field(v, "team"),
+            opponent: json_str_field(v, "opponent"),
+            date_from: json_str_field(v, "date_from"),
+            date_to: json_str_field(v, "date_to"),
+            num_games: json_u64_field(v, "num_games"),
+            locale: json_str_field(v, "locale"),
+        }
+    }
+    fn absent() -> Self fails { std.json.Bad } { fail json_bad(0, "SportsOperation") }
+}
+
+@derive(std.Eq, std.Json)
+pub struct TimeOperation {
+    pub utc_offset: str
+}
+
+@derive(std.Eq, Copy)
+pub enum SearchResponseLength { Short, Medium, Long }
+
+impl std.Json for SearchResponseLength {
+    fn to_json(x: Self, mut out: [u8], mut at: u64) {
+        let s: str = match x { .Short => "short", .Medium => "medium", .Long => "long" }
+        s.to_json(mut out, mut at)
+    }
+    fn from_json(bytes: [u8], mut at: u64) -> Self fails { std.json.Bad } { SearchResponseLength.from_json_at(bytes, mut at, 0)? }
+    fn from_json_at(bytes: [u8], mut at: u64, depth: u64) -> Self fails { std.json.Bad } {
+        let s = std.Json.from_json_at<str>(bytes, mut at, depth)?
+        match s { "short" => .Short, "medium" => .Medium, "long" => .Long, _ => fail json_bad(at, "SearchResponseLength") }
+    }
+    fn absent() -> Self fails { std.json.Bad } { fail json_bad(0, "SearchResponseLength") }
+}
+
+@derive(std.Eq)
+pub struct SearchCommands {
+    pub search_query: Option<Vec<SearchQuery>> = .None
+    pub literature_search_query: Option<Vec<SearchQuery>> = .None
+    pub image_query: Option<Vec<SearchQuery>> = .None
+    pub open: Option<Vec<OpenOperation>> = .None
+    pub click: Option<Vec<ClickOperation>> = .None
+    pub find: Option<Vec<FindOperation>> = .None
+    pub screenshot: Option<Vec<ScreenshotOperation>> = .None
+    pub finance: Option<Vec<FinanceOperation>> = .None
+    pub weather: Option<Vec<WeatherOperation>> = .None
+    pub sports: Option<Vec<SportsOperation>> = .None
+    pub time: Option<Vec<TimeOperation>> = .None
+    pub response_length: Option<SearchResponseLength> = .None
+}
+
+pub fn SearchCommands.default() -> SearchCommands { SearchCommands {} }
+
+priv fn write_opt_field<T: std.Json>(name: str, val: Option<T>, mut comma: bool, mut out: [u8], mut at: u64) {
+    if val is .Some(v) {
+        if comma { std.json.put(mut out, mut at, ",") }
+        name.to_json(mut out, mut at)
+        std.json.put(mut out, mut at, ":")
+        v.to_json(mut out, mut at)
+        comma = true
+    }
+}
+
+impl std.Json for SearchCommands {
+    fn to_json(x: Self, mut out: [u8], mut at: u64) {
+        std.json.put(mut out, mut at, "{")
+        let comma = false
+        write_opt_field("search_query", x.search_query, mut comma, mut out, mut at)
+        write_opt_field("literature_search_query", x.literature_search_query, mut comma, mut out, mut at)
+        write_opt_field("image_query", x.image_query, mut comma, mut out, mut at)
+        write_opt_field("open", x.open, mut comma, mut out, mut at)
+        write_opt_field("click", x.click, mut comma, mut out, mut at)
+        write_opt_field("find", x.find, mut comma, mut out, mut at)
+        write_opt_field("screenshot", x.screenshot, mut comma, mut out, mut at)
+        write_opt_field("finance", x.finance, mut comma, mut out, mut at)
+        write_opt_field("weather", x.weather, mut comma, mut out, mut at)
+        write_opt_field("sports", x.sports, mut comma, mut out, mut at)
+        write_opt_field("time", x.time, mut comma, mut out, mut at)
+        write_opt_field("response_length", x.response_length, mut comma, mut out, mut at)
+        std.json.put(mut out, mut at, "}")
+    }
+    fn from_json(bytes: [u8], mut at: u64) -> Self fails { std.json.Bad } { SearchCommands.from_json_at(bytes, mut at, 0)? }
+    fn from_json_at(bytes: [u8], mut at: u64, depth: u64) -> Self fails { std.json.Bad } {
+        let v = std.json.Value.from_json_at(bytes, mut at, depth)?
+        let out = SearchCommands.default()
+        if json_field(v, "search_query") is .Some(f) && !(f is .Null) { out.search_query = .Some(std.json.decode<Vec<SearchQuery>>(f.encode())?) }
+        if json_field(v, "literature_search_query") is .Some(f) && !(f is .Null) { out.literature_search_query = .Some(std.json.decode<Vec<SearchQuery>>(f.encode())?) }
+        if json_field(v, "image_query") is .Some(f) && !(f is .Null) { out.image_query = .Some(std.json.decode<Vec<SearchQuery>>(f.encode())?) }
+        if json_field(v, "open") is .Some(f) && !(f is .Null) { out.open = .Some(std.json.decode<Vec<OpenOperation>>(f.encode())?) }
+        if json_field(v, "click") is .Some(f) && !(f is .Null) { out.click = .Some(std.json.decode<Vec<ClickOperation>>(f.encode())?) }
+        if json_field(v, "find") is .Some(f) && !(f is .Null) { out.find = .Some(std.json.decode<Vec<FindOperation>>(f.encode())?) }
+        if json_field(v, "screenshot") is .Some(f) && !(f is .Null) { out.screenshot = .Some(std.json.decode<Vec<ScreenshotOperation>>(f.encode())?) }
+        if json_field(v, "finance") is .Some(f) && !(f is .Null) { out.finance = .Some(std.json.decode<Vec<FinanceOperation>>(f.encode())?) }
+        if json_field(v, "weather") is .Some(f) && !(f is .Null) { out.weather = .Some(std.json.decode<Vec<WeatherOperation>>(f.encode())?) }
+        if json_field(v, "sports") is .Some(f) && !(f is .Null) { out.sports = .Some(std.json.decode<Vec<SportsOperation>>(f.encode())?) }
+        if json_field(v, "time") is .Some(f) && !(f is .Null) { out.time = .Some(std.json.decode<Vec<TimeOperation>>(f.encode())?) }
+        if json_field(v, "response_length") is .Some(f) && !(f is .Null) { out.response_length = .Some(std.json.decode<SearchResponseLength>(f.encode())?) }
+        move out
+    }
+    fn absent() -> Self fails { std.json.Bad } { fail json_bad(0, "SearchCommands") }
+}
+
+@derive(std.Eq, Copy)
+pub enum ExternalWebAccessMode { Cached, Indexed, Live }
+
+impl std.Json for ExternalWebAccessMode {
+    fn to_json(x: Self, mut out: [u8], mut at: u64) {
+        let s: str = match x { .Cached => "cached", .Indexed => "indexed", .Live => "live" }
+        s.to_json(mut out, mut at)
+    }
+    fn from_json(bytes: [u8], mut at: u64) -> Self fails { std.json.Bad } { ExternalWebAccessMode.from_json_at(bytes, mut at, 0)? }
+    fn from_json_at(bytes: [u8], mut at: u64, depth: u64) -> Self fails { std.json.Bad } {
+        let s = std.Json.from_json_at<str>(bytes, mut at, depth)?
+        match s { "cached" => .Cached, "indexed" => .Indexed, "live" => .Live, _ => fail json_bad(at, "ExternalWebAccessMode") }
+    }
+    fn absent() -> Self fails { std.json.Bad } { fail json_bad(0, "ExternalWebAccessMode") }
+}
+
+@derive(std.Eq, Copy)
+pub enum ExternalWebAccess {
+    Boolean(bool),
+    Mode(ExternalWebAccessMode),
+}
+
+impl std.Json for ExternalWebAccess {
+    fn to_json(x: Self, mut out: [u8], mut at: u64) {
+        match x {
+            .Boolean(b) => b.to_json(mut out, mut at),
+            .Mode(m) => m.to_json(mut out, mut at),
+        }
+    }
+    fn from_json(bytes: [u8], mut at: u64) -> Self fails { std.json.Bad } { ExternalWebAccess.from_json_at(bytes, mut at, 0)? }
+    fn from_json_at(bytes: [u8], mut at: u64, depth: u64) -> Self fails { std.json.Bad } {
+        let pos = at
+        if (try std.Json.from_json_at<bool>(bytes, mut pos, depth)) is .Ok(b) { at = pos; return .Boolean(b) }
+        pos = at
+        if (try ExternalWebAccessMode.from_json_at(bytes, mut pos, depth)) is .Ok(m) { at = pos; return .Mode(m) }
+        fail json_bad(at, "ExternalWebAccess")
+    }
+    fn absent() -> Self fails { std.json.Bad } { fail json_bad(0, "ExternalWebAccess") }
+}
+
+@derive(std.Eq, Copy)
+pub enum LocationType { Approximate }
+
+impl std.Json for LocationType {
+    fn to_json(_x: Self, mut out: [u8], mut at: u64) { std.json.put(mut out, mut at, "\"approximate\"") }
+    fn from_json(bytes: [u8], mut at: u64) -> Self fails { std.json.Bad } { LocationType.from_json_at(bytes, mut at, 0)? }
+    fn from_json_at(bytes: [u8], mut at: u64, depth: u64) -> Self fails { std.json.Bad } {
+        let s = std.Json.from_json_at<str>(bytes, mut at, depth)?
+        if s == "approximate" { return .Approximate }
+        fail json_bad(at, "LocationType")
+    }
+    fn absent() -> Self fails { std.json.Bad } { fail json_bad(0, "LocationType") }
+}
+
+@derive(std.Eq)
+pub struct ApproximateLocation {
+    pub r#type: LocationType = .Approximate
+    pub country: Option<str> = .None
+    pub r#region: Option<str> = .None
+    pub city: Option<str> = .None
+    pub timezone: Option<str> = .None
+}
+
+impl std.Json for ApproximateLocation {
+    fn to_json(x: Self, mut out: [u8], mut at: u64) {
+        std.json.put(mut out, mut at, "{\"type\":")
+        x.r#type.to_json(mut out, mut at)
+        let comma = true
+        write_opt_field("country", x.country, mut comma, mut out, mut at)
+        write_opt_field("region", x.r#region, mut comma, mut out, mut at)
+        write_opt_field("city", x.city, mut comma, mut out, mut at)
+        write_opt_field("timezone", x.timezone, mut comma, mut out, mut at)
+        std.json.put(mut out, mut at, "}")
+    }
+    fn from_json(bytes: [u8], mut at: u64) -> Self fails { std.json.Bad } { ApproximateLocation.from_json_at(bytes, mut at, 0)? }
+    fn from_json_at(bytes: [u8], mut at: u64, depth: u64) -> Self fails { std.json.Bad } {
+        let v = std.json.Value.from_json_at(bytes, mut at, depth)?
+        let .Some(tv) = json_field(v, "type") else { fail json_bad(at, "type") }
+        let r#type = std.json.decode<LocationType>(tv.encode())?
+        ApproximateLocation {
+            r#type,
+            country: json_str_field(v, "country"),
+            r#region: json_str_field(v, "region"),
+            city: json_str_field(v, "city"),
+            timezone: json_str_field(v, "timezone"),
+        }
+    }
+    fn absent() -> Self fails { std.json.Bad } { fail json_bad(0, "ApproximateLocation") }
+}
+
+@derive(std.Eq, Copy)
+pub enum SearchContextSize { Low, Medium, High }
+
+impl std.Json for SearchContextSize {
+    fn to_json(x: Self, mut out: [u8], mut at: u64) {
+        let s: str = match x { .Low => "low", .Medium => "medium", .High => "high" }
+        s.to_json(mut out, mut at)
+    }
+    fn from_json(bytes: [u8], mut at: u64) -> Self fails { std.json.Bad } { SearchContextSize.from_json_at(bytes, mut at, 0)? }
+    fn from_json_at(bytes: [u8], mut at: u64, depth: u64) -> Self fails { std.json.Bad } {
+        let s = std.Json.from_json_at<str>(bytes, mut at, depth)?
+        match s { "low" => .Low, "medium" => .Medium, "high" => .High, _ => fail json_bad(at, "SearchContextSize") }
+    }
+    fn absent() -> Self fails { std.json.Bad } { fail json_bad(0, "SearchContextSize") }
+}
+
+@derive(std.Eq)
+pub struct SearchFilters {
+    pub allowed_domains: Option<Vec<str>> = .None
+    pub blocked_domains: Option<Vec<str>> = .None
+}
+
+impl std.Json for SearchFilters {
+    fn to_json(x: Self, mut out: [u8], mut at: u64) {
+        std.json.put(mut out, mut at, "{")
+        let comma = false
+        write_opt_field("allowed_domains", x.allowed_domains, mut comma, mut out, mut at)
+        write_opt_field("blocked_domains", x.blocked_domains, mut comma, mut out, mut at)
+        std.json.put(mut out, mut at, "}")
+    }
+    fn from_json(bytes: [u8], mut at: u64) -> Self fails { std.json.Bad } { SearchFilters.from_json_at(bytes, mut at, 0)? }
+    fn from_json_at(bytes: [u8], mut at: u64, depth: u64) -> Self fails { std.json.Bad } {
+        let v = std.json.Value.from_json_at(bytes, mut at, depth)?
+        let allowed: Option<Vec<str>> = match json_field(v, "allowed_domains") {
+            .Some(.Null) | .None => .None,
+            .Some(f) => .Some(std.json.decode<Vec<str>>(f.encode())?),
+        }
+        let blocked: Option<Vec<str>> = match json_field(v, "blocked_domains") {
+            .Some(.Null) | .None => .None,
+            .Some(f) => .Some(std.json.decode<Vec<str>>(f.encode())?),
+        }
+        SearchFilters { allowed_domains: move allowed, blocked_domains: move blocked }
+    }
+    fn absent() -> Self fails { std.json.Bad } { fail json_bad(0, "SearchFilters") }
+}
+
+@derive(std.Eq)
+pub struct SearchImageSettings {
+    pub max_results: Option<u64> = .None
+    pub caption: Option<bool> = .None
+}
+
+impl std.Json for SearchImageSettings {
+    fn to_json(x: Self, mut out: [u8], mut at: u64) {
+        std.json.put(mut out, mut at, "{")
+        let comma = false
+        write_opt_field("max_results", x.max_results, mut comma, mut out, mut at)
+        write_opt_field("caption", x.caption, mut comma, mut out, mut at)
+        std.json.put(mut out, mut at, "}")
+    }
+    fn from_json(bytes: [u8], mut at: u64) -> Self fails { std.json.Bad } { SearchImageSettings.from_json_at(bytes, mut at, 0)? }
+    fn from_json_at(bytes: [u8], mut at: u64, depth: u64) -> Self fails { std.json.Bad } {
+        let v = std.json.Value.from_json_at(bytes, mut at, depth)?
+        SearchImageSettings { max_results: json_u64_field(v, "max_results"), caption: json_bool_field(v, "caption") }
+    }
+    fn absent() -> Self fails { std.json.Bad } { fail json_bad(0, "SearchImageSettings") }
+}
+
+@derive(std.Eq, Copy)
+pub enum AllowedCaller { Direct, Shell, CodeInterpreter }
+
+impl std.Json for AllowedCaller {
+    fn to_json(x: Self, mut out: [u8], mut at: u64) {
+        let s: str = match x { .Direct => "direct", .Shell => "shell", .CodeInterpreter => "code_interpreter" }
+        s.to_json(mut out, mut at)
+    }
+    fn from_json(bytes: [u8], mut at: u64) -> Self fails { std.json.Bad } { AllowedCaller.from_json_at(bytes, mut at, 0)? }
+    fn from_json_at(bytes: [u8], mut at: u64, depth: u64) -> Self fails { std.json.Bad } {
+        let s = std.Json.from_json_at<str>(bytes, mut at, depth)?
+        match s {
+            "direct" => .Direct, "shell" => .Shell, "code_interpreter" => .CodeInterpreter,
+            _ => fail json_bad(at, "AllowedCaller"),
+        }
+    }
+    fn absent() -> Self fails { std.json.Bad } { fail json_bad(0, "AllowedCaller") }
+}
+
+@derive(std.Eq)
+pub struct SearchSettings {
+    pub user_location: Option<ApproximateLocation> = .None
+    pub search_context_size: Option<SearchContextSize> = .None
+    pub filters: Option<SearchFilters> = .None
+    pub image_settings: Option<SearchImageSettings> = .None
+    pub allowed_callers: Option<Vec<AllowedCaller>> = .None
+    pub external_web_access: Option<ExternalWebAccess> = .None
+}
+
+pub fn SearchSettings.default() -> SearchSettings { SearchSettings {} }
+
+impl std.Json for SearchSettings {
+    fn to_json(x: Self, mut out: [u8], mut at: u64) {
+        std.json.put(mut out, mut at, "{")
+        let comma = false
+        write_opt_field("user_location", x.user_location, mut comma, mut out, mut at)
+        write_opt_field("search_context_size", x.search_context_size, mut comma, mut out, mut at)
+        write_opt_field("filters", x.filters, mut comma, mut out, mut at)
+        write_opt_field("image_settings", x.image_settings, mut comma, mut out, mut at)
+        write_opt_field("allowed_callers", x.allowed_callers, mut comma, mut out, mut at)
+        write_opt_field("external_web_access", x.external_web_access, mut comma, mut out, mut at)
+        std.json.put(mut out, mut at, "}")
+    }
+    fn from_json(bytes: [u8], mut at: u64) -> Self fails { std.json.Bad } { SearchSettings.from_json_at(bytes, mut at, 0)? }
+    fn from_json_at(bytes: [u8], mut at: u64, depth: u64) -> Self fails { std.json.Bad } {
+        let v = std.json.Value.from_json_at(bytes, mut at, depth)?
+        let out = SearchSettings.default()
+        if json_field(v, "user_location") is .Some(f) && !(f is .Null) { out.user_location = .Some(std.json.decode<ApproximateLocation>(f.encode())?) }
+        if json_field(v, "search_context_size") is .Some(f) && !(f is .Null) { out.search_context_size = .Some(std.json.decode<SearchContextSize>(f.encode())?) }
+        if json_field(v, "filters") is .Some(f) && !(f is .Null) { out.filters = .Some(std.json.decode<SearchFilters>(f.encode())?) }
+        if json_field(v, "image_settings") is .Some(f) && !(f is .Null) { out.image_settings = .Some(std.json.decode<SearchImageSettings>(f.encode())?) }
+        if json_field(v, "allowed_callers") is .Some(f) && !(f is .Null) { out.allowed_callers = .Some(std.json.decode<Vec<AllowedCaller>>(f.encode())?) }
+        if json_field(v, "external_web_access") is .Some(f) && !(f is .Null) { out.external_web_access = .Some(std.json.decode<ExternalWebAccess>(f.encode())?) }
+        move out
+    }
+    fn absent() -> Self fails { std.json.Bad } { fail json_bad(0, "SearchSettings") }
+}
+
+@derive(std.Eq)
+pub struct SearchRequest {
+    pub id: str
+    pub model: str
+    pub reasoning: Option<Reasoning> = .None
+    pub input: Option<SearchInput> = .None
+    pub commands: Option<SearchCommands> = .None
+    pub settings: Option<SearchSettings> = .None
+    pub max_output_tokens: Option<u64> = .None
+}
+
+impl std.Json for SearchRequest {
+    fn to_json(x: Self, mut out: [u8], mut at: u64) {
+        std.json.put(mut out, mut at, "{\"id\":")
+        x.id.to_json(mut out, mut at)
+        std.json.put(mut out, mut at, ",\"model\":")
+        x.model.to_json(mut out, mut at)
+        let comma = true
+        write_opt_field("reasoning", x.reasoning, mut comma, mut out, mut at)
+        write_opt_field("input", x.input, mut comma, mut out, mut at)
+        write_opt_field("commands", x.commands, mut comma, mut out, mut at)
+        write_opt_field("settings", x.settings, mut comma, mut out, mut at)
+        write_opt_field("max_output_tokens", x.max_output_tokens, mut comma, mut out, mut at)
+        std.json.put(mut out, mut at, "}")
+    }
+    fn from_json(_bytes: [u8], mut _at: u64) -> Self fails { std.json.Bad } {
+        fail json_bad(0, "SearchRequest")
+    }
+    fn from_json_at(_bytes: [u8], mut _at: u64, _depth: u64) -> Self fails { std.json.Bad } {
+        fail json_bad(0, "SearchRequest")
+    }
+    fn absent() -> Self fails { std.json.Bad } { fail json_bad(0, "SearchRequest") }
+}
+
+@derive(std.Eq, std.Json)
+pub struct SearchResponse {
+    pub encrypted_output: Option<str> = .None
+    pub output: str
+    pub results: Option<Vec<std.json.Value>> = .None
+}

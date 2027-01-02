@@ -1,0 +1,919 @@
+priv const MAX_BASELINE_FILE_BYTES: u64 = 10485760
+priv const BASELINE_VERSION_FILE: str = "codex-baseline-version"
+priv const BASELINE_COMMIT_MESSAGE: str = "Initialize Codex git baseline\n\nCo-authored-by: Codex <noreply@openai.com>"
+
+/// File-level change status between a git baseline and the current directory.
+@derive(Copy, std.Eq, std.Show, std.Json)
+pub enum GitBaselineChangeStatus {
+    Added,
+    Modified,
+    Deleted,
+}
+
+/// Returns the short git-style status label for this change.
+pub fn GitBaselineChangeStatus.label(s: GitBaselineChangeStatus) -> str {
+    match s {
+        .Added => "A",
+        .Modified => "M",
+        .Deleted => "D",
+    }
+}
+
+/// One changed file between a git baseline and the current directory.
+@derive(std.Eq, std.Json)
+pub struct GitBaselineChange {
+    pub status: GitBaselineChangeStatus
+    pub path: str
+}
+
+/// Structured diff from the latest git baseline reset to the current directory.
+@derive(std.Eq, std.Json)
+pub struct GitBaselineDiff {
+    pub changes: Vec<GitBaselineChange>
+    pub unified_diff: str
+}
+
+pub fn GitBaselineDiff.has_changes(d: GitBaselineDiff) -> bool {
+    !d.changes.is_empty()
+}
+
+@derive(Copy, std.Eq)
+priv enum BaselineEntryMode {
+    Blob,
+    BlobExecutable,
+    Link,
+    Tree,
+    Commit,
+}
+
+priv fn baseline_mode_label(mode: BaselineEntryMode) -> str {
+    match mode {
+        .Blob => "100644",
+        .BlobExecutable => "100755",
+        .Link => "120000",
+        .Tree => "040000",
+        .Commit => "160000",
+    }
+}
+
+priv fn baseline_tree_mode_str(mode: BaselineEntryMode) -> str {
+    match mode {
+        .Blob => "100644",
+        .BlobExecutable => "100755",
+        .Link => "120000",
+        .Tree => "40000",
+        .Commit => "160000",
+    }
+}
+
+priv fn parse_tree_mode(s: str) -> Option<BaselineEntryMode> {
+    match s {
+        "100644" => .Some(.Blob),
+        "100755" => .Some(.BlobExecutable),
+        "120000" => .Some(.Link),
+        "40000" | "040000" => .Some(.Tree),
+        "160000" => .Some(.Commit),
+        _ => .None,
+    }
+}
+
+@derive(std.Eq)
+priv struct GitBaselineFileEntry {
+    oid_hex: str
+    mode: BaselineEntryMode
+}
+
+priv enum BaselineContents {
+    Empty,
+    Current,
+}
+
+/// Replaces any existing `.git` metadata in `root` with a fresh one-commit baseline.
+pub fn reset_git_repository(root: str) needs { std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Process } fails { GitToolingError } {
+    let locked_root = acquire_baseline_root(root)?
+    let lock_fd = open_and_lock_baseline(locked_root)?
+    defer { let _ = try std.sys.Fs.close(move lock_fd) }
+    reset_git_repository_sync(locked_root, .Current)?
+}
+
+/// Ensures the internal directory has a usable, size-bounded baseline.
+pub fn ensure_git_baseline_repository(root: str) needs { std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Process } fails { GitToolingError } {
+    let locked_root = acquire_baseline_root(root)?
+    let lock_fd = open_and_lock_baseline(locked_root)?
+    defer { let _ = try std.sys.Fs.close(move lock_fd) }
+    ensure_git_baseline_repository_sync(locked_root)?
+}
+
+/// Returns the diff between the latest baseline and the current directory's bounded files.
+pub fn diff_since_latest_init(root: str) -> GitBaselineDiff needs { std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Process } fails { GitToolingError } {
+    let locked_root = acquire_baseline_root(root)?
+    let lock_fd = open_and_lock_baseline(locked_root)?
+    defer { let _ = try std.sys.Fs.close(move lock_fd) }
+
+    ensure_git_baseline_repository_sync(locked_root)?
+    let git_dir = std.path.join(locked_root, ".git")
+    let head_entries = head_file_entries(git_dir)?
+    let current_entries = Map.new<str, GitBaselineFileEntry>()
+    let excluded = Set.new<str>()
+    collect_current_entries(locked_root, locked_root, mut current_entries, mut excluded)?
+
+    // Inputs may grow during synchronization, after the initial baseline was prepared.
+    let grew = false
+    for p in excluded.items_view() {
+        if head_entries.contains(p) { grew = true; break }
+    }
+    if grew {
+        reset_git_repository_sync(locked_root, .Empty)?
+        head_entries = Map.new<str, GitBaselineFileEntry>()
+    }
+
+    let changes = diff_baseline_entries(head_entries, current_entries)
+    let unified_diff = render_baseline_unified_diff(git_dir, locked_root, head_entries, current_entries, changes)?
+    GitBaselineDiff { changes, unified_diff }
+}
+
+priv fn baseline_control(root: str) -> str {
+    std.path.join(std.path.join(root, ".codex-baseline"), ".git")
+}
+
+priv fn acquire_baseline_root(root: str) -> str needs { std.sys.Fs } fails { GitToolingError } {
+    std.sys.Fs.make_dir_all(root) catch { error => fail .Io { error } }
+    let canon = @codex-utils-absolute-path@.canonicalize_existing(root) catch { error => fail .Io { error } }
+    move canon
+}
+
+priv fn open_and_lock_baseline(root: str) -> std.os.Fd needs { std.sys.Fs } fails { GitToolingError } {
+    let parent_ctrl = std.path.join(root, ".codex-baseline")
+    let control = baseline_control(root)
+    for dir in [parent_ctrl, control.clone()] {
+        match try std.sys.Fs.create_dir(dir) {
+            .Ok(_) => {},
+            .Err(error) => {
+                if error.kind is .Exists {
+                    let st = std.sys.Fs.lstat(dir) catch { e => fail .Io { error: e } }
+                    let canon = @codex-utils-absolute-path@.canonicalize_existing(dir) catch { e => fail .Io { error: e } }
+                    if !(st.kind is .Dir) || canon != dir {
+                        fail .Io { error }
+                    }
+                } else {
+                    fail .Io { error }
+                }
+            },
+        }
+    }
+    let head_check = std.sys.Fs.exists(std.path.join(control, "HEAD")) catch { error => fail .Io { error } }
+    if head_check {
+        fail .Io { error: std.sys.io(.Invalid, "baseline control directory contains a repository") }
+    }
+    let lock_path = std.path.join(control, "codex-baseline.lock")
+    let fd = std.sys.Fs.open(lock_path, .ReadWriteCreate) catch { error => fail .Io { error } }
+    std.sys.Fs.lock(fd, .Exclusive) catch {
+        error => {
+            let _ = try std.sys.Fs.close(move fd)
+            fail .Io { error }
+        }
+    }
+    move fd
+}
+
+priv fn discard_baseline_path(path: str) needs { std.sys.Fs } fails { GitToolingError } {
+    match try std.sys.Fs.lstat(path) {
+        .Ok(st) => {
+            if st.kind is .Dir {
+                let ver = std.path.join(path, BASELINE_VERSION_FILE)
+                match try std.sys.Fs.remove(ver) {
+                    .Ok(_) => {},
+                    .Err(err) => {
+                        if !(err.kind is .NotFound) { fail .Io { error: err } }
+                    },
+                }
+                std.sys.Fs.remove_tree(path) catch { error => fail .Io { error } }
+            } else {
+                std.sys.Fs.remove(path) catch { error => fail .Io { error } }
+            }
+        },
+        .Err(err) => {
+            if !(err.kind is .NotFound) { fail .Io { error: err } }
+        },
+    }
+}
+
+priv fn ensure_git_baseline_repository_sync(root: str) needs { std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Process } fails { GitToolingError } {
+    let git_dir = std.path.join(root, ".git")
+    let valid_dir = match try std.sys.Fs.lstat(git_dir) {
+        .Ok(st) => st.kind is .Dir,
+        .Err(_) => false,
+    }
+    if valid_dir {
+        let ver_path = std.path.join(git_dir, BASELINE_VERSION_FILE)
+        let ver_ok = match try std.sys.Fs.read(ver_path) {
+            .Ok(bytes) => bytes.len() == 2 && bytes[0] == 49u8 && bytes[1] == 10u8, // "1\n"
+            .Err(_) => false,
+        }
+        let has_commondir = std.sys.Fs.exists(std.path.join(git_dir, "commondir")) catch { _ => false }
+        if ver_ok && !has_commondir {
+            if (try head_file_entries(git_dir)) is .Ok(_) {
+                return
+            }
+        }
+    }
+    reset_git_repository_sync(root, .Empty)?
+}
+
+priv fn init_fresh_git_dir(git_dir: str) needs { std.sys.Fs } fails { GitToolingError } {
+    std.sys.Fs.make_dir_all(std.path.join(git_dir, "objects/info")) catch { error => fail .Io { error } }
+    std.sys.Fs.make_dir_all(std.path.join(git_dir, "objects/pack")) catch { error => fail .Io { error } }
+    std.sys.Fs.make_dir_all(std.path.join(git_dir, "refs/heads")) catch { error => fail .Io { error } }
+    std.sys.Fs.make_dir_all(std.path.join(git_dir, "refs/tags")) catch { error => fail .Io { error } }
+    std.sys.Fs.write(std.path.join(git_dir, "HEAD"), str_to_bytes_vec("ref: refs/heads/main\n")) catch { error => fail .Io { error } }
+    let cfg = "[core]\n\trepositoryformatversion = 0\n\tfilemode = true\n\tbare = false\n\tlogallrefupdates = true\n"
+    std.sys.Fs.write(std.path.join(git_dir, "config"), str_to_bytes_vec(cfg)) catch { error => fail .Io { error } }
+}
+
+priv fn reset_git_repository_sync(root: str, contents: BaselineContents) needs { std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Process } fails { GitToolingError } {
+    let git_dir = std.path.join(root, ".git")
+    discard_baseline_path(git_dir)?
+    init_fresh_git_dir(git_dir)?
+
+    let tree_oid = match contents {
+        .Empty => write_loose_object(git_dir, "tree", [])?,
+        .Current => write_baseline_tree(git_dir, root)?,
+    }
+    let tree_hex = std.enc.hex_str(tree_oid)
+    let ts_secs = std.sys.Clock.wall().ns / 1_000_000_000
+    let commit_payload = "tree $tree_hex\nauthor Codex <noreply@openai.com> $ts_secs +0000\ncommitter Codex <noreply@openai.com> $ts_secs +0000\n\n$BASELINE_COMMIT_MESSAGE"
+    let commit_oid = write_loose_object(git_dir, "commit", str_to_bytes_vec(commit_payload))?
+    let commit_hex = std.enc.hex_str(commit_oid)
+    std.sys.Fs.write(std.path.join(git_dir, "refs/heads/main"), str_to_bytes_vec("$commit_hex\n")) catch { error => fail .Io { error } }
+
+    write_index_from_head(root)?
+    std.sys.Fs.write(std.path.join(git_dir, BASELINE_VERSION_FILE), str_to_bytes_vec("1\n")) catch { error => fail .Io { error } }
+}
+
+priv fn write_index_from_head(root: str) needs { std.sys.Env, std.sys.Process } fails { GitToolingError } {
+    run_git_for_status(
+        root,
+        ["read-tree", "--reset", "HEAD"],
+        .Some([
+            ("GIT_DIR", ".git"),
+            ("GIT_COMMON_DIR", ".git"),
+            ("GIT_INDEX_FILE", ".git/index"),
+            ("GIT_OBJECT_DIRECTORY", ".git/objects"),
+            ("GIT_WORK_TREE", "."),
+        ]),
+    )?
+}
+
+// ============ Native SHA-1 + Zlib Git loose object store ============
+
+priv fn compute_git_object_bytes(kind: str, payload: [u8]) -> Vec<u8> {
+    let header = "$kind ${payload.len}"
+    let raw = Vec.with_capacity<u8>(header.len() + 1 + payload.len)
+    for i in 0..header.len() { raw.push(header.byte(i)) }
+    raw.push(0u8)
+    for b in payload { raw.push(b) }
+    move raw
+}
+
+priv fn compute_blob_oid_hex(payload: [u8]) -> str {
+    let raw = compute_git_object_bytes("blob", payload)
+    let hash = std.crypto.sha1(raw)
+    std.enc.hex_str(hash)
+}
+
+priv fn write_loose_object(git_dir: str, kind: str, payload: [u8]) -> [u8; 20] needs { std.sys.Fs } fails { GitToolingError } {
+    let raw = compute_git_object_bytes(kind, payload)
+    let hash = std.crypto.sha1(raw)
+    let hex = std.enc.hex_str(hash)
+    let fanout = hex[0..2].clone()
+    let rest = hex[2..40].clone()
+    let obj_dir = std.path.join(std.path.join(git_dir, "objects"), fanout)
+    let obj_path = std.path.join(obj_dir, rest)
+    let exists = std.sys.Fs.exists(obj_path) catch { _ => false }
+    if !exists {
+        std.sys.Fs.make_dir_all(obj_dir) catch { error => fail .Io { error } }
+        let compressed = std.compress.deflate.deflate_zlib(raw)
+        std.sys.Fs.write(obj_path, compressed) catch { error => fail .Io { error } }
+    }
+    hash
+}
+
+priv fn read_loose_object(git_dir: str, oid_hex: str, max_payload_bytes: u64) -> (str, Vec<u8>) needs { std.sys.Fs } fails { GitToolingError } {
+    if oid_hex.len() != 40 {
+        fail .Io { error: std.sys.io(.Invalid, "invalid git object id: $oid_hex") }
+    }
+    let fanout = oid_hex[0..2].clone()
+    let rest = oid_hex[2..40].clone()
+    let obj_path = std.path.join(std.path.join(std.path.join(git_dir, "objects"), fanout), rest)
+    let compressed = std.sys.Fs.read(obj_path) catch { error => fail .Io { error } }
+    let opts = std.compress.deflate.Options { max_out: max_payload_bytes + 128, max_blocks: 65536, size_hint: 0 }
+    let raw = std.compress.deflate.inflate_zlib(compressed, opts) catch {
+        _ => fail .Io { error: std.sys.io(.Invalid, "corrupt or oversized git object: $oid_hex") }
+    }
+    let .Some(nul_pos) = bytes_find(raw, 0u8) else {
+        fail .Io { error: std.sys.io(.Invalid, "malformed git object header: $oid_hex") }
+    }
+    let header_str = std.text.from_utf8_slice(raw[0..nul_pos]) catch {
+        _ => fail .Io { error: std.sys.io(.Invalid, "non-utf8 git object header: $oid_hex") }
+    }
+    let pair = std.text.split_once(header_str, " ") catch {
+        _ => fail .Io { error: std.sys.io(.Invalid, "malformed git object header: $oid_hex") }
+    }
+    let declared_size = std.text.parse_u64(pair.after) catch {
+        _ => fail .Io { error: std.sys.io(.Invalid, "invalid git object size: $oid_hex") }
+    }
+    let payload_len = raw.len() - nul_pos - 1
+    if declared_size > max_payload_bytes || payload_len != declared_size {
+        fail .Io { error: std.sys.io(.Invalid, "git object size mismatch or exceeds limit: $oid_hex") }
+    }
+    let payload = clone_bytes_slice(raw[nul_pos + 1..raw.len()])
+    (pair.before, move payload)
+}
+
+priv struct TreeEntryRecord {
+    mode: BaselineEntryMode
+    name: str
+    oid: [u8; 20]
+}
+
+// Git canonical tree sort: directory entries compare as if followed by '/'.
+priv fn compare_git_tree_entries(a: TreeEntryRecord, b: TreeEntryRecord) -> std.Ordering {
+    let alen = a.name.len()
+    let blen = b.name.len()
+    let min_len = if alen < blen { alen } else { blen }
+    for i in 0..min_len {
+        let ca = a.name.byte(i)
+        let cb = b.name.byte(i)
+        if ca != cb { return ca.cmp(cb) }
+    }
+    let next_a: u16 = if alen > min_len {
+        a.name.byte(min_len).to_u16()
+    } else if a.mode == .Tree {
+        47u16
+    } else {
+        0u16
+    }
+    let next_b: u16 = if blen > min_len {
+        b.name.byte(min_len).to_u16()
+    } else if b.mode == .Tree {
+        47u16
+    } else {
+        0u16
+    }
+    next_a.cmp(next_b)
+}
+
+priv fn encode_tree_entries(mut entries: Vec<TreeEntryRecord>) -> Vec<u8> {
+    std.slice.sort_by(mut entries, |a, b| compare_git_tree_entries(a, b))
+    let payload = Vec.new<u8>()
+    for entry in entries {
+        let mode_str = baseline_tree_mode_str(entry.mode)
+        for i in 0..mode_str.len() { payload.push(mode_str.byte(i)) }
+        payload.push(32u8)
+        for i in 0..entry.name.len() { payload.push(entry.name.byte(i)) }
+        payload.push(0u8)
+        for b in entry.oid { payload.push(b) }
+    }
+    move payload
+}
+
+priv fn write_baseline_tree(git_dir: str, dir: str) -> [u8; 20] needs { std.sys.Fs } fails { GitToolingError } {
+    let listing = std.sys.Fs.list(dir) catch { error => fail .Io { error } }
+    let entries = Vec.new<TreeEntryRecord>()
+    for item in listing {
+        if item.name == ".git" { continue }
+        let full = std.path.join(dir, item.name)
+        let st = std.sys.Fs.lstat(full) catch { error => fail .Io { error } }
+        if st.kind is .Dir {
+            let child_oid = write_baseline_tree(git_dir, full)?
+            let child_hex = std.enc.hex_str(child_oid)
+            let (_, child_payload) = read_loose_object(git_dir, child_hex, MAX_BASELINE_FILE_BYTES)?
+            if child_payload.is_empty() { continue }
+            entries.push(TreeEntryRecord { mode: .Tree, name: item.name.clone(), oid: child_oid })
+        } else if st.kind is .File {
+            let .Some(file_data) = read_baseline_file(full)? else { continue }
+            let blob_oid = write_loose_object(git_dir, "blob", file_data.0)?
+            entries.push(TreeEntryRecord { mode: file_data.1, name: item.name.clone(), oid: blob_oid })
+        } else if st.kind is .Symlink {
+            let target = std.sys.Fs.read_link(full) catch { error => fail .Io { error } }
+            let link_oid = write_loose_object(git_dir, "blob", str_to_bytes_vec(target))?
+            entries.push(TreeEntryRecord { mode: .Link, name: item.name.clone(), oid: link_oid })
+        }
+    }
+    let payload = encode_tree_entries(mut entries)
+    write_loose_object(git_dir, "tree", payload)?
+}
+
+priv fn read_baseline_file(path: str) -> Option<(Vec<u8>, BaselineEntryMode)> needs { std.sys.Fs } fails { GitToolingError } {
+    let fd = std.sys.Fs.open(path, .Read) catch { error => fail .Io { error } }
+    defer { let _ = try std.sys.Fs.close(move fd) }
+    let st = std.sys.Fs.stat_fd(fd) catch { error => fail .Io { error } }
+    if st.len > MAX_BASELINE_FILE_BYTES {
+        return .None
+    }
+    let buf = std.bytes.Bytes.new()
+    loop {
+        let prev_len = buf.len()
+        let limit = (MAX_BASELINE_FILE_BYTES + 1) - prev_len
+        if limit == 0 { break }
+        let chunk_n = std.sys.Fs.read_some(fd, mut buf) catch { error => fail .Io { error } }
+        if chunk_n == 0 { break }
+        if buf.len() > MAX_BASELINE_FILE_BYTES {
+            return .None
+        }
+    }
+    let mode = if (st.mode & 73u16) == 0u16 { BaselineEntryMode.Blob } else { BaselineEntryMode.BlobExecutable } // 0o111 = 73
+    let raw = clone_bytes_slice(buf.view_of())
+    .Some((move raw, mode))
+}
+
+priv fn resolve_head_commit_hex(git_dir: str) -> str needs { std.sys.Fs } fails { GitToolingError } {
+    let head_raw = std.sys.Fs.read_text(std.path.join(git_dir, "HEAD")) catch {
+        _ => fail .Io { error: std.sys.io(.Invalid, "cannot read HEAD") }
+    }
+    let trimmed = head_raw.trim()
+    if (try std.text.strip_prefix(trimmed, "ref:")) is .Ok(ref_part) {
+        let ref_name = ref_part.trim()
+        let ref_path = std.path.join(git_dir, ref_name)
+        let ref_text: Option<str> = try std.sys.Fs.read_text(ref_path)
+        if ref_text is .Some(sha) {
+            let s = sha.trim()
+            if s.len() == 40 { return move s }
+        }
+        // Fallback: check packed-refs
+        let packed_text: Option<str> = try std.sys.Fs.read_text(std.path.join(git_dir, "packed-refs"))
+        if packed_text is .Some(packed) {
+            for line in std.text.lines(packed) {
+                let t = line.trim()
+                if t.is_empty() || t.starts_with("#") || t.starts_with("^") { continue }
+                if (try std.text.split_once(t, " ")) is .Ok(pair) {
+                    if pair.after.trim() == ref_name && pair.before.len() == 40 {
+                        return pair.before.clone()
+                    }
+                }
+            }
+        }
+        fail .Io { error: std.sys.io(.NotFound, "unborn HEAD ref: $ref_name") }
+    }
+    if trimmed.len() == 40 { return move trimmed }
+    fail .Io { error: std.sys.io(.Invalid, "invalid HEAD content") }
+}
+
+priv fn head_file_entries(git_dir: str) -> Map<str, GitBaselineFileEntry> needs { std.sys.Fs } fails { GitToolingError } {
+    let commit_hex = resolve_head_commit_hex(git_dir)?
+    let (kind, commit_payload) = read_loose_object(git_dir, commit_hex, MAX_BASELINE_FILE_BYTES)?
+    if kind != "commit" {
+        fail .Io { error: std.sys.io(.Invalid, "HEAD does not point to a commit") }
+    }
+    let commit_text = std.text.from_utf8_slice(commit_payload) catch {
+        _ => fail .Io { error: std.sys.io(.Invalid, "non-utf8 commit object") }
+    }
+    let tree_hex = ""
+    for line in std.text.lines(commit_text) {
+        if (try std.text.strip_prefix(line, "tree ")) is .Ok(h) {
+            tree_hex = h.trim()
+            break
+        }
+    }
+    if tree_hex.len() != 40 {
+        fail .Io { error: std.sys.io(.Invalid, "commit missing tree line") }
+    }
+    let entries = Map.new<str, GitBaselineFileEntry>()
+    collect_tree_entries(git_dir, tree_hex, "", mut entries)?
+    move entries
+}
+
+priv fn collect_tree_entries(
+    git_dir: str,
+    tree_hex: str,
+    prefix: str,
+    mut entries: Map<str, GitBaselineFileEntry>,
+) needs { std.sys.Fs } fails { GitToolingError } {
+    let (kind, payload) = read_loose_object(git_dir, tree_hex, MAX_BASELINE_FILE_BYTES)?
+    if kind != "tree" {
+        fail .Io { error: std.sys.io(.Invalid, "expected tree object: $tree_hex") }
+    }
+    let pos: u64 = 0
+    while pos < payload.len() {
+        let .Some(sp) = bytes_find(payload[pos..payload.len()], 32u8) else {
+            fail .Io { error: std.sys.io(.Invalid, "corrupt tree entry mode") }
+        }
+        let mode_str = std.text.from_utf8_slice(payload[pos..pos + sp]) catch {
+            _ => fail .Io { error: std.sys.io(.Invalid, "non-utf8 tree entry mode") }
+        }
+        let .Some(mode) = parse_tree_mode(mode_str) else {
+            fail .Io { error: std.sys.io(.Invalid, "unknown tree mode: $mode_str") }
+        }
+        pos += sp + 1
+        let .Some(nul) = bytes_find(payload[pos..payload.len()], 0u8) else {
+            fail .Io { error: std.sys.io(.Invalid, "corrupt tree entry filename") }
+        }
+        let fname = std.text.from_utf8_lossy(payload[pos..pos + nul])
+        pos += nul + 1
+        if pos + 20 > payload.len() {
+            fail .Io { error: std.sys.io(.Invalid, "truncated tree entry oid") }
+        }
+        let oid_hex = std.enc.hex_str(payload[pos..pos + 20])
+        pos += 20
+        let rel = if prefix.is_empty() { move fname } else { "$prefix/$fname" }
+        if mode == .Tree {
+            collect_tree_entries(git_dir, oid_hex, rel, mut entries)?
+        } else {
+            entries.insert(move rel, GitBaselineFileEntry { oid_hex, mode })
+        }
+    }
+}
+
+priv fn collect_current_entries(
+    root: str,
+    dir: str,
+    mut entries: Map<str, GitBaselineFileEntry>,
+    mut excluded: Set<str>,
+) needs { std.sys.Fs } fails { GitToolingError } {
+    let listing = std.sys.Fs.list(dir) catch { error => fail .Io { error } }
+    for item in listing {
+        if item.name == ".git" { continue }
+        let full = std.path.join(dir, item.name)
+        let st = std.sys.Fs.lstat(full) catch { error => fail .Io { error } }
+        if st.kind is .Dir {
+            collect_current_entries(root, full, mut entries, mut excluded)?
+        } else if st.kind is .File {
+            let .Some(rel) = strip_path_prefix(full, root) else {
+                fail .PathPrefix { message: "failed to strip root prefix from $full" }
+            }
+            let .Some(file_data) = read_baseline_file(full)? else {
+                let _ = excluded.insert(move rel)
+                continue
+            }
+            let oid_hex = compute_blob_oid_hex(file_data.0)
+            entries.insert(move rel, GitBaselineFileEntry { oid_hex, mode: file_data.1 })
+        } else if st.kind is .Symlink {
+            let .Some(rel) = strip_path_prefix(full, root) else {
+                fail .PathPrefix { message: "failed to strip root prefix from $full" }
+            }
+            let target = std.sys.Fs.read_link(full) catch { error => fail .Io { error } }
+            let oid_hex = compute_blob_oid_hex(str_to_bytes_vec(target))
+            entries.insert(move rel, GitBaselineFileEntry { oid_hex, mode: .Link })
+        }
+    }
+}
+
+priv fn diff_baseline_entries(
+    head: Map<str, GitBaselineFileEntry>,
+    current: Map<str, GitBaselineFileEntry>,
+) -> Vec<GitBaselineChange> {
+    let changes = Vec.new<GitBaselineChange>()
+    for p in current.keys_view() {
+        let cur_opt: Option<GitBaselineFileEntry> = try current.get(p)
+        let .Some(cur_entry) = cur_opt else { continue }
+        let head_opt: Option<GitBaselineFileEntry> = try head.get(p)
+        match head_opt {
+            .None => changes.push(GitBaselineChange { status: .Added, path: p.clone() }),
+            .Some(head_entry) => {
+                if head_entry != cur_entry {
+                    changes.push(GitBaselineChange { status: .Modified, path: p.clone() })
+                }
+            },
+        }
+    }
+    for p in head.keys_view() {
+        if !current.contains(p) {
+            changes.push(GitBaselineChange { status: .Deleted, path: p.clone() })
+        }
+    }
+    std.slice.sort_by(mut changes, |a, b| a.path.cmp(b.path))
+    move changes
+}
+
+priv fn read_current_baseline_bytes(root: str, rel_path: str) -> Vec<u8> needs { std.sys.Fs } fails { GitToolingError } {
+    let full = std.path.join(root, rel_path)
+    let st = std.sys.Fs.lstat(full) catch { error => fail .Io { error } }
+    if st.kind is .Symlink {
+        let target = std.sys.Fs.read_link(full) catch { error => fail .Io { error } }
+        return str_to_bytes_vec(target)
+    }
+    let .Some(file_data) = read_baseline_file(full)? else {
+        fail .Io { error: std.sys.io(.Invalid, "file grew beyond the snapshot file limit during diff") }
+    }
+    file_data.0
+}
+
+priv fn render_baseline_unified_diff(
+    git_dir: str,
+    root: str,
+    head_entries: Map<str, GitBaselineFileEntry>,
+    current_entries: Map<str, GitBaselineFileEntry>,
+    changes: [GitBaselineChange],
+) -> str needs { std.sys.Fs } fails { GitToolingError } {
+    let rendered = ""
+    for change in changes {
+        let old_entry: Option<GitBaselineFileEntry> = try head_entries.get(change.path)
+        let new_entry: Option<GitBaselineFileEntry> = try current_entries.get(change.path)
+        let old_bytes: Option<Vec<u8>> = if old_entry is .Some(oe) {
+            let (kind, payload) = read_loose_object(git_dir, oe.oid_hex, MAX_BASELINE_FILE_BYTES)?
+            if kind != "blob" {
+                fail .Io { error: std.sys.io(.Invalid, "expected blob object for ${change.path}") }
+            }
+            .Some(move payload)
+        } else {
+            .None
+        }
+        let new_bytes: Option<Vec<u8>> = if new_entry is .Some(_) {
+            .Some(read_current_baseline_bytes(root, change.path)?)
+        } else {
+            .None
+        }
+
+        let old_text = if old_bytes is .Some(ob) { std.text.from_utf8_lossy(ob) } else { "" }
+        let new_text = if new_bytes is .Some(nb) { std.text.from_utf8_lossy(nb) } else { "" }
+        let old_header = if old_bytes is .Some(_) { "a/${change.path}" } else { "/dev/null" }
+        let new_header = if new_bytes is .Some(_) { "b/${change.path}" } else { "/dev/null" }
+
+        let section = "diff --git a/${change.path} b/${change.path}\n"
+        match (old_entry, new_entry) {
+            (.None, .Some(e)) => {
+                let m = baseline_mode_label(e.mode)
+                section.push("new file mode $m\n")
+            },
+            (.Some(e), .None) => {
+                let m = baseline_mode_label(e.mode)
+                section.push("deleted file mode $m\n")
+            },
+            (.Some(oe), .Some(ne)) => {
+                if oe.mode != ne.mode {
+                    let om = baseline_mode_label(oe.mode)
+                    let nm = baseline_mode_label(ne.mode)
+                    section.push("old mode $om\nnew mode $nm\n")
+                }
+            },
+            (.None, .None) => { continue },
+        }
+
+        let diff_body = compute_unified_diff(old_text, new_text, old_header, new_header, 3)
+        section.push(diff_body)
+        if !section.ends_with("\n") { section.push("\n") }
+        rendered.push(section)
+    }
+    move rendered
+}
+
+// ============ Pure Blood Unified Diff (matching `similar::TextDiff::from_lines`) ============
+
+priv fn split_lines_keep_ending(s: str) -> Vec<str> {
+    let out = Vec.new<str>()
+    if s.is_empty() { return move out }
+    let start: u64 = 0
+    for i in 0..s.len() {
+        if s.byte(i) == 10u8 {
+            out.push(s[start..i + 1].clone())
+            start = i + 1
+        }
+    }
+    if start < s.len() {
+        out.push(s[start..s.len()].clone())
+    }
+    move out
+}
+
+@derive(Copy, std.Eq)
+priv enum DiffOpKind {
+    Equal,
+    Delete,
+    Insert,
+}
+
+@derive(Copy, std.Eq)
+priv struct DiffOp {
+    kind: DiffOpKind
+    old_idx: u64
+    new_idx: u64
+}
+
+// Myers O(ND) shortest edit script over lines.
+priv fn myers_line_diff(old_lines: [str], new_lines: [str]) -> Vec<DiffOp> {
+    let n = old_lines.len
+    let m = new_lines.len
+    if n == 0 && m == 0 { return Vec.new<DiffOp>() }
+    if n == 0 {
+        let ops = Vec.with_capacity<DiffOp>(m)
+        for j in 0..m { ops.push(DiffOp { kind: .Insert, old_idx: 0, new_idx: j }) }
+        return move ops
+    }
+    if m == 0 {
+        let ops = Vec.with_capacity<DiffOp>(n)
+        for i in 0..n { ops.push(DiffOp { kind: .Delete, old_idx: i, new_idx: 0 }) }
+        return move ops
+    }
+
+    // Trim common prefix and suffix to shrink the Myers search grid.
+    let prefix: u64 = 0
+    while prefix < n && prefix < m && old_lines[prefix] == new_lines[prefix] {
+        prefix += 1
+    }
+    let suffix: u64 = 0
+    while suffix < (n - prefix) && suffix < (m - prefix)
+        && old_lines[n - 1 - suffix] == new_lines[m - 1 - suffix] {
+        suffix += 1
+    }
+
+    let a_len = n - prefix - suffix
+    let b_len = m - prefix - suffix
+
+    let ops = Vec.new<DiffOp>()
+    for i in 0..prefix {
+        ops.push(DiffOp { kind: .Equal, old_idx: i, new_idx: i })
+    }
+
+    if a_len == 0 {
+        for j in 0..b_len {
+            ops.push(DiffOp { kind: .Insert, old_idx: prefix, new_idx: prefix + j })
+        }
+    } else if b_len == 0 {
+        for i in 0..a_len {
+            ops.push(DiffOp { kind: .Delete, old_idx: prefix + i, new_idx: prefix })
+        }
+    } else {
+        let max_d = a_len + b_len
+        // Guard extremely large divergent inputs with linear delete+insert fallback.
+        if max_d > 4096 {
+            for i in 0..a_len { ops.push(DiffOp { kind: .Delete, old_idx: prefix + i, new_idx: prefix }) }
+            for j in 0..b_len { ops.push(DiffOp { kind: .Insert, old_idx: prefix + a_len, new_idx: prefix + j }) }
+        } else {
+            let offset: i64 = max_d.to_i64()
+            let v_len = (2 * max_d + 1)
+            let v = Vec.with_capacity<i64>(v_len)
+            for _ in 0..v_len { v.push(0i64) }
+            let trace = Vec.new<Vec<i64>>()
+            let found_d: u64 = max_d
+            let done = false
+
+            let d: u64 = 0
+            while d <= max_d && !done {
+                trace.push(v.clone())
+                let di = d.to_i64()
+                let k = -di
+                while k <= di {
+                    let idx = (k + offset).to_u64()
+                    let x: i64 = if k == -di || (k != di && v[(k - 1 + offset).to_u64()] < v[(k + 1 + offset).to_u64()]) {
+                        v[(k + 1 + offset).to_u64()]
+                    } else {
+                        v[(k - 1 + offset).to_u64()] + 1
+                    }
+                    let y = x - k
+                    while x < a_len.to_i64() && y < b_len.to_i64()
+                        && old_lines[prefix + x.to_u64()] == new_lines[prefix + y.to_u64()] {
+                        x += 1
+                        y += 1
+                    }
+                    v[idx] = x
+                    if x >= a_len.to_i64() && y >= b_len.to_i64() {
+                        found_d = d
+                        done = true
+                        break
+                    }
+                    k += 2
+                }
+                d += 1
+            }
+
+            // Backtrack edit script in reverse
+            let mid_rev = Vec.new<DiffOp>()
+            let x = a_len.to_i64()
+            let y = b_len.to_i64()
+            let step = found_d
+            while step > 0 {
+                let prev_v = trace[step]
+                let k = x - y
+                let si = step.to_i64()
+                let prev_k = if k == -si || (k != si && prev_v[(k - 1 + offset).to_u64()] < prev_v[(k + 1 + offset).to_u64()]) {
+                    k + 1
+                } else {
+                    k - 1
+                }
+                let prev_x = prev_v[(prev_k + offset).to_u64()]
+                let prev_y = prev_x - prev_k
+                while x > prev_x && y > prev_y {
+                    x -= 1
+                    y -= 1
+                    mid_rev.push(DiffOp { kind: .Equal, old_idx: prefix + x.to_u64(), new_idx: prefix + y.to_u64() })
+                }
+                if x == prev_x {
+                    y -= 1
+                    mid_rev.push(DiffOp { kind: .Insert, old_idx: prefix + x.to_u64(), new_idx: prefix + y.to_u64() })
+                } else {
+                    x -= 1
+                    mid_rev.push(DiffOp { kind: .Delete, old_idx: prefix + x.to_u64(), new_idx: prefix + y.to_u64() })
+                }
+                step -= 1
+            }
+            while x > 0 && y > 0 {
+                x -= 1
+                y -= 1
+                mid_rev.push(DiffOp { kind: .Equal, old_idx: prefix + x.to_u64(), new_idx: prefix + y.to_u64() })
+            }
+            let r = mid_rev.len()
+            while r > 0 {
+                r -= 1
+                ops.push(mid_rev[r])
+            }
+        }
+    }
+
+    for i in 0..suffix {
+        ops.push(DiffOp { kind: .Equal, old_idx: n - suffix + i, new_idx: m - suffix + i })
+    }
+    move ops
+}
+
+priv fn format_hunk_range(start_0: u64, count: u64) -> str {
+    if count == 0 {
+        "$start_0,0"
+    } else if count == 1 {
+        let line = start_0 + 1
+        "$line"
+    } else {
+        let line = start_0 + 1
+        "$line,$count"
+    }
+}
+
+priv fn compute_unified_diff(
+    old_text: str,
+    new_text: str,
+    old_header: str,
+    new_header: str,
+    context_radius: u64,
+) -> str {
+    if old_text == new_text { return "" }
+    let old_lines = split_lines_keep_ending(old_text)
+    let new_lines = split_lines_keep_ending(new_text)
+    let ops = myers_line_diff(old_lines, new_lines)
+
+    // Find ranges of ops containing non-Equal ops, expanded by context_radius and merged when overlapping.
+    let change_indices = Vec.new<u64>()
+    for i in 0..ops.len() {
+        if ops[i].kind != .Equal { change_indices.push(i) }
+    }
+    if change_indices.is_empty() { return "" }
+
+    let hunks = Vec.new<(u64, u64)>()
+    let cur_start = if change_indices[0] > context_radius { change_indices[0] - context_radius } else { 0u64 }
+    let cur_end = if change_indices[0] + context_radius + 1 < ops.len() { change_indices[0] + context_radius + 1 } else { ops.len() }
+    for idx_i in 1..change_indices.len() {
+        let ci = change_indices[idx_i]
+        let next_start = if ci > context_radius { ci - context_radius } else { 0u64 }
+        let next_end = if ci + context_radius + 1 < ops.len() { ci + context_radius + 1 } else { ops.len() }
+        if next_start <= cur_end {
+            cur_end = next_end
+        } else {
+            hunks.push((cur_start, cur_end))
+            cur_start = next_start
+            cur_end = next_end
+        }
+    }
+    hunks.push((cur_start, cur_end))
+
+    let out = "--- $old_header\n+++ $new_header\n"
+    for hunk in hunks {
+        let h_start = hunk.0
+        let h_end = hunk.1
+        let old_count: u64 = 0
+        let new_count: u64 = 0
+        let old_start: u64 = ops[h_start].old_idx
+        let new_start: u64 = ops[h_start].new_idx
+        for k in h_start..h_end {
+            match ops[k].kind {
+                .Equal => { old_count += 1; new_count += 1 },
+                .Delete => { old_count += 1 },
+                .Insert => { new_count += 1 },
+            }
+        }
+        let orng = format_hunk_range(old_start, old_count)
+        let nrng = format_hunk_range(new_start, new_count)
+        out.push("@@ -$orng +$nrng @@\n")
+        for k in h_start..h_end {
+            let op = ops[k]
+            match op.kind {
+                .Equal => {
+                    let line = old_lines[op.old_idx]
+                    out.push(" ")
+                    out.push(line)
+                    if !line.ends_with("\n") { out.push("\n\\ No newline at end of file\n") }
+                },
+                .Delete => {
+                    let line = old_lines[op.old_idx]
+                    out.push("-")
+                    out.push(line)
+                    if !line.ends_with("\n") { out.push("\n\\ No newline at end of file\n") }
+                },
+                .Insert => {
+                    let line = new_lines[op.new_idx]
+                    out.push("+")
+                    out.push(line)
+                    if !line.ends_with("\n") { out.push("\n\\ No newline at end of file\n") }
+                },
+            }
+        }
+    }
+    move out
+}

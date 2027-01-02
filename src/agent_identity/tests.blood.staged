@@ -1,0 +1,281 @@
+namespace codex_agent_identity
+
+priv fn test_jwks(kid: str) -> JwkSet {
+    JwkSet {
+        keys: [
+            Jwk {
+                kty: "RSA",
+                kid: .Some(kid.clone()),
+                key_use: .Some("sig"),
+                alg: .Some("RS256"),
+                n: .Some("1qQF2MqTrGAMDm7wXbjJP5sWqGA83tAGUs2ksy7iJXLJdhCg4AtwGm4SFl4f6kxhCSzlN1QdXuZjvRT2wZZiGUi9xUE28rf4WLrTxSnwqLuTy5knMP08yC0t_0YU_FGPZMcWb14hG05IvZr8UbmRaVagxSR8H4rSIymRoVwwmFSrqz068XrWGSYNIfLEASyo5GdAaqmk1JALINHgYGQJVxMxtwcvDxoVKmC7eltUNymMNBZhsv4E8sx9YNLpBoEibznfEpDU_DGzrM5eZCsQzaqbhBOlGd427ifud_Nnd9cPqzgCUc23-0FXSPfpbgksCXAwAmD0OFjQWrgqVdKL6Q"),
+                e: .Some("AQAB"),
+            }
+        ],
+    }
+}
+
+priv fn jwt_with_payload(payload_json: str) -> str {
+    let header_b64 = std.enc.base64_str(std.bytes.of_str("{\"alg\":\"none\",\"typ\":\"JWT\"}"), .UrlNoPad)
+    let payload_b64 = std.enc.base64_str(std.bytes.of_str(payload_json), .UrlNoPad)
+    let sig_b64 = std.enc.base64_str(std.bytes.of_str("sig"), .UrlNoPad)
+    "${header_b64}.${payload_b64}.${sig_b64}"
+}
+
+test "chatgpt environment maps known urls to authapi and rejects custom urls" {
+    assert ChatGptEnvironment.from_chatgpt_base_url("https://chatgpt.com/backend-api/codex")? == .Production
+    assert ChatGptEnvironment.Production.agent_identity_authapi_base_url() == "https://auth.openai.com/api/accounts"
+    assert ChatGptEnvironment.Production.chatgpt_base_url() == "https://chatgpt.com/backend-api"
+    assert ChatGptEnvironment.from_chatgpt_base_url("https://chatgpt-staging.com/backend-api")? == .Staging
+    assert ChatGptEnvironment.Staging.agent_identity_authapi_base_url() == "https://auth.api.openai.org/api/accounts"
+    assert ChatGptEnvironment.Staging.chatgpt_base_url() == "https://chatgpt-staging.com/backend-api"
+    assert ChatGptEnvironment.from_chatgpt_base_url("https://us.chatgpt.com/backend-api")? == .Production
+    assert ChatGptEnvironment.from_chatgpt_base_url("https://us.chatgpt-staging.com/backend-api")? == .Staging
+    assert ChatGptEnvironment.from_chatgpt_base_url("https://chatgpt.com")? == .Production
+    assert ChatGptEnvironment.from_chatgpt_base_url("https://chatgpt.com/codex/")? == .Production
+
+    for bad in [
+        "http://localhost:8080",
+        "http://us.chatgpt.com",
+        "https://chatgpt.com.evil.example",
+        "https://us.chatgpt.com:8443",
+        "https://u@us.chatgpt.com",
+        "https://chatgpt.com/custom",
+        "https://chatgpt.com/backend-api?a=1",
+    ] {
+        assert (try ChatGptEnvironment.from_chatgpt_base_url(bad)) is .Err(_)
+    }
+}
+
+test "url helpers match authapi and jwks routes" {
+    assert agent_registration_url("https://auth.openai.com/api/accounts") == "https://auth.openai.com/api/accounts/v1/agent/register"
+    assert agent_registration_url("http://localhost:8080") == "http://localhost:8080/v1/agent/register"
+    assert agent_registration_url("http://localhost:8080/backend-api/") == "http://localhost:8080/backend-api/v1/agent/register"
+
+    assert agent_task_registration_url("https://auth.openai.com/api/accounts", "agent-runtime-id")
+        == "https://auth.openai.com/api/accounts/v1/agent/agent-runtime-id/task/register"
+    assert agent_task_registration_url("https://auth.openai.com/api/accounts/", "agent-runtime-id")
+        == "https://auth.openai.com/api/accounts/v1/agent/agent-runtime-id/task/register"
+
+    assert agent_identity_jwks_url("https://chatgpt.com/backend-api") == "https://chatgpt.com/backend-api/wham/agent-identities/jwks"
+    assert agent_identity_jwks_url("https://chatgpt.com/backend-api/") == "https://chatgpt.com/backend-api/wham/agent-identities/jwks"
+    assert agent_identity_jwks_url("http://localhost:8080/api/codex") == "http://localhost:8080/api/codex/agent-identities/jwks"
+    assert agent_identity_jwks_url("http://localhost:8080/api/codex/") == "http://localhost:8080/api/codex/agent-identities/jwks"
+}
+
+test "retryable registration error classification" {
+    let tmr = AgentIdentityError.RegistrationHttp(AgentIdentityRegistrationHttpError.new("agent registration", 429, "rate limited"))
+    let unavail = AgentIdentityError.RegistrationHttp(AgentIdentityRegistrationHttpError.new("agent registration", 503, "try later"))
+    let forbidden = AgentIdentityError.RegistrationHttp(AgentIdentityRegistrationHttpError.new("agent registration", 403, "not allowed"))
+    let malformed = AgentIdentityError.Message("failed to sign registration request")
+    let timeout = AgentIdentityError.Transport(.Timeout)
+
+    assert is_retryable_registration_error(tmr)
+    assert is_retryable_registration_error(unavail)
+    assert is_retryable_registration_error(timeout)
+    assert !is_retryable_registration_error(forbidden)
+    assert !is_retryable_registration_error(malformed)
+}
+
+test "authorization header for agent task signs and verifies ed25519 envelope" {
+    let seed: [u8; 32] = [7u8; 32]
+    let pkcs8_b64 = std.enc.base64_str(ed25519_seed_to_pkcs8_der(seed), .Standard)
+    let key = AgentIdentityKey {
+        agent_runtime_id: "agent-123",
+        private_key_pkcs8_base64: pkcs8_b64.clone(),
+    }
+    let header = authorization_header_for_agent_task_at(key, "task-123", "2026-04-23T00:00:00Z")?
+    assert header.starts_with("AgentAssertion ")
+    let token = header[15..header.len()]
+    let payload_bytes = std.enc.base64_decode_vec(std.bytes.of_str(token), .UrlNoPad)?
+    let payload_str = std.text.from_utf8(payload_bytes)?
+    let env = std.json.decode<AgentAssertionEnvelope>(payload_str)?
+    assert env.agent_runtime_id == "agent-123"
+    assert env.task_id == "task-123"
+    assert env.timestamp == "2026-04-23T00:00:00Z"
+    let sig_bytes = std.enc.base64_decode_vec(std.bytes.of_str(env.signature), .Standard)?
+    let vk = verifying_key_from_private_key_pkcs8_base64(pkcs8_b64)?
+    assert vk.verify(std.bytes.of_str("agent-123:task-123:2026-04-23T00:00:00Z"), sig_bytes)
+}
+
+test "key generation, pkcs8 parsing, ssh encoding, and crypto_box unseal roundtrip" {
+    provide { std.sys.Random.Live } {
+    let km = generate_agent_key_material()?
+    assert km.public_key_ssh.starts_with("ssh-ed25519 ")
+    assert public_key_ssh_from_private_key_pkcs8_base64(km.private_key_pkcs8_base64)? == km.public_key_ssh
+
+    let sk = curve25519_secret_key_from_private_key_pkcs8_base64(km.private_key_pkcs8_base64)?
+    let pk = sk.public_key()
+    let eph_sk: [u8; 32] = [42u8; 32]
+    let key = AgentIdentityKey {
+        agent_runtime_id: "agent-seal",
+        private_key_pkcs8_base64: km.private_key_pkcs8_base64.clone(),
+    }
+    // Test empty, short (<32), boundary (32), and multi-block (>64) plaintexts.
+    for msg in [
+        "",
+        "t",
+        "task_0123456789abcdef0123456789a",
+        "task_0123456789abcdef0123456789ab",
+        "task_0123456789abcdef0123456789abc",
+        "a-much-longer-encrypted-task-identifier-that-spans-multiple-salsa20-blocks-0123456789abcdef-done",
+    ] {
+        let sealed = curve25519_seal_with_ephemeral(pk, eph_sk, std.bytes.of_str(msg))
+        let b64 = std.enc.base64_str(sealed, .Standard)
+        let decrypted = decrypt_task_id_response(key, b64)?
+        assert decrypted == msg
+    }
+    // Corrupted tag must fail.
+    let sealed_bad = curve25519_seal_with_ephemeral(pk, eph_sk, std.bytes.of_str("secret-task"))
+    sealed_bad[35] ^= 1u8
+    assert (try decrypt_task_id_response(key, std.enc.base64_str(sealed_bad, .Standard))) is .Err(_)
+    }
+}
+
+test "decode agent identity jwt reads claims, optional email, and plan aliases" {
+    let jwt1 = jwt_with_payload("{\"iss\":\"https://chatgpt.com/codex-backend/agent-identity\",\"aud\":\"codex-app-server\",\"iat\":1700000000,\"exp\":4000000000,\"agent_runtime_id\":\"agent-runtime-id\",\"agent_private_key\":\"private-key\",\"account_id\":\"account-id\",\"chatgpt_user_id\":\"user-id\",\"email\":\"user@example.com\",\"plan_type\":\"pro\",\"chatgpt_account_is_fedramp\":false}")
+    let c1 = decode_agent_identity_jwt_at(jwt1, .None, 1700000000)?
+    assert c1.email == .Some("user@example.com")
+    assert c1.plan_type == .Known(.Pro)
+    assert !c1.chatgpt_account_is_fedramp
+
+    let jwt2 = jwt_with_payload("{\"iss\":\"https://chatgpt.com/codex-backend/agent-identity\",\"aud\":\"codex-app-server\",\"iat\":1700000000,\"exp\":4000000000,\"agent_runtime_id\":\"agent-runtime-id\",\"agent_private_key\":\"private-key\",\"account_id\":\"account-id\",\"chatgpt_user_id\":\"user-id\",\"plan_type\":\"hc\",\"chatgpt_account_is_fedramp\":true}")
+    let c2 = decode_agent_identity_jwt_at(jwt2, .None, 1700000000)?
+    assert c2.email is .None
+    assert c2.plan_type == .Known(.Enterprise)
+    assert c2.chatgpt_account_is_fedramp
+
+    // Malformed JWT formats rejected
+    assert (try decode_agent_identity_jwt_at("only.two", .None, 1700000000)) is .Err(_)
+    assert (try decode_agent_identity_jwt_at("a.b.c.d", .None, 1700000000)) is .Err(_)
+    assert (try decode_agent_identity_jwt_at(".b.c", .None, 1700000000)) is .Err(_)
+}
+
+test "build_abom formats harness and running location for session sources" {
+    let cli = build_abom(.Cli)
+    assert cli.agent_version == "0.180.0-infinity.1"
+    assert cli.agent_harness_id == "codex-cli"
+    assert cli.running_location == "cli-linux"
+
+    let vsc = build_abom(.VSCode)
+    assert vsc.agent_harness_id == "codex-app"
+    assert vsc.running_location == "vscode-linux"
+
+    let custom = build_abom(.Custom("ci"))
+    assert custom.agent_harness_id == "codex-cli"
+    assert custom.running_location == "ci-linux"
+
+    let guardian = build_abom(.Internal(.Guardian))
+    assert guardian.running_location == "internal_guardian-linux"
+
+    let tid = codex_protocol.ThreadId.from_u128(0, 1)
+    let spawn = build_abom(.SubAgent(.ThreadSpawn {
+        parent_thread_id: tid,
+        depth: 2,
+        agent_path: .None,
+        agent_nickname: .None,
+        agent_role: .None,
+    }))
+    assert spawn.running_location == "subagent_thread_spawn_${tid}_d2-linux"
+}
+
+test "decode agent identity jwt verifies real RS256 signature with JWKS and rejects bad kid, tampered sig, wrong iss, and expiry" {
+    let valid_jwt = "eyJ0eXAiOiJKV1QiLCJhbGciOiJSUzI1NiIsImtpZCI6InRlc3Qta2V5In0.eyJpc3MiOiJodHRwczovL2NoYXRncHQuY29tL2NvZGV4LWJhY2tlbmQvYWdlbnQtaWRlbnRpdHkiLCJhdWQiOiJjb2RleC1hcHAtc2VydmVyIiwiaWF0IjoxNzAwMDAwMDAwLCJleHAiOjQwMDAwMDAwMDAsImFnZW50X3J1bnRpbWVfaWQiOiJhZ2VudC1ydW50aW1lLWlkIiwiYWdlbnRfcHJpdmF0ZV9rZXkiOiJwcml2YXRlLWtleSIsImFjY291bnRfaWQiOiJhY2NvdW50LWlkIiwiY2hhdGdwdF91c2VyX2lkIjoidXNlci1pZCIsImVtYWlsIjoidXNlckBleGFtcGxlLmNvbSIsInBsYW5fdHlwZSI6InBybyIsImNoYXRncHRfYWNjb3VudF9pc19mZWRyYW1wIjpmYWxzZX0.aASVsiV6xau1hcfq2NE_S-SUQTbFk8ESyLKZJWqrdfftFKpisMUr1_j0DvH_OrfXSZghIdQa0DwK0eKGQ0TBO51gJ8mHj07E-jPGYp7w6euwtvgKGgjAdU21W68_L4IPGMCYh0gW0EQS0s04mRa9XTFBRRKjyDHd8-lbDl0DQX4zmndIQJkNHDcNan03It2ZtsA3u0WrbGA2zdub_XhmpDV7Tkp7b6U4NgA6S-ZND3MGBIcR8f3IT4Odj0x_oPsRCp94Fyz_tVN3w8MlEPI2ziKhSoRkAhqD2HCZGtSPLIM90BiLVL5Q25RngijhGbiUyIXapokfGPHtAdz_mNU40Q"
+    let wrong_iss_jwt = "eyJ0eXAiOiJKV1QiLCJhbGciOiJSUzI1NiIsImtpZCI6InRlc3Qta2V5In0.eyJpc3MiOiJodHRwczovL2V2aWwuZXhhbXBsZSIsImF1ZCI6ImNvZGV4LWFwcC1zZXJ2ZXIiLCJpYXQiOjE3MDAwMDAwMDAsImV4cCI6NDAwMDAwMDAwMCwiYWdlbnRfcnVudGltZV9pZCI6ImFnZW50LXJ1bnRpbWUtaWQiLCJhZ2VudF9wcml2YXRlX2tleSI6InByaXZhdGUta2V5IiwiYWNjb3VudF9pZCI6ImFjY291bnQtaWQiLCJjaGF0Z3B0X3VzZXJfaWQiOiJ1c2VyLWlkIiwiZW1haWwiOiJ1c2VyQGV4YW1wbGUuY29tIiwicGxhbl90eXBlIjoicHJvIiwiY2hhdGdwdF9hY2NvdW50X2lzX2ZlZHJhbXAiOmZhbHNlfQ.lk80rQDIgpbrY-cxLRblkPKPXcbao9TDKAGkcva2g4K5Sev44DWYkoFNmxte0c4YIL0gs0zrbE0NXdBqEI3I6-pBdPM5JM9Hoa3uqjVzSHoNx91Pk8TcXGtWKtw0UCg59uX4XlA6CPCoi5SVHoLZtCnL7Fh8vExOoo0KGaaG3SSlszf8ym_7yber3amucBwFpg3TpcsTdF54iD9BktxdypgPdyCll47NE0eeTG27-x0DL8oqwhDqKlwYbfJtQX2tLYbFOsR5metB7Nun317d3YUWKdSb96eXWObcbXMnwHRh5b8yjf9IDaAO-IOldTaBqMG6wxPFeR6bLrchScd3YA"
+
+    let jwks = test_jwks("test-key")
+    let claims = decode_agent_identity_jwt_at(valid_jwt, .Some(jwks.clone()), 1700000000)?
+    assert claims.agent_runtime_id == "agent-runtime-id"
+    assert claims.plan_type == .Known(.Pro)
+    assert claims.email == .Some("user@example.com")
+
+    // Untrusted kid rejected
+    assert (try decode_agent_identity_jwt_at(valid_jwt, .Some(test_jwks("other-key")), 1700000000)) is .Err(_)
+    // Wrong issuer rejected even with valid RSA signature
+    assert (try decode_agent_identity_jwt_at(wrong_iss_jwt, .Some(jwks.clone()), 1700000000)) is .Err(_)
+    // Expired (beyond 60s leeway) rejected, within leeway accepted
+    assert (try decode_agent_identity_jwt_at(valid_jwt, .Some(jwks.clone()), 4000000059)) is .Ok(_)
+    assert (try decode_agent_identity_jwt_at(valid_jwt, .Some(jwks.clone()), 4000000060)) is .Err(_)
+    // Tampered signature rejected
+    let tampered = "${valid_jwt[0..valid_jwt.len() - 1]}A"
+    assert (try decode_agent_identity_jwt_at(tampered, .Some(jwks), 1700000000)) is .Err(_)
+}
+
+priv struct StubHttpState {
+    status: u64
+    body: str
+    last_url: str
+    has_fedramp: bool
+}
+
+priv layer StubAgentHttp(state: std.sync.Shared<std.sync.Mutex<StubHttpState>>): codex_http_client.transport.HttpTransport {
+    fn execute(move req: codex_http_client.transport.Request) -> codex_http_client.transport.Response fails { codex_http_client.http_errors.TransportError } {
+        let fedramp = false
+        for h in req.headers {
+            if std.text.eq_ignore_ascii_case(h.name, "x-openai-fedramp") { fedramp = true }
+        }
+        let pair = state.with_mutex { mut s =>
+            s.last_url = req.url.clone()
+            s.has_fedramp = fedramp
+            (s.status, s.body.clone())
+        }
+        if pair.0 >= 200 && pair.0 < 300 {
+            return codex_http_client.transport.Response {
+                status: pair.0,
+                headers: codex_http_client.request_ids.CodexHeaderMap.default(),
+                body: std.bytes.Bytes.from_vec(std.bytes.of_str(pair.1)),
+            }
+        }
+        fail .Http { status: pair.0, url: .Some(req.url.clone()), headers: .None, body: .Some(pair.1), retry_after: .None }
+    }
+    fn stream(move _req: codex_http_client.transport.Request) -> codex_http_client.transport.LiveStream fails { codex_http_client.http_errors.TransportError } {
+        fail .Build("unused")
+    }
+    fn stream_with_deadline(move _req: codex_http_client.transport.Request, _deadline: Option<u64>) -> codex_http_client.transport.LiveStream fails { codex_http_client.http_errors.TransportError } {
+        fail .Build("unused")
+    }
+}
+
+test "register agent identity, register agent task (plaintext and encrypted), and fetch jwks over HttpTransport" {
+    let stub = std.sync.Shared.new_mutex(StubHttpState {
+        status: 200,
+        body: "{\"agent_runtime_id\":\"ar_123\"}",
+        last_url: "",
+        has_fedramp: false,
+    })
+    defer std.sync.Shared.release_mutex(move stub)
+    provide { std.sys.Clock.Test, std.sys.Random.Live, StubAgentHttp(stub) } {
+        let km = generate_agent_key_material()?
+        let abom = build_abom(.Cli)
+        let runtime_id = register_agent_identity("https://auth.openai.com/api/accounts", "tok", true, km, abom, ["exec"])?
+        assert runtime_id == "ar_123"
+        assert stub.with_mutex { mut s => s.has_fedramp }
+        assert stub.with_mutex { mut s => s.last_url.clone() } == "https://auth.openai.com/api/accounts/v1/agent/register"
+
+        let key = AgentIdentityKey {
+            agent_runtime_id: runtime_id,
+            private_key_pkcs8_base64: km.private_key_pkcs8_base64.clone(),
+        }
+        // Plaintext camelCase taskId
+        stub.with_mutex { mut s => s.body = "{\"taskId\":\"task_plain\"}" }
+        assert register_agent_task("https://auth.openai.com/api/accounts", key)? == "task_plain"
+
+        // Encrypted task id
+        let sk = curve25519_secret_key_from_private_key_pkcs8_base64(km.private_key_pkcs8_base64)?
+        let sealed = curve25519_seal_with_ephemeral(sk.public_key(), [9u8; 32], std.bytes.of_str("task_sealed_42"))
+        let enc_b64 = std.enc.base64_str(sealed, .Standard)
+        stub.with_mutex { mut s => s.body = "{\"encryptedTaskId\":\"${enc_b64}\"}" }
+        assert register_agent_task("https://auth.openai.com/api/accounts", key)? == "task_sealed_42"
+
+        // 503 error returns retryable RegistrationHttp
+        stub.with_mutex { mut s => s.status = 503; s.body = "overloaded" }
+        let err = try register_agent_task("https://auth.openai.com/api/accounts", key)
+        let .Err(reg_err) = move err else { assert false; return }
+        assert is_retryable_registration_error(reg_err)
+
+        // Fetch JWKS
+        stub.with_mutex { mut s => s.status = 200; s.body = std.json.encode(test_jwks("k1")) }
+        let fetched = fetch_agent_identity_jwks("https://chatgpt.com/backend-api")?
+        assert fetched.find("k1") is .Some(_)
+    }
+}

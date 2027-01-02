@@ -1,0 +1,219 @@
+priv const MAX_GIT_METADATA_FILE_BYTES: u64 = 65536
+
+/// A broken pointer marks a project boundary, but cannot supply a trust root.
+@derive(std.Eq)
+pub struct GitCheckout {
+    pub root: @codex-utils-absolute-path@.AbsolutePathBuf
+    pub trust_root: Option<@codex-utils-absolute-path@.AbsolutePathBuf>
+}
+
+priv enum TrustPath {
+    Native(@codex-utils-absolute-path@.AbsolutePathBuf),
+    Uri(@codex-utils-path-uri@.PathUri),
+}
+
+priv fn trust_path_uri(tp: TrustPath) -> Option<@codex-utils-path-uri@.PathUri> {
+    match tp {
+        .Native(path) => {
+            let u = @codex-utils-path-uri@.PathUri.from_abs_path(path) catch { _ => { return .None } }
+            .Some(move u)
+        },
+        .Uri(path) => .Some(path.clone()),
+    }
+}
+
+priv fn trust_path_parent(tp: TrustPath) -> Option<TrustPath> {
+    match tp {
+        .Native(path) => {
+            let p = path.parent()?
+            .Some(.Native(move p))
+        },
+        .Uri(path) => {
+            let p = path.parent()?
+            .Some(.Uri(move p))
+        },
+    }
+}
+
+priv fn trust_path_join(tp: TrustPath, component: str) -> Option<TrustPath> needs { std.sys.Env } {
+    match tp {
+        .Native(path) => .Some(.Native(path.join(component))),
+        .Uri(path) => {
+            let u = path.join(component) catch { _ => { return .None } }
+            .Some(.Uri(move u))
+        },
+    }
+}
+
+/// Find the nearest checkout and validate it in one pass up the directory tree.
+pub fn discover_git_checkout(dir: @codex-utils-absolute-path@.AbsolutePathBuf) -> Option<GitCheckout> needs { @codex-file-system@.ExecutorFileSystem, std.sys.Env } {
+    let .Native(root) = find_checkout(.Native(dir.clone()))? else { return .None }
+    let trust_root: Option<@codex-utils-absolute-path@.AbsolutePathBuf> = match validate_checkout(.Native(root.clone())) {
+        .Some(.Native(tr)) => .Some(move tr),
+        .Some(.Uri(_)) | .None => .None,
+    }
+    .Some(GitCheckout { root, trust_root })
+}
+
+/// Resolve the path that should be used for trust checks (resolving worktrees to the main repo root).
+pub fn resolve_root_git_project_for_trust(cwd: @codex-utils-absolute-path@.AbsolutePathBuf) -> Option<@codex-utils-absolute-path@.AbsolutePathBuf> needs { @codex-file-system@.ExecutorFileSystem, std.sys.Env } {
+    match resolve_root(.Native(cwd.clone()))? {
+        .Native(root) => .Some(move root),
+        .Uri(_) => .None,
+    }
+}
+
+/// Resolve the main repository's trust root using the executor's path convention.
+pub fn resolve_root_git_project_uri_for_trust(cwd: @codex-utils-path-uri@.PathUri) -> Option<@codex-utils-path-uri@.PathUri> needs { @codex-file-system@.ExecutorFileSystem, std.sys.Env } {
+    let root = resolve_root(.Uri(cwd.clone()))?
+    trust_path_uri(root)
+}
+
+priv fn resolve_root(cwd: TrustPath) -> Option<TrustPath> needs { @codex-file-system@.ExecutorFileSystem, std.sys.Env } {
+    let cwd_uri = trust_path_uri(cwd)?
+    let base = match try @codex-file-system@.ExecutorFileSystem.get_metadata(cwd_uri, @codex-file-system@.GetMetadataOptions.default(), .None) {
+        .Ok(meta) => {
+            if meta.is_directory { cwd.clone() } else { trust_path_parent(cwd)? }
+        },
+        .Err(_) => trust_path_parent(cwd)?,
+    }
+    let checkout = find_checkout(base)?
+    validate_checkout(checkout)
+}
+
+priv fn find_checkout(start: TrustPath) -> Option<TrustPath> needs { @codex-file-system@.ExecutorFileSystem, std.sys.Env } {
+    let base = start.clone()
+    loop {
+        let candidate = match base {
+            .Native(path) => {
+                let found = @codex-file-system@.find_nearest_native_ancestor_with_markers(
+                    path,
+                    [".git"],
+                    @codex-file-system@.FindUpErrorPolicy.Ignore,
+                    .None,
+                ) catch { _ => { return .None } }
+                let .Some(p) = found else { return .None }
+                TrustPath.Native(move p)
+            },
+            .Uri(path) => {
+                let found = @codex-file-system@.find_nearest_ancestor_with_markers(
+                    path,
+                    [".git"],
+                    @codex-file-system@.FindUpErrorPolicy.Ignore,
+                    .None,
+                ) catch { _ => { return .None } }
+                let .Some(p) = found else { return .None }
+                TrustPath.Uri(move p)
+            },
+        }
+        let dot_git = trust_path_join(candidate, ".git")?
+        let dot_git_uri = trust_path_uri(dot_git)?
+        let meta = @codex-file-system@.ExecutorFileSystem.get_metadata(dot_git_uri, @codex-file-system@.GetMetadataOptions.default(), .None) catch { _ => {
+            base = trust_path_parent(candidate)?
+            continue
+        } }
+        if !meta.is_directory {
+            return .Some(move candidate)
+        }
+        let head = trust_path_join(dot_git, "HEAD")?
+        let head_uri = trust_path_uri(head)?
+        if (try @codex-file-system@.ExecutorFileSystem.get_metadata(head_uri, @codex-file-system@.GetMetadataOptions.default(), .None)) is .Ok(_) {
+            return .Some(move candidate)
+        }
+        base = trust_path_parent(candidate)?
+    }
+}
+
+priv fn validate_checkout(repo_root: TrustPath) -> Option<TrustPath> needs { @codex-file-system@.ExecutorFileSystem, std.sys.Env } {
+    let dot_git = trust_path_join(repo_root, ".git")?
+    let dot_git_uri = trust_path_uri(dot_git)?
+    let dot_git_meta = @codex-file-system@.ExecutorFileSystem.get_metadata(dot_git_uri, @codex-file-system@.GetMetadataOptions.default(), .None) catch { _ => { return .None } }
+    if dot_git_meta.is_directory {
+        return .Some(repo_root.clone())
+    }
+    if !dot_git_meta.is_file || dot_git_meta.is_symlink || dot_git_meta.size > MAX_GIT_METADATA_FILE_BYTES {
+        return .None
+    }
+
+    let git_dir_uri = read_gitdir_file(dot_git_uri)?
+    let git_dir_path = match repo_root {
+        .Native(_) => {
+            let abs = git_dir_uri.to_abs_path() catch { _ => { return .None } }
+            TrustPath.Native(move abs)
+        },
+        .Uri(_) => TrustPath.Uri(git_dir_uri.clone()),
+    }
+    let git_dir_meta = @codex-file-system@.ExecutorFileSystem.get_metadata(git_dir_uri, @codex-file-system@.GetMetadataOptions.default(), .None) catch { _ => { return .None } }
+    if !git_dir_meta.is_directory || git_dir_meta.is_symlink {
+        return .None
+    }
+
+    let canonical_git_dir_uri = @codex-file-system@.ExecutorFileSystem.canonicalize(git_dir_uri, .None) catch { _ => { return .None } }
+    let worktrees_dir_uri = canonical_git_dir_uri.parent()?
+    if worktrees_dir_uri.basename() != .Some("worktrees") { return .None }
+    let common_dir_uri = worktrees_dir_uri.parent()?
+    let worktree_gitdir_uri = canonical_git_dir_uri.join("gitdir") catch { _ => { return .None } }
+    let commondir_uri = canonical_git_dir_uri.join("commondir") catch { _ => { return .None } }
+
+    let worktree_gitdir_bytes = read_metadata_file(worktree_gitdir_uri)?
+    let worktree_gitdir = trim_ascii_bytes(worktree_gitdir_bytes)
+    if worktree_gitdir.len == 0 { return .None }
+    let worktree_dot_git_uri = canonical_git_dir_uri.join_native_bytes(worktree_gitdir) catch { _ => { return .None } }
+    if worktree_dot_git_uri.basename() != .Some(".git") { return .None }
+
+    let commondir_bytes = read_metadata_file(commondir_uri)?
+    let commondir = trim_ascii_bytes(commondir_bytes)
+    if commondir.len == 0 { return .None }
+    let linked_common_dir_uri = canonical_git_dir_uri.join_native_bytes(commondir) catch { _ => { return .None } }
+    let registered_checkout_uri = worktree_dot_git_uri.parent()?
+    let checkout_uri = trust_path_uri(repo_root)?
+
+    let registered_checkout = @codex-file-system@.ExecutorFileSystem.canonicalize(registered_checkout_uri, .None) catch { _ => { return .None } }
+    let checkout = @codex-file-system@.ExecutorFileSystem.canonicalize(checkout_uri, .None) catch { _ => { return .None } }
+    let linked_common_dir = @codex-file-system@.ExecutorFileSystem.canonicalize(linked_common_dir_uri, .None) catch { _ => { return .None } }
+    if registered_checkout.to_url().text != checkout.to_url().text
+        || linked_common_dir.to_url().text != common_dir_uri.to_url().text {
+        return .None
+    }
+
+    let common_dir = trust_path_parent(trust_path_parent(git_dir_path)?)?
+    let main_root = trust_path_parent(common_dir)?
+    let main_dot_git = trust_path_join(main_root, ".git")?
+    let main_dot_git_uri = trust_path_uri(main_dot_git)?
+    let main_meta = @codex-file-system@.ExecutorFileSystem.get_metadata(main_dot_git_uri, @codex-file-system@.GetMetadataOptions.default(), .None) catch { _ => { return .None } }
+    let main_git_dir_uri = if main_meta.is_directory {
+        move main_dot_git_uri
+    } else {
+        read_gitdir_file(main_dot_git_uri)?
+    }
+    let canon_main_git = @codex-file-system@.ExecutorFileSystem.canonicalize(main_git_dir_uri, .None) catch { _ => { return .None } }
+    if canon_main_git.to_url().text != common_dir_uri.to_url().text {
+        return .None
+    }
+    .Some(move main_root)
+}
+
+priv fn read_gitdir_file(path: @codex-utils-path-uri@.PathUri) -> Option<@codex-utils-path-uri@.PathUri> needs { @codex-file-system@.ExecutorFileSystem } {
+    let contents = read_metadata_file(path)?
+    let trimmed = trim_ascii_bytes(contents)
+    let prefix = str_to_bytes_vec("gitdir:")
+    if !bytes_starts_with(trimmed, prefix) { return .None }
+    let target = trim_ascii_bytes(trimmed[prefix.len()..trimmed.len])
+    if target.len == 0 { return .None }
+    let parent = path.parent()?
+    let joined = parent.join_native_bytes(target) catch { _ => { return .None } }
+    .Some(move joined)
+}
+
+priv fn read_metadata_file(path: @codex-utils-path-uri@.PathUri) -> Option<Vec<u8>> needs { @codex-file-system@.ExecutorFileSystem } {
+    let meta = @codex-file-system@.ExecutorFileSystem.get_metadata(path, @codex-file-system@.GetMetadataOptions.default(), .None) catch { _ => { return .None } }
+    if !meta.is_file || meta.is_symlink || meta.size > MAX_GIT_METADATA_FILE_BYTES {
+        return .None
+    }
+    let bytes = @codex-file-system@.ExecutorFileSystem.read_file(path, @codex-file-system@.ReadFileOptions.default(), .None) catch { _ => { return .None } }
+    if bytes.len() <= MAX_GIT_METADATA_FILE_BYTES {
+        .Some(move bytes)
+    } else {
+        .None
+    }
+}

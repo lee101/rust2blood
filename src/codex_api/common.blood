@@ -1,0 +1,1337 @@
+
+pub const CYBER_FALLBACK_CLIENT_METADATA_KEY: str = "x-codex-cyber-fallback"
+pub const WS_REQUEST_HEADER_TRACEPARENT_CLIENT_METADATA_KEY: str = "ws_request_header_traceparent"
+pub const WS_REQUEST_HEADER_TRACESTATE_CLIENT_METADATA_KEY: str = "ws_request_header_tracestate"
+
+/// Maximum outgoing Responses message size for attaching optional tool observations.
+pub const MAX_RESPONSE_MESSAGE_BYTES: u64 = 15728640
+
+@derive(std.Eq, Copy)
+pub enum Compression {
+    None,
+    Zstd,
+}
+
+pub fn Compression.default() -> Compression { .None }
+
+/// One final serving assessment emitted immediately before the matching output item is done.
+@derive(std.Eq)
+pub struct GuardianAssessment {
+    pub response_id: str
+    pub item_id: str
+    pub requires_review: bool
+}
+
+pub fn parse_guardian_assessment(
+    response_id: Option<str>,
+    metadata: Option<std.json.Value>,
+) -> Option<GuardianAssessment> {
+    let .Some(rid) = response_id else { return .None }
+    let .Some(meta) = metadata else { return .None }
+    let guardian = json_field(meta, "guardian")?
+    let item_id = json_str_field(guardian, "item_id")?
+    let requires_review = json_bool_field(guardian, "requires_review")?
+    if rid.is_empty() || item_id.is_empty() { return .None }
+    .Some(GuardianAssessment {
+        response_id: rid.clone(),
+        item_id: move item_id,
+        requires_review,
+    })
+}
+
+/// Engine measurements for one complete non-shadow call (in nanoseconds for exact parity with Duration).
+@derive(std.Eq, Copy)
+pub struct ResponseEngineDurations {
+    pub ttft_ns: u64
+    pub generation_ns: u64
+}
+
+/// Optional measurements for the identified response. Neither scope requires the other.
+@derive(std.Eq)
+pub struct ResponseEngineTiming {
+    pub response_id: str
+    pub completed: Option<ResponseEngineDurations> = .None
+    pub pre_visible: Option<@codex-protocol@.EngineTiming> = .None
+}
+
+pub struct ResponseEngineTimingTracker {
+    priv response_count: u64 = 0
+    priv completed_count: u64 = 0
+    priv completed: Option<(str, ResponseEngineDurations)> = .None
+    priv pre_visible_count: u64 = 0
+    priv pre_visible: Option<(str, @codex-protocol@.EngineTiming)> = .None
+}
+
+pub fn ResponseEngineTimingTracker.new() -> ResponseEngineTimingTracker {
+    ResponseEngineTimingTracker {}
+}
+
+pub fn ResponseEngineTimingTracker.record_response(mut t: ResponseEngineTimingTracker) {
+    t.response_count += 1
+}
+
+pub fn ResponseEngineTimingTracker.record_timing(
+    mut t: ResponseEngineTimingTracker,
+    move timing: ResponseEngineTiming,
+) {
+    if timing.completed is .Some(completed) {
+        t.completed_count += 1
+        t.completed = .Some((timing.response_id.clone(), completed))
+    }
+    if move timing.pre_visible is .Some(pre_visible) {
+        t.pre_visible_count += 1
+        t.pre_visible = .Some((move timing.response_id, move pre_visible))
+    }
+}
+
+pub fn ResponseEngineTimingTracker.take_for_response(
+    mut t: ResponseEngineTimingTracker,
+    response_id: str,
+) -> Option<ResponseEngineTiming> {
+    let completed: Option<ResponseEngineDurations> = match std.mem.replace(mut t.completed, .None) {
+        .Some((id, timing)) => {
+            if t.response_count == 1 && t.completed_count == 1 && id == response_id {
+                .Some(timing)
+            } else {
+                .None
+            }
+        },
+        .None => .None,
+    }
+    let pre_visible: Option<@codex-protocol@.EngineTiming> = match std.mem.replace(mut t.pre_visible, .None) {
+        .Some((id, timing)) => {
+            if t.pre_visible_count == 1 && id == response_id {
+                .Some(move timing)
+            } else {
+                .None
+            }
+        },
+        .None => .None,
+    }
+    if completed is .None && pre_visible is .None { return .None }
+    .Some(ResponseEngineTiming {
+        response_id: response_id.clone(),
+        completed,
+        pre_visible: move pre_visible,
+    })
+}
+
+priv fn ms_f64_to_ns(ms: f64) -> Option<u64> {
+    if !is_finite_f64(ms) || ms < 0.0 { return .None }
+    let secs = ms / 1000.0
+    if !is_finite_f64(secs) || secs < 0.0 { return .None }
+    let whole_secs = secs.floor()
+    if whole_secs >= 18446744073.0 { return .None }
+    let frac_ns = ((secs - whole_secs) * 1000000000.0).round()
+    let s_u64 = whole_secs.to_u64()
+    let n_u64 = frac_ns.to_u64()
+    if n_u64 >= 1000000000u64 {
+        .Some((s_u64 + 1) * 1000000000u64 + (n_u64 - 1000000000u64))
+    } else {
+        .Some(s_u64 * 1000000000u64 + n_u64)
+    }
+}
+
+priv fn parse_completed_timing(path: std.json.Value) -> Option<ResponseEngineDurations> {
+    if json_str_field(path, "scope") != .Some("response") { return .None }
+    if json_u64_field(path, "num_engine_calls") != .Some(1u64) { return .None }
+    let total_ms = json_f64_field(path, "engine_iapi_total_ms")?
+    let generation_ms = json_f64_field(path, "sampling_and_stream_total_ms")?
+    if !is_finite_f64(total_ms) || !is_finite_f64(generation_ms) || generation_ms < 0.0 || generation_ms > total_ms {
+        return .None
+    }
+    let total_ns = ms_f64_to_ns(total_ms)?
+    let gen_ns = ms_f64_to_ns(generation_ms)?
+    if total_ns < gen_ns { return .None }
+    .Some(ResponseEngineDurations {
+        ttft_ns: total_ns - gen_ns,
+        generation_ns: gen_ns,
+    })
+}
+
+priv fn parse_pre_visible_timing(val: std.json.Value) -> Option<@codex-protocol@.EngineTiming> {
+    let timing = std.json.decode<@codex-protocol@.EngineTiming>(val.encode()) catch { _ => return .None }
+    if timing.version != 1 { return .None }
+    if timing.complete {
+        if timing.num_engine_calls == 0 { return .None }
+        let ttft_ok = match timing.engine_service_ttft_ms {
+            .Some(ms) => is_finite_f64(ms) && ms >= 0.0,
+            .None => false,
+        }
+        let samp_ok = match timing.engine_service_sampling_ms {
+            .Some(ms) => is_finite_f64(ms) && ms >= 0.0,
+            .None => false,
+        }
+        if !ttft_ok || !samp_ok { return .None }
+    }
+    .Some(move timing)
+}
+
+pub fn parse_engine_timing(val: std.json.Value) -> Option<ResponseEngineTiming> {
+    let response_id = json_str_field(val, "response_id")?
+    if response_id.is_empty() { return .None }
+    let completed: Option<ResponseEngineDurations> = match json_field(val, "critical_path") {
+        .Some(cp) => parse_completed_timing(cp),
+        .None => .None,
+    }
+    let pre_visible: Option<@codex-protocol@.EngineTiming> = match json_field(val, "pre_visible_inference") {
+        .Some(pv) => parse_pre_visible_timing(pv),
+        .None => .None,
+    }
+    if completed is .None && pre_visible is .None { return .None }
+    .Some(ResponseEngineTiming {
+        response_id: move response_id,
+        completed,
+        pre_visible: move pre_visible,
+    })
+}
+
+/// Explicit per-request access selection using the Responses API wire values.
+@derive(std.Eq)
+pub struct AccessPrograms {
+    pub cyber: str
+}
+
+pub fn AccessPrograms.from_cyber(program: @codex-protocol@.CyberAccessProgram) -> AccessPrograms {
+    let cyber: str = match program {
+        .Standard => "standard",
+        .DaybreakBlue => "daybreak_blue",
+        .DaybreakRed => "daybreak_red",
+    }
+    AccessPrograms { cyber }
+}
+
+impl std.Json for AccessPrograms {
+    fn to_json(x: Self, mut out: [u8], mut at: u64) {
+        std.json.put(mut out, mut at, "{\"cyber\":")
+        x.cyber.to_json(mut out, mut at)
+        std.json.put(mut out, mut at, "}")
+    }
+    fn from_json(bytes: [u8], mut at: u64) -> Self fails { std.json.Bad } {
+        AccessPrograms.from_json_at(bytes, mut at, 0)?
+    }
+    fn from_json_at(bytes: [u8], mut at: u64, depth: u64) -> Self fails { std.json.Bad } {
+        let v = std.json.Value.from_json_at(bytes, mut at, depth)?
+        let .Some(c) = json_str_field(v, "cyber") else {
+            fail json_bad(at, "AccessPrograms")
+        }
+        AccessPrograms { cyber: move c }
+    }
+    fn absent() -> Self fails { std.json.Bad } { fail json_bad(0, "AccessPrograms") }
+}
+
+/// Canonical input payload for the memory summarize endpoint.
+pub struct MemorySummarizeInput {
+    pub model: str
+    pub raw_memories: Vec<RawMemory>
+    pub reasoning: Option<Reasoning> = .None
+}
+
+impl std.Json for MemorySummarizeInput {
+    fn to_json(x: Self, mut out: [u8], mut at: u64) {
+        std.json.put(mut out, mut at, "{\"model\":")
+        x.model.to_json(mut out, mut at)
+        std.json.put(mut out, mut at, ",\"traces\":")
+        x.raw_memories.to_json(mut out, mut at)
+        if x.reasoning is .Some(r) {
+            std.json.put(mut out, mut at, ",\"reasoning\":")
+            r.to_json(mut out, mut at)
+        }
+        std.json.put(mut out, mut at, "}")
+    }
+    fn from_json(_bytes: [u8], mut _at: u64) -> Self fails { std.json.Bad } {
+        fail json_bad(0, "MemorySummarizeInput")
+    }
+    fn from_json_at(_bytes: [u8], mut _at: u64, _depth: u64) -> Self fails { std.json.Bad } {
+        fail json_bad(0, "MemorySummarizeInput")
+    }
+    fn absent() -> Self fails { std.json.Bad } { fail json_bad(0, "MemorySummarizeInput") }
+}
+
+@derive(std.Json)
+pub struct RawMemory {
+    pub id: str
+    pub metadata: RawMemoryMetadata
+    pub items: Vec<std.json.Value>
+}
+
+@derive(std.Json)
+pub struct RawMemoryMetadata {
+    pub source_path: str
+}
+
+@derive(std.Eq)
+pub struct MemorySummarizeOutput {
+    pub raw_memory: str
+    pub memory_summary: str
+}
+
+@derive(std.Json)
+priv struct IncomingMemorySummarizeOutput {
+    @std.Json(rename: "trace_summary", alias: "raw_memory") raw_memory: str
+    memory_summary: str
+}
+
+impl std.Json for MemorySummarizeOutput {
+    fn to_json(x: Self, mut out: [u8], mut at: u64) {
+        std.json.put(mut out, mut at, "{\"trace_summary\":")
+        x.raw_memory.to_json(mut out, mut at)
+        std.json.put(mut out, mut at, ",\"memory_summary\":")
+        x.memory_summary.to_json(mut out, mut at)
+        std.json.put(mut out, mut at, "}")
+    }
+    fn from_json(bytes: [u8], mut at: u64) -> Self fails { std.json.Bad } {
+        MemorySummarizeOutput.from_json_at(bytes, mut at, 0)?
+    }
+    fn from_json_at(bytes: [u8], mut at: u64, depth: u64) -> Self fails { std.json.Bad } {
+        let raw = IncomingMemorySummarizeOutput.from_json_at(bytes, mut at, depth)?
+        MemorySummarizeOutput { raw_memory: move raw.raw_memory, memory_summary: move raw.memory_summary }
+    }
+    fn absent() -> Self fails { std.json.Bad } { fail json_bad(0, "MemorySummarizeOutput") }
+}
+
+/// The latest server response ID received in this turn.
+@derive(std.Eq)
+pub struct ResponseId {
+    pub value: str
+}
+
+/// A bounded reason for removing a replayed reasoning item from model input.
+@derive(std.Eq, Copy)
+pub enum ReasoningRemovalReason {
+    OrganizationMismatch,
+    EndUserMismatch,
+    ModelMismatch,
+    PrefixMismatch,
+    TurnBoundary,
+    Other,
+}
+
+pub fn ReasoningRemovalReason.all() -> Vec<ReasoningRemovalReason> {
+    [
+        .OrganizationMismatch,
+        .EndUserMismatch,
+        .ModelMismatch,
+        .PrefixMismatch,
+        .TurnBoundary,
+        .Other,
+    ]
+}
+
+pub fn ReasoningRemovalReason.as_str(r: ReasoningRemovalReason) -> str {
+    match r {
+        .OrganizationMismatch => "organization_mismatch",
+        .EndUserMismatch => "end_user_mismatch",
+        .ModelMismatch => "model_mismatch",
+        .PrefixMismatch => "prefix_mismatch",
+        .TurnBoundary => "turn_boundary",
+        .Other => "other",
+    }
+}
+
+pub fn ReasoningRemovalReason.rank(r: ReasoningRemovalReason) -> u64 {
+    match r {
+        .OrganizationMismatch => 0,
+        .EndUserMismatch => 1,
+        .ModelMismatch => 2,
+        .PrefixMismatch => 3,
+        .TurnBoundary => 4,
+        .Other => 5,
+    }
+}
+
+@derive(std.Eq)
+pub struct SafetyBuffering {
+    pub use_cases: Vec<str>
+    pub reasons: Vec<str>
+    pub show_buffering_ui: bool = false
+    pub faster_model: Option<str> = .None
+}
+
+@derive(std.Json)
+priv struct IncomingSafetyBuffering {
+    use_cases: Vec<str>
+    reasons: Vec<str>
+    @std.Json(rename: "retry_model") faster_model: Option<str> = .None
+}
+
+pub fn parse_safety_buffering_value(val: std.json.Value) -> Option<SafetyBuffering> {
+    let raw = std.json.decode<IncomingSafetyBuffering>(val.encode()) catch { _ => return .None }
+    .Some(SafetyBuffering {
+        use_cases: move raw.use_cases,
+        reasons: move raw.reasons,
+        show_buffering_ui: false,
+        faster_model: move raw.faster_model,
+    })
+}
+
+pub enum ResponseEvent {
+    Created {
+        response_id: Option<str>,
+        cyber_access_program: Option<@codex-protocol@.CyberAccessProgram>,
+    },
+    SafetyBuffering(SafetyBuffering),
+    OutputItemDone(@codex-protocol@.ResponseItem),
+    OutputItemAdded(@codex-protocol@.ResponseItem),
+    ServerModel(str),
+    ModelVerifications(Vec<@codex-protocol@.ModelVerification>),
+    TurnModerationMetadata(@codex-protocol@.TurnModerationMetadataEvent),
+    GuardianAssessment(GuardianAssessment),
+    ServerReasoningIncluded(bool),
+    Completed {
+        interrupted: bool,
+        response_id: str,
+        cyber_access_program: Option<@codex-protocol@.CyberAccessProgram>,
+        engine_timing: Option<ResponseEngineTiming>,
+        token_usage: Option<@codex-protocol@.TokenUsage>,
+        usage_metadata: Option<@codex-protocol@.ResponseUsageMetadata>,
+        reasoning_removals: Option<Vec<(ReasoningRemovalReason, i64)>>,
+        end_turn: Option<bool>,
+    },
+    OutputTextDelta(str),
+    ToolCallInputDelta {
+        item_id: str,
+        call_id: Option<str>,
+        delta: str,
+    },
+    ReasoningSummaryDelta {
+        delta: str,
+        summary_index: i64,
+    },
+    ReasoningSummaryDone {
+        item_id: str,
+        text: str,
+        summary_index: i64,
+    },
+    ReasoningContentDelta {
+        delta: str,
+        content_index: i64,
+    },
+    ReasoningSummaryPartAdded {
+        summary_index: i64,
+    },
+    RateLimits(@codex-protocol@.RateLimitSnapshot),
+    ModelsEtag(str),
+    ModelEtag(str),
+}
+
+@derive(std.Eq, Copy)
+pub enum ReasoningContext {
+    Auto,
+    CurrentTurn,
+    AllTurns,
+}
+
+impl std.Json for ReasoningContext {
+    fn to_json(x: Self, mut out: [u8], mut at: u64) {
+        let s: str = match x {
+            .Auto => "auto",
+            .CurrentTurn => "current_turn",
+            .AllTurns => "all_turns",
+        }
+        s.to_json(mut out, mut at)
+    }
+    fn from_json(bytes: [u8], mut at: u64) -> Self fails { std.json.Bad } {
+        ReasoningContext.from_json_at(bytes, mut at, 0)?
+    }
+    fn from_json_at(bytes: [u8], mut at: u64, depth: u64) -> Self fails { std.json.Bad } {
+        let s = std.Json.from_json_at<str>(bytes, mut at, depth)?
+        match s {
+            "auto" => .Auto,
+            "current_turn" => .CurrentTurn,
+            "all_turns" => .AllTurns,
+            _ => fail json_bad(at, "ReasoningContext"),
+        }
+    }
+    fn absent() -> Self fails { std.json.Bad } { fail json_bad(0, "ReasoningContext") }
+}
+
+@derive(std.Eq)
+pub struct Reasoning {
+    pub effort: Option<@codex-protocol@.ReasoningEffort> = .None
+    pub summary: Option<@codex-protocol@.ReasoningSummary> = .None
+    pub context: Option<ReasoningContext> = .None
+}
+
+priv fn serialize_reasoning_effort(
+    effort: @codex-protocol@.ReasoningEffort,
+    mut out: [u8],
+    mut at: u64,
+) {
+    if effort is .Custom(raw) {
+        let parsed_num: Option<u64> = try std.num.parse_u64(raw)
+        if parsed_num is .Some(num) {
+            // Only pure ASCII unsigned integers without leading '+' serialize as u64 in Rust's str::parse::<u64>
+            let all_digits = !raw.is_empty()
+            for i in 0..raw.len() {
+                let b = raw.byte(i)
+                if b < 48 || b > 57 { all_digits = false; break }
+            }
+            if all_digits || (raw.len() > 1 && raw.byte(0) == 43) {
+                num.to_json(mut out, mut at)
+                return
+            }
+        }
+    }
+    effort.to_json(mut out, mut at)
+}
+
+impl std.Json for Reasoning {
+    fn to_json(x: Self, mut out: [u8], mut at: u64) {
+        std.json.put(mut out, mut at, "{")
+        let comma = false
+        if x.effort is .Some(effort) {
+            std.json.put(mut out, mut at, "\"effort\":")
+            serialize_reasoning_effort(effort, mut out, mut at)
+            comma = true
+        }
+        if x.summary is .Some(summary) {
+            if comma { std.json.put(mut out, mut at, ",") }
+            std.json.put(mut out, mut at, "\"summary\":")
+            summary.to_json(mut out, mut at)
+            comma = true
+        }
+        if x.context is .Some(ctx) {
+            if comma { std.json.put(mut out, mut at, ",") }
+            std.json.put(mut out, mut at, "\"context\":")
+            ctx.to_json(mut out, mut at)
+        }
+        std.json.put(mut out, mut at, "}")
+    }
+    fn from_json(_bytes: [u8], mut _at: u64) -> Self fails { std.json.Bad } {
+        fail json_bad(0, "Reasoning")
+    }
+    fn from_json_at(_bytes: [u8], mut _at: u64, _depth: u64) -> Self fails { std.json.Bad } {
+        fail json_bad(0, "Reasoning")
+    }
+    fn absent() -> Self fails { std.json.Bad } { fail json_bad(0, "Reasoning") }
+}
+
+@derive(std.Eq, Copy)
+pub enum ReasoningSummaryDelivery {
+    SequentialCutoff,
+}
+
+impl std.Json for ReasoningSummaryDelivery {
+    fn to_json(x: Self, mut out: [u8], mut at: u64) {
+        match x {
+            .SequentialCutoff => std.json.put(mut out, mut at, "\"sequential_cutoff\""),
+        }
+    }
+    fn from_json(bytes: [u8], mut at: u64) -> Self fails { std.json.Bad } {
+        ReasoningSummaryDelivery.from_json_at(bytes, mut at, 0)?
+    }
+    fn from_json_at(bytes: [u8], mut at: u64, depth: u64) -> Self fails { std.json.Bad } {
+        let s = std.Json.from_json_at<str>(bytes, mut at, depth)?
+        if s == "sequential_cutoff" { return .SequentialCutoff }
+        fail json_bad(at, "ReasoningSummaryDelivery")
+    }
+    fn absent() -> Self fails { std.json.Bad } { fail json_bad(0, "ReasoningSummaryDelivery") }
+}
+
+@derive(std.Eq)
+pub struct StreamOptions {
+    pub reasoning_summary_delivery: ReasoningSummaryDelivery
+}
+
+impl std.Json for StreamOptions {
+    fn to_json(x: Self, mut out: [u8], mut at: u64) {
+        std.json.put(mut out, mut at, "{\"reasoning_summary_delivery\":")
+        x.reasoning_summary_delivery.to_json(mut out, mut at)
+        std.json.put(mut out, mut at, "}")
+    }
+    fn from_json(_bytes: [u8], mut _at: u64) -> Self fails { std.json.Bad } {
+        fail json_bad(0, "StreamOptions")
+    }
+    fn from_json_at(_bytes: [u8], mut _at: u64, _depth: u64) -> Self fails { std.json.Bad } {
+        fail json_bad(0, "StreamOptions")
+    }
+    fn absent() -> Self fails { std.json.Bad } { fail json_bad(0, "StreamOptions") }
+}
+
+@derive(std.Eq, Copy)
+pub enum TextFormatType {
+    JsonSchema,
+}
+
+pub fn TextFormatType.default() -> TextFormatType { .JsonSchema }
+
+impl std.Json for TextFormatType {
+    fn to_json(_x: Self, mut out: [u8], mut at: u64) {
+        std.json.put(mut out, mut at, "\"json_schema\"")
+    }
+    fn from_json(bytes: [u8], mut at: u64) -> Self fails { std.json.Bad } {
+        TextFormatType.from_json_at(bytes, mut at, 0)?
+    }
+    fn from_json_at(bytes: [u8], mut at: u64, depth: u64) -> Self fails { std.json.Bad } {
+        let s = std.Json.from_json_at<str>(bytes, mut at, depth)?
+        if s == "json_schema" { return .JsonSchema }
+        fail json_bad(at, "TextFormatType")
+    }
+    fn absent() -> Self fails { std.json.Bad } { fail json_bad(0, "TextFormatType") }
+}
+
+@derive(std.Eq)
+pub struct TextFormat {
+    pub r#type: TextFormatType = .JsonSchema
+    pub strict: bool = false
+    pub schema: std.json.Value = std.json.Value.Null
+    pub name: str = ""
+}
+
+impl std.Json for TextFormat {
+    fn to_json(x: Self, mut out: [u8], mut at: u64) {
+        std.json.put(mut out, mut at, "{\"type\":")
+        x.r#type.to_json(mut out, mut at)
+        std.json.put(mut out, mut at, ",\"strict\":")
+        x.strict.to_json(mut out, mut at)
+        std.json.put(mut out, mut at, ",\"schema\":")
+        x.schema.to_json(mut out, mut at)
+        std.json.put(mut out, mut at, ",\"name\":")
+        x.name.to_json(mut out, mut at)
+        std.json.put(mut out, mut at, "}")
+    }
+    fn from_json(_bytes: [u8], mut _at: u64) -> Self fails { std.json.Bad } {
+        fail json_bad(0, "TextFormat")
+    }
+    fn from_json_at(_bytes: [u8], mut _at: u64, _depth: u64) -> Self fails { std.json.Bad } {
+        fail json_bad(0, "TextFormat")
+    }
+    fn absent() -> Self fails { std.json.Bad } { fail json_bad(0, "TextFormat") }
+}
+
+@derive(std.Eq, Copy)
+pub enum OpenAiVerbosity {
+    Low,
+    Medium,
+    High,
+}
+
+pub fn OpenAiVerbosity.default() -> OpenAiVerbosity { .Medium }
+
+pub fn OpenAiVerbosity.from_config(v: @codex-protocol@.Verbosity) -> OpenAiVerbosity {
+    match v {
+        .Low => .Low,
+        .Medium => .Medium,
+        .High => .High,
+    }
+}
+
+impl std.Json for OpenAiVerbosity {
+    fn to_json(x: Self, mut out: [u8], mut at: u64) {
+        let s: str = match x {
+            .Low => "low",
+            .Medium => "medium",
+            .High => "high",
+        }
+        s.to_json(mut out, mut at)
+    }
+    fn from_json(bytes: [u8], mut at: u64) -> Self fails { std.json.Bad } {
+        OpenAiVerbosity.from_json_at(bytes, mut at, 0)?
+    }
+    fn from_json_at(bytes: [u8], mut at: u64, depth: u64) -> Self fails { std.json.Bad } {
+        let s = std.Json.from_json_at<str>(bytes, mut at, depth)?
+        match s {
+            "low" => .Low,
+            "medium" => .Medium,
+            "high" => .High,
+            _ => fail json_bad(at, "OpenAiVerbosity"),
+        }
+    }
+    fn absent() -> Self fails { std.json.Bad } { fail json_bad(0, "OpenAiVerbosity") }
+}
+
+@derive(std.Eq)
+pub struct TextControls {
+    pub verbosity: Option<OpenAiVerbosity> = .None
+    pub format: Option<TextFormat> = .None
+}
+
+impl std.Json for TextControls {
+    fn to_json(x: Self, mut out: [u8], mut at: u64) {
+        std.json.put(mut out, mut at, "{")
+        let comma = false
+        if x.verbosity is .Some(v) {
+            std.json.put(mut out, mut at, "\"verbosity\":")
+            v.to_json(mut out, mut at)
+            comma = true
+        }
+        if x.format is .Some(f) {
+            if comma { std.json.put(mut out, mut at, ",") }
+            std.json.put(mut out, mut at, "\"format\":")
+            f.to_json(mut out, mut at)
+        }
+        std.json.put(mut out, mut at, "}")
+    }
+    fn from_json(_bytes: [u8], mut _at: u64) -> Self fails { std.json.Bad } {
+        fail json_bad(0, "TextControls")
+    }
+    fn from_json_at(_bytes: [u8], mut _at: u64, _depth: u64) -> Self fails { std.json.Bad } {
+        fail json_bad(0, "TextControls")
+    }
+    fn absent() -> Self fails { std.json.Bad } { fail json_bad(0, "TextControls") }
+}
+
+pub fn create_text_param_for_request(
+    verbosity: Option<@codex-protocol@.Verbosity>,
+    output_schema: Option<std.json.Value>,
+    output_schema_strict: bool,
+) -> Option<TextControls> {
+    if verbosity is .None && output_schema is .None {
+        return .None
+    }
+    let v: Option<OpenAiVerbosity> = match verbosity {
+        .Some(cfg) => .Some(OpenAiVerbosity.from_config(cfg)),
+        .None => .None,
+    }
+    let fmt: Option<TextFormat> = match output_schema {
+        .Some(schema) => .Some(TextFormat {
+            r#type: .JsonSchema,
+            strict: output_schema_strict,
+            schema: schema.clone(),
+            name: "codex_output_schema",
+        }),
+        .None => .None,
+    }
+    .Some(TextControls { verbosity: v, format: move fmt })
+}
+
+/// Serialized tool definitions for Responses API requests (pre-encoded raw JSON).
+@derive(std.Eq)
+pub struct ResponsesApiTools {
+    pub raw_json: str
+}
+
+pub fn ResponsesApiTools.from_raw_json(move raw_json: str) -> ResponsesApiTools {
+    ResponsesApiTools { raw_json: move raw_json }
+}
+
+pub fn ResponsesApiTools.as_raw_str(t: ResponsesApiTools) -> view str {
+    t.raw_json
+}
+
+impl std.Json for ResponsesApiTools {
+    fn to_json(x: Self, mut out: [u8], mut at: u64) {
+        std.json.put(mut out, mut at, x.raw_json)
+    }
+    fn from_json(_bytes: [u8], mut _at: u64) -> Self fails { std.json.Bad } {
+        fail json_bad(0, "ResponsesApiTools")
+    }
+    fn from_json_at(_bytes: [u8], mut _at: u64, _depth: u64) -> Self fails { std.json.Bad } {
+        fail json_bad(0, "ResponsesApiTools")
+    }
+    fn absent() -> Self fails { std.json.Bad } { fail json_bad(0, "ResponsesApiTools") }
+}
+
+@derive(std.Eq, Copy)
+pub struct PromptCacheOptions {
+    pub ttl: @codex-protocol@.PromptCacheTtl
+}
+
+impl std.Json for PromptCacheOptions {
+    fn to_json(x: Self, mut out: [u8], mut at: u64) {
+        std.json.put(mut out, mut at, "{\"ttl\":")
+        x.ttl.to_json(mut out, mut at)
+        std.json.put(mut out, mut at, "}")
+    }
+    fn from_json(bytes: [u8], mut at: u64) -> Self fails { std.json.Bad } {
+        PromptCacheOptions.from_json_at(bytes, mut at, 0)?
+    }
+    fn from_json_at(bytes: [u8], mut at: u64, depth: u64) -> Self fails { std.json.Bad } {
+        let v = std.json.Value.from_json_at(bytes, mut at, depth)?
+        let .Some(t) = json_field(v, "ttl") else {
+            fail json_bad(at, "PromptCacheOptions")
+        }
+        let ttl = std.json.decode<@codex-protocol@.PromptCacheTtl>(t.encode())?
+        PromptCacheOptions { ttl }
+    }
+    fn absent() -> Self fails { std.json.Bad } { fail json_bad(0, "PromptCacheOptions") }
+}
+
+priv fn write_json_str_map(m: Map<str, str>, mut out: [u8], mut at: u64) {
+    std.json.put(mut out, mut at, "{")
+    let keys = Vec.new<str>()
+    for k in m.keys_view() { keys.push(k.clone()) }
+    let sorted = sort_strings(move keys)
+    for i in 0..sorted.len() {
+        if i > 0 { std.json.put(mut out, mut at, ",") }
+        let k = sorted[i]
+        k.to_json(mut out, mut at)
+        std.json.put(mut out, mut at, ":")
+        let v = m.get_view(k) ?? ""
+        v.to_json(mut out, mut at)
+    }
+    std.json.put(mut out, mut at, "}")
+}
+
+@derive(std.Eq)
+pub struct ResponsesApiRequest {
+    pub model: str
+    pub stream: bool
+    pub service_tier: Option<str> = .None
+    pub input: Vec<@codex-protocol@.ResponseItem>
+    pub tools: Option<ResponsesApiTools> = .None
+    pub tool_choice: str
+    pub parallel_tool_calls: bool
+    pub reasoning: Option<Reasoning> = .None
+    pub store: bool
+    pub stream_options: Option<StreamOptions> = .None
+    pub include: Vec<str>
+    pub prompt_cache_key: Option<str> = .None
+    pub prompt_cache_options: Option<PromptCacheOptions> = .None
+    pub text: Option<TextControls> = .None
+    pub client_metadata: Option<Map<str, str>> = .None
+    pub access_programs: Option<AccessPrograms> = .None
+    pub request_country: @codex-protocol@.RequestCountry = @codex-protocol@.RequestCountry.default()
+}
+
+impl std.Json for ResponsesApiRequest {
+    fn to_json(x: Self, mut out: [u8], mut at: u64) {
+        // Routing fields first, matching Rust declaration order.
+        std.json.put(mut out, mut at, "{\"model\":")
+        x.model.to_json(mut out, mut at)
+        std.json.put(mut out, mut at, ",\"stream\":")
+        x.stream.to_json(mut out, mut at)
+        if x.service_tier is .Some(st) {
+            std.json.put(mut out, mut at, ",\"service_tier\":")
+            st.to_json(mut out, mut at)
+        }
+        std.json.put(mut out, mut at, ",\"input\":")
+        x.input.to_json(mut out, mut at)
+        if x.tools is .Some(t) {
+            std.json.put(mut out, mut at, ",\"tools\":")
+            t.to_json(mut out, mut at)
+        }
+        std.json.put(mut out, mut at, ",\"tool_choice\":")
+        x.tool_choice.to_json(mut out, mut at)
+        std.json.put(mut out, mut at, ",\"parallel_tool_calls\":")
+        x.parallel_tool_calls.to_json(mut out, mut at)
+        std.json.put(mut out, mut at, ",\"reasoning\":")
+        x.reasoning.to_json(mut out, mut at)
+        std.json.put(mut out, mut at, ",\"store\":")
+        x.store.to_json(mut out, mut at)
+        if x.stream_options is .Some(so) {
+            std.json.put(mut out, mut at, ",\"stream_options\":")
+            so.to_json(mut out, mut at)
+        }
+        std.json.put(mut out, mut at, ",\"include\":")
+        x.include.to_json(mut out, mut at)
+        if x.prompt_cache_key is .Some(pck) {
+            std.json.put(mut out, mut at, ",\"prompt_cache_key\":")
+            pck.to_json(mut out, mut at)
+        }
+        if x.prompt_cache_options is .Some(pco) {
+            std.json.put(mut out, mut at, ",\"prompt_cache_options\":")
+            pco.to_json(mut out, mut at)
+        }
+        if x.text is .Some(tc) {
+            std.json.put(mut out, mut at, ",\"text\":")
+            tc.to_json(mut out, mut at)
+        }
+        if x.client_metadata is .Some(cm) {
+            std.json.put(mut out, mut at, ",\"client_metadata\":")
+            write_json_str_map(cm, mut out, mut at)
+        }
+        if x.access_programs is .Some(ap) {
+            std.json.put(mut out, mut at, ",\"access_programs\":")
+            ap.to_json(mut out, mut at)
+        }
+        if !x.request_country.is_omitted() {
+            std.json.put(mut out, mut at, ",\"request_country\":")
+            std.json.put(mut out, mut at, x.request_country.json())
+        }
+        std.json.put(mut out, mut at, "}")
+    }
+    fn from_json(_bytes: [u8], mut _at: u64) -> Self fails { std.json.Bad } {
+        fail json_bad(0, "ResponsesApiRequest")
+    }
+    fn from_json_at(_bytes: [u8], mut _at: u64, _depth: u64) -> Self fails { std.json.Bad } {
+        fail json_bad(0, "ResponsesApiRequest")
+    }
+    fn absent() -> Self fails { std.json.Bad } { fail json_bad(0, "ResponsesApiRequest") }
+}
+
+pub struct ResponseCreateWsRequest {
+    pub model: str
+    pub stream: bool
+    pub service_tier: Option<str> = .None
+    pub previous_response_id: Option<str> = .None
+    pub input: Vec<@codex-protocol@.ResponseItem>
+    pub tool_results: Vec<(u64, u64, @codex-protocol@.ToolResultBody)> = []
+    pub tools: Option<ResponsesApiTools> = .None
+    pub tool_choice: str
+    pub parallel_tool_calls: bool
+    pub reasoning: Option<Reasoning> = .None
+    pub store: bool
+    pub stream_options: Option<StreamOptions> = .None
+    pub include: Vec<str>
+    pub prompt_cache_key: Option<str> = .None
+    pub prompt_cache_options: Option<PromptCacheOptions> = .None
+    pub text: Option<TextControls> = .None
+    pub generate: Option<bool> = .None
+    pub client_metadata: Option<Map<str, str>> = .None
+    pub access_programs: Option<AccessPrograms> = .None
+    pub request_country: @codex-protocol@.RequestCountry = @codex-protocol@.RequestCountry.default()
+}
+
+pub fn ResponseCreateWsRequest.from_api_request(req: ResponsesApiRequest) -> ResponseCreateWsRequest {
+    ResponseCreateWsRequest {
+        model: req.model.clone(),
+        stream: req.stream,
+        service_tier: req.service_tier.clone(),
+        previous_response_id: .None,
+        input: req.input.clone(),
+        tool_results: [],
+        tools: req.tools.clone(),
+        tool_choice: req.tool_choice.clone(),
+        parallel_tool_calls: req.parallel_tool_calls,
+        reasoning: req.reasoning.clone(),
+        store: req.store,
+        stream_options: req.stream_options.clone(),
+        include: req.include.clone(),
+        prompt_cache_key: req.prompt_cache_key.clone(),
+        prompt_cache_options: req.prompt_cache_options,
+        text: req.text.clone(),
+        generate: .None,
+        client_metadata: req.client_metadata.clone(),
+        access_programs: req.access_programs.clone(),
+        request_country: req.request_country.clone(),
+    }
+}
+
+pub enum ResponsesWsRequest {
+    ResponseCreate(ResponseCreateWsRequest),
+}
+
+priv fn write_ws_create_fields(x: ResponseCreateWsRequest, mut out: [u8], mut at: u64) {
+    std.json.put(mut out, mut at, ",\"model\":")
+    x.model.to_json(mut out, mut at)
+    std.json.put(mut out, mut at, ",\"stream\":")
+    x.stream.to_json(mut out, mut at)
+    if x.service_tier is .Some(st) {
+        std.json.put(mut out, mut at, ",\"service_tier\":")
+        st.to_json(mut out, mut at)
+    }
+    if x.previous_response_id is .Some(prev) {
+        std.json.put(mut out, mut at, ",\"previous_response_id\":")
+        prev.to_json(mut out, mut at)
+    }
+    std.json.put(mut out, mut at, ",\"input\":")
+    x.input.to_json(mut out, mut at)
+    if x.tools is .Some(t) {
+        std.json.put(mut out, mut at, ",\"tools\":")
+        t.to_json(mut out, mut at)
+    }
+    std.json.put(mut out, mut at, ",\"tool_choice\":")
+    x.tool_choice.to_json(mut out, mut at)
+    std.json.put(mut out, mut at, ",\"parallel_tool_calls\":")
+    x.parallel_tool_calls.to_json(mut out, mut at)
+    std.json.put(mut out, mut at, ",\"reasoning\":")
+    x.reasoning.to_json(mut out, mut at)
+    std.json.put(mut out, mut at, ",\"store\":")
+    x.store.to_json(mut out, mut at)
+    if x.stream_options is .Some(so) {
+        std.json.put(mut out, mut at, ",\"stream_options\":")
+        so.to_json(mut out, mut at)
+    }
+    std.json.put(mut out, mut at, ",\"include\":")
+    x.include.to_json(mut out, mut at)
+    if x.prompt_cache_key is .Some(pck) {
+        std.json.put(mut out, mut at, ",\"prompt_cache_key\":")
+        pck.to_json(mut out, mut at)
+    }
+    if x.prompt_cache_options is .Some(pco) {
+        std.json.put(mut out, mut at, ",\"prompt_cache_options\":")
+        pco.to_json(mut out, mut at)
+    }
+    if x.text is .Some(tc) {
+        std.json.put(mut out, mut at, ",\"text\":")
+        tc.to_json(mut out, mut at)
+    }
+    if x.generate is .Some(gen) {
+        std.json.put(mut out, mut at, ",\"generate\":")
+        gen.to_json(mut out, mut at)
+    }
+    if x.client_metadata is .Some(cm) {
+        std.json.put(mut out, mut at, ",\"client_metadata\":")
+        write_json_str_map(cm, mut out, mut at)
+    }
+    if x.access_programs is .Some(ap) {
+        std.json.put(mut out, mut at, ",\"access_programs\":")
+        ap.to_json(mut out, mut at)
+    }
+    if !x.request_country.is_omitted() {
+        std.json.put(mut out, mut at, ",\"request_country\":")
+        std.json.put(mut out, mut at, x.request_country.json())
+    }
+}
+
+impl std.Json for ResponsesWsRequest {
+    fn to_json(x: Self, mut out: [u8], mut at: u64) {
+        match x {
+            .ResponseCreate(req) => {
+                std.json.put(mut out, mut at, "{\"type\":\"response.create\"")
+                write_ws_create_fields(req, mut out, mut at)
+                std.json.put(mut out, mut at, "}")
+            },
+        }
+    }
+    fn from_json(_bytes: [u8], mut _at: u64) -> Self fails { std.json.Bad } {
+        fail json_bad(0, "ResponsesWsRequest")
+    }
+    fn from_json_at(_bytes: [u8], mut _at: u64, _depth: u64) -> Self fails { std.json.Bad } {
+        fail json_bad(0, "ResponsesWsRequest")
+    }
+    fn absent() -> Self fails { std.json.Bad } { fail json_bad(0, "ResponsesWsRequest") }
+}
+
+pub fn response_create_client_metadata(
+    client_metadata: Option<Map<str, str>>,
+    trace: Option<@codex-protocol@.W3cTraceContext>,
+) -> Option<Map<str, str>> {
+    let out = match client_metadata {
+        .Some(m) => m.clone(),
+        .None => Map.new<str, str>(),
+    }
+    if trace is .Some(t) {
+        if t.traceparent is .Some(tp) {
+            out.insert(WS_REQUEST_HEADER_TRACEPARENT_CLIENT_METADATA_KEY.clone(), tp.clone())
+        }
+        if t.tracestate is .Some(ts) {
+            out.insert(WS_REQUEST_HEADER_TRACESTATE_CLIENT_METADATA_KEY.clone(), ts.clone())
+        }
+    }
+    if out.is_empty() { .None } else { .Some(move out) }
+}
+
+/// Distinguishes draining a live response from abandoning obsolete work.
+@derive(Copy)
+pub enum ResponseInterrupt {
+    Drain,
+    Cancel { deadline_ns: u64 },
+}
+
+priv struct ResponsesSseDriver {
+    sse: @codex-client@.SseStream
+    treatment: SafetyBufferingTreatment
+    last_server_model: Option<str>
+    refusal: CyberRefusal
+    done: bool
+}
+
+priv struct ChatSseDriver {
+    sse: @codex-client@.SseStream
+    tool_mapping: Map<str, ChatToolIdentity>
+    text: str
+    reasoning: str
+    text_started: bool
+    reasoning_started: bool
+    tool_calls: Vec<ChatToolCallState>
+    tool_index_pos: Map<u64, u64>
+    done: bool
+}
+
+priv struct ResponsesWsDriver {
+    ws: Option<@codex-websocket-client@.WebSocketConnection>
+    slot_ref: std.sync.Shared<std.sync.Mutex<ResponsesWsSlot>>
+    turn_state: Option<std.sync.Shared<std.sync.Mutex<Option<str>>>>
+    connection_reused: bool
+    last_server_model: Option<str>
+    treatment: SafetyBufferingTreatment
+    response_id: Option<str>
+    timing_tracker: ResponseEngineTimingTracker
+    refusal: CyberRefusal
+    received_text: bool
+    done: bool
+}
+
+priv enum ResponseStreamDriver {
+    Buffered,
+    ResponsesSse(ResponsesSseDriver),
+    ChatSse(ChatSseDriver),
+    ResponsesWs(ResponsesWsDriver),
+}
+
+pub struct ResponseStream {
+    pub routing_affinity: Option<@codex-http-client@.cookies.RoutingPin> = .None
+    pub upstream_request_id: Option<str> = .None
+    priv pending: Vec<Result<ResponseEvent, ApiError>>
+    priv pending_at: u64 = 0
+    priv driver: ResponseStreamDriver
+}
+
+pub fn ResponseStream.from_events(
+    move events: Vec<Result<ResponseEvent, ApiError>>,
+    upstream_request_id: Option<str> = .None,
+) -> ResponseStream {
+    ResponseStream {
+        routing_affinity: .None,
+        upstream_request_id: upstream_request_id.clone(),
+        pending: move events,
+        pending_at: 0,
+        driver: .Buffered,
+    }
+}
+
+priv fn close_driver(move driver: ResponseStreamDriver)
+    needs { @codex-http-client@.transport.Driver, std.sys.Net, std.sys.Poll, std.sys.Clock }
+{
+    match move driver {
+        .Buffered => {},
+        .ResponsesSse(d) => {
+            let ResponsesSseDriver { sse, .. } = move d
+            @codex-client@.SseStream.close(move sse)
+        },
+        .ChatSse(d) => {
+            let ChatSseDriver { sse, .. } = move d
+            @codex-client@.SseStream.close(move sse)
+        },
+        .ResponsesWs(d) => {
+            let ResponsesWsDriver { ws, slot_ref, turn_state, .. } = move d
+            if move ws is .Some(conn) {
+                @codex-websocket-client@.WebSocketConnection.abort(move conn)
+            }
+            if move turn_state is .Some(ts) {
+                std.sync.Shared.release_mutex(move ts)
+            }
+            std.sync.Shared.release_mutex_with(move slot_ref) { move slot =>
+                let ResponsesWsSlot { conn, .. } = move slot
+                if move conn is .Some(c) {
+                    @codex-websocket-client@.WebSocketConnection.abort(move c)
+                }
+            }
+        },
+    }
+}
+
+priv fn replace_driver(mut slot: ResponseStreamDriver, move next: ResponseStreamDriver)
+    needs { @codex-http-client@.transport.Driver, std.sys.Net, std.sys.Poll, std.sys.Clock }
+{
+    let old = std.mem.replace(mut slot, move next)
+    close_driver(move old)
+}
+
+pub fn ResponseStream.next(mut s: ResponseStream) -> Option<Result<ResponseEvent, ApiError>>
+    needs { @codex-http-client@.transport.Driver, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.tasks.Tasks }
+{
+    loop {
+        if s.pending_at < s.pending.len() {
+            let item = std.mem.replace(mut s.pending[s.pending_at], .Err(.Stream("")))
+            s.pending_at += 1
+            if s.pending_at == s.pending.len() {
+                s.pending.clear()
+                s.pending_at = 0
+            }
+            return .Some(move item)
+        }
+        let driver = std.mem.replace(mut s.driver, .Buffered)
+        match move driver {
+            .Buffered => return .None,
+            .ResponsesSse(d) => {
+                let more = step_responses_sse_driver(mut d, mut s.pending)
+                replace_driver(mut s.driver, .ResponsesSse(move d))
+                if !more && s.pending.is_empty() { return .None }
+            },
+            .ChatSse(d) => {
+                let more = step_chat_sse_driver(mut d, mut s.pending)
+                replace_driver(mut s.driver, .ChatSse(move d))
+                if !more && s.pending.is_empty() { return .None }
+            },
+            .ResponsesWs(d) => {
+                let more = step_responses_ws_driver(mut d, mut s.pending)
+                replace_driver(mut s.driver, .ResponsesWs(move d))
+                if !more && s.pending.is_empty() { return .None }
+            },
+        }
+    }
+}
+
+pub fn ResponseStream.close(move s: ResponseStream)
+    needs { @codex-http-client@.transport.Driver, std.sys.Net, std.sys.Poll, std.sys.Clock }
+{
+    let ResponseStream { driver, .. } = move s
+    close_driver(move driver)
+}
+
+// --- Exact byte-preserving JSON scanner for `with_tool_results` ---
+
+priv fn skip_json_ws(s: str, mut at: u64) {
+    while at < s.len() {
+        let b = s.byte(at)
+        if b == 32 || b == 9 || b == 10 || b == 13 { at += 1 } else { break }
+    }
+}
+
+priv fn skip_json_string(s: str, start: u64) -> Option<u64> {
+    let at = start
+    if at >= s.len() || s.byte(at) != 34 { return .None }
+    at += 1
+    while at < s.len() {
+        let b = s.byte(at)
+        if b == 92 {
+            at += 2
+            if at > s.len() { return .None }
+        } else if b == 34 {
+            return .Some(at + 1)
+        } else {
+            at += 1
+        }
+    }
+    .None
+}
+
+priv fn skip_json_value(s: str, start: u64) -> Option<u64> {
+    let at = start
+    skip_json_ws(s, mut at)
+    if at >= s.len() { return .None }
+    let b = s.byte(at)
+    if b == 34 {
+        return skip_json_string(s, at)
+    }
+    if b == 123 || b == 91 {
+        let depth: u64 = 1
+        at += 1
+        while at < s.len() && depth > 0 {
+            let c = s.byte(at)
+            if c == 34 {
+                at = skip_json_string(s, at)?
+            } else if c == 123 || c == 91 {
+                depth += 1
+                at += 1
+            } else if c == 125 || c == 93 {
+                depth -= 1
+                at += 1
+            } else {
+                at += 1
+            }
+        }
+        if depth != 0 { return .None }
+        return .Some(at)
+    }
+    // Primitive (number, true, false, null)
+    while at < s.len() {
+        let c = s.byte(at)
+        if c == 32 || c == 9 || c == 10 || c == 13 || c == 44 || c == 125 || c == 93 { break }
+        at += 1
+    }
+    .Some(at)
+}
+
+priv fn parse_json_key_span(s: str, start: u64) -> Option<(str, u64)> {
+    let at = start
+    skip_json_ws(s, mut at)
+    let end = skip_json_string(s, at)?
+    let decoded = std.json.decode<str>(s[at..end]) catch { _ => return .None }
+    .Some((move decoded, end))
+}
+
+priv fn scan_object_field_span(s: str, obj_start: u64, obj_end: u64, target_key: str) -> Option<(u64, u64)> {
+    let at = obj_start
+    skip_json_ws(s, mut at)
+    if at >= obj_end || s.byte(at) != 123 { return .None }
+    at += 1
+    loop {
+        skip_json_ws(s, mut at)
+        if at >= obj_end { return .None }
+        if s.byte(at) == 125 { return .None }
+        let (key, next_at) = parse_json_key_span(s, at)?
+        at = next_at
+        skip_json_ws(s, mut at)
+        if at >= obj_end || s.byte(at) != 58 { return .None }
+        at += 1
+        skip_json_ws(s, mut at)
+        let val_start = at
+        let val_end = skip_json_value(s, at)?
+        if key == target_key {
+            return .Some((val_start, val_end))
+        }
+        at = val_end
+        skip_json_ws(s, mut at)
+        if at < obj_end && s.byte(at) == 44 {
+            at += 1
+        } else {
+            break
+        }
+    }
+    .None
+}
+
+priv fn scan_array_spans(s: str, arr_start: u64, arr_end: u64) -> Option<Vec<(u64, u64)>> {
+    let at = arr_start
+    skip_json_ws(s, mut at)
+    if at >= arr_end || s.byte(at) != 91 { return .None }
+    at += 1
+    let spans = Vec.new<(u64, u64)>()
+    skip_json_ws(s, mut at)
+    if at < arr_end && s.byte(at) == 93 { return .Some(move spans) }
+    loop {
+        skip_json_ws(s, mut at)
+        if at >= arr_end { return .None }
+        let elem_start = at
+        let elem_end = skip_json_value(s, at)?
+        spans.push((elem_start, elem_end))
+        at = elem_end
+        skip_json_ws(s, mut at)
+        if at < arr_end && s.byte(at) == 44 {
+            at += 1
+        } else if at < arr_end && s.byte(at) == 93 {
+            break
+        } else {
+            return .None
+        }
+    }
+    .Some(move spans)
+}
+
+/// Adds authorized connector results to selected `executed_tool_calls` rows without re-encoding
+/// the ordinary request, preserving routing field order, tool schemas, and unrelated inputs.
+pub fn with_tool_results(
+    json: str,
+    results: Vec<(u64, u64, @codex-protocol@.ToolResultBody)>,
+) -> Option<str> {
+    if json.len() > MAX_RESPONSE_MESSAGE_BYTES { return .None }
+    let remaining = MAX_RESPONSE_MESSAGE_BYTES - json.len()
+    if results.is_empty() || remaining == 0 { return .None }
+    // Validate JSON top-level structure and extract `input` array element spans.
+    let (input_start, input_end) = scan_object_field_span(json, 0, json.len(), "input")?
+    let input_spans = scan_array_spans(json, input_start, input_end)?
+
+    let enriched = std.text.with_capacity(json.len() + 256)
+    let cursor: u64 = 0
+    let field = ",\"tool_result\":"
+    let call_id_field = ",\"tool_result_call_id\":"
+
+    for entry in results {
+        let (item_idx, call_idx, body) = entry
+        if item_idx >= input_spans.len() { return .None }
+        let (item_s, item_e) = input_spans[item_idx]
+        let (meta_s, meta_e) = scan_object_field_span(json, item_s, item_e, "internal_chat_message_metadata_passthrough")?
+        let (calls_s, calls_e) = scan_object_field_span(json, meta_s, meta_e, "executed_tool_calls")?
+        let call_spans = scan_array_spans(json, calls_s, calls_e)?
+        if call_idx >= call_spans.len() { return .None }
+        let (row_s, row_e) = call_spans[call_idx]
+        if row_e < row_s + 2 || json.byte(row_s) != 123 || json.byte(row_e - 1) != 125 {
+            return .None
+        }
+        // Native ExecutedToolCall rows always contain name and arguments (non-empty interior).
+        if row_e - row_s == 2 { return .None }
+        let close = row_e - 1
+        if close <= cursor { return .None }
+        let nested_id = body.nested_call_id_json()
+        let call_id_field_bytes: u64 = if nested_id is .Some(_) { call_id_field.len() } else { 0 }
+        let needed = field.len() + body.compact_bytes() + call_id_field_bytes
+        if needed > remaining { continue }
+        enriched.push(json[cursor..close])
+        enriched.push(field)
+        enriched.push(body.as_json())
+        if nested_id is .Some(id) {
+            enriched.push(call_id_field)
+            enriched.push(id)
+        }
+        cursor = close
+        remaining -= needed
+    }
+    if enriched.is_empty() { return .None }
+    enriched.push(json[cursor..json.len()])
+    .Some(move enriched)
+}

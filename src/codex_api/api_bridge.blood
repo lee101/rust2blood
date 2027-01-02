@@ -1,0 +1,373 @@
+
+priv const INVALID_PROMPT_ERROR_CODE: str = "invalid_prompt"
+priv const INVALID_PROMPT_FALLBACK_MESSAGE: str = "Invalid request."
+priv const BIO_POLICY_ERROR_CODE: str = "bio_policy"
+priv const BIO_POLICY_FALLBACK_MESSAGE: str = "This content was flagged for possible biological risk."
+priv const MISALIGNMENT_POLICY_VIOLATION_ERROR_CODE: str = "misalignment_policy_violation"
+priv const MISALIGNMENT_POLICY_VIOLATION_FALLBACK_MESSAGE: str =
+    "This request was blocked due to a misalignment policy violation."
+priv const CLOUDFLARE_BLOCKED_MESSAGE: str =
+    "Access blocked by Cloudflare. This usually happens when connecting from a restricted region"
+
+pub fn api_error_user_message(status: u16, body: str) -> Option<str> {
+    if status == 403 && body.contains("Cloudflare") && body.contains("blocked") {
+        .Some("${CLOUDFLARE_BLOCKED_MESSAGE} (status ${format_status_code(status)})")
+    } else {
+        .None
+    }
+}
+
+priv fn extract_x_error_json_code(
+    headers: @codex-http-client@.request_ids.CodexHeaderMap,
+) -> Option<str> {
+    let encoded = headers.encoded_error_json()?
+    let decoded = std.enc.base64_decode_vec(encoded, .Standard) catch { _ => return .None }
+    let text = std.text.from_utf8(decoded) catch { _ => return .None }
+    let parsed = std.json.Value.parse(text) catch { _ => return .None }
+    let err = json_field(parsed, "error")?
+    json_str_field(err, "code")
+}
+
+priv fn json_pointer_str(root: std.json.Value, k1: str, k2: str) -> Option<str> {
+    let obj = json_field(root, k1)?
+    json_str_field(obj, k2)
+}
+
+@derive(std.Json)
+priv struct UsageLimitMetadata {
+    plan_type: Option<@codex-protocol@.AuthPlanType> = .None
+    resets_at: Option<i64> = .None
+    limit_window_minutes: Option<std.json.Value> = .None
+}
+
+priv fn timestamp_from_secs(seconds: i64) -> Option<@codex-protocol@.UtcTimestamp> {
+    // Match DateTime::<Utc>::from_timestamp bounds safely within i64 nanoseconds.
+    if seconds < -9223372036i64 || seconds > 9223372036i64 { return .None }
+    .Some(@codex-protocol@.UtcTimestamp { ns: seconds * 1000000000i64 })
+}
+
+priv fn route_err_to_request_failure(
+    move err: @codex-http-client@.http_errors.RouteAwareRequestError,
+) -> @codex-http-client@.http_errors.RequestFailure {
+    match move err {
+        .Request(r) => move r,
+        .Route(msg) => @codex-http-client@.http_errors.RequestFailure { url: .None, reason: move msg, connect: true, timeout: false },
+        .Build(msg) => @codex-http-client@.http_errors.RequestFailure { url: .None, reason: move msg, connect: true, timeout: false },
+        .UnsupportedRedirectScheme(s) => @codex-http-client@.http_errors.RequestFailure { url: .None, reason: "unsupported redirect scheme: ${s}", connect: true, timeout: false },
+        .TooManyRedirects => @codex-http-client@.http_errors.RequestFailure { url: .None, reason: "too many redirects", connect: true, timeout: false },
+        .Timeout => @codex-http-client@.http_errors.RequestFailure { url: .None, reason: "timeout", connect: false, timeout: true },
+        .Policy(denied) => @codex-http-client@.http_errors.RequestFailure { url: .None, reason: std.text.show(denied), connect: false, timeout: false },
+    }
+}
+
+pub fn map_api_error(move err: ApiError) -> @codex-protocol@.CodexErr {
+    let retry_after: Option<@codex-http-client@.retry_after.RetryAfter> = match err {
+        .Retryable { retry_after: ra, .. } => ra.clone(),
+        .RateLimitExceeded { retry_after: ra, .. } => ra.clone(),
+        .ServerOverloaded { retry_after: ra } => ra.clone(),
+        .PolicyCapacityUnavailable { retry_after: ra } => ra.clone(),
+        .Transport(.Http { retry_after: ra, .. }) => ra.clone(),
+        _ => .None,
+    }
+    let mapped = map_api_error_details(move err)
+    match move retry_after {
+        .Some(ra) => mapped.with_retry_after(move ra),
+        .None => move mapped,
+    }
+}
+
+priv fn map_api_error_details(move err: ApiError) -> @codex-protocol@.CodexErr {
+    match move err {
+        .ContextWindowExceeded => @codex-protocol@.CodexErr.ContextWindowExceeded(),
+        .SpendLimitExceeded(scope) => @codex-protocol@.CodexErr.new(.APISpendLimitExceeded(scope)),
+        .QuotaExceeded => @codex-protocol@.CodexErr.QuotaExceeded(),
+        .UsageNotIncluded => @codex-protocol@.CodexErr.UsageNotIncluded(),
+        .SessionBudgetExceeded => @codex-protocol@.CodexErr.SessionBudgetExceeded(),
+        .Retryable { message, .. } => @codex-protocol@.CodexErr.Stream(move message),
+        .RateLimitExceeded { message, .. } => @codex-protocol@.CodexErr.new(.RateLimitExceeded(move message)),
+        .Stream(msg) => @codex-protocol@.CodexErr.Stream(move msg),
+        .WebsocketMessageTooLarge => @codex-protocol@.CodexErr.new(.WebsocketMessageTooLarge),
+        .ContentFilter => @codex-protocol@.CodexErr.new(.ContentFilter),
+        .ResponseIncomplete(inc) => @codex-protocol@.CodexErr.new(.ResponseIncomplete(move inc)),
+        .ServerOverloaded { .. } => @codex-protocol@.CodexErr.ServerOverloaded(),
+        .PolicyCapacityUnavailable { .. } => @codex-protocol@.CodexErr.new(.PolicyCapacityUnavailable),
+        .FlexUnavailable => @codex-protocol@.CodexErr.new(.FlexUnavailable),
+        .Api { status, message } => {
+            let user_message = api_error_user_message(status, message)
+            @codex-protocol@.CodexErr.UnexpectedStatus(@codex-protocol@.UnexpectedResponseError {
+                status,
+                body: move message,
+                user_message: move user_message,
+                url: .None,
+                cf_ray: .None,
+                request_id: .None,
+                identity_authorization_error: .None,
+                identity_error_code: .None,
+            })
+        },
+        .InvalidRequest { message } => @codex-protocol@.CodexErr.InvalidRequest(move message),
+        .AccessProgramNotEnabled { message } => @codex-protocol@.CodexErr.new(.AccessProgramNotEnabled(.Stream(move message))),
+        .StrongSessionRequired { message } => @codex-protocol@.CodexErr.new(.StrongSessionRequired(.Stream(move message))),
+        .InvalidAudioInput { message, kind } => @codex-protocol@.CodexErr.new(.InvalidAudioInput { message: move message, kind }),
+        .ModelNotFound { message, status, subreason } => @codex-protocol@.CodexErr.new(.ModelNotFound { message: move message, status }).with_subreason(subreason),
+        .InvalidPrompt { message } => @codex-protocol@.CodexErr.new(.InvalidPrompt { message: move message }),
+        .InferenceHookDenied { message } => @codex-protocol@.CodexErr.new(.InferenceHookDenied { message: move message }),
+        .ContentPolicyViolation { message, status } => @codex-protocol@.CodexErr.new(.ContentPolicyViolation { message: move message, status }),
+        .CyberPolicy { message, context } => @codex-protocol@.CodexErr.new(.CyberPolicy { message: move message, context: move context }),
+        .BioPolicy { message } => @codex-protocol@.CodexErr.new(.BioPolicy { message: move message }),
+        .MisalignmentPolicyViolation { message, misalignment } => @codex-protocol@.CodexErr.new(.MisalignmentPolicyViolation { message: move message, misalignment: move misalignment }),
+        .RateLimit(msg) => @codex-protocol@.CodexErr.Stream(move msg),
+        .Transport(transport) => map_transport_error(move transport),
+    }
+}
+
+priv fn map_transport_error(
+    move transport: @codex-http-client@.http_errors.TransportError,
+) -> @codex-protocol@.CodexErr {
+    match move transport {
+        .Http { status: status_u64, url, headers, body, .. } => {
+            let status = status_u64.to_u16()
+            let body_text = body ?? ""
+            let parsed_body: Option<std.json.Value> = try std.json.Value.parse(body_text)
+            let provider_error: Option<std.json.Value> = match parsed_body {
+                .Some(b) => json_field(b, "error"),
+                .None => .None,
+            }
+            if parsed_body is .Some(b) {
+                if parse_http_provider_error(b, status) is .Some(api_err) {
+                    return map_api_error_details(move api_err)
+                }
+            }
+
+            if status == 503 && provider_error is .Some(err) {
+                match json_str_field(err, "code") {
+                    .Some("policy_capacity_unavailable") => return @codex-protocol@.CodexErr.new(.PolicyCapacityUnavailable),
+                    .Some("server_is_overloaded") => return @codex-protocol@.CodexErr.ServerOverloaded(),
+                    .Some("slow_down") => {
+                        let msg = json_str_field(err, "message") ?? ""
+                        return @codex-protocol@.CodexErr.new(.RateLimitExceeded(move msg))
+                    },
+                    _ => {},
+                }
+            }
+
+            if (status == 400 || status == 403) && provider_error is .Some(err) {
+                if json_str_field(err, "code") == .Some(MISALIGNMENT_POLICY_VIOLATION_ERROR_CODE) {
+                    let message: str = match json_str_field(err, "message") {
+                        .Some(m) => if !trim_str(m).is_empty() { move m } else { MISALIGNMENT_POLICY_VIOLATION_FALLBACK_MESSAGE },
+                        .None => MISALIGNMENT_POLICY_VIOLATION_FALLBACK_MESSAGE,
+                    }
+                    let misalignment: Option<@codex-protocol@.MisalignmentErrorDetails> = match json_field(err, "misalignment") {
+                        .Some(d) => try std.json.decode<@codex-protocol@.MisalignmentErrorDetails>(d.encode()),
+                        .None => .None,
+                    }
+                    return @codex-protocol@.CodexErr.new(.MisalignmentPolicyViolation {
+                        message: move message,
+                        misalignment: move misalignment,
+                    })
+                }
+            }
+
+            if status == 400 {
+                if provider_error is .Some(err) {
+                    if json_str_field(err, "code") is .Some(code) {
+                        if code == BIO_POLICY_ERROR_CODE || code == INVALID_PROMPT_ERROR_CODE {
+                            let fallback_msg = if code == BIO_POLICY_ERROR_CODE {
+                                BIO_POLICY_FALLBACK_MESSAGE
+                            } else {
+                                INVALID_PROMPT_FALLBACK_MESSAGE
+                            }
+                            let message: str = match json_str_field(err, "message") {
+                                .Some(m) => if !trim_str(m).is_empty() { move m } else { fallback_msg },
+                                .None => fallback_msg,
+                            }
+                            if code == BIO_POLICY_ERROR_CODE {
+                                return @codex-protocol@.CodexErr.new(.BioPolicy { message: move message })
+                            } else {
+                                return @codex-protocol@.CodexErr.new(.InvalidPrompt { message: move message })
+                            }
+                        }
+                    }
+                }
+                if body_text.contains("The image data you provided does not represent a valid image") {
+                    return @codex-protocol@.CodexErr.InvalidImageRequest()
+                }
+                let subreason: Option<@codex-protocol@.CodexErrorSubreason> = match provider_error {
+                    .Some(err) => {
+                        if json_str_field(err, "type") == .Some("invalid_request_error")
+                            && json_str_field(err, "code") == .Some("unsupported_value")
+                        {
+                            .Some(.UnsupportedValue)
+                        } else {
+                            .None
+                        }
+                    },
+                    .None => .None,
+                }
+                return @codex-protocol@.CodexErr.InvalidRequest(move body_text).with_subreason(subreason)
+            } else if status == 500 {
+                return @codex-protocol@.CodexErr.InternalServerError()
+            } else if status == 429 {
+                let code: Option<str> = match provider_error {
+                    .Some(err) => json_str_field(err, "code"),
+                    .None => .None,
+                }
+                if provider_error is .Some(err) {
+                    let error_type = json_str_field(err, "type")
+                    if error_type == .Some("usage_limit_reached") {
+                        let limit_id: Option<str> = match headers {
+                            .Some(h) => h.active_limit(),
+                            .None => .None,
+                        }
+                        let reached_type: Option<@codex-protocol@.RateLimitReachedType> = match headers {
+                            .Some(h) => parse_rate_limit_reached_type(h),
+                            .None => .None,
+                        }
+                        let rate_limits: Option<@codex-protocol@.RateLimitSnapshot> = match headers {
+                            .Some(h) => match parse_rate_limit_for_limit(h, limit_id) {
+                                .Some(snap) => {
+                                    snap.rate_limit_reached_type = reached_type
+                                    .Some(move snap)
+                                },
+                                .None => .None,
+                            },
+                            .None => .None,
+                        }
+                        if code == .Some("spend_limit_reached") {
+                            let message: str = match json_str_field(err, "message") {
+                                .Some(m) => if !trim_str(m).is_empty() { move m } else { "You've reached your spend limit. Contact your administrator for more access." },
+                                .None => "You've reached your spend limit. Contact your administrator for more access.",
+                            }
+                            let filtered_rl: Option<@codex-protocol@.RateLimitSnapshot> = match move rate_limits {
+                                .Some(snap) => {
+                                    if has_rate_limit_data(snap) || snap.rate_limit_reached_type is .Some(_) {
+                                        .Some(move snap)
+                                    } else {
+                                        .None
+                                    }
+                                },
+                                .None => .None,
+                            }
+                            return @codex-protocol@.CodexErr.new(.GatewaySpendLimitExceeded {
+                                message: move message,
+                                rate_limits: move filtered_rl,
+                            })
+                        }
+                        if (try std.json.decode<UsageLimitMetadata>(err.encode())) is .Ok(usage) {
+                            let resets_at: Option<@codex-protocol@.UtcTimestamp> = match usage.resets_at {
+                                .Some(secs) => timestamp_from_secs(secs),
+                                .None => .None,
+                            }
+                            let limit_window_minutes: Option<u16> = match usage.limit_window_minutes {
+                                .Some(val) => match val.as_u64() {
+                                    .Some(mins) => if mins <= 65535 { .Some(mins.to_u16()) } else { .None },
+                                    .None => .None,
+                                },
+                                .None => .None,
+                            }
+                            let promo_message: Option<str> = match headers {
+                                .Some(h) => parse_promo_message(h),
+                                .None => .None,
+                            }
+                            return @codex-protocol@.CodexErr.UsageLimitReached(@codex-protocol@.UsageLimitReachedError {
+                                plan_type: move usage.plan_type,
+                                resets_at,
+                                limit_window_minutes,
+                                rate_limits: move rate_limits,
+                                promo_message: move promo_message,
+                                rate_limit_reached_type: reached_type,
+                            })
+                        }
+                    } else if error_type == .Some("usage_not_included") {
+                        return @codex-protocol@.CodexErr.UsageNotIncluded()
+                    } else if error_type == .Some("insufficient_quota")
+                        || code == .Some("insufficient_quota")
+                        || code == .Some("credit_balance_exhausted")
+                        || code == .Some("organization_usage_limit_exceeded")
+                    {
+                        return @codex-protocol@.CodexErr.QuotaExceeded()
+                    }
+                }
+                let subreason: Option<@codex-protocol@.CodexErrorSubreason> = if code == .Some("route_rate_limit_exceeded") {
+                    .Some(.RouteRateLimitExceeded)
+                } else {
+                    .None
+                }
+                let request_id: Option<str> = match headers {
+                    .Some(h) => match h.preferred_request_id() {
+                        .Some(id) => .Some(move id),
+                        .None => h.cf_ray(),
+                    },
+                    .None => .None,
+                }
+                return @codex-protocol@.CodexErr.RetryLimit(@codex-protocol@.RetryLimitReachedError {
+                    status,
+                    request_id: move request_id,
+                }).with_subreason(subreason)
+            } else {
+                let cf_ray: Option<str> = match headers { .Some(h) => h.cf_ray(), .None => .None }
+                let request_id: Option<str> = match headers { .Some(h) => h.preferred_request_id(), .None => .None }
+                let auth_err: Option<str> = match headers { .Some(h) => h.authorization_error(), .None => .None }
+                let id_err_code: Option<str> = match headers { .Some(h) => extract_x_error_json_code(h), .None => .None }
+                let response = @codex-protocol@.UnexpectedResponseError {
+                    status,
+                    user_message: api_error_user_message(status, body_text),
+                    body: move body_text,
+                    url: move url,
+                    cf_ray: move cf_ray,
+                    request_id: move request_id,
+                    identity_authorization_error: move auth_err,
+                    identity_error_code: id_err_code.clone(),
+                }
+                let body_code: Option<str> = match parsed_body {
+                    .Some(b) => match json_pointer_str(b, "detail", "code") {
+                        .Some(c) => .Some(move c),
+                        .None => json_pointer_str(b, "error", "code"),
+                    },
+                    .None => .None,
+                }
+                let effective_code: Option<str> = match body_code {
+                    .Some(c) => .Some(c.clone()),
+                    .None => id_err_code.clone(),
+                }
+                if status == 403 {
+                    match effective_code {
+                        .Some("invalid_workspace_selected") | .Some("codex_workspace_access_denied") => {
+                            return @codex-protocol@.CodexErr.new(.WorkspaceAccessDenied(move response))
+                        },
+                        .Some("daybreak_red_strong_session_required") => {
+                            let extracted = response.extract_error_message() ?? STRONG_SESSION_GUIDANCE
+                            response.user_message = .Some(move extracted)
+                            return @codex-protocol@.CodexErr.new(.StrongSessionRequired(.Http(move response)))
+                        },
+                        .Some("access_program_not_enabled") => {
+                            return @codex-protocol@.CodexErr.new(.AccessProgramNotEnabled(.Http(move response)))
+                        },
+                        .Some("request_authorization_denied") => {
+                            if body_code is .Some(_) {
+                                return @codex-protocol@.CodexErr.UnexpectedStatus(move response)
+                                    .with_subreason(.Some(.RequestAuthorizationDenied))
+                            }
+                        },
+                        _ => {},
+                    }
+                }
+                return @codex-protocol@.CodexErr.UnexpectedStatus(move response)
+            }
+        },
+        .RetryLimit => @codex-protocol@.CodexErr.RetryLimit(@codex-protocol@.RetryLimitReachedError {
+            status: 500,
+            request_id: .None,
+        }),
+        .Timeout => @codex-protocol@.CodexErr.RequestTimeout(),
+        .Policy(denied) => @codex-protocol@.CodexErr.Fatal(std.text.show(denied)),
+        .Connection(source) => @codex-protocol@.CodexErr.ConnectionFailed(@codex-protocol@.ConnectionFailedError {
+            source: route_err_to_request_failure(move source),
+        }),
+        .Network(msg) => @codex-protocol@.CodexErr.Stream(move msg),
+        .Build(msg) => @codex-protocol@.CodexErr.Stream(move msg),
+        .ResponseTooLarge { max_bytes } => @codex-protocol@.CodexErr.InvalidRequest(
+            "response body exceeds the ${max_bytes} byte limit",
+        ),
+    }
+}

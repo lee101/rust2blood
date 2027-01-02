@@ -1,14 +1,26 @@
 
 /// Supplies AWS access keys on demand without exposing SDK internals.
+/// Implementations should return current credentials for every call so request signing
+/// observes credential refreshes. Requires unrestricted network policy because provider I/O
+/// runs outside the shared AWS HTTP transport.
 pub shareable service AwsCredentialsProvider {
     fn credentials() -> AwsAccessKeys fails { std.sys.IoError };
+}
+
+priv fn provider_io_error(err:std.sys.IoError) -> AwsAuthError {
+    let retryable = err.kind != .Invalid && err.kind != .NotFound && err.kind != .Denied
+    .Credentials {
+        message:std.text.show(err),
+        retryable,
+        provider_error:.Some(err.clone()),
+    }
 }
 
 priv enum CredentialSource {
     Static(AwsAccessKeys),
     Profile(str),
     DefaultChain(Option<str>),
-    External,
+    Provided(AwsAccessKeys),
 }
 
 /// Loaded AWS auth context that can sign outbound HTTP requests under the shared network policy.
@@ -23,16 +35,27 @@ pub fn AwsAuthContext.close(move ctx:AwsAuthContext) {
     @codex-http-client@.network_policy.NetworkPolicy.close(move ctx.network_policy)
 }
 
+priv fn resolve_service_and_region(config:AwsAuthConfig) -> (str, str) needs { std.sys.Env, std.sys.Fs } fails { AwsAuthError } {
+    let svc = config.service.trim().clone()
+    if svc.is_empty() { fail .EmptyService }
+    let aws_region:Option<str> = if config.r#region is .Some(r) && !r.trim().is_empty() {
+        .Some(r.trim().clone())
+    } else {
+        resolve_default_region(config.profile.clone())
+    }
+    let .Some(resolved_region) = aws_region else { fail .MissingRegion }
+    (move svc, move resolved_region)
+}
+
 pub fn AwsAuthContext.load(
     config:AwsAuthConfig,
     factory:@codex-http-client@.factory.HttpClientFactory,
 ) -> AwsAuthContext needs { std.sys.Env, std.sys.Fs } fails { AwsAuthError } {
-    let svc = config.service.trim().clone()
-    if svc.is_empty() { fail .EmptyService }
-    let aws_region:Option<str> = if config.r#region is .Some(r) { .Some(r.clone()) } else { resolve_default_region(config.profile.clone()) }
-    let .Some(resolved_region) = aws_region else { fail .MissingRegion }
+    let (svc, resolved_region) = resolve_service_and_region(config)?
+    let transport = build_credential_transport_config(factory, .None, .None)
+    defer AwsCredentialTransportConfig.close(move transport)
     AwsAuthContext {
-        network_policy:factory.network_policy(),
+        network_policy:transport.network_policy(),
         source:.DefaultChain(config.profile.clone()),
         region_name:move resolved_region,
         service_name:move svc,
@@ -44,10 +67,7 @@ pub fn AwsAuthContext.load_with_access_keys(
     access_keys:AwsAccessKeys,
     factory:@codex-http-client@.factory.HttpClientFactory,
 ) -> AwsAuthContext needs { std.sys.Env, std.sys.Fs } fails { AwsAuthError } {
-    let svc = config.service.trim().clone()
-    if svc.is_empty() { fail .EmptyService }
-    let aws_region:Option<str> = if config.r#region is .Some(r) { .Some(r.clone()) } else { resolve_default_region(config.profile.clone()) }
-    let .Some(resolved_region) = aws_region else { fail .MissingRegion }
+    let (svc, resolved_region) = resolve_service_and_region(config)?
     AwsAuthContext {
         network_policy:factory.network_policy(),
         source:.Static(access_keys.clone()),
@@ -61,25 +81,88 @@ pub fn AwsAuthContext.load_profile(
     factory:@codex-http-client@.factory.HttpClientFactory,
 ) -> AwsAuthContext needs { std.sys.Env, std.sys.Fs } fails { AwsAuthError } {
     let .Some(profile) = config.profile else { fail .MissingProfile }
-    let svc = config.service.trim().clone()
-    if svc.is_empty() { fail .EmptyService }
-    let aws_region:Option<str> = if config.r#region is .Some(r) { .Some(r.clone()) } else { resolve_default_region(.Some(profile.clone())) }
-    let .Some(resolved_region) = aws_region else { fail .MissingRegion }
+    if profile.trim().is_empty() { fail .MissingProfile }
+    let (svc, resolved_region) = resolve_service_and_region(config)?
+    let transport = build_credential_transport_config(factory, .None, .None)
+    defer AwsCredentialTransportConfig.close(move transport)
     AwsAuthContext {
-        network_policy:factory.network_policy(),
+        network_policy:transport.network_policy(),
         source:.Profile(profile.clone()),
         region_name:move resolved_region,
         service_name:move svc,
     }
 }
 
+/// Loads an AWS auth context backed by the injected `AwsCredentialsProvider` service layer.
+/// Enforces `acquire_for_unsupported_sdk()` under the factory's network policy and resolves
+/// credentials via `AwsCredentialsProvider.credentials()`.
 pub fn AwsAuthContext.load_with_credentials_provider(
     config:AwsAuthConfig,
     factory:@codex-http-client@.factory.HttpClientFactory,
+) -> AwsAuthContext needs { std.sys.Env, std.sys.Fs, AwsCredentialsProvider } fails { AwsAuthError } {
+    let (svc, resolved_region) = resolve_service_and_region(config)?
+    let policy = factory.network_policy()
+    let sdk_permit = policy.acquire_for_unsupported_sdk() catch {
+        denied => {
+            @codex-http-client@.network_policy.NetworkPolicy.close(move policy)
+            fail .Policy(denied)
+        }
+    }
+    defer @codex-http-client@.network_policy.NetworkPermit.close(move sdk_permit)
+    let creds = AwsCredentialsProvider.credentials() catch {
+        err => {
+            @codex-http-client@.network_policy.NetworkPolicy.close(move policy)
+            fail provider_io_error(err)
+        }
+    }
+    sdk_permit.check() catch {
+        denied => {
+            @codex-http-client@.network_policy.NetworkPolicy.close(move policy)
+            fail .Policy(denied)
+        }
+    }
+    AwsAuthContext {
+        network_policy:move policy,
+        source:.Provided(move creds),
+        region_name:move resolved_region,
+        service_name:move svc,
+    }
+}
+
+/// Loads an AWS auth context using a direct credentials provider callback.
+pub fn AwsAuthContext.load_with_provider_callback(
+    config:AwsAuthConfig,
+    provider:|| -> Result<AwsAccessKeys, std.sys.IoError> from {},
+    factory:@codex-http-client@.factory.HttpClientFactory,
 ) -> AwsAuthContext needs { std.sys.Env, std.sys.Fs } fails { AwsAuthError } {
-    let ctx = AwsAuthContext.load(config, factory)?
-    ctx.source = .External
-    ctx
+    let (svc, resolved_region) = resolve_service_and_region(config)?
+    let policy = factory.network_policy()
+    let sdk_permit = policy.acquire_for_unsupported_sdk() catch {
+        denied => {
+            @codex-http-client@.network_policy.NetworkPolicy.close(move policy)
+            fail .Policy(denied)
+        }
+    }
+    defer @codex-http-client@.network_policy.NetworkPermit.close(move sdk_permit)
+    let creds = match provider() {
+        .Ok(k) => move k,
+        .Err(err) => {
+            @codex-http-client@.network_policy.NetworkPolicy.close(move policy)
+            fail provider_io_error(err)
+        },
+    }
+    sdk_permit.check() catch {
+        denied => {
+            @codex-http-client@.network_policy.NetworkPolicy.close(move policy)
+            fail .Policy(denied)
+        }
+    }
+    AwsAuthContext {
+        network_policy:move policy,
+        source:.Provided(move creds),
+        region_name:move resolved_region,
+        service_name:move svc,
+    }
 }
 
 pub fn AwsAuthContext.r#region(ctx:AwsAuthContext) -> view str from { ctx } { ctx.region_name }
@@ -88,12 +171,12 @@ pub fn AwsAuthContext.service(ctx:AwsAuthContext) -> view str from { ctx } { ctx
 priv fn resolve_keys(ctx:AwsAuthContext) -> AwsAccessKeys needs { std.sys.Env, std.sys.Fs } fails { AwsAuthError } {
     match ctx.source {
         .Static(keys) => keys.clone(),
+        .Provided(keys) => keys.clone(),
         .Profile(profile) => profile_keys(profile)?,
         .DefaultChain(profile) => {
             if env_keys() is .Some(keys) { return keys }
             profile_keys(profile ?? selected_profile_name())?
         },
-        .External => fail .MissingCredentialsProvider,
     }
 }
 
@@ -122,6 +205,7 @@ pub fn AwsAuthContext.sign(
     ctx.sign_at(request, now_secs)?
 }
 
+/// Signs an HTTP request by fetching fresh credentials from the `AwsCredentialsProvider` service layer.
 pub fn AwsAuthContext.sign_with_provider_at(
     ctx:AwsAuthContext,
     request:AwsRequestToSign,
@@ -139,9 +223,17 @@ pub fn AwsAuthContext.sign_with_provider_at(
     }
     defer @codex-http-client@.network_policy.NetworkPermit.close(move sdk_permit)
     let creds = AwsCredentialsProvider.credentials() catch {
-        err => fail .Credentials { message:err.path, retryable:err.kind != .Invalid && err.kind != .NotFound && err.kind != .Denied }
+        err => fail provider_io_error(err)
     }
     sdk_permit.check() catch { denied => fail .Policy(denied) }
     req_permit.check() catch { denied => fail .Policy(denied) }
     sign_request_at(creds, ctx.region_name, ctx.service_name, request, unix_secs)?
+}
+
+pub fn AwsAuthContext.sign_with_provider(
+    ctx:AwsAuthContext,
+    request:AwsRequestToSign,
+) -> AwsSignedRequest needs { std.sys.Clock, AwsCredentialsProvider } fails { AwsAuthError } {
+    let now_secs = std.sys.Clock.wall().ns / 1000000000
+    ctx.sign_with_provider_at(request, now_secs)?
 }

@@ -1,0 +1,389 @@
+
+priv const SPIFFE_MAX_TRUST_DOMAIN_LEN: u64 = 255
+priv const SPIFFE_REQUEST_TIMEOUT_NS: u64 = 10000000000
+
+/// A validated SPIFFE ID (`spiffe://<trust_domain>[/<path>]`) with canonical lowercase trust domain.
+@derive(std.Eq)
+pub struct SpiffeId {
+    pub trust_domain: str
+    pub path: str
+}
+
+impl std.Show for SpiffeId {
+    fn show(id: Self, mut out: str) {
+        out.push("spiffe://")
+        out.push(id.trust_domain)
+        out.push(id.path)
+    }
+}
+
+priv fn is_valid_trust_domain_byte(b: u8) -> bool {
+    (b >= 97u8 && b <= 122u8)
+        || (b >= 48u8 && b <= 57u8)
+        || b == 45u8
+        || b == 46u8
+        || b == 95u8
+}
+
+priv fn is_valid_path_segment_byte(b: u8) -> bool {
+    (b >= 97u8 && b <= 122u8)
+        || (b >= 65u8 && b <= 90u8)
+        || (b >= 48u8 && b <= 57u8)
+        || b == 45u8
+        || b == 46u8
+        || b == 95u8
+}
+
+/// Parses and canonicalizes a SPIFFE ID per the SPIFFE specification (matching `spiffe::SpiffeId`).
+pub fn SpiffeId.parse(id: str) -> SpiffeId fails { WorkloadIdentityError } {
+    if id.is_empty() { fail .InvalidSpiffeId }
+    let sep = id.find("://") catch { _ => fail .InvalidSpiffeId }
+    let scheme = id[0..sep]
+    if !std.text.eq_ignore_ascii_case(scheme, "spiffe") {
+        fail .InvalidSpiffeId
+    }
+    let rest = id[sep + 3..id.len()]
+    let slash = rest.find("/") ?? rest.len()
+    let raw_td = rest[0..slash]
+    let path = rest[slash..rest.len()]
+    if raw_td.is_empty() || raw_td.len() > SPIFFE_MAX_TRUST_DOMAIN_LEN {
+        fail .InvalidSpiffeId
+    }
+    let td_bytes = std.bytes.Bytes.with_capacity(raw_td.len())
+    for i in 0..raw_td.len() {
+        let b = raw_td.byte(i)
+        let lb = if b >= 65u8 && b <= 90u8 { b + 32u8 } else { b }
+        if !is_valid_trust_domain_byte(lb) {
+            fail .InvalidSpiffeId
+        }
+        td_bytes.push_byte(lb)
+    }
+    let td = std.bytes.Bytes.into_str(move td_bytes) catch { _ => fail .InvalidSpiffeId }
+    if !path.is_empty() {
+        if path.byte(0) != 47u8 || path.byte(path.len() - 1) == 47u8 {
+            fail .InvalidSpiffeId
+        }
+        let seg_start: u64 = 1
+        let pos: u64 = 1
+        while pos <= path.len() {
+            if pos == path.len() || path.byte(pos) == 47u8 {
+                let seg_len = pos - seg_start
+                if seg_len == 0 {
+                    fail .InvalidSpiffeId
+                }
+                let seg = path[seg_start..pos]
+                if seg == "." || seg == ".." {
+                    fail .InvalidSpiffeId
+                }
+                for j in seg_start..pos {
+                    if !is_valid_path_segment_byte(path.byte(j)) {
+                        fail .InvalidSpiffeId
+                    }
+                }
+                seg_start = pos + 1
+            }
+            pos += 1
+        }
+    }
+    SpiffeId { trust_domain: move td, path: path.clone() }
+}
+
+/// Wire transport for SPIFFE Workload API `/SpiffeWorkloadAPI/FetchJWTSVID` unary gRPC calls.
+pub shareable service SpiffeTransport {
+    fn fetch_jwt_svid(
+        socket_path: str,
+        request_proto: Vec<u8>,
+        timeout_ns: u64,
+    ) -> Result<Vec<u8>, GrpcCode> fails { WorkloadIdentityError }
+}
+
+/// Validated, process-owned settings for local SPIFFE JWT-SVID acquisition.
+@derive(std.Eq)
+pub struct SpiffeWorkloadApi {
+    priv socket_path: str
+    priv audience: str
+    priv spiffe_id: Option<SpiffeId>
+}
+
+pub fn SpiffeWorkloadApi.socket_path(api: SpiffeWorkloadApi) -> view str from { api } {
+    api.socket_path
+}
+
+pub fn SpiffeWorkloadApi.audience(api: SpiffeWorkloadApi) -> view str from { api } {
+    api.audience
+}
+
+pub fn SpiffeWorkloadApi.spiffe_id(api: SpiffeWorkloadApi) -> Option<SpiffeId> {
+    api.spiffe_id.clone()
+}
+
+priv fn hex_digit_val(b: u8) -> Option<u8> {
+    if b >= 48u8 && b <= 57u8 { return .Some(b - 48u8) }
+    if b >= 65u8 && b <= 70u8 { return .Some(b - 55u8) }
+    if b >= 97u8 && b <= 102u8 { return .Some(b - 87u8) }
+    .None
+}
+
+priv fn percent_decode_path(path: str) -> Option<str> {
+    let out = std.bytes.Bytes.with_capacity(path.len())
+    let i: u64 = 0
+    while i < path.len() {
+        let b = path.byte(i)
+        if b == 37u8 && i + 2 < path.len() {
+            if hex_digit_val(path.byte(i + 1)) is .Some(hi) && hex_digit_val(path.byte(i + 2)) is .Some(lo) {
+                let decoded = (hi << 4u8) | lo
+                if decoded == 0u8 { return .None }
+                out.push_byte(decoded)
+                i += 3
+                continue
+            }
+        }
+        if b == 0u8 { return .None }
+        out.push_byte(b)
+        i += 1
+    }
+    let text = std.bytes.Bytes.into_str(move out) catch { _ => return .None }
+    .Some(move text)
+}
+
+priv fn parse_unix_endpoint(endpoint: str) -> str fails { WorkloadIdentityError } {
+    // Match spiffe::transport::Endpoint::parse + file:// URL to_file_path() percent-decoding.
+    let normalized = if endpoint.starts_with("unix:/") && !endpoint.starts_with("unix://") {
+        "unix:///${endpoint[6..endpoint.len()]}"
+    } else {
+        endpoint.clone()
+    }
+    let parsed = std.url.parse(normalized) catch { _ => fail .InvalidSpiffeEndpoint }
+    if !parsed.userinfo.is_empty() || parsed.query is .Some(_) || parsed.fragment is .Some(_) {
+        fail .InvalidSpiffeEndpoint
+    }
+    if parsed.scheme != "unix" || !parsed.host.is_empty() {
+        fail .InvalidSpiffeEndpoint
+    }
+    let raw_path = parsed.path
+    if raw_path.is_empty() || raw_path == "/" || !raw_path.starts_with("/") {
+        fail .InvalidSpiffeEndpoint
+    }
+    // Parse as file:// URL to normalize dot segments and validate like Rust Url::to_file_path().
+    let file_url = std.url.parse("file://${raw_path}") catch { _ => fail .InvalidSpiffeEndpoint }
+    if !file_url.host.is_empty() || file_url.path.is_empty() {
+        fail .InvalidSpiffeEndpoint
+    }
+    let .Some(decoded) = percent_decode_path(file_url.path) else {
+        fail .InvalidSpiffeEndpoint
+    }
+    if decoded.is_empty() || !decoded.starts_with("/") {
+        fail .InvalidSpiffeEndpoint
+    }
+    move decoded
+}
+
+pub fn SpiffeWorkloadApi.new(
+    endpoint: str,
+    audience: str,
+    spiffe_id: Option<str>,
+) -> SpiffeWorkloadApi fails { WorkloadIdentityError } {
+    match std.os.target() {
+        .Linux | .MacOs => {},
+        _ => fail .UnsupportedSpiffePlatform,
+    }
+    let socket_path = parse_unix_endpoint(endpoint)?
+    if audience.trim().is_empty() || audience.contains("\u{0}") {
+        fail .InvalidSpiffeAudience
+    }
+    let parsed_id: Option<SpiffeId> = match spiffe_id {
+        .Some(raw) => .Some(SpiffeId.parse(raw)?),
+        .None => .None,
+    }
+    SpiffeWorkloadApi {
+        socket_path: move socket_path,
+        audience: audience.clone(),
+        spiffe_id: move parsed_id,
+    }
+}
+
+// Protobuf wire encoding/decoding for SpiffeWorkloadAPI.FetchJWTSVID:
+//   message JwtRequest  { repeated string audience = 1; string spiffe_id = 2; }
+//   message JwtResponse { repeated JwtSvid svids = 1; }
+//   message JwtSvid     { string spiffe_id = 1; string svid = 2; }
+priv fn proto_push_varint(mut buf: std.bytes.Bytes, value: u64) {
+    let v = value
+    loop {
+        if v < 128 {
+            buf.push_byte(v.to_u8())
+            return
+        }
+        buf.push_byte(((v & 127u64) | 128u64).to_u8())
+        v = v >> 7u64
+    }
+}
+
+priv fn proto_push_string_field(mut buf: std.bytes.Bytes, field_num: u64, value: str) {
+    proto_push_varint(mut buf, (field_num << 3u64) | 2u64)
+    proto_push_varint(mut buf, value.len())
+    buf.push_str(value)
+}
+
+priv fn proto_read_varint(bytes: [u8], mut at: u64) -> Option<u64> {
+    let result: u64 = 0
+    let shift: u64 = 0
+    while at < bytes.len && shift < 64 {
+        let b = bytes[at]
+        at += 1
+        result |= (b & 127u8).to_u64() << shift
+        if (b & 128u8) == 0u8 {
+            return .Some(result)
+        }
+        shift += 7
+    }
+    .None
+}
+
+priv fn proto_skip_field(bytes: [u8], mut at: u64, wire_type: u64) -> bool {
+    match wire_type {
+        0 => proto_read_varint(bytes, mut at) is .Some(_),
+        1 => {
+            if at + 8 > bytes.len { return false }
+            at += 8
+            true
+        },
+        2 => {
+            let .Some(len) = proto_read_varint(bytes, mut at) else { return false }
+            if at + len > bytes.len { return false }
+            at += len
+            true
+        },
+        5 => {
+            if at + 4 > bytes.len { return false }
+            at += 4
+            true
+        },
+        _ => false,
+    }
+}
+
+/// Encodes a `JwtRequest` protobuf message for `/SpiffeWorkloadAPI/FetchJWTSVID`.
+pub fn encode_spiffe_jwt_request(audience: str, spiffe_id: Option<SpiffeId>) -> Vec<u8> {
+    let buf = std.bytes.Bytes.new()
+    proto_push_string_field(mut buf, 1, audience)
+    if spiffe_id is .Some(id) {
+        let id_str = std.text.show(id)
+        if !id_str.is_empty() {
+            proto_push_string_field(mut buf, 2, id_str)
+        }
+    }
+    std.bytes.Bytes.into_vec(move buf)
+}
+
+priv fn decode_spiffe_jwt_svid(bytes: [u8]) -> Option<str> {
+    let pos: u64 = 0
+    let svid = ""
+    while pos < bytes.len {
+        let .Some(tag) = proto_read_varint(bytes, mut pos) else { return .None }
+        let field = tag >> 3u64
+        let wire = tag & 7u64
+        if field == 2 && wire == 2 {
+            let .Some(len) = proto_read_varint(bytes, mut pos) else { return .None }
+            if pos + len > bytes.len { return .None }
+            let text = std.text.from_utf8_slice(bytes[pos..pos + len]) catch { _ => return .None }
+            svid = move text
+            pos += len
+        } else {
+            if !proto_skip_field(bytes, mut pos, wire) { return .None }
+        }
+    }
+    .Some(move svid)
+}
+
+/// Decodes a `JwtResponse` protobuf message into the list of raw JWT-SVID strings.
+pub fn decode_spiffe_jwt_response(bytes: [u8]) -> Vec<str> fails { WorkloadIdentityError } {
+    let pos: u64 = 0
+    let svids = Vec.new<str>()
+    while pos < bytes.len {
+        let .Some(tag) = proto_read_varint(bytes, mut pos) else { fail .InvalidAssertion }
+        let field = tag >> 3u64
+        let wire = tag & 7u64
+        if field == 1 && wire == 2 {
+            let .Some(len) = proto_read_varint(bytes, mut pos) else { fail .InvalidAssertion }
+            if pos + len > bytes.len { fail .InvalidAssertion }
+            let .Some(svid) = decode_spiffe_jwt_svid(bytes[pos..pos + len]) else {
+                fail .InvalidAssertion
+            }
+            svids.push(move svid)
+            pos += len
+        } else {
+            if !proto_skip_field(bytes, mut pos, wire) { fail .InvalidAssertion }
+        }
+    }
+    move svids
+}
+
+/// Validates and selects the sole JWT-SVID returned by the SPIFFE Workload API.
+pub fn SpiffeWorkloadApi.select_assertion(api: SpiffeWorkloadApi, svids: Vec<str>) -> str fails { WorkloadIdentityError } {
+    if svids.len() > 1 {
+        fail .AmbiguousSpiffeIdentity
+    }
+    if svids.is_empty() {
+        fail .InvalidAssertion
+    }
+    let assertion = validate_assertion(svids[0])?
+    let first = assertion.find(".") catch { _ => fail .InvalidAssertion }
+    let rest1 = assertion[first + 1..assertion.len()]
+    let second_rel = rest1.find(".") catch { _ => fail .InvalidAssertion }
+    let second = first + 1 + second_rel
+    let payload_b64 = assertion[first + 1..second]
+    let sig_b64 = assertion[second + 1..assertion.len()]
+    if sig_b64.contains(".") {
+        fail .InvalidAssertion
+    }
+    let payload_bytes = std.enc.base64_decode_vec(std.bytes.of_str(payload_b64), .UrlNoPad) catch {
+        _ => fail .InvalidAssertion
+    }
+    let payload_str = std.text.from_utf8(payload_bytes) catch {
+        _ => fail .InvalidAssertion
+    }
+    let claims_val = std.json.Value.parse(payload_str) catch {
+        _ => fail .InvalidAssertion
+    }
+    if !(claims_val is .Object { .. }) {
+        fail .InvalidAssertion
+    }
+    let sub_val = claims_val.get("sub") catch { _ => fail .InvalidAssertion }
+    let .Some(sub_str) = sub_val.as_str() else { fail .InvalidAssertion }
+    let spiffe_id = SpiffeId.parse(sub_str) catch { _ => fail .InvalidAssertion }
+    let aud_val = claims_val.get("aud") catch { _ => fail .InvalidAssertion }
+    let audience_matches = match aud_val {
+        .Str(single) => single == api.audience,
+        .List { items } => {
+            let found = false
+            for i in 0..items.len() {
+                if items[i] is .Str(s) {
+                    if s == api.audience { found = true }
+                } else {
+                    fail .InvalidAssertion
+                }
+            }
+            found
+        },
+        _ => fail .InvalidAssertion,
+    }
+    if !audience_matches {
+        fail .InvalidAssertion
+    }
+    if api.spiffe_id is .Some(expected) && expected != spiffe_id {
+        fail .InvalidAssertion
+    }
+    move assertion
+}
+
+/// Fetches and validates a JWT-SVID through the ambient `SpiffeTransport`.
+pub fn SpiffeWorkloadApi.fetch_assertion(api: SpiffeWorkloadApi) -> str needs { SpiffeTransport } fails { WorkloadIdentityError } {
+    let req_proto = encode_spiffe_jwt_request(api.audience, api.spiffe_id)
+    let reply = SpiffeTransport.fetch_jwt_svid(api.socket_path, req_proto, SPIFFE_REQUEST_TIMEOUT_NS)?
+    let resp_proto = match move reply {
+        .Ok(bytes) => move bytes,
+        .Err(code) => fail .SpiffeRejected(code),
+    }
+    let svids = decode_spiffe_jwt_response(resp_proto)?
+    api.select_assertion(svids)?
+}

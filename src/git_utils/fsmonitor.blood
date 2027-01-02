@@ -1,0 +1,101 @@
+/// The safe `core.fsmonitor` override for an internal Git command.
+@derive(Copy, std.Eq, std.Show)
+pub enum FsmonitorOverride {
+    Disabled,
+    BuiltIn,
+}
+
+/// Returns the complete Git configuration override.
+pub fn FsmonitorOverride.git_config_arg(v: FsmonitorOverride) -> str {
+    match v {
+        .Disabled => "core.fsmonitor=false",
+        .BuiltIn => "core.fsmonitor=true",
+    }
+}
+
+/// Executes the Git commands required by `detect_fsmonitor_override`.
+pub service FsmonitorProbeRunner {
+    fn run_probe(args: [str]) -> Option<Vec<u8>>;
+}
+
+/// Returns the safe filesystem monitor override for the target repository.
+pub fn detect_fsmonitor_override() -> FsmonitorOverride needs { FsmonitorProbeRunner } {
+    let .Some(raw_config) = FsmonitorProbeRunner.run_probe(["config", "--null", "--get", "core.fsmonitor"]) else {
+        return .Disabled
+    }
+    if raw_config.is_empty() || raw_config[raw_config.len() - 1] != 0u8 {
+        return .Disabled
+    }
+    let trimmed = raw_config[0..raw_config.len() - 1]
+    if bytes_contains(trimmed, 0u8) {
+        return .Disabled
+    }
+    let config = std.text.from_utf8_slice(trimmed) catch { _ => { return .Disabled } }
+
+    let configured = if std.text.eq_ignore_ascii_case(config, "true")
+        || std.text.eq_ignore_ascii_case(config, "yes")
+        || std.text.eq_ignore_ascii_case(config, "on") {
+        true
+    } else if std.text.eq_ignore_ascii_case(config, "false")
+        || std.text.eq_ignore_ascii_case(config, "no")
+        || std.text.eq_ignore_ascii_case(config, "off") {
+        false
+    } else {
+        let typed = FsmonitorProbeRunner.run_probe([
+            "config",
+            "--null",
+            "--type=bool",
+            "--fixed-value",
+            "--get",
+            "core.fsmonitor",
+            config,
+        ])
+        if typed is .Some(val) {
+            bytes_eq(val, [116u8, 114u8, 117u8, 101u8, 0u8]) // "true\0"
+        } else {
+            false
+        }
+    }
+    if !configured {
+        return .Disabled
+    }
+
+    let .Some(build_options) = FsmonitorProbeRunner.run_probe(["version", "--build-options"]) else {
+        return .Disabled
+    }
+    let feature = str_to_bytes_vec("feature: fsmonitor--daemon")
+    let start: u64 = 0
+    for i in 0..build_options.len() + 1 {
+        if i == build_options.len() || build_options[i] == 10u8 {
+            let line = trim_ascii_bytes(build_options[start..i])
+            if bytes_eq(line, feature) {
+                return .BuiltIn
+            }
+            start = i + 1
+        }
+    }
+    .Disabled
+}
+
+priv fn run_local_fsmonitor_probe(git: str, cwd: str, args: [str]) -> Option<Vec<u8>> needs { std.sys.Env, std.sys.Process } {
+    let full = Vec.with_capacity<str>(args.len + 2)
+    full.push("-c")
+    full.push(SAFE_BARE_REPOSITORY_CONFIG.clone())
+    for a in args { full.push(a.clone()) }
+    let .Some(out) = run_git_command_with_timeout_output(git, full, cwd, [], [], GIT_COMMAND_TIMEOUT_NS) else {
+        return .None
+    }
+    if exit_success(out.status) { .Some(move out.stdout) } else { .None }
+}
+
+priv layer LocalFsmonitorProbe(git: str, cwd: str): FsmonitorProbeRunner needs { std.sys.Env, std.sys.Process } {
+    fn run_probe(args: [str]) -> Option<Vec<u8>> {
+        run_local_fsmonitor_probe(git, cwd, args)
+    }
+}
+
+priv fn detect_local_fsmonitor_override(git: str, cwd: str) -> FsmonitorOverride needs { std.sys.Env, std.sys.Process } {
+    provide { LocalFsmonitorProbe(git, cwd) } {
+        detect_fsmonitor_override()
+    }
+}

@@ -1,0 +1,112 @@
+
+// Whole entries that share one developer message. Only the selected suffix
+// reaches the wire. Each entry keeps its delivery proof across text part splits.
+
+@derive(std.Eq)
+priv struct DeveloperEntry {
+    parts: Vec<@codex-protocol@.ContentItem>,
+    review_id: Option<@codex-protocol@.ResponseItemId>,
+    suffix_bytes: u64,
+    tokens: u64,
+}
+
+@derive(std.Eq)
+pub struct DeveloperMessage {
+    priv intro: @codex-protocol@.ContentItem,
+    priv entries: Vec<DeveloperEntry>,
+}
+
+pub fn DeveloperMessage.new(
+    intro_text: str,
+    entries: Vec<(str, Option<@codex-protocol@.ResponseItemId>)>,
+) -> DeveloperMessage {
+    let intro = @codex-protocol@.input_text(intro_text)
+    let suffix_bytes = byte_count_item(content_message("developer", [intro.clone()]))
+    let suffix_tokens: u64 = 0
+    let prepared = Vec.with_capacity<DeveloperEntry>(entries.len())
+    let i = entries.len()
+    while i > 0 {
+        i -= 1
+        let text = entries[i].0
+        let review_id = entries[i].1.clone()
+        let raw_parts = bounded_text_parts(text)
+        let parts = Vec.with_capacity<@codex-protocol@.ContentItem>(raw_parts.len())
+        for p in raw_parts {
+            let item = @codex-protocol@.input_text(p)
+            suffix_bytes = std.u64.saturating_add(
+                suffix_bytes,
+                std.u64.saturating_add(1, std.json.encode(item).len()),
+            )
+            parts.push(move item)
+        }
+        let total = @codex-protocol@.TruncationPolicy.Bytes(suffix_bytes).token_budget()
+        prepared.push(DeveloperEntry {
+            parts: move parts,
+            review_id: move review_id,
+            suffix_bytes,
+            tokens: std.u64.saturating_sub(total, suffix_tokens),
+        })
+        suffix_tokens = total
+    }
+    prepared.reverse()
+    DeveloperMessage { intro: move intro, entries: move prepared }
+}
+
+pub fn DeveloperMessage.entry_tokens(msg: DeveloperMessage) -> Vec<u64> {
+    let out = Vec.with_capacity<u64>(msg.entries.len())
+    for e in msg.entries { out.push(e.tokens) }
+    move out
+}
+
+pub fn DeveloperMessage.retain_suffix(mut msg: DeveloperMessage, selected: (u64) -> bool) {
+    let count = msg.entries.len()
+    let first = count
+    for i in 0..count {
+        if selected(i) {
+            first = i
+            break
+        }
+    }
+    if first == 0 { return }
+    let kept = Vec.with_capacity<DeveloperEntry>(count - first)
+    for i in first..count {
+        kept.push(msg.entries[i].clone())
+    }
+    msg.entries = move kept
+}
+
+pub fn DeveloperMessage.wire_bytes(msg: DeveloperMessage) -> u64 {
+    if msg.entries.is_empty() { return 0 }
+    msg.entries[0].suffix_bytes
+}
+
+pub fn DeveloperMessage.content(msg: DeveloperMessage) -> Vec<@codex-protocol@.ContentItem> {
+    let out = Vec.new<@codex-protocol@.ContentItem>()
+    out.push(msg.intro.clone())
+    for e in msg.entries {
+        for p in e.parts {
+            out.push(p.clone())
+        }
+    }
+    move out
+}
+
+pub fn DeveloperMessage.into_message(move msg: DeveloperMessage) -> @codex-history@.ResponseItemEnvelope {
+    let metadata = @codex-history@.CodexHarnessMetadata {}
+    let content = Vec.new<@codex-protocol@.ContentItem>()
+    content.push(move msg.intro)
+    for e in move msg.entries {
+        for p in move e.parts {
+            content.push(move p)
+        }
+        if move e.review_id is .Some(rid) {
+            metadata.guardian_review_ids.push(move rid)
+        }
+    }
+    let meta_opt: Option<@codex-history@.CodexHarnessMetadata> =
+        if metadata.guardian_review_ids.is_empty() { .None } else { .Some(move metadata) }
+    @codex-history@.ResponseItemEnvelope {
+        item: content_message("developer", move content),
+        metadata: move meta_opt,
+    }
+}

@@ -1,0 +1,175 @@
+
+// Low-cardinality sink for SQLite startup, corruption, fallback, log-write, and reclamation telemetry.
+pub trait DbTelemetry {
+    fn counter(t: Self, name: str, inc: i64, tags: [(str, str)])
+    fn histogram(t: Self, name: str, value: i64, tags: [(str, str)])
+    fn record_duration_ns(t: Self, name: str, duration_ns: i64, tags: [(str, str)])
+}
+
+pub struct RecordedMetric {
+    pub kind: str
+    pub name: str
+    pub value: i64
+    pub tags: Vec<(str, str)>
+}
+
+pub struct DbTelemetryHandle {
+    priv events: std.sync.Shared<std.sync.Mutex<Vec<RecordedMetric>>>
+}
+
+pub fn DbTelemetryHandle.new() -> DbTelemetryHandle {
+    DbTelemetryHandle { events: std.sync.Shared.new_mutex(Vec.new<RecordedMetric>()) }
+}
+
+pub fn DbTelemetryHandle.share(h: DbTelemetryHandle) -> DbTelemetryHandle {
+    DbTelemetryHandle { events: h.events.share() }
+}
+
+pub fn DbTelemetryHandle.snapshot(h: DbTelemetryHandle) -> Vec<RecordedMetric> {
+    let out = Vec.new<RecordedMetric>()
+    h.events.with_mutex { list =>
+        for item in list { out.push(item.clone()) }
+    }
+    move out
+}
+
+impl DbTelemetry for DbTelemetryHandle {
+    fn counter(t: Self, name: str, inc: i64, tags: [(str, str)]) {
+        let copied = Vec.new<(str, str)>()
+        for pair in tags { copied.push((pair.0.clone(), pair.1.clone())) }
+        t.events.with_mutex { mut list =>
+            list.push(RecordedMetric { kind: "counter", name: name.clone(), value: inc, tags: move copied })
+        }
+    }
+    fn histogram(t: Self, name: str, value: i64, tags: [(str, str)]) {
+        let copied = Vec.new<(str, str)>()
+        for pair in tags { copied.push((pair.0.clone(), pair.1.clone())) }
+        t.events.with_mutex { mut list =>
+            list.push(RecordedMetric { kind: "histogram", name: name.clone(), value, tags: move copied })
+        }
+    }
+    fn record_duration_ns(t: Self, name: str, duration_ns: i64, tags: [(str, str)]) {
+        let copied = Vec.new<(str, str)>()
+        for pair in tags { copied.push((pair.0.clone(), pair.1.clone())) }
+        t.events.with_mutex { mut list =>
+            list.push(RecordedMetric { kind: "duration", name: name.clone(), value: duration_ns, tags: move copied })
+        }
+    }
+}
+
+@derive(Copy, std.Eq)
+pub enum DbKind {
+    State,
+    Logs,
+    Goals,
+    Memories,
+    Queue,
+    ThreadHistory,
+    RolloutImages,
+}
+
+pub fn DbKind.as_str(k: DbKind) -> str {
+    match k {
+        .State => "state",
+        .Logs => "logs",
+        .Goals => "goals",
+        .Memories => "memories",
+        .Queue => "queue",
+        .ThreadHistory => "thread_history",
+        .RolloutImages => "rollout_images",
+    }
+}
+
+pub fn classify_sqlite_code(code: str) -> str {
+    let parsed = std.num.parse_i64(code) catch { _ => return "unknown" }
+    let primary = parsed & 255i64
+    match primary {
+        5i64 => "busy",
+        6i64 => "locked",
+        8i64 => "readonly",
+        10i64 => "io",
+        11i64 => "corrupt",
+        13i64 => "full",
+        14i64 => "cantopen",
+        17i64 => "schema",
+        19i64 => "constraint",
+        _ => "unknown",
+    }
+}
+
+pub fn classify_state_error(err: StateError) -> str {
+    if err.code is .Some(c) {
+        let classified = classify_sqlite_code("$c")
+        if classified != "unknown" { return classified }
+    }
+    match err.kind {
+        .Busy => "busy",
+        .Locked => "locked",
+        .Corruption => "corrupt",
+        .Full => "full",
+        .Migration => "migration",
+        .Serde => "serde",
+        .Io => "io",
+        _ => "unknown",
+    }
+}
+
+pub fn install_process_db_telemetry(telemetry: DbTelemetryHandle) -> bool {
+    let _ = telemetry
+    true
+}
+
+pub fn record_backfill_gate(
+    telemetry: Option<DbTelemetryHandle>,
+    duration_ns: i64,
+    ok: bool,
+    err: Option<StateError>,
+) {
+    let .Some(t) = telemetry else { return }
+    let status = if ok { "success" } else { "failed" }
+    let err_tag = if ok { "none" } else if err is .Some(e) { classify_state_error(e) } else { "unknown" }
+    let tags: [(str, str); 4] = [
+        ("status", status),
+        ("phase", "backfill_gate"),
+        ("db", "state"),
+        ("error", err_tag),
+    ]
+    t.counter(DB_INIT_METRIC, 1i64, tags)
+    t.record_duration_ns(DB_INIT_DURATION_METRIC, duration_ns, tags)
+}
+
+pub fn record_fallback(
+    caller: str,
+    reason: str,
+    telemetry_override: Option<DbTelemetryHandle>,
+) {
+    let .Some(t) = telemetry_override else { return }
+    let tags: [(str, str); 2] = [("caller", caller.clone()), ("reason", reason.clone())]
+    t.counter(DB_FALLBACK_METRIC, 1i64, tags)
+}
+
+pub fn record_log_write_telemetry(
+    telemetry: Option<DbTelemetryHandle>,
+    duration_ns: i64,
+    entries: [LogEntry],
+    ok: bool,
+    err: Option<StateError>,
+) {
+    let .Some(t) = telemetry else { return }
+    let status = if ok { "success" } else { "failed" }
+    let err_tag = if ok { "none" } else if err is .Some(e) { classify_state_error(e) } else { "unknown" }
+    let tags: [(str, str); 2] = [("status", status), ("error", err_tag)]
+    let batch_bytes: i64 = 0i64
+    let max_entry_bytes: i64 = 0i64
+    for entry in entries {
+        let eb = entry.estimated_bytes()
+        batch_bytes += eb
+        if eb > max_entry_bytes { max_entry_bytes = eb }
+    }
+    let count = entries.len().to_i64()
+    t.counter(LOG_WRITE_METRIC, 1i64, tags)
+    t.record_duration_ns(LOG_WRITE_DURATION_METRIC, duration_ns, tags)
+    t.histogram(LOG_WRITE_BYTES_METRIC, batch_bytes, tags)
+    t.histogram(LOG_WRITE_ENTRIES_METRIC, count, tags)
+    t.histogram(LOG_WRITE_MAX_ENTRY_BYTES_METRIC, max_entry_bytes, tags)
+}

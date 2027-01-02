@@ -1,0 +1,72 @@
+
+// Present delivered replies as tool evidence without changing the reviewed agent's history.
+
+pub fn is_encrypted_subagent_reply(
+    author: str,
+    recipient: str,
+    content: [@codex-protocol@.AgentMessageInputContent],
+) -> bool {
+    let .Some(rest) = strip_prefix_str(author, recipient) else { return false }
+    if !rest.starts_with("/") { return false }
+    if content.is_empty() { return false }
+    if !(content[0] is .InputText { .. }) { return false }
+    let has_encrypted = false
+    for part in content {
+        if part is .EncryptedContent { .. } {
+            has_encrypted = true
+            break
+        }
+    }
+    if !has_encrypted { return false }
+    if (try @codex-protocol@.AgentPath.from_string(author)) is .Err(_) { return false }
+    if (try @codex-protocol@.AgentPath.from_string(recipient)) is .Err(_) { return false }
+    true
+}
+
+pub fn subagent_reply_output(item: @codex-protocol@.ResponseItem) -> Option<@codex-protocol@.ResponseItem> {
+    let .AgentMessage {
+        id,
+        author,
+        recipient,
+        content,
+        internal_chat_message_metadata_passthrough,
+    } = item else {
+        return .None
+    }
+    if !is_encrypted_subagent_reply(author, recipient, content) {
+        return .None
+    }
+    let output = Vec.with_capacity<@codex-protocol@.FunctionCallOutputContentItem>(content.len())
+    for index in 0..content.len() {
+        match content[index] {
+            .InputText { text } => {
+                let rendered = if index == 0 {
+                    "[assistant:${author} → ${recipient}]\n${text}"
+                } else {
+                    text.clone()
+                }
+                output.push(.InputText { text: move rendered })
+            },
+            .EncryptedContent { encrypted_content } => {
+                output.push(.EncryptedContent { encrypted_content: encrypted_content.clone() })
+            },
+        }
+    }
+    let mapped_id: Option<@codex-protocol@.ResponseItemId> = if id is .Some(wire_id) {
+        if strip_prefix_str(wire_id.as_str().to_owned(), "amsg_") is .Some(suffix) {
+            .Some(@codex-protocol@.ResponseItemId.with_suffix("fco", suffix))
+        } else {
+            .None
+        }
+    } else {
+        .None
+    }
+    .Some(@codex-protocol@.ResponseItem.FunctionCallOutput {
+        id: move mapped_id,
+        call_id: .None,
+        ns: .Some("guardian"),
+        name: .Some("subagent_reply"),
+        output: @codex-protocol@.FunctionCallOutputPayload.from_content_items(move output),
+        internal_chat_message_metadata_passthrough: internal_chat_message_metadata_passthrough.clone(),
+    })
+}

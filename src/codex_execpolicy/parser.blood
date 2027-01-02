@@ -1,0 +1,503 @@
+// Starlark policy parser building `Policy` instances with full rule & example validation.
+
+priv struct PendingExampleValidation {
+    rules: Vec<@codex-execpolicy-rules@.PrefixRule>,
+    matches: Vec<Vec<str>>,
+    not_matches: Vec<Vec<str>>,
+    location: Option<@codex-execpolicy-rules@.ErrorLocation>,
+}
+
+/// Parses one or more Starlark execpolicy files into a `Policy`.
+pub struct PolicyParser {
+    priv rules_by_program: Map<str, Vec<@codex-execpolicy-rules@.PrefixRule>>,
+    priv network_rules: Vec<@codex-execpolicy-rules@.NetworkRule>,
+    priv host_executables_by_name: Map<str, Vec<@codex-utils-absolute-path@.AbsolutePathBuf>>,
+    priv pending_example_validations: Vec<PendingExampleValidation>,
+}
+
+pub fn PolicyParser.new() -> PolicyParser {
+    PolicyParser {
+        rules_by_program: Map.new<str, Vec<@codex-execpolicy-rules@.PrefixRule>>(),
+        network_rules: [],
+        host_executables_by_name: Map.new<str, Vec<@codex-utils-absolute-path@.AbsolutePathBuf>>(),
+        pending_example_validations: [],
+    }
+}
+
+pub fn PolicyParser.default() -> PolicyParser {
+    PolicyParser.new()
+}
+
+/// Parses a policy, tagging parser errors with `policy_identifier` so failures include
+/// the identifier alongside one-based line and column numbers.
+pub fn PolicyParser.parse(
+    mut p: PolicyParser,
+    policy_identifier: str,
+    policy_file_contents: str,
+) needs { std.sys.Fs, std.sys.Env } fails { Error } {
+    let pending_validation_count = p.pending_example_validations.len()
+    let module = parse_starlark(policy_identifier, policy_file_contents)?
+    let top_stmts = module.top_stmts.clone()
+    let ctx = EvalCtx {
+        module: move module,
+        globals: Map.new<str, StarVal>(),
+        depth: 0,
+        steps: 0,
+    }
+    let locals: Option<Map<str, StarVal>> = .None
+    let _ = star_exec_block(mut ctx, mut p, mut locals, top_stmts)?
+    p.validate_pending_examples_from(pending_validation_count)?
+}
+
+/// Finalizes all parsed rules, network rules, and host executable allowlists into a `Policy`.
+pub fn PolicyParser.build(move p: PolicyParser) -> @codex-execpolicy-rules@.Policy {
+    @codex-execpolicy-rules@.Policy.from_parts(
+        move p.rules_by_program,
+        move p.network_rules,
+        move p.host_executables_by_name,
+    )
+}
+
+priv fn PolicyParser.add_rule(mut p: PolicyParser, move rule: @codex-execpolicy-rules@.PrefixRule) {
+    let program = rule.pattern.first.clone()
+    let group = p.rules_by_program.take_or(program, [])
+    group.push(move rule)
+    p.rules_by_program.insert(move program, move group)
+}
+
+priv fn PolicyParser.add_network_rule(mut p: PolicyParser, move rule: @codex-execpolicy-rules@.NetworkRule) {
+    p.network_rules.push(move rule)
+}
+
+priv fn PolicyParser.add_host_executable(
+    mut p: PolicyParser,
+    move name: str,
+    move paths: Vec<@codex-utils-absolute-path@.AbsolutePathBuf>,
+) {
+    p.host_executables_by_name.insert(move name, move paths)
+}
+
+priv fn PolicyParser.add_pending_example_validation(
+    mut p: PolicyParser,
+    move rules: Vec<@codex-execpolicy-rules@.PrefixRule>,
+    move matches: Vec<Vec<str>>,
+    move not_matches: Vec<Vec<str>>,
+    move location: Option<@codex-execpolicy-rules@.ErrorLocation>,
+) {
+    p.pending_example_validations.push(PendingExampleValidation {
+        rules: move rules,
+        matches: move matches,
+        not_matches: move not_matches,
+        location: move location,
+    })
+}
+
+priv fn attach_validation_location(
+    move err: @codex-execpolicy-rules@.Error,
+    location: Option<@codex-execpolicy-rules@.ErrorLocation>,
+) -> @codex-execpolicy-rules@.Error {
+    match location {
+        .Some(loc) => @codex-execpolicy-rules@.Error.with_location(move err, loc.clone()),
+        .None => move err,
+    }
+}
+
+priv fn PolicyParser.validate_pending_examples_from(
+    p: PolicyParser,
+    start: u64,
+) needs { std.sys.Fs, std.sys.Env } fails { Error } {
+    for i in start..p.pending_example_validations.len() {
+        let validation = p.pending_example_validations[i]
+        let rules_by_program = Map.new<str, Vec<@codex-execpolicy-rules@.PrefixRule>>()
+        for rule in validation.rules {
+            let prog = rule.pattern.first.clone()
+            let group = rules_by_program.take_or(prog, [])
+            group.push(rule.clone())
+            rules_by_program.insert(move prog, move group)
+        }
+        let policy = @codex-execpolicy-rules@.Policy.from_parts(
+            move rules_by_program,
+            [],
+            p.host_executables_by_name.clone(),
+        )
+        @codex-execpolicy-rules@.validate_not_match_examples(policy, validation.rules, validation.not_matches) catch {
+            err => fail Error.Rule(attach_validation_location(move err, validation.location))
+        }
+        @codex-execpolicy-rules@.validate_match_examples(policy, validation.rules, validation.matches) catch {
+            err => fail Error.Rule(attach_validation_location(move err, validation.location))
+        }
+    }
+}
+
+// ============================================================================
+// Builtin Argument Binding & Rule Validation
+// ============================================================================
+
+priv fn bind_builtin_args(
+    path: str,
+    fn_name: str,
+    param_names: Vec<str>,
+    pos: Vec<StarVal>,
+    kw: Vec<(str, StarVal)>,
+    span: StarSpan,
+) -> Vec<Option<StarVal>> fails { Error } {
+    if pos.len() > param_names.len() {
+        fail star_err(path, span, "$fn_name() takes at most ${param_names.len()} positional arguments (got ${pos.len()})")
+    }
+    let bound = Vec.new<Option<StarVal>>()
+    for _ in 0..param_names.len() { bound.push(.None) }
+    for i in 0..pos.len() {
+        bound[i] = .Some(pos[i].clone())
+    }
+    for kv in kw {
+        let idx: Option<u64> = .None
+        for i in 0..param_names.len() {
+            if param_names[i] == kv.0 { idx = .Some(i); break }
+        }
+        let .Some(slot) = idx else {
+            fail star_err(path, span, "$fn_name() got an unexpected keyword argument '${kv.0}'")
+        }
+        if bound[slot] is .Some(_) {
+            fail star_err(path, span, "$fn_name() got multiple values for argument '${kv.0}'")
+        }
+        bound[slot] = .Some(kv.1.clone())
+    }
+    move bound
+}
+
+priv fn rule_err_as_starlark(path: str, span: StarSpan, err: @codex-execpolicy-rules@.Error) -> Error {
+    star_err(path, span, "$err")
+}
+
+priv fn parse_pattern_token(
+    path: str,
+    span: StarSpan,
+    value: StarVal,
+) -> @codex-execpolicy-rules@.PatternToken fails { Error } {
+    match value {
+        .StrVal(s) => .Single(s.clone()),
+        .ListVal(items) => {
+            let tokens = Vec.new<str>()
+            for item in items {
+                let .StrVal(s) = item else {
+                    fail rule_err_as_starlark(
+                        path,
+                        span,
+                        .InvalidPattern("pattern alternative must be a string (got ${star_val_type_name(item)})"),
+                    )
+                }
+                tokens.push(s.clone())
+            }
+            if tokens.is_empty() {
+                fail rule_err_as_starlark(path, span, .InvalidPattern("pattern alternatives cannot be empty"))
+            }
+            if tokens.len() == 1 {
+                .Single(tokens[0].clone())
+            } else {
+                .Alts(move tokens)
+            }
+        },
+        other => fail rule_err_as_starlark(
+            path,
+            span,
+            .InvalidPattern("pattern element must be a string or list of strings (got ${star_val_type_name(other)})"),
+        ),
+    }
+}
+
+priv fn parse_pattern(
+    path: str,
+    span: StarSpan,
+    value: StarVal,
+) -> Vec<@codex-execpolicy-rules@.PatternToken> fails { Error } {
+    let .ListVal(items) = value else {
+        fail star_err(path, span, "Type of parameter `pattern` doesn't match, expected `list`, got `${star_val_type_name(value)}`")
+    }
+    let tokens = Vec.new<@codex-execpolicy-rules@.PatternToken>()
+    for item in items {
+        tokens.push(parse_pattern_token(path, span, item)?)
+    }
+    if tokens.is_empty() {
+        fail rule_err_as_starlark(path, span, .InvalidPattern("pattern cannot be empty"))
+    }
+    move tokens
+}
+
+priv fn parse_example(path: str, span: StarSpan, value: StarVal) -> Vec<str> fails { Error } {
+    match value {
+        .StrVal(raw) => {
+            let .Some(tokens) = shlex_split(raw) else {
+                fail rule_err_as_starlark(path, span, .InvalidExample("example string has invalid shell syntax"))
+            }
+            if tokens.is_empty() {
+                fail rule_err_as_starlark(path, span, .InvalidExample("example cannot be an empty string"))
+            }
+            move tokens
+        },
+        .ListVal(items) => {
+            let tokens = Vec.new<str>()
+            for item in items {
+                let .StrVal(s) = item else {
+                    fail rule_err_as_starlark(
+                        path,
+                        span,
+                        .InvalidExample("example tokens must be strings (got ${star_val_type_name(item)})"),
+                    )
+                }
+                tokens.push(s.clone())
+            }
+            if tokens.is_empty() {
+                fail rule_err_as_starlark(path, span, .InvalidExample("example cannot be an empty list"))
+            }
+            move tokens
+        },
+        other => fail rule_err_as_starlark(
+            path,
+            span,
+            .InvalidExample("example must be a string or list of strings (got ${star_val_type_name(other)})"),
+        ),
+    }
+}
+
+priv fn parse_examples(path: str, span: StarSpan, param: str, value: StarVal) -> Vec<Vec<str>> fails { Error } {
+    let .ListVal(items) = value else {
+        fail star_err(path, span, "Type of parameter `$param` doesn't match, expected `list`, got `${star_val_type_name(value)}`")
+    }
+    let out = Vec.new<Vec<str>>()
+    for item in items {
+        out.push(parse_example(path, span, item)?)
+    }
+    move out
+}
+
+priv fn parse_optional_str(path: str, span: StarSpan, param: str, opt: Option<StarVal>) -> Option<str> fails { Error } {
+    match opt {
+        .None => .None,
+        .Some(.NoneVal) => .None,
+        .Some(.StrVal(s)) => .Some(s.clone()),
+        .Some(other) => fail star_err(path, span, "Type of parameter `$param` doesn't match, expected `string`, got `${star_val_type_name(other)}`"),
+    }
+}
+
+priv fn parse_required_str(path: str, span: StarSpan, param: str, opt: Option<StarVal>) -> str fails { Error } {
+    match opt {
+        .Some(.StrVal(s)) => s.clone(),
+        .Some(other) => fail star_err(path, span, "Type of parameter `$param` doesn't match, expected `string`, got `${star_val_type_name(other)}`"),
+        .None => fail star_err(path, span, "Missing required parameter `$param`"),
+    }
+}
+
+priv fn parse_optional_bool(path: str, span: StarSpan, param: str, opt: Option<StarVal>) -> Option<bool> fails { Error } {
+    match opt {
+        .None => .None,
+        .Some(.NoneVal) => .None,
+        .Some(.BoolVal(b)) => .Some(b),
+        .Some(other) => fail star_err(path, span, "Type of parameter `$param` doesn't match, expected `bool`, got `${star_val_type_name(other)}`"),
+    }
+}
+
+priv fn builtin_prefix_rule(
+    mut p: PolicyParser,
+    path: str,
+    pos: Vec<StarVal>,
+    kw: Vec<(str, StarVal)>,
+    span: StarSpan,
+) fails { Error } {
+    let bound = bind_builtin_args(
+        path,
+        "prefix_rule",
+        ["pattern", "decision", "match", "not_match", "justification", "canonical_matching"],
+        pos,
+        kw,
+        span,
+    )?
+    let .Some(pattern_val) = bound[0] else {
+        fail star_err(path, span, "Missing required parameter `pattern`")
+    }
+    let decision = match parse_optional_str(path, span, "decision", bound[1])? {
+        .Some(raw) => @codex-execpolicy-rules@.Decision.parse(raw) catch {
+            err => fail rule_err_as_starlark(path, span, err)
+        },
+        .None => @codex-execpolicy-rules@.Decision.Allow,
+    }
+    let justification: Option<str> = match parse_optional_str(path, span, "justification", bound[4])? {
+        .Some(raw) => {
+            if trim_unicode(raw).is_empty() {
+                fail rule_err_as_starlark(path, span, .InvalidRule("justification cannot be empty"))
+            }
+            .Some(move raw)
+        },
+        .None => .None,
+    }
+    let canonical_matching = parse_optional_bool(path, span, "canonical_matching", bound[5])? ?? false
+    let pattern_tokens = parse_pattern(path, span, pattern_val)?
+    let matches = match bound[2] {
+        .None | .Some(.NoneVal) => Vec.new<Vec<str>>(),
+        .Some(v) => parse_examples(path, span, "match", v)?,
+    }
+    let not_matches = match bound[3] {
+        .None | .Some(.NoneVal) => Vec.new<Vec<str>>(),
+        .Some(v) => parse_examples(path, span, "not_match", v)?,
+    }
+    let first_token = pattern_tokens[0]
+    let rest = Vec.new<@codex-execpolicy-rules@.PatternToken>()
+    for i in 1..pattern_tokens.len() {
+        rest.push(pattern_tokens[i].clone())
+    }
+    let rules = Vec.new<@codex-execpolicy-rules@.PrefixRule>()
+    for head in first_token.alternatives() {
+        rules.push(@codex-execpolicy-rules@.PrefixRule {
+            pattern: @codex-execpolicy-rules@.PrefixPattern {
+                canonical_matching,
+                first: head.clone(),
+                rest: rest.clone(),
+            },
+            decision,
+            justification: justification.clone(),
+        })
+    }
+    let loc: Option<@codex-execpolicy-rules@.ErrorLocation> = .Some(span_to_location(path, span))
+    p.add_pending_example_validation(rules.clone(), move matches, move not_matches, move loc)
+    for r in move rules {
+        p.add_rule(move r)
+    }
+}
+
+priv fn parse_network_rule_decision(raw: str) -> @codex-execpolicy-rules@.Decision fails { @codex-execpolicy-rules@.Error } {
+    if raw == "deny" { return .Forbidden }
+    @codex-execpolicy-rules@.Decision.parse(raw)?
+}
+
+priv fn builtin_network_rule(
+    mut p: PolicyParser,
+    path: str,
+    pos: Vec<StarVal>,
+    kw: Vec<(str, StarVal)>,
+    span: StarSpan,
+) fails { Error } {
+    let bound = bind_builtin_args(
+        path,
+        "network_rule",
+        ["host", "protocol", "decision", "justification"],
+        pos,
+        kw,
+        span,
+    )?
+    let raw_host = parse_required_str(path, span, "host", bound[0])?
+    let raw_proto = parse_required_str(path, span, "protocol", bound[1])?
+    let raw_dec = parse_required_str(path, span, "decision", bound[2])?
+    let protocol = @codex-execpolicy-rules@.NetworkRuleProtocol.parse(raw_proto) catch {
+        err => fail rule_err_as_starlark(path, span, err)
+    }
+    let decision = parse_network_rule_decision(raw_dec) catch {
+        err => fail rule_err_as_starlark(path, span, err)
+    }
+    let justification: Option<str> = match parse_optional_str(path, span, "justification", bound[3])? {
+        .Some(raw) => {
+            if trim_unicode(raw).is_empty() {
+                fail rule_err_as_starlark(path, span, .InvalidRule("justification cannot be empty"))
+            }
+            .Some(move raw)
+        },
+        .None => .None,
+    }
+    let host = @codex-execpolicy-rules@.normalize_network_rule_host(raw_host) catch {
+        err => fail rule_err_as_starlark(path, span, err)
+    }
+    p.add_network_rule(@codex-execpolicy-rules@.NetworkRule {
+        host: move host,
+        protocol,
+        decision,
+        justification: move justification,
+    })
+}
+
+priv fn validate_host_executable_name(path: str, span: StarSpan, name: str) fails { Error } {
+    if name.is_empty() {
+        fail rule_err_as_starlark(path, span, .InvalidRule("host_executable name cannot be empty"))
+    }
+    if name == "." || name == ".." || name.contains("/") {
+        fail rule_err_as_starlark(
+            path,
+            span,
+            .InvalidRule("host_executable name must be a bare executable name (got $name)"),
+        )
+    }
+}
+
+priv fn parse_literal_absolute_path(
+    path: str,
+    span: StarSpan,
+    raw: str,
+) -> @codex-utils-absolute-path@.AbsolutePathBuf needs { std.sys.Fs, std.sys.Env } fails { Error } {
+    if !std.path.is_abs(raw) {
+        fail rule_err_as_starlark(
+            path,
+            span,
+            .InvalidRule("host_executable paths must be absolute (got $raw)"),
+        )
+    }
+    @codex-utils-absolute-path@.AbsolutePathBuf.try_from(raw) catch {
+        err => fail rule_err_as_starlark(path, span, .InvalidRule("invalid absolute path `$raw`: $err"))
+    }
+}
+
+priv fn builtin_host_executable(
+    mut p: PolicyParser,
+    path: str,
+    pos: Vec<StarVal>,
+    kw: Vec<(str, StarVal)>,
+    span: StarSpan,
+) needs { std.sys.Fs, std.sys.Env } fails { Error } {
+    let bound = bind_builtin_args(
+        path,
+        "host_executable",
+        ["name", "paths"],
+        pos,
+        kw,
+        span,
+    )?
+    let name = parse_required_str(path, span, "name", bound[0])?
+    let .Some(paths_val) = bound[1] else {
+        fail star_err(path, span, "Missing required parameter `paths`")
+    }
+    let .ListVal(items) = paths_val else {
+        fail star_err(path, span, "Type of parameter `paths` doesn't match, expected `list`, got `${star_val_type_name(paths_val)}`")
+    }
+    validate_host_executable_name(path, span, name)?
+
+    let expected_key = @codex-execpolicy-rules@.executable_lookup_key(name)
+    let parsed_paths = Vec.new<@codex-utils-absolute-path@.AbsolutePathBuf>()
+    for item in items {
+        let .StrVal(raw) = item else {
+            fail rule_err_as_starlark(
+                path,
+                span,
+                .InvalidRule("host_executable paths must be strings (got ${star_val_type_name(item)})"),
+            )
+        }
+        let abs = parse_literal_absolute_path(path, span, raw)?
+        let .Some(path_name) = @codex-execpolicy-rules@.executable_path_lookup_key(abs.as_path()) else {
+            fail rule_err_as_starlark(
+                path,
+                span,
+                .InvalidRule("host_executable path `$raw` must have basename `$name`"),
+            )
+        }
+        if path_name != expected_key {
+            fail rule_err_as_starlark(
+                path,
+                span,
+                .InvalidRule("host_executable path `$raw` must have basename `$name`"),
+            )
+        }
+        let seen = false
+        for existing in parsed_paths {
+            if existing == abs { seen = true; break }
+        }
+        if !seen {
+            parsed_paths.push(move abs)
+        }
+    }
+    p.add_host_executable(move expected_key, move parsed_paths)
+}

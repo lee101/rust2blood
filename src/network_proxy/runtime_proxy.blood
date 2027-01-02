@@ -1,0 +1,2010 @@
+// Network policy evaluation, runtime state, proxy environment management,
+// HTTP/CONNECT/SOCKS5 protocol handlers, and loopback proxy listeners.
+
+pub const MAX_BLOCKED_EVENTS: u64 = 200
+
+// ============ NetworkProtocol, Policy Decisions & Audit Events ============
+
+@derive(Copy, std.Eq, std.Json)
+pub enum NetworkProtocol {
+    @std.Json(rename: "http") Http,
+    @std.Json(rename: "https_connect") HttpsConnect,
+    @std.Json(rename: "socks5_tcp") Socks5Tcp,
+    @std.Json(rename: "socks5_udp") Socks5Udp,
+}
+
+pub fn NetworkProtocol.as_policy_protocol(p: NetworkProtocol) -> str {
+    match p {
+        .Http => "http",
+        .HttpsConnect => "https_connect",
+        .Socks5Tcp => "socks5_tcp",
+        .Socks5Udp => "socks5_udp",
+    }
+}
+
+@derive(std.Eq)
+pub struct NetworkPolicyAuditEvent {
+    pub timestamp: str
+    pub scope: str
+    pub decision: str
+    pub source: str
+    pub reason: str
+    pub protocol: NetworkProtocol
+    pub host: str
+    pub port: u16
+    pub method: Option<str>
+    pub client: Option<str>
+    pub policy_override: bool
+}
+
+@derive(std.Eq)
+pub struct NetworkPolicyRequestArgs {
+    pub protocol: NetworkProtocol
+    pub host: str
+    pub port: u16
+    pub environment_id: Option<str> = .None
+    pub client_addr: Option<str> = .None
+    pub method: Option<str> = .None
+    pub command: Option<str> = .None
+    pub exec_policy_hint: Option<str> = .None
+}
+
+@derive(std.Eq)
+pub struct NetworkPolicyRequest {
+    pub protocol: NetworkProtocol
+    pub host: str
+    pub port: u16
+    pub environment_id: Option<str> = .None
+    pub client_addr: Option<str> = .None
+    pub method: Option<str> = .None
+    pub command: Option<str> = .None
+    pub exec_policy_hint: Option<str> = .None
+    pub execution_id: Option<str> = .None
+}
+
+pub fn NetworkPolicyRequest.new(args: NetworkPolicyRequestArgs) -> NetworkPolicyRequest {
+    NetworkPolicyRequest {
+        protocol: args.protocol,
+        host: args.host.clone(),
+        port: args.port,
+        environment_id: args.environment_id.clone(),
+        client_addr: args.client_addr.clone(),
+        method: args.method.clone(),
+        command: args.command.clone(),
+        exec_policy_hint: args.exec_policy_hint.clone(),
+        execution_id: .None,
+    }
+}
+
+@derive(std.Eq)
+pub enum NetworkDecision {
+    Allow,
+    Deny {
+        reason: str,
+        source: @codex-network-policy-types@.NetworkDecisionSource,
+        decision: @codex-network-policy-types@.NetworkPolicyDecision,
+    },
+}
+
+pub fn NetworkDecision.deny_with_source(
+    reason: str,
+    source: @codex-network-policy-types@.NetworkDecisionSource,
+) -> NetworkDecision {
+    let r = if reason.is_empty() { REASON_POLICY_DENIED } else { reason.clone() }
+    .Deny { reason: move r, source, decision: .VDeny }
+}
+
+pub fn NetworkDecision.ask_with_source(
+    reason: str,
+    source: @codex-network-policy-types@.NetworkDecisionSource,
+) -> NetworkDecision {
+    let r = if reason.is_empty() { REASON_POLICY_DENIED } else { reason.clone() }
+    .Deny { reason: move r, source, decision: .VAsk }
+}
+
+pub fn NetworkDecision.deny(reason: str) -> NetworkDecision {
+    NetworkDecision.deny_with_source(reason, .VDecider)
+}
+
+pub fn NetworkDecision.ask(reason: str) -> NetworkDecision {
+    NetworkDecision.ask_with_source(reason, .VDecider)
+}
+
+// ============ Responses ============
+
+pub fn blocked_header_value(reason: str) -> str {
+    if reason == REASON_NOT_ALLOWED || reason == REASON_NOT_ALLOWED_LOCAL {
+        "blocked-by-allowlist"
+    } else if reason == REASON_DENIED {
+        "blocked-by-denylist"
+    } else if reason == REASON_METHOD_NOT_ALLOWED {
+        "blocked-by-method-policy"
+    } else if reason == REASON_MITM_HOOK_DENIED {
+        "blocked-by-mitm-hook"
+    } else if reason == REASON_MITM_REQUIRED {
+        "blocked-by-mitm-required"
+    } else {
+        "blocked-by-policy"
+    }
+}
+
+pub fn blocked_message(reason: str) -> str {
+    if reason == REASON_NOT_ALLOWED {
+        "Domain not in allowlist."
+    } else if reason == REASON_NOT_ALLOWED_LOCAL {
+        "Sandbox policy blocks local/private network addresses."
+    } else if reason == REASON_DENIED {
+        "Domain denied by the sandbox policy."
+    } else if reason == REASON_METHOD_NOT_ALLOWED {
+        "Method not allowed in limited mode."
+    } else if reason == REASON_MITM_HOOK_DENIED {
+        "HTTPS request denied by MITM hook policy."
+    } else if reason == REASON_MITM_REQUIRED {
+        "MITM required for limited HTTPS."
+    } else if reason == REASON_PROXY_DISABLED {
+        "network proxy is disabled"
+    } else {
+        "Request blocked by network policy."
+    }
+}
+
+@derive(std.Json)
+priv struct BlockedJsonBody {
+    pub status: str
+    pub host: str
+    pub reason: str
+    @std.Json(omit_empty: true) pub decision: Option<str>
+    @std.Json(omit_empty: true) pub source: Option<str>
+    @std.Json(omit_empty: true) pub protocol: Option<str>
+    @std.Json(omit_empty: true) pub port: Option<u16>
+    @std.Json(omit_empty: true) pub message: Option<str>
+}
+
+pub fn format_blocked_json_body(
+    host: str,
+    reason: str,
+    decision: Option<str>,
+    source: Option<str>,
+    protocol: Option<str>,
+    port: Option<u16>,
+) -> str {
+    let body = BlockedJsonBody {
+        status: "blocked",
+        host: host.clone(),
+        reason: reason.clone(),
+        decision: decision.clone(),
+        source: source.clone(),
+        protocol: protocol.clone(),
+        port,
+        message: if decision is .Some(_) { .Some(blocked_message(reason)) } else { .None },
+    }
+    std.json.encode(body)
+}
+
+// ============ Host Block Types, LocalBindingPolicy & BlockedRequest ============
+
+@derive(Copy, std.Eq)
+pub enum HostBlockReason {
+    Denied,
+    NotAllowed,
+    NotAllowedLocal,
+}
+
+pub fn HostBlockReason.as_str(r: HostBlockReason) -> str {
+    match r {
+        .Denied => REASON_DENIED,
+        .NotAllowed => REASON_NOT_ALLOWED,
+        .NotAllowedLocal => REASON_NOT_ALLOWED_LOCAL,
+    }
+}
+
+@derive(Copy, std.Eq)
+pub enum HostAuthorization {
+    RequireAllowlist,
+    Approved,
+}
+
+@derive(Copy, std.Eq)
+pub enum HostBlockDecision {
+    Allowed,
+    Blocked(HostBlockReason),
+}
+
+@derive(Copy, std.Eq)
+pub enum LocalBindingPolicy {
+    DefaultFalse,
+    RequireTrue,
+}
+
+pub fn LocalBindingPolicy.default() -> LocalBindingPolicy { .DefaultFalse }
+
+pub fn LocalBindingPolicy.resolve(p: LocalBindingPolicy, config: NetworkProxyConfig) -> bool {
+    config.allow_local_binding ?? (config.enabled && p == .RequireTrue)
+}
+
+pub fn LocalBindingPolicy.resolved_config(p: LocalBindingPolicy, config: NetworkProxyConfig) -> NetworkProxyConfig {
+    let out = config.clone()
+    out.allow_local_binding = .Some(p.resolve(config))
+    move out
+}
+
+@derive(std.Eq)
+pub struct BlockedRequestArgs {
+    pub host: str
+    pub reason: str
+    pub client: Option<str> = .None
+    pub method: Option<str> = .None
+    pub mode: Option<NetworkMode> = .None
+    pub protocol: str
+    pub decision: Option<str> = .None
+    pub source: Option<str> = .None
+    pub port: Option<u16> = .None
+}
+
+@derive(std.Eq, std.Json)
+pub struct BlockedRequest {
+    pub host: str
+    pub reason: str
+    pub client: Option<str>
+    pub method: Option<str>
+    pub mode: Option<NetworkMode>
+    pub protocol: str
+    @std.Json(omit_empty: true) pub decision: Option<str>
+    @std.Json(omit_empty: true) pub source: Option<str>
+    @std.Json(omit_empty: true) pub port: Option<u16>
+    pub timestamp: i64
+}
+
+pub fn BlockedRequest.new_at(args: BlockedRequestArgs, timestamp: i64) -> BlockedRequest {
+    BlockedRequest {
+        host: args.host.clone(),
+        reason: args.reason.clone(),
+        client: args.client.clone(),
+        method: args.method.clone(),
+        mode: args.mode,
+        protocol: args.protocol.clone(),
+        decision: args.decision.clone(),
+        source: args.source.clone(),
+        port: args.port,
+        timestamp,
+    }
+}
+
+pub fn BlockedRequest.new(args: BlockedRequestArgs) -> BlockedRequest needs { std.sys.Clock } {
+    let ts = std.sys.Clock.wall().ns / 1_000_000_000
+    BlockedRequest.new_at(args, ts)
+}
+
+// ============ ConfigState & Policy Compilation ============
+
+pub struct ConfigState {
+    pub executor_os: @codex-utils-path-uri@.Platform
+    pub config: NetworkProxyConfig
+    pub brokerage_created_default_allowlist: bool
+    pub allow_set: DomainPatternSet
+    pub deny_set: DomainPatternSet
+    pub review_set: DomainPatternSet
+    pub mitm_enabled: bool
+    pub mitm_hooks: Map<str, Vec<CompiledMitmHook>>
+    pub constraints: NetworkProxyConstraints
+    pub blocked: Vec<BlockedRequest>
+    pub blocked_total: u64
+}
+
+pub fn build_policy_state_with_env(
+    config_in: NetworkProxyConfig,
+    constraints: NetworkProxyConstraints,
+    executor_os: @codex-utils-path-uri@.Platform,
+    env: Map<str, str>,
+) -> ConfigState needs { std.sys.Fs } fails { NetworkProxyError } {
+    let config = config_in.clone()
+    if constraints.enabled is .Some(false) {
+        config.credential_broker = false
+    }
+    let brokerage_created_proxy = config.credential_broker && !config.enabled
+    let brokerage_created_default_allowlist = brokerage_created_proxy
+        && (config.allowed_domains() is .None)
+        && (constraints.allowed_domains is .None)
+    if brokerage_created_proxy {
+        config.enabled = true
+    }
+    if brokerage_created_default_allowlist {
+        config.set_allowed_domains(["*"])
+    }
+    if config.transparent_tcp && !(config.enabled && config.enable_socks5) {
+        fail .InvalidConfig("transparent_tcp requires an enabled managed SOCKS5 proxy")
+    }
+    validate_unix_socket_allowlist_paths(config, executor_os)?
+    if config.credential_broker && !config.mitm {
+        fail .InvalidConfig("network.credential_broker requires network.mitm = true")
+    }
+    if (config.mitm_ca is .Some(_)) && !config.mitm {
+        fail .InvalidConfig("network.mitm_ca requires network.mitm = true")
+    }
+    let allowed_domains = config.allowed_domains() ?? []
+    let denied_domains = config.denied_domains() ?? []
+    validate_non_global_wildcard_domain_patterns("network.denied_domains", denied_domains) catch {
+        err => fail .ConstraintViolation("$err")
+    }
+    let deny_set = compile_denylist(denied_domains)?
+    let allow_set = compile_allowlist(allowed_domains)?
+    let review_set = compile_allowlist(config.review_domains)?
+    let mitm_hooks = compile_mitm_hooks_with_env(config.mitm, config.mitm_hooks, env)?
+    let mitm_enabled = config.mitm
+    ConfigState {
+        executor_os,
+        config: move config,
+        brokerage_created_default_allowlist,
+        allow_set: move allow_set,
+        deny_set: move deny_set,
+        review_set: move review_set,
+        mitm_enabled,
+        mitm_hooks: move mitm_hooks,
+        constraints: constraints.clone(),
+        blocked: [],
+        blocked_total: 0,
+    }
+}
+
+pub fn ConfigState.new(
+    config: NetworkProxyConfig,
+    constraints: NetworkProxyConstraints,
+    executor_os: @codex-utils-path-uri@.Platform,
+) -> ConfigState needs { std.sys.Fs } fails { NetworkProxyError } {
+    build_policy_state_with_env(config, constraints, executor_os, Map.new<str, str>())?
+}
+
+pub fn StaticNetworkProxyConfig.build_state(
+    cfg: StaticNetworkProxyConfig,
+    platform: @codex-utils-path-uri@.Platform,
+) -> ConfigState needs { std.sys.Fs } fails { NetworkProxyError } {
+    let normalized = cfg.normalize()
+    if !normalized.network.enabled {
+        fail .InvalidConfig("standalone network proxy requires network.enabled = true")
+    }
+    validate_policy_against_constraints(normalized.network, normalized.constraints) catch {
+        err => fail .ConstraintViolation("$err")
+    }
+    ConfigState.new(normalized.network, normalized.constraints, platform)?
+}
+
+priv fn domains_match_host_or_unscoped(set: DomainPatternSet, host: str) -> bool {
+    if set.is_match(host) { return true }
+    if unscoped_ip_literal(host) is .Some(ip) {
+        return set.is_match(ip)
+    }
+    false
+}
+
+pub fn ConfigState.configured_host_decision(st: ConfigState, host: str) -> HostBlockDecision {
+    let numeric = numeric_host_address(host)
+    let deny_numeric = match numeric {
+        .Some(ip) => st.deny_set.restricts_ip(ip),
+        .None => false,
+    }
+    if domains_match_host_or_unscoped(st.deny_set, host) || deny_numeric {
+        return .Blocked(.Denied)
+    }
+    let review_numeric = match numeric {
+        .Some(ip) => st.review_set.restricts_ip(ip),
+        .None => false,
+    }
+    if !domains_match_host_or_unscoped(st.review_set, host)
+        && !review_numeric
+        && domains_match_host_or_unscoped(st.allow_set, host) {
+        return .Allowed
+    }
+    .Blocked(.NotAllowed)
+}
+
+priv fn is_explicit_local_allowlisted(allowed_domains: [str], host: Host) -> bool {
+    let norm_host = host.as_str()
+    let unscoped = unscoped_ip_literal(norm_host.clone())
+    for raw in allowed_domains {
+        let pat = raw.trim()
+        if pat == "*" || pat.starts_with("*.") || pat.starts_with("**.") { continue }
+        if str_contains_byte(pat.clone(), 42) || str_contains_byte(pat.clone(), 63) { continue }
+        let norm_pat = normalize_host(pat.clone())
+        if norm_pat == norm_host { return true }
+        if unscoped is .Some(u) {
+            if norm_pat == u { return true }
+        }
+    }
+    false
+}
+
+// ============ NetworkProxyState ============
+
+pub struct NetworkProxyState {
+    pub state: ConfigState
+    pub local_binding_policy: LocalBindingPolicy
+    pub standalone: bool
+    pub proxy_private_ips_via_upstream: bool
+    pub tcp_upstream_proxy: Option<TcpUpstreamProxy>
+    pub audit_metadata: NetworkProxyAuditMetadata
+    pub process_log_metadata: NetworkProxyProcessLogMetadata
+    pub environment_id: Option<str>
+    pub execution_id: Option<str>
+    priv executions: Map<str, (str, str)>
+}
+
+pub fn NetworkProxyState.from_static_config(
+    state: ConfigState,
+    audit_metadata: NetworkProxyAuditMetadata,
+    local_binding_policy: LocalBindingPolicy,
+) -> NetworkProxyState {
+    NetworkProxyState {
+        state: state.clone(),
+        local_binding_policy,
+        standalone: false,
+        proxy_private_ips_via_upstream: false,
+        tcp_upstream_proxy: .None,
+        audit_metadata: audit_metadata.clone(),
+        process_log_metadata: NetworkProxyProcessLogMetadata.default(),
+        environment_id: .None,
+        execution_id: .None,
+        executions: Map.new<str, (str, str)>(),
+    }
+}
+
+pub fn NetworkProxyState.from_standalone_config(state: ConfigState) -> NetworkProxyState {
+    let s = NetworkProxyState.from_static_config(state, NetworkProxyAuditMetadata.default(), .DefaultFalse)
+    s.standalone = true
+    move s
+}
+
+pub fn NetworkProxyState.from_executor_policy(
+    config: NetworkProxyConfig,
+    constraints: NetworkProxyConstraints,
+    executor_os: @codex-utils-path-uri@.Platform,
+    audit_metadata: NetworkProxyAuditMetadata,
+) -> NetworkProxyState needs { std.sys.Fs } fails { NetworkProxyError } {
+    let st = ConfigState.new(config, constraints, executor_os)?
+    NetworkProxyState.from_static_config(st, audit_metadata, .DefaultFalse)
+}
+
+pub fn NetworkProxyState.enabled(s: NetworkProxyState) -> bool { s.state.config.enabled }
+pub fn NetworkProxyState.network_mode(s: NetworkProxyState) -> NetworkMode { s.state.config.mode }
+pub fn NetworkProxyState.method_allowed(s: NetworkProxyState, method: str) -> bool { s.state.config.mode.allows_method(method) }
+pub fn NetworkProxyState.allow_upstream_proxy(s: NetworkProxyState) -> bool { s.state.config.allow_upstream_proxy }
+pub fn NetworkProxyState.allow_local_binding(s: NetworkProxyState) -> bool { s.local_binding_policy.resolve(s.state.config) }
+pub fn NetworkProxyState.current_cfg(s: NetworkProxyState) -> NetworkProxyConfig { s.state.config.clone() }
+pub fn NetworkProxyState.audit_metadata(s: NetworkProxyState) -> NetworkProxyAuditMetadata { s.audit_metadata.clone() }
+
+pub fn NetworkProxyState.set_proxy_private_ips_via_upstream(mut s: NetworkProxyState, enabled: bool) {
+    s.proxy_private_ips_via_upstream = enabled
+}
+
+pub fn NetworkProxyState.set_tcp_upstream_proxy(mut s: NetworkProxyState, proxy: TcpUpstreamProxy) {
+    s.tcp_upstream_proxy = .Some(proxy.clone())
+}
+
+pub fn NetworkProxyState.set_process_log_metadata(mut s: NetworkProxyState, meta: NetworkProxyProcessLogMetadata) {
+    s.process_log_metadata = meta.clone()
+}
+
+pub fn NetworkProxyState.permits_remote_tcp_dns(s: NetworkProxyState) -> bool {
+    s.local_binding_policy.resolve(s.state.config)
+        && !s.state.deny_set.may_restrict_ip()
+        && !s.state.review_set.may_restrict_ip()
+}
+
+pub fn NetworkProxyState.register_execution(
+    mut s: NetworkProxyState,
+    token: str,
+    environment_id: str,
+    execution_id: str,
+) fails { NetworkProxyError } {
+    if s.executions.contains(token) {
+        fail .InvalidInput("network proxy attribution token is already in use")
+    }
+    s.executions.insert(token.clone(), (environment_id.clone(), execution_id.clone()))
+}
+
+pub fn NetworkProxyState.unregister_execution(mut s: NetworkProxyState, token: str) {
+    let _ = s.executions.remove(token)
+}
+
+pub fn NetworkProxyState.for_execution_token(s: NetworkProxyState, token: str) -> Option<NetworkProxyState> {
+    let .Some(pair) = s.executions.lookup(token) else { return .None }
+    let copy = s.clone()
+    copy.environment_id = .Some(pair.0.clone())
+    copy.execution_id = .Some(pair.1.clone())
+    .Some(move copy)
+}
+
+/// Evaluates host policy with explicit resolved IPs (or empty slice to treat DNS as unresolved/failed for hostnames).
+/// Exact 4-step decision order matching `runtime.rs::host_blocked_with_lookup`:
+/// 1) explicit deny always wins
+/// 2) local/private networking is opt-in unless explicitly allowlisted
+/// 3) managed review selectors precede ordinary allow rules
+/// 4) allowlist match or approval required
+pub fn NetworkProxyState.host_blocked_with_ips(
+    s: NetworkProxyState,
+    host_raw: str,
+    allow_local_binding_override: Option<bool>,
+    authorization: HostAuthorization,
+    resolved_ips: Option<[IpAddr]>,
+) -> HostBlockDecision {
+    let host = Host.parse(host_raw) catch { _ => return .Blocked(.NotAllowed) }
+    let host_str = host.as_str().clone()
+    let local_literal = is_local_literal(host_str)
+    let standalone_subset = s.standalone
+        && (allow_local_binding_override is .None)
+        && (s.state.constraints.allowlist_expansion_enabled is .None)
+    let cfg_allows_explicit = match s.state.config.allowed_domains() {
+        .Some(rules) => is_explicit_local_allowlisted(rules, host),
+        .None => false,
+    }
+    let constraint_allows_explicit = match s.state.constraints.allowed_domains {
+        .Some(rules) => is_explicit_local_allowlisted(rules, host),
+        .None => true,
+    }
+    let explicit_local_allow = local_literal
+        && cfg_allows_explicit
+        && (standalone_subset
+            || s.state.constraints.allowlist_expansion_enabled == .Some(true)
+            || constraint_allows_explicit)
+    let configured = s.state.configured_host_decision(host_str)
+    let effective_local_binding = (allow_local_binding_override ?? s.local_binding_policy.resolve(s.state.config))
+        && (s.state.config.allow_local_binding != .Some(false))
+
+    if configured == .Blocked(.Denied) {
+        return .Blocked(.Denied)
+    }
+    let is_authorized = (authorization == .Approved) || (configured == .Allowed)
+    if !effective_local_binding {
+        if local_literal {
+            if !explicit_local_allow {
+                return .Blocked(.NotAllowedLocal)
+            }
+        } else if is_authorized {
+            if IpAddr.parse(host_str) is .Some(ip) {
+                if is_non_public_ip(ip) {
+                    return .Blocked(.NotAllowedLocal)
+                }
+            } else if resolved_ips is .Some(ips) {
+                for ip in ips {
+                    if is_non_public_ip(ip) {
+                        return .Blocked(.NotAllowedLocal)
+                    }
+                }
+            } else {
+                // DNS lookup failed or unavailable -> fail closed!
+                return .Blocked(.NotAllowedLocal)
+            }
+        }
+    }
+    if !is_authorized {
+        .Blocked(.NotAllowed)
+    } else {
+        .Allowed
+    }
+}
+
+/// Evaluates host policy without consulting DNS (uses IP literal if numeric, or assumes public if non-literal and local_binding=true).
+pub fn NetworkProxyState.host_blocked_offline(
+    s: NetworkProxyState,
+    host: str,
+    resolved_ips: Option<[IpAddr]>,
+) -> HostBlockDecision {
+    s.host_blocked_with_ips(host, .None, .RequireAllowlist, resolved_ips)
+}
+
+/// Checks resolved socket IP at dial time against deny_set and review_set.
+pub fn NetworkProxyState.resolved_target_blocked(
+    s: NetworkProxyState,
+    host_raw: str,
+    ip: IpAddr,
+    authorization: HostAuthorization,
+) -> bool fails { NetworkProxyError } {
+    if s.state.deny_set.restricts_ip(ip) { return true }
+    if !s.state.review_set.restricts_ip(ip) { return false }
+    if authorization != .Approved { return true }
+    let host = Host.parse(host_raw)?
+    let hs = host.as_str().clone()
+    if domains_match_host_or_unscoped(s.state.review_set, hs) { return false }
+    if numeric_host_address(hs) is .Some(target) {
+        if target.to_canonical() == ip.to_canonical() { return false }
+    }
+    true
+}
+
+pub fn NetworkProxyState.record_blocked(mut s: NetworkProxyState, entry: BlockedRequest) {
+    s.state.blocked.push(entry.clone())
+    s.state.blocked_total += 1
+    while s.state.blocked.len() > MAX_BLOCKED_EVENTS {
+        // Shift left cleanly by rebuilding slice only when exceeding 200 items.
+        let trimmed = Vec.with_capacity<BlockedRequest>(MAX_BLOCKED_EVENTS)
+        for i in 1u64..s.state.blocked.len() {
+            trimmed.push(s.state.blocked[i].clone())
+        }
+        s.state.blocked = move trimmed
+    }
+}
+
+pub fn NetworkProxyState.blocked_snapshot(s: NetworkProxyState) -> Vec<BlockedRequest> {
+    s.state.blocked.clone()
+}
+
+pub fn NetworkProxyState.drain_blocked(mut s: NetworkProxyState) -> Vec<BlockedRequest> {
+    let out = s.state.blocked.clone()
+    s.state.blocked.clear()
+    move out
+}
+
+pub fn NetworkProxyState.set_network_mode(mut s: NetworkProxyState, mode: NetworkMode) fails { NetworkProxyError } {
+    let candidate = s.state.config.clone()
+    candidate.mode = mode
+    let resolved = s.local_binding_policy.resolved_config(candidate)
+    validate_policy_against_constraints(resolved, s.state.constraints) catch {
+        err => fail .ConstraintViolation("$err")
+    }
+    s.state.config.mode = mode
+}
+
+pub fn NetworkProxyState.add_allowed_domain(mut s: NetworkProxyState, host: str) needs { std.sys.Fs } fails { NetworkProxyError } {
+    let parsed = Host.parse(host)?
+    let norm = parsed.value.clone()
+    let candidate = s.state.config.clone()
+    candidate.upsert_domain_permission_norm(norm, .VAllow, true)
+    let resolved = s.local_binding_policy.resolved_config(candidate)
+    validate_policy_against_constraints(resolved, s.state.constraints) catch {
+        err => fail .ConstraintViolation("$err")
+    }
+    let next = ConfigState.new(candidate, s.state.constraints.clone(), s.state.executor_os)?
+    next.blocked = s.state.blocked.clone()
+    next.blocked_total = s.state.blocked_total
+    s.state = move next
+}
+
+pub fn NetworkProxyState.add_denied_domain(mut s: NetworkProxyState, host: str) needs { std.sys.Fs } fails { NetworkProxyError } {
+    let parsed = Host.parse(host)?
+    let norm = parsed.value.clone()
+    let candidate = s.state.config.clone()
+    candidate.upsert_domain_permission_norm(norm, .VDeny, true)
+    let resolved = s.local_binding_policy.resolved_config(candidate)
+    validate_policy_against_constraints(resolved, s.state.constraints) catch {
+        err => fail .ConstraintViolation("$err")
+    }
+    let next = ConfigState.new(candidate, s.state.constraints.clone(), s.state.executor_os)?
+    next.blocked = s.state.blocked.clone()
+    next.blocked_total = s.state.blocked_total
+    s.state = move next
+}
+
+/// Checks Unix socket allowlist (macOS-only in Linux/macOS runtime; returns false on Linux!).
+pub fn NetworkProxyState.is_unix_socket_allowed(
+    s: NetworkProxyState,
+    path: str,
+    macos_supported: bool,
+) -> bool needs { std.sys.Fs, std.sys.Env } {
+    if !macos_supported { return false }
+    if !std.path.is_abs(path) { return false }
+    if s.state.config.dangerously_allow_all_unix_sockets ?? false { return true }
+    let req_abs = @codex-utils-absolute-path@.AbsolutePathBuf.from_absolute_path(path) catch { _ => return false }
+    for allowed in s.state.config.allow_unix_sockets() {
+        if !std.path.is_abs(allowed) { continue }
+        let allow_abs = @codex-utils-absolute-path@.AbsolutePathBuf.from_absolute_path(allowed) catch { _ => continue }
+        if allow_abs.as_path() == req_abs.as_path() { return true }
+    }
+    false
+}
+
+pub fn evaluate_host_policy(
+    state: NetworkProxyState,
+    request: NetworkPolicyRequest,
+    resolved_ips: Option<[IpAddr]>,
+) -> NetworkDecision {
+    match state.host_blocked_offline(request.host, resolved_ips) {
+        .Allowed => .Allow,
+        .Blocked(reason) => NetworkDecision.deny_with_source(reason.as_str(), .VBaselinePolicy),
+    }
+}
+
+// ============ TcpUpstreamProxy ============
+
+@derive(std.Eq)
+pub struct TcpUpstreamProxy {
+    pub host: str
+    pub port: u16
+}
+
+pub fn TcpUpstreamProxy.parse(raw: str) -> TcpUpstreamProxy fails { NetworkProxyError } {
+    let trimmed = raw.trim()
+    if trimmed.is_empty() || trimmed.contains("://") {
+        fail .InvalidConfig("invalid TCP upstream proxy endpoint: $raw")
+    }
+    let host = ""
+    let port_str = ""
+    if trimmed.starts_with("[") {
+        let pair = std.text.split_once(trimmed[1..trimmed.len()], "]:") catch {
+            _ => fail .InvalidConfig("TCP upstream proxy requires host:port: $raw")
+        }
+        host = pair.before.clone()
+        port_str = pair.after.clone()
+    } else {
+        let colons: u64 = 0
+        for i in 0u64..trimmed.len() { if trimmed.byte(i) == 58 { colons += 1 } }
+        if colons != 1 {
+            fail .InvalidConfig("TCP upstream proxy requires host:port: $raw")
+        }
+        let pair = std.text.split_once(trimmed, ":") catch {
+            _ => fail .InvalidConfig("TCP upstream proxy requires host:port: $raw")
+        }
+        host = pair.before.clone()
+        port_str = pair.after.clone()
+    }
+    if host.is_empty() {
+        fail .InvalidConfig("TCP upstream proxy host must not be empty")
+    }
+    let .Some(port) = parse_u16_decimal(port_str) else {
+        fail .InvalidConfig("invalid TCP upstream proxy port: $raw")
+    }
+    if port == 0 {
+        fail .InvalidConfig("TCP upstream proxy port must be nonzero")
+    }
+    TcpUpstreamProxy { host: move host, port }
+}
+
+pub fn TcpUpstreamProxy.validate_target(
+    proxy: TcpUpstreamProxy,
+    state: NetworkProxyState,
+    target_host: str,
+    target_port: u16,
+    authorization: HostAuthorization,
+) -> str fails { NetworkProxyError } {
+    if !state.allow_upstream_proxy() {
+        fail .PolicyDenied("upstream proxies are disabled by network policy")
+    }
+    let host = normalize_host(target_host)
+    if target_port == proxy.port && host == normalize_host(proxy.host) {
+        fail .PolicyDenied("cannot tunnel back into the TCP upstream proxy")
+    }
+    if numeric_host_address(host) is .Some(ip) {
+        if state.resolved_target_blocked(host, ip, authorization)?
+            || (is_non_public_ip(ip) && !(state.proxy_private_ips_via_upstream && is_private_network_ip(ip))) {
+            fail .PolicyDenied("IP destination cannot use the TCP upstream proxy")
+        }
+        return format_host_and_port(ip.to_string(), target_port)
+    }
+    if host == "localhost" || host.ends_with(".localhost") || !state.permits_remote_tcp_dns() {
+        fail .PolicyDenied("destination requires local address enforcement")
+    }
+    format_host_and_port(target_host, target_port)
+}
+
+// ============ Hop-by-Hop Header Removal, Host Header Validation & Tunnel Protocol Peeking ============
+
+pub fn remove_hop_by_hop_request_headers(headers: [(str, str)]) -> Vec<(str, str)> {
+    let strip = Map.new<str, bool>()
+    for std_hop in ["connection", "keep-alive", "proxy-connection", "proxy-authorization", "trailer", "transfer-encoding", "upgrade", "te"] {
+        strip.insert(std_hop.clone(), true)
+    }
+    for h in headers {
+        if str_eq_ignore_ascii_case(h.0, "connection") {
+            let parts = std.text.split(h.1, ",")
+            for p in parts {
+                let tok = std.text.ascii_lower_str(p.trim().clone())
+                if !tok.is_empty() { strip.insert(move tok, true) }
+            }
+        }
+    }
+    let out = Vec.new<(str, str)>()
+    for h in headers {
+        let lower = std.text.ascii_lower_str(h.0)
+        if strip.contains(lower) { continue }
+        out.push((h.0.clone(), h.1.clone()))
+    }
+    move out
+}
+
+/// Validates that an absolute-form HTTP request's Host header matches the request target authority.
+pub fn validate_absolute_form_host_header(
+    request_uri: str,
+    host_headers: [str],
+) fails { NetworkProxyError } {
+    if host_headers.len > 1 {
+        fail .Protocol("multiple Host headers")
+    }
+    if !request_uri.contains("://") { return }
+    if host_headers.is_empty() { return }
+    let parsed = std.url.parse(request_uri) catch { _ => fail .Protocol("missing host") }
+    let default_port: u16 = if parsed.scheme == "https" { 443 } else { 80 }
+    let target_host = normalize_host(parsed.host)
+    let target_explicit_port = parsed.port
+    let raw_hh = host_headers[0].trim()
+    if raw_hh.is_empty() || str_contains_byte(raw_hh.clone(), 64) || str_contains_byte(raw_hh.clone(), 47) {
+        fail .Protocol("invalid Host header")
+    }
+    let hh_host = ""
+    let hh_port: Option<u16> = .None
+    if raw_hh.starts_with("[") {
+        let close = std.text.find(raw_hh, "]") catch { _ => fail .Protocol("invalid Host header") }
+        hh_host = normalize_host(raw_hh[1..close].clone())
+        let rest = raw_hh[close + 1..raw_hh.len()].clone()
+        if !rest.is_empty() {
+            if !rest.starts_with(":") { fail .Protocol("invalid Host header") }
+            let .Some(p) = parse_u16_decimal(rest[1..rest.len()].clone()) else { fail .Protocol("invalid Host header") }
+            hh_port = .Some(p)
+        }
+    } else {
+        let colons: u64 = 0
+        for i in 0u64..raw_hh.len() { if raw_hh.byte(i) == 58 { colons += 1 } }
+        if colons == 1 {
+            let pair = std.text.split_once(raw_hh, ":") catch { _ => fail .Protocol("invalid Host header") }
+            hh_host = normalize_host(pair.before.clone())
+            let .Some(p) = parse_u16_decimal(pair.after.clone()) else { fail .Protocol("invalid Host header") }
+            hh_port = .Some(p)
+        } else if colons == 0 {
+            hh_host = normalize_host(raw_hh.clone())
+        } else {
+            fail .Protocol("invalid Host header")
+        }
+    }
+    if hh_host != target_host {
+        fail .Protocol("Host header does not match request target")
+    }
+    if hh_port is .Some(hp) {
+        let expected_port = target_explicit_port ?? default_port
+        if hp != expected_port {
+            fail .Protocol("Host header does not match request target")
+        }
+        return
+    }
+    if target_explicit_port is .Some(tp) {
+        if tp != default_port {
+            fail .Protocol("Host header does not match request target")
+        }
+    }
+}
+
+@derive(Copy, std.Eq)
+pub struct BrokeredProtocols {
+    pub tls: bool = false
+    pub http: bool = false
+}
+
+@derive(Copy, std.Eq)
+pub enum TunnelProtocol {
+    Tls,
+    Http,
+    Opaque,
+}
+
+/// Inspects the leading bytes of an upgraded tunnel stream without consuming them.
+pub fn detect_tunnel_protocol(prefix: [u8], protocols: BrokeredProtocols) -> TunnelProtocol {
+    if prefix.len == 0 { return .Opaque }
+    if prefix[0] == 0x16 && protocols.tls {
+        if prefix.len >= 5 && prefix[1] == 0x03 && prefix[2] <= 0x04 {
+            return .Tls
+        }
+        return .Opaque
+    }
+    if protocols.http {
+        let lf_pos: Option<u64> = .None
+        for i in 0u64..prefix.len {
+            if prefix[i] == 10 { lf_pos = .Some(i); break }
+        }
+        let .Some(end) = lf_pos else { return .Opaque }
+        if end == 0 || prefix[end - 1] != 13 { return .Opaque }
+        let line = std.text.from_utf8_slice(prefix[0..end - 1]) catch { _ => return .Opaque }
+        let parts = std.text.split(line, " ")
+        if parts.len() != 3 { return .Opaque }
+        let method = parts[0]
+        let target = parts[1]
+        let version = parts[2]
+        if method.is_empty() || target.is_empty() { return .Opaque }
+        if !is_valid_http_header_name(method) { return .Opaque }
+        if version == "HTTP/1.0" || version == "HTTP/1.1"
+            || (method == "PRI" && target == "*" && version == "HTTP/2.0") {
+            return .Http
+        }
+    }
+    .Opaque
+}
+
+// ============ Proxy Environment Constants & Helpers ============
+
+pub const PROXY_URL_ENV_KEYS: [str; 16] = [
+    "HTTP_PROXY",
+    "HTTPS_PROXY",
+    "WS_PROXY",
+    "WSS_PROXY",
+    "ALL_PROXY",
+    "FTP_PROXY",
+    "YARN_HTTP_PROXY",
+    "YARN_HTTPS_PROXY",
+    "NPM_CONFIG_HTTP_PROXY",
+    "NPM_CONFIG_HTTPS_PROXY",
+    "NPM_CONFIG_PROXY",
+    "BUNDLE_HTTP_PROXY",
+    "BUNDLE_HTTPS_PROXY",
+    "PIP_PROXY",
+    "DOCKER_HTTP_PROXY",
+    "DOCKER_HTTPS_PROXY",
+]
+
+pub const ALL_PROXY_ENV_KEYS: [str; 2] = ["ALL_PROXY", "all_proxy"]
+pub const PROXY_ACTIVE_ENV_KEY: str = "CODEX_NETWORK_PROXY_ACTIVE"
+pub const ALLOW_LOCAL_BINDING_ENV_KEY: str = "CODEX_NETWORK_ALLOW_LOCAL_BINDING"
+priv const ELECTRON_GET_USE_PROXY_ENV_KEY: str = "ELECTRON_GET_USE_PROXY"
+priv const NODE_USE_ENV_PROXY_ENV_KEY: str = "NODE_USE_ENV_PROXY"
+
+pub const PROXY_ENV_KEYS: [str; 38] = [
+    PROXY_ACTIVE_ENV_KEY,
+    CREDENTIAL_BROKER_ACTIVE_ENV_KEY,
+    BROKERED_CREDENTIALS_ENV_KEY,
+    ALLOW_LOCAL_BINDING_ENV_KEY,
+    PROXY_ATTRIBUTION_TOKEN_ENV_KEY,
+    ELECTRON_GET_USE_PROXY_ENV_KEY,
+    NODE_USE_ENV_PROXY_ENV_KEY,
+    "HTTP_PROXY",
+    "HTTPS_PROXY",
+    "http_proxy",
+    "https_proxy",
+    "YARN_HTTP_PROXY",
+    "YARN_HTTPS_PROXY",
+    "npm_config_http_proxy",
+    "npm_config_https_proxy",
+    "npm_config_proxy",
+    "NPM_CONFIG_HTTP_PROXY",
+    "NPM_CONFIG_HTTPS_PROXY",
+    "NPM_CONFIG_PROXY",
+    "BUNDLE_HTTP_PROXY",
+    "BUNDLE_HTTPS_PROXY",
+    "PIP_PROXY",
+    "DOCKER_HTTP_PROXY",
+    "DOCKER_HTTPS_PROXY",
+    "WS_PROXY",
+    "WSS_PROXY",
+    "ws_proxy",
+    "wss_proxy",
+    "NO_PROXY",
+    "no_proxy",
+    "npm_config_noproxy",
+    "NPM_CONFIG_NOPROXY",
+    "YARN_NO_PROXY",
+    "BUNDLE_NO_PROXY",
+    "ALL_PROXY",
+    "all_proxy",
+    "FTP_PROXY",
+    "ftp_proxy",
+]
+
+pub const NO_PROXY_ENV_KEYS: [str; 5] = [
+    "NO_PROXY",
+    "no_proxy",
+    "npm_config_noproxy",
+    "NPM_CONFIG_NOPROXY",
+    "BUNDLE_NO_PROXY",
+]
+
+pub const DEFAULT_NO_PROXY_VALUE: str = "localhost,127.0.0.1,::1,10.0.0.0/8,172.16.0.0/12,192.168.0.0/16"
+
+pub fn is_managed_proxy_env_var(key: str, value: str) -> bool needs { std.sys.Env, std.sys.Fs, std.sys.Stdio } {
+    for k in PROXY_ENV_KEYS {
+        if key == k { return true }
+    }
+    let is_ca_key = key == AWS_CA_BUNDLE
+    if !is_ca_key {
+        for k in CUSTOM_CA_ENV_KEYS { if key == k { is_ca_key = true; break } }
+    }
+    if !is_ca_key {
+        for k in CHILD_ONLY_CA_ENV_KEYS { if key == k { is_ca_key = true; break } }
+    }
+    if is_ca_key {
+        return is_managed_mitm_ca_trust_bundle_path(value)
+    }
+    false
+}
+
+pub fn strip_managed_proxy_env(mut env: Map<str, str>) needs { std.sys.Env, std.sys.Fs, std.sys.Stdio } {
+    let dummy_keys = marked_credential_dummy_env_keys(env)
+    let to_remove = Vec.new<str>()
+    for k in env.keys() {
+        let is_dummy = false
+        for dk in dummy_keys { if dk == k { is_dummy = true; break } }
+        let val = env.lookup(k) ?? ""
+        if is_dummy || is_managed_proxy_env_var(k, val) {
+            to_remove.push(k.clone())
+        }
+    }
+    for k in to_remove { let _ = env.remove(k) }
+}
+
+pub fn proxy_url_env_value(env: Map<str, str>, canonical_key: str) -> Option<str> {
+    if env.lookup(canonical_key) is .Some(v) { return .Some(v.clone()) }
+    let lower = std.text.ascii_lower_str(canonical_key)
+    if env.lookup(lower) is .Some(v) { return .Some(v.clone()) }
+    .None
+}
+
+pub fn has_proxy_url_env_vars(env: Map<str, str>) -> bool {
+    for key in PROXY_URL_ENV_KEYS {
+        if proxy_url_env_value(env, key) is .Some(val) {
+            if !val.trim().is_empty() { return true }
+        }
+    }
+    false
+}
+
+// ============ ManagedProxy Types, NetworkProxy & Builder ============
+
+@derive(std.Eq)
+pub struct Args {}
+
+@derive(Copy, std.Eq)
+pub enum ManagedProxyRouting {
+    SharedIngress,
+    DedicatedListeners,
+}
+
+pub fn ManagedProxyRouting.default() -> ManagedProxyRouting { .SharedIngress }
+
+@derive(std.Eq)
+pub struct ManagedNetworkSandboxContext {
+    pub transparent_tcp: bool = false
+    pub loopback_ports: Vec<u16> = []
+    pub allow_local_binding: bool = false
+    pub allow_unix_sockets: Vec<str> = []
+    pub dangerously_allow_all_unix_sockets: bool = false
+}
+
+@derive(std.Json)
+priv struct Read_ManagedNetworkSandboxContext {
+    @std.Json(rename: "transparentTcp") pub transparent_tcp: bool = false
+    @std.Json(rename: "loopbackPorts") pub loopback_ports: Vec<u16> = []
+    @std.Json(rename: "allowLocalBinding") pub allow_local_binding: bool = false
+    @std.Json(rename: "allowUnixSockets") pub allow_unix_sockets: Vec<str> = []
+    @std.Json(rename: "dangerouslyAllowAllUnixSockets") pub dangerously_allow_all_unix_sockets: bool = false
+}
+
+@derive(std.Json)
+priv struct Write_ManagedNetworkSandboxContext {
+    @std.Json(rename: "transparentTcp", omit_empty: true) pub transparent_tcp: Option<bool>
+    @std.Json(rename: "loopbackPorts") pub loopback_ports: Vec<u16>
+    @std.Json(rename: "allowLocalBinding") pub allow_local_binding: bool
+    @std.Json(rename: "allowUnixSockets") pub allow_unix_sockets: Vec<str>
+    @std.Json(rename: "dangerouslyAllowAllUnixSockets") pub dangerously_allow_all_unix_sockets: bool
+}
+
+impl std.Json for ManagedNetworkSandboxContext {
+    fn to_json(x: Self, mut out: [u8], mut at: u64) {
+        let w = Write_ManagedNetworkSandboxContext {
+            transparent_tcp: if x.transparent_tcp { .Some(true) } else { .None },
+            loopback_ports: x.loopback_ports.clone(),
+            allow_local_binding: x.allow_local_binding,
+            allow_unix_sockets: x.allow_unix_sockets.clone(),
+            dangerously_allow_all_unix_sockets: x.dangerously_allow_all_unix_sockets,
+        }
+        w.to_json(mut out, mut at)
+    }
+    fn from_json(bytes: [u8], mut at: u64) -> Self fails { std.json.Bad } {
+        ManagedNetworkSandboxContext.from_json_at(bytes, mut at, 0)?
+    }
+    fn from_json_at(bytes: [u8], mut at: u64, depth: u64) -> Self fails { std.json.Bad } {
+        let r = Read_ManagedNetworkSandboxContext.from_json_at(bytes, mut at, depth)?
+        ManagedNetworkSandboxContext {
+            transparent_tcp: r.transparent_tcp,
+            loopback_ports: move r.loopback_ports,
+            allow_local_binding: r.allow_local_binding,
+            allow_unix_sockets: move r.allow_unix_sockets,
+            dangerously_allow_all_unix_sockets: r.dangerously_allow_all_unix_sockets,
+        }
+    }
+    fn absent() -> Self fails { std.json.Bad } {
+        fail std.json.Bad { at: 0, expected: "object", found: .Missing }
+    }
+}
+
+pub fn ManagedNetworkSandboxContext.default() -> ManagedNetworkSandboxContext {
+    ManagedNetworkSandboxContext {}
+}
+
+@derive(std.Eq)
+pub enum CaBundleSource {
+    None,
+    Prepared(@codex-utils-absolute-path@.AbsolutePathBuf),
+    ControllerEnvironment,
+}
+
+@derive(std.Eq)
+pub struct PreparedNetworkRoute {
+    pub portable: ManagedNetworkSandboxContext
+    priv ca_bundle: CaBundleSource
+}
+
+pub fn PreparedNetworkRoute.from_portable(portable: ManagedNetworkSandboxContext) -> PreparedNetworkRoute {
+    PreparedNetworkRoute { portable: portable.clone(), ca_bundle: .None }
+}
+
+pub fn PreparedNetworkRoute.from_portable_context(portable: ManagedNetworkSandboxContext) -> PreparedNetworkRoute {
+    PreparedNetworkRoute { portable: portable.clone(), ca_bundle: .ControllerEnvironment }
+}
+
+@derive(std.Eq)
+pub struct PreparedManagedNetwork {
+    pub env: Map<str, str>
+    pub sandbox_context: PreparedNetworkRoute
+}
+
+pub struct ManagedProxyLaunch {
+    pub state: NetworkProxyState
+}
+
+pub fn ManagedProxyLaunch.local(
+    config: NetworkProxyConfig,
+    constraints: NetworkProxyConstraints,
+    audit_metadata: NetworkProxyAuditMetadata,
+    local_binding_policy: LocalBindingPolicy,
+) -> ManagedProxyLaunch needs { std.sys.Fs } fails { NetworkProxyError } {
+    let cs = ConfigState.new(config, constraints, @codex-utils-path-uri@.Platform.native())?
+    let st = NetworkProxyState.from_static_config(cs, audit_metadata, local_binding_policy)
+    ManagedProxyLaunch { state: move st }
+}
+
+@derive(std.Eq)
+pub struct LocalNetworkProxy {
+    pub http_addr: EndpointAddr
+    pub socks_addr: EndpointAddr
+    pub socks_enabled: bool
+    pub socks5_udp_enabled: bool
+    pub transparent_tcp: bool
+    pub allow_local_binding: bool
+    pub allow_unix_sockets: Vec<str>
+    pub dangerously_allow_all_unix_sockets: bool
+    pub managed_proxy_routing: ManagedProxyRouting
+}
+
+pub struct NetworkProxy {
+    pub state: NetworkProxyState
+    pub local_runtime: Option<LocalNetworkProxy>
+    pub attribution_token: Option<str>
+    pub environment_policy: Option<@codex-network-policy-types@.EnvironmentNetworkPolicy>
+}
+
+pub struct NetworkProxyBuilder {
+    priv state: Option<NetworkProxyState>
+    priv http_addr: Option<EndpointAddr>
+    priv socks_addr: Option<EndpointAddr>
+    priv managed_proxy_routing: ManagedProxyRouting
+}
+
+pub fn NetworkProxy.builder() -> NetworkProxyBuilder {
+    NetworkProxyBuilder {
+        state: .None,
+        http_addr: .None,
+        socks_addr: .None,
+        managed_proxy_routing: .SharedIngress,
+    }
+}
+
+pub fn NetworkProxyBuilder.state(b: NetworkProxyBuilder, state: NetworkProxyState) -> NetworkProxyBuilder {
+    let out = b.clone()
+    out.state = .Some(state.clone())
+    move out
+}
+
+pub fn NetworkProxyBuilder.http_addr(b: NetworkProxyBuilder, addr: EndpointAddr) -> NetworkProxyBuilder {
+    let out = b.clone()
+    out.http_addr = .Some(addr)
+    move out
+}
+
+pub fn NetworkProxyBuilder.socks_addr(b: NetworkProxyBuilder, addr: EndpointAddr) -> NetworkProxyBuilder {
+    let out = b.clone()
+    out.socks_addr = .Some(addr)
+    move out
+}
+
+pub fn NetworkProxyBuilder.managed_proxy_routing(b: NetworkProxyBuilder, routing: ManagedProxyRouting) -> NetworkProxyBuilder {
+    let out = b.clone()
+    out.managed_proxy_routing = routing
+    move out
+}
+
+pub fn NetworkProxyBuilder.build_for_executor(b: NetworkProxyBuilder) -> NetworkProxy fails { NetworkProxyError } {
+    let .Some(st) = b.state else { fail .InvalidConfig("NetworkProxyBuilder requires a state") }
+    NetworkProxy {
+        state: st.clone(),
+        local_runtime: .None,
+        attribution_token: .None,
+        environment_policy: .None,
+    }
+}
+
+pub fn NetworkProxyBuilder.build_standalone(b: NetworkProxyBuilder) -> NetworkProxy fails { NetworkProxyError } {
+    let .Some(st) = b.state else { fail .InvalidConfig("NetworkProxyBuilder requires a state") }
+    let cfg = st.local_binding_policy.resolved_config(st.current_cfg())
+    let rt = resolve_runtime(cfg, st.state.executor_os)?
+    let req_http = b.http_addr ?? rt.http_addr
+    let req_socks = b.socks_addr ?? rt.socks_addr
+    let clamped = clamp_bind_addrs(req_http, req_socks, cfg)
+    let local = LocalNetworkProxy {
+        http_addr: clamped.0,
+        socks_addr: clamped.1,
+        socks_enabled: cfg.enable_socks5,
+        socks5_udp_enabled: cfg.enable_socks5_udp,
+        transparent_tcp: cfg.transparent_tcp,
+        allow_local_binding: cfg.allow_local_binding_effective(),
+        allow_unix_sockets: cfg.allow_unix_sockets(),
+        dangerously_allow_all_unix_sockets: cfg.dangerously_allow_all_unix_sockets ?? false,
+        managed_proxy_routing: b.managed_proxy_routing,
+    }
+    NetworkProxy {
+        state: st.clone(),
+        local_runtime: .Some(move local),
+        attribution_token: .None,
+        environment_policy: .None,
+    }
+}
+
+pub fn NetworkProxy.validate_config_update(
+    current_cfg: NetworkProxyConfig,
+    next: NetworkProxyConfig,
+) fails { NetworkProxyError } {
+    if next.enabled != current_cfg.enabled {
+        fail .InvalidConfig("cannot update network.enabled on a running proxy")
+    }
+    if next.proxy_url != current_cfg.proxy_url {
+        fail .InvalidConfig("cannot update network.proxy_url on a running proxy")
+    }
+    if next.socks_url != current_cfg.socks_url {
+        fail .InvalidConfig("cannot update network.socks_url on a running proxy")
+    }
+    if next.enable_socks5 != current_cfg.enable_socks5 {
+        fail .InvalidConfig("cannot update network.enable_socks5 on a running proxy")
+    }
+    if next.enable_socks5_udp != current_cfg.enable_socks5_udp {
+        fail .InvalidConfig("cannot update network.enable_socks5_udp on a running proxy")
+    }
+}
+
+priv fn set_env_all(mut env: Map<str, str>, keys: [str], val: str) {
+    for k in keys { env.insert(k.clone(), val.clone()) }
+}
+
+pub fn NetworkProxy.apply_to_env(p: NetworkProxy, mut env: Map<str, str>) fails { NetworkProxyError } {
+    let .Some(local) = p.local_runtime else {
+        fail .InvalidConfig("network policy requires an executor-hosted proxy")
+    }
+    let http_url = "http://${local.http_addr.to_string()}"
+    let socks_url = "socks5h://${local.socks_addr.to_string()}"
+    env.insert(PROXY_ACTIVE_ENV_KEY.clone(), "1")
+    env.insert(ALLOW_LOCAL_BINDING_ENV_KEY.clone(), if local.allow_local_binding { "1" } else { "0" })
+    set_env_all(mut env, [
+        "HTTP_PROXY", "HTTPS_PROXY", "http_proxy", "https_proxy",
+        "YARN_HTTP_PROXY", "YARN_HTTPS_PROXY",
+        "npm_config_http_proxy", "npm_config_https_proxy", "npm_config_proxy",
+        "NPM_CONFIG_HTTP_PROXY", "NPM_CONFIG_HTTPS_PROXY", "NPM_CONFIG_PROXY",
+        "BUNDLE_HTTP_PROXY", "BUNDLE_HTTPS_PROXY", "PIP_PROXY",
+        "DOCKER_HTTP_PROXY", "DOCKER_HTTPS_PROXY",
+        "WS_PROXY", "WSS_PROXY", "ws_proxy", "wss_proxy",
+    ], http_url)
+    let no_proxy = if local.allow_local_binding { DEFAULT_NO_PROXY_VALUE } else { "" }
+    set_env_all(mut env, ["NO_PROXY", "no_proxy", "npm_config_noproxy", "NPM_CONFIG_NOPROXY", "BUNDLE_NO_PROXY"], no_proxy)
+    env.insert(ELECTRON_GET_USE_PROXY_ENV_KEY.clone(), "true")
+    env.insert(NODE_USE_ENV_PROXY_ENV_KEY.clone(), "1")
+    let all_url = if local.socks_enabled { socks_url } else { http_url }
+    set_env_all(mut env, ["ALL_PROXY", "all_proxy", "FTP_PROXY", "ftp_proxy"], all_url)
+    if p.attribution_token is .Some(tok) {
+        env.insert(PROXY_ATTRIBUTION_TOKEN_ENV_KEY.clone(), tok.clone())
+    } else {
+        let _ = env.remove(PROXY_ATTRIBUTION_TOKEN_ENV_KEY)
+    }
+}
+
+pub fn NetworkProxy.prepare_for_optional_environment(
+    p: NetworkProxy,
+    env_in: Map<str, str>,
+) -> PreparedManagedNetwork fails { NetworkProxyError } {
+    let .Some(local) = p.local_runtime else {
+        fail .InvalidConfig("network policy requires an executor-hosted proxy")
+    }
+    let env = env_in.clone()
+    p.apply_to_env(mut env)?
+    let ports = Vec.new<u16>()
+    if local.http_addr.ip.is_loopback() { ports.push(local.http_addr.port) }
+    if local.socks_enabled && local.socks_addr.ip.is_loopback() {
+        if ports.is_empty() || ports[0] != local.socks_addr.port {
+            ports.push(local.socks_addr.port)
+        }
+    }
+    ports.sort()
+    let portable = ManagedNetworkSandboxContext {
+        transparent_tcp: local.transparent_tcp,
+        loopback_ports: move ports,
+        allow_local_binding: local.allow_local_binding,
+        allow_unix_sockets: local.allow_unix_sockets.clone(),
+        dangerously_allow_all_unix_sockets: local.dangerously_allow_all_unix_sockets,
+    }
+    PreparedManagedNetwork {
+        env: move env,
+        sandbox_context: PreparedNetworkRoute.from_portable(portable),
+    }
+}
+
+pub fn NetworkProxy.remote_launch_config(
+    p: NetworkProxy,
+    local_binding_policy: LocalBindingPolicy,
+    credential_masking_mode: RemoteCredentialMasking,
+) -> RemoteNetworkProxyLaunchConfig fails { NetworkProxyError } {
+    let config = p.state.current_cfg()
+    let brokerage_created_default_allowlist = p.state.state.brokerage_created_default_allowlist
+    let credential_masking = config.enabled && config.credential_broker && match credential_masking_mode {
+        .Disabled => false,
+        .BuiltInOnly => config.credential_providers.is_empty(),
+        .WithConfiguredProviders => true,
+    }
+    if credential_masking
+        && (config.dangerously_allow_plaintext_credential_injection
+            || !config.mitm_hooks.is_empty()
+            || (config.mitm_ca is .Some(_))) {
+        fail .InvalidConfig("executor credential masking does not support plaintext injection, MITM hooks, or external CAs")
+    }
+    let broker_only = brokerage_created_default_allowlist && config.credential_broker
+        && config.mitm_hooks.is_empty() && (config.mitm_ca is .None)
+        && config.mode == .Full && config.allowed_domains() == .Some(["*"])
+        && (config.denied_domains() is .None)
+    if config.credential_broker {
+        config.enabled = config.enabled && (!broker_only || credential_masking)
+        config.credential_broker = false
+        config.dangerously_allow_plaintext_credential_injection = false
+        if config.mitm && config.mitm_hooks.is_empty() && (config.mitm_ca is .None) {
+            config.mitm = false
+        }
+    }
+    if p.environment_policy is .Some(ep) {
+        apply_environment_policy(ep, mut config)
+    }
+    config.allow_local_binding = .Some(local_binding_policy.resolve(config))
+    if (p.environment_policy is .Some(_)) && !config.enabled {
+        fail .InvalidConfig("environment network policy requires an enabled executor proxy")
+    }
+    if config.enabled && local_binding_policy == .RequireTrue && !config.allow_local_binding_effective() {
+        fail .InvalidConfig("MXC cannot enforce allow_local_binding=false: native host-loopback access is bidirectional; use true or a different sandbox backend")
+    }
+    let proxy = RemoteNetworkProxyConfig.from_effective_config(config)?
+    if credential_masking {
+        proxy.enable_credential_masking(config.credential_providers)
+    }
+    RemoteNetworkProxyLaunchConfig {
+        proxy: move proxy,
+        audit_metadata: p.state.audit_metadata(),
+        environment_id: p.state.environment_id.clone(),
+        execution_id: p.state.execution_id.clone(),
+        policy_decision_timeout_ms: .None,
+    }
+}
+
+pub struct NetworkProxyHandle {
+    pub active: bool
+    pub proxy: Option<NetworkProxy>
+}
+
+pub fn NetworkProxyHandle.noop() -> NetworkProxyHandle {
+    NetworkProxyHandle { active: false, proxy: .None }
+}
+
+// ============ Live Loopback (127.0.0.1 ONLY) HTTP / CONNECT / SOCKS5 Proxy Engine ============
+
+/// Binds a strict loopback (`127.0.0.1`) TCP listener on the requested port (or ephemeral 0).
+/// Policy: NEVER binds 0.0.0.0, *, or ::!
+pub fn bind_loopback_proxy_listener(port: Option<u16>) -> (std.os.Fd, u16) needs { std.sys.Net } fails { NetworkProxyError } {
+    let p: u16 = port ?? 0
+    let addr = std.sys.SocketAddr.v4(std.sys.Ipv4Addr.LOCALHOST, p)
+    let fd = std.sys.Net.listen(addr, std.sys.ListenOptions {}) catch {
+        err => fail .Io("failed to bind 127.0.0.1:$p: ${err.path}")
+    }
+    let bound = std.sys.Net.local_port(fd) catch { err => {
+        std.sys.Net.close_quiet(move fd)
+        fail .Io("failed to read local_port: ${err.path}")
+    } }
+    (move fd, bound)
+}
+
+priv fn send_all_bytes(fd: std.os.Fd, data: [u8]) needs { std.sys.Net } fails { NetworkProxyError } {
+    if data.len == 0 { return }
+    std.sys.Net.send(fd, data) catch { err => fail .Io(err.path.clone()) }
+}
+
+priv fn send_http_response(
+    fd: std.os.Fd,
+    status_line: str,
+    content_type: str,
+    extra_headers: [(str, str)],
+    body: str,
+) needs { std.sys.Net } fails { NetworkProxyError } {
+    let head = "HTTP/1.1 $status_line\r\ncontent-type: $content_type\r\ncontent-length: ${body.len()}\r\nconnection: close\r\n"
+    for h in extra_headers {
+        head.push("${h.0}: ${h.1}\r\n")
+    }
+    head.push("\r\n")
+    head.push(body)
+    send_all_bytes(fd, std.bytes.of_str(head).view_of())?
+}
+
+/// Handles one live HTTP / HTTP CONNECT proxy connection on `127.0.0.1`, enforcing:
+/// - Proxy enabled check (503 Service Unavailable)
+/// - Multiple Host header rejection & Host/URI authority matching (400 Bad Request)
+/// - `x-unix-socket` rejection on Linux (501 Not Implemented)
+/// - Domain allowlist/denylist/local-binding enforcement (403 Forbidden + `x-proxy-error`)
+/// - Limited-mode method policy (`GET`/`HEAD`/`OPTIONS` only)
+/// - MITM-required guard for CONNECT in limited mode when MITM is off
+/// - Live upstream forwarding to loopback (`127.0.0.1`) targets when explicitly allowed!
+pub fn handle_http_proxy_connection(
+    fd: std.os.Fd,
+    mut state: NetworkProxyState,
+    resolved_ips: Option<[IpAddr]>,
+) needs { std.sys.Net, std.sys.Clock } fails { NetworkProxyError } {
+    let raw = std.bytes.Bytes.new()
+    let hend: Option<u64> = .None
+    while raw.len() < 65_536 {
+        let n = std.sys.Net.recv_upto(fd, mut raw, 8192) catch { err => fail .Io(err.path.clone()) }
+        if n == 0 {
+            if raw.is_empty() { return }
+            break
+        }
+        let i: u64 = 0
+        while i + 4 <= raw.len() {
+            if std.bytes.eq(raw.view_of()[i..i + 4], b"\r\n\r\n") {
+                hend = .Some(i)
+                break
+            }
+            i += 1
+        }
+        if hend is .Some(_) { break }
+    }
+    let .Some(head_end) = hend else {
+        send_http_response(fd, "400 Bad Request", "text/plain", [], "malformed HTTP request")?
+        return
+    }
+    let head_text = std.text.from_utf8_lossy(raw.view_of()[0..head_end])
+    let lines = std.text.split(head_text, "\r\n")
+    if lines.is_empty() {
+        send_http_response(fd, "400 Bad Request", "text/plain", [], "empty request")?
+        return
+    }
+    let req_parts = std.text.split(lines[0], " ")
+    if req_parts.len() < 2 {
+        send_http_response(fd, "400 Bad Request", "text/plain", [], "malformed request line")?
+        return
+    }
+    let method = req_parts[0].clone()
+    let target = req_parts[1].clone()
+    let headers = Vec.new<(str, str)>()
+    let host_headers = Vec.new<str>()
+    let has_unix_socket = false
+    for idx in 1u64..lines.len() {
+        let pair = std.text.split_once(lines[idx], ":") catch { _ => continue }
+        let k = pair.before.trim().clone()
+        let v = pair.after.trim().clone()
+        let kl = std.text.ascii_lower_str(k)
+        if kl == "host" { host_headers.push(v.clone()) }
+        if kl == "x-unix-socket" { has_unix_socket = true }
+        headers.push((move k, move v))
+    }
+    if host_headers.len() > 1 {
+        send_http_response(fd, "400 Bad Request", "text/plain", [], "multiple Host headers")?
+        return
+    }
+    if has_unix_socket {
+        if !state.enabled() {
+            send_http_response(fd, "503 Service Unavailable", "text/plain", [], blocked_message(REASON_PROXY_DISABLED))?
+            return
+        }
+        if !state.method_allowed(method) {
+            let jb = format_blocked_json_body("unix-socket", REASON_METHOD_NOT_ALLOWED, .None, .None, .None, .None)
+            send_http_response(fd, "403 Forbidden", "application/json", [("x-proxy-error", blocked_header_value(REASON_METHOD_NOT_ALLOWED))], jb)?
+            return
+        }
+        send_http_response(fd, "501 Not Implemented", "text/plain", [], "unix sockets unsupported")?
+        return
+    }
+    if method == "CONNECT" {
+        let parts = parse_host_port(target, 443) catch { _ => {
+            send_http_response(fd, "400 Bad Request", "text/plain", [], "missing authority")?
+            return
+        } }
+        let host = normalize_host(parts.host)
+        let port = parts.port
+        if !state.enabled() {
+            state.record_blocked(BlockedRequest.new(BlockedRequestArgs {
+                host: host.clone(), reason: REASON_PROXY_DISABLED, protocol: "https_connect",
+                method: .Some("CONNECT"), decision: .Some("deny"), source: .Some("proxy_state"), port: .Some(port),
+            }))
+            send_http_response(fd, "503 Service Unavailable", "text/plain", [], blocked_message(REASON_PROXY_DISABLED))?
+            return
+        }
+        let req = NetworkPolicyRequest.new(NetworkPolicyRequestArgs {
+            protocol: .HttpsConnect, host: host.clone(), port, method: .Some("CONNECT"),
+        })
+        match evaluate_host_policy(state, req, resolved_ips) {
+            .Deny { reason, source, decision } => {
+                state.record_blocked(BlockedRequest.new(BlockedRequestArgs {
+                    host: host.clone(), reason: reason.clone(), protocol: "http-connect",
+                    method: .Some("CONNECT"), decision: .Some(decision.as_str()), source: .Some(source.as_str()), port: .Some(port),
+                }))
+                send_http_response(fd, "403 Forbidden", "text/plain", [("x-proxy-error", blocked_header_value(reason))], blocked_message(reason))?
+                return
+            },
+            .Allow => {},
+        }
+        if state.network_mode() == .Limited && !state.state.mitm_enabled {
+            state.record_blocked(BlockedRequest.new(BlockedRequestArgs {
+                host: host.clone(), reason: REASON_MITM_REQUIRED, protocol: "http-connect",
+                method: .Some("CONNECT"), mode: .Some(.Limited), decision: .Some("deny"), source: .Some("mode_guard"), port: .Some(port),
+            }))
+            send_http_response(fd, "403 Forbidden", "text/plain", [("x-proxy-error", blocked_header_value(REASON_MITM_REQUIRED))], blocked_message(REASON_MITM_REQUIRED))?
+            return
+        }
+        send_http_response(fd, "200 Connection Established", "text/plain", [], "")?
+        return
+    }
+    // Plain HTTP request
+    validate_absolute_form_host_header(target, host_headers) catch { err => {
+        send_http_response(fd, "400 Bad Request", "text/plain", [], err.message())?
+        return
+    } }
+    let target_parts = if target.contains("://") {
+        parse_host_port(target, 80) catch { _ => {
+            send_http_response(fd, "400 Bad Request", "text/plain", [], "missing host")?
+            return
+        } }
+    } else if !host_headers.is_empty() {
+        parse_host_port(host_headers[0], 80) catch { _ => {
+            send_http_response(fd, "400 Bad Request", "text/plain", [], "missing host")?
+            return
+        } }
+    } else {
+        send_http_response(fd, "400 Bad Request", "text/plain", [], "missing host")?
+        return
+    }
+    let host = normalize_host(target_parts.host)
+    let port = target_parts.port
+    if !state.enabled() {
+        state.record_blocked(BlockedRequest.new(BlockedRequestArgs {
+            host: host.clone(), reason: REASON_PROXY_DISABLED, protocol: "http",
+            method: .Some(method.clone()), decision: .Some("deny"), source: .Some("proxy_state"), port: .Some(port),
+        }))
+        send_http_response(fd, "503 Service Unavailable", "text/plain", [], blocked_message(REASON_PROXY_DISABLED))?
+        return
+    }
+    let req = NetworkPolicyRequest.new(NetworkPolicyRequestArgs {
+        protocol: .Http, host: host.clone(), port, method: .Some(method.clone()),
+    })
+    match evaluate_host_policy(state, req, resolved_ips) {
+        .Deny { reason, source, decision } => {
+            state.record_blocked(BlockedRequest.new(BlockedRequestArgs {
+                host: host.clone(), reason: reason.clone(), protocol: "http",
+                method: .Some(method.clone()), decision: .Some(decision.as_str()), source: .Some(source.as_str()), port: .Some(port),
+            }))
+            let jb = format_blocked_json_body(host, reason, .Some(decision.as_str()), .Some(source.as_str()), .Some("http"), .Some(port))
+            send_http_response(fd, "403 Forbidden", "application/json", [("x-proxy-error", blocked_header_value(reason))], jb)?
+            return
+        },
+        .Allow => {},
+    }
+    if !state.method_allowed(method) {
+        state.record_blocked(BlockedRequest.new(BlockedRequestArgs {
+            host: host.clone(), reason: REASON_METHOD_NOT_ALLOWED, protocol: "http",
+            method: .Some(method.clone()), mode: .Some(.Limited), decision: .Some("deny"), source: .Some("mode_guard"), port: .Some(port),
+        }))
+        let jb = format_blocked_json_body(host, REASON_METHOD_NOT_ALLOWED, .Some("deny"), .Some("mode_guard"), .Some("http"), .Some(port))
+        send_http_response(fd, "403 Forbidden", "application/json", [("x-proxy-error", blocked_header_value(REASON_METHOD_NOT_ALLOWED))], jb)?
+        return
+    }
+    // If targeting loopback IP literal 127.0.0.1 and allowed, forward the HTTP request live!
+    if host == "127.0.0.1" {
+        let up_addr = std.sys.SocketAddr.v4(std.sys.Ipv4Addr.LOCALHOST, port)
+        let up = std.sys.Net.connect(up_addr, .None) catch { _ => {
+            send_http_response(fd, "502 Bad Gateway", "text/plain", [], "upstream failure")?
+            return
+        } }
+        defer std.sys.Net.close_quiet(move up)
+        let path_q = if target.contains("://") {
+            let parsed = std.url.parse(target) catch { _ => {
+                send_http_response(fd, "400 Bad Request", "text/plain", [], "bad uri")?
+                return
+            } }
+            let p = if parsed.path.is_empty() { "/" } else { parsed.path }
+            match parsed.query {
+                .Some(q) => "$p?$q",
+                .None => p.clone(),
+            }
+        } else {
+            target.clone()
+        }
+        let filtered = remove_hop_by_hop_request_headers(headers)
+        let fwd = "$method $path_q HTTP/1.1\r\n"
+        for h in filtered { fwd.push("${h.0}: ${h.1}\r\n") }
+        fwd.push("connection: close\r\n\r\n")
+        send_all_bytes(up, std.bytes.of_str(fwd).view_of())?
+        let body_start = head_end + 4
+        if body_start < raw.len() {
+            send_all_bytes(up, raw.view_of()[body_start..raw.len()])?
+        }
+        let reply = std.bytes.Bytes.new()
+        loop {
+            let got = std.sys.Net.recv_upto(up, mut reply, 8192) catch { _ => break }
+            if got == 0 { break }
+            if reply.len() > 1048576 { break }
+        }
+        if !reply.is_empty() {
+            send_all_bytes(fd, reply.view_of())?
+            return
+        }
+    }
+    send_http_response(fd, "200 OK", "text/plain", [], "allowed")?
+}
+
+/// Handles one live SOCKS5 TCP handshake & policy decision on `127.0.0.1`.
+/// Implements RFC 1928 method negotiation (NO AUTH 0x00) + CONNECT (0x01) with IPv4/Domain/IPv6 ATYP,
+/// replying 0x02 (Connection not allowed by ruleset) when denied and 0x00 when allowed!
+pub fn handle_socks5_connection(
+    fd: std.os.Fd,
+    mut state: NetworkProxyState,
+    resolved_ips: Option<[IpAddr]>,
+) needs { std.sys.Net, std.sys.Clock } fails { NetworkProxyError } {
+    let buf = std.bytes.Bytes.new()
+    while buf.len() < 3 {
+        let n = std.sys.Net.recv_upto(fd, mut buf, 258) catch { err => fail .Io(err.path.clone()) }
+        if n == 0 { return }
+    }
+    if buf.byte(0) != 5 { return }
+    let nmethods = buf.byte(1).to_u64()
+    let greet_len = 2 + nmethods
+    while buf.len() < greet_len {
+        let n = std.sys.Net.recv_upto(fd, mut buf, 258) catch { err => fail .Io(err.path.clone()) }
+        if n == 0 { return }
+    }
+    // Reply: VER=5, METHOD=0x00 (No Authentication Required)
+    send_all_bytes(fd, [5u8, 0u8])?
+    let req_buf = std.bytes.Bytes.new()
+    if buf.len() > greet_len {
+        req_buf.push_bytes(buf.view_of()[greet_len..buf.len()])
+    }
+    while req_buf.len() < 7 {
+        let r = std.sys.Net.recv_upto(fd, mut req_buf, 512) catch { err => fail .Io(err.path.clone()) }
+        if r == 0 { return }
+    }
+    if req_buf.byte(0) != 5 { return }
+    let cmd = req_buf.byte(1)
+    let atyp = req_buf.byte(3)
+    if cmd != 1 { // Only CONNECT
+        send_all_bytes(fd, [5u8, 7u8, 0u8, 1u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8])?
+        return
+    }
+    let host = ""
+    let port: u16 = 0
+    if atyp == 1 && req_buf.len() >= 10 { // IPv4
+        let ip = IpAddr.v4(req_buf.byte(4), req_buf.byte(5), req_buf.byte(6), req_buf.byte(7))
+        host = ip.to_string()
+        port = ((req_buf.byte(8).to_u16() << 8) | req_buf.byte(9).to_u16())
+    } else if atyp == 3 && req_buf.len() >= 5 { // Domain name
+        let dlen = req_buf.byte(4).to_u64()
+        if req_buf.len() < 5 + dlen + 2 { return }
+        let dom = std.text.from_utf8_slice(req_buf.view_of()[5..5 + dlen]) catch { _ => return }
+        host = normalize_host(dom)
+        port = ((req_buf.byte(5 + dlen).to_u16() << 8) | req_buf.byte(6 + dlen).to_u16())
+    } else if atyp == 4 && req_buf.len() >= 22 { // IPv6
+        let hi: u64 = 0
+        let lo: u64 = 0
+        for i in 0u64..8u64 { hi = (hi << 8) | req_buf.byte(4 + i).to_u64() }
+        for i in 0u64..8u64 { lo = (lo << 8) | req_buf.byte(12 + i).to_u64() }
+        host = ipv6_to_string(hi, lo)
+        port = ((req_buf.byte(20).to_u16() << 8) | req_buf.byte(21).to_u16())
+    } else {
+        send_all_bytes(fd, [5u8, 8u8, 0u8, 1u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8])?
+        return
+    }
+    if !state.enabled() {
+        state.record_blocked(BlockedRequest.new(BlockedRequestArgs {
+            host: host.clone(), reason: REASON_PROXY_DISABLED, protocol: "socks5",
+            decision: .Some("deny"), source: .Some("proxy_state"), port: .Some(port),
+        }))
+        send_all_bytes(fd, [5u8, 2u8, 0u8, 1u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8])?
+        return
+    }
+    if state.network_mode() == .Limited && port != 443 {
+        state.record_blocked(BlockedRequest.new(BlockedRequestArgs {
+            host: host.clone(), reason: REASON_METHOD_NOT_ALLOWED, protocol: "socks5",
+            mode: .Some(.Limited), decision: .Some("deny"), source: .Some("mode_guard"), port: .Some(port),
+        }))
+        send_all_bytes(fd, [5u8, 2u8, 0u8, 1u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8])?
+        return
+    }
+    let pol_req = NetworkPolicyRequest.new(NetworkPolicyRequestArgs {
+        protocol: .Socks5Tcp, host: host.clone(), port,
+    })
+    match evaluate_host_policy(state, pol_req, resolved_ips) {
+        .Deny { reason, source, decision } => {
+            state.record_blocked(BlockedRequest.new(BlockedRequestArgs {
+                host: host.clone(), reason: reason.clone(), protocol: "socks5",
+                decision: .Some(decision.as_str()), source: .Some(source.as_str()), port: .Some(port),
+            }))
+            send_all_bytes(fd, [5u8, 2u8, 0u8, 1u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8])?
+            return
+        },
+        .Allow => {},
+    }
+    if state.network_mode() == .Limited && !state.state.mitm_enabled {
+        state.record_blocked(BlockedRequest.new(BlockedRequestArgs {
+            host: host.clone(), reason: REASON_MITM_REQUIRED, protocol: "socks5",
+            mode: .Some(.Limited), decision: .Some("deny"), source: .Some("mode_guard"), port: .Some(port),
+        }))
+        send_all_bytes(fd, [5u8, 2u8, 0u8, 1u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8])?
+        return
+    }
+    // Reply: VER=5, REP=0x00 (Succeeded), RSV=0, ATYP=1, BND.ADDR=127.0.0.1, BND.PORT=0
+    send_all_bytes(fd, [5u8, 0u8, 0u8, 1u8, 127u8, 0u8, 0u8, 1u8, 0u8, 0u8])?
+}
+
+// ============ Standalone Binary CLI (src/main.rs) ============
+
+pub const MAX_CONFIG_BYTES: u64 = 1024 * 1024
+
+@derive(std.Eq)
+pub struct CliArgs {
+    pub config: Option<str> = .None
+    pub policy_session: bool = false
+    pub strict: bool = false
+    pub policy_socket: Option<str> = .None
+    pub review_requests: bool = false
+    pub http_addr: Option<EndpointAddr> = .None
+    pub socks_addr: Option<EndpointAddr> = .None
+    pub ready_file: Option<str> = .None
+    pub ignore_proxy_env: bool = false
+    pub mitm_ca_certificate: Option<str> = .None
+    pub mitm_ca_key: Option<str> = .None
+}
+
+pub fn parse_loopback_endpoint(value: str) -> EndpointAddr fails { NetworkProxyError } {
+    let trimmed = value.trim()
+    if trimmed.is_empty() {
+        fail .InvalidConfig("missing listener override address")
+    }
+    let ip_str = ""
+    let port_str = ""
+    if trimmed.starts_with("[") {
+        let .Ok(parts) = (try std.text.split_once(trimmed[1..], "]:")) else {
+            fail .InvalidConfig("invalid IPv6 socket address: $value")
+        }
+        ip_str = parts.before.clone()
+        port_str = parts.after.clone()
+    } else {
+        let .Ok(parts) = (try std.text.rsplit_once(trimmed, ":")) else {
+            fail .InvalidConfig("invalid socket address: $value")
+        }
+        ip_str = parts.before.clone()
+        port_str = parts.after.clone()
+    }
+    let .Some(ip) = IpAddr.parse(ip_str) else {
+        fail .InvalidConfig("invalid IP address in listener override: $value")
+    }
+    if !ip.is_loopback() {
+        fail .InvalidConfig("listener override must be loopback-only")
+    }
+    let port = std.num.parse_u64(port_str) catch {
+        _ => fail .InvalidConfig("invalid port in listener override: $value")
+    }
+    if port > 65535 {
+        fail .InvalidConfig("invalid port in listener override: $value")
+    }
+    EndpointAddr { ip, port: port.to_u16() }
+}
+
+priv fn take_flag_value(args: [str], mut idx: u64, flag: str) -> str fails { NetworkProxyError } {
+    if idx + 1 >= args.len {
+        fail .InvalidConfig("missing value for $flag")
+    }
+    idx += 1
+    args[idx].clone()
+}
+
+pub fn CliArgs.parse(args: [str]) -> CliArgs fails { NetworkProxyError } {
+    let out = CliArgs {}
+    let i: u64 = if args.len > 0 { 1 } else { 0 }
+    while i < args.len {
+        let a = args[i]
+        if a == "--config" {
+            out.config = .Some(take_flag_value(args, mut i, "--config")?)
+        } else if a.starts_with("--config=") {
+            out.config = .Some(a[9..].clone())
+        } else if a == "--policy-session" {
+            out.policy_session = true
+        } else if a == "--strict" {
+            out.strict = true
+        } else if a == "--policy-socket" {
+            out.policy_socket = .Some(take_flag_value(args, mut i, "--policy-socket")?)
+        } else if a.starts_with("--policy-socket=") {
+            out.policy_socket = .Some(a[16..].clone())
+        } else if a == "--review-requests" {
+            out.review_requests = true
+        } else if a == "--http-addr" {
+            let v = take_flag_value(args, mut i, "--http-addr")?
+            out.http_addr = .Some(parse_loopback_endpoint(v)?)
+        } else if a.starts_with("--http-addr=") {
+            out.http_addr = .Some(parse_loopback_endpoint(a[12..])?)
+        } else if a == "--socks-addr" {
+            let v = take_flag_value(args, mut i, "--socks-addr")?
+            out.socks_addr = .Some(parse_loopback_endpoint(v)?)
+        } else if a.starts_with("--socks-addr=") {
+            out.socks_addr = .Some(parse_loopback_endpoint(a[13..])?)
+        } else if a == "--ready-file" {
+            out.ready_file = .Some(take_flag_value(args, mut i, "--ready-file")?)
+        } else if a.starts_with("--ready-file=") {
+            out.ready_file = .Some(a[13..].clone())
+        } else if a == "--ignore-proxy-env" {
+            out.ignore_proxy_env = true
+        } else if a == "--mitm-ca-certificate" {
+            out.mitm_ca_certificate = .Some(take_flag_value(args, mut i, "--mitm-ca-certificate")?)
+        } else if a.starts_with("--mitm-ca-certificate=") {
+            out.mitm_ca_certificate = .Some(a[22..].clone())
+        } else if a == "--mitm-ca-key" {
+            out.mitm_ca_key = .Some(take_flag_value(args, mut i, "--mitm-ca-key")?)
+        } else if a.starts_with("--mitm-ca-key=") {
+            out.mitm_ca_key = .Some(a[14..].clone())
+        } else {
+            fail .InvalidConfig("unexpected argument: $a")
+        }
+        i += 1
+    }
+    if out.policy_session && (out.config is .Some(_)) {
+        fail .InvalidConfig("--policy-session conflicts with --config")
+    }
+    if !out.policy_session && (out.config is .None) {
+        fail .InvalidConfig("missing required --config or --policy-session")
+    }
+    if out.policy_session && (out.policy_socket is .None) {
+        fail .InvalidConfig("--policy-session requires --policy-socket")
+    }
+    if (out.policy_socket is .Some(_)) && !out.strict {
+        fail .InvalidConfig("--policy-socket requires --strict")
+    }
+    if out.review_requests && (out.policy_socket is .None) {
+        fail .InvalidConfig("--review-requests requires --policy-socket")
+    }
+    if (out.mitm_ca_certificate is .Some(_)) != (out.mitm_ca_key is .Some(_)) {
+        fail .InvalidConfig("--mitm-ca-certificate and --mitm-ca-key must be provided together")
+    }
+    move out
+}
+
+pub fn CliArgs.parse_config(args: CliArgs, bytes: [u8]) -> StaticNetworkProxyConfig fails { NetworkProxyError } {
+    if bytes.len > MAX_CONFIG_BYTES {
+        fail .InvalidConfig("network proxy config exceeds $MAX_CONFIG_BYTES bytes")
+    }
+    let cfg = if args.strict {
+        StaticNetworkProxyConfig.from_slice_strict(bytes)?
+    } else {
+        StaticNetworkProxyConfig.from_slice(bytes)?
+    }
+    if args.policy_socket is .Some(path) {
+        if !path.starts_with("/") {
+            fail .InvalidConfig("--policy-socket requires an absolute path")
+        }
+        if cfg.constraints.allowlist_expansion_enabled != .Some(true) {
+            fail .InvalidConfig("--policy-socket requires constraints.allowlist_expansion_enabled = true")
+        }
+        if cfg.network.dangerously_allow_all_unix_sockets == .Some(true)
+            || !cfg.network.allow_unix_sockets().is_empty()
+        {
+            fail .InvalidConfig("--policy-socket cannot be combined with workload Unix socket grants")
+        }
+    }
+    move cfg
+}
+
+pub fn CliArgs.apply_overrides(args: CliArgs, config: StaticNetworkProxyConfig) -> StaticNetworkProxyConfig fails { NetworkProxyError } {
+    let out = StaticNetworkProxyConfig {
+        network: config.network.clone(),
+        constraints: config.constraints.clone(),
+    }
+    if args.mitm_ca_certificate is .Some(cert) {
+        if args.mitm_ca_key is .Some(key) {
+            out.network.mitm_ca = .Some(NetworkMitmCaConfig {
+                certificate_file: cert.clone(),
+                private_key_file: key.clone(),
+            })
+        }
+    }
+    if !out.network.mitm && (out.network.mitm_ca is .Some(_)) {
+        fail .InvalidConfig("CA override requires TLS interception in a policy")
+    }
+    if args.ignore_proxy_env {
+        out.network.allow_upstream_proxy = false
+    }
+    if (args.ready_file is .Some(_)) && !out.network.enabled {
+        fail .InvalidConfig("disabled proxy cannot publish readiness")
+    }
+    if args.review_requests {
+        if out.network.allow_upstream_proxy {
+            fail .InvalidConfig("request review requires direct transport")
+        }
+        if out.network.mitm && (out.network.mitm_ca is .None) {
+            fail .InvalidConfig("reviewed TLS requires host-owned CA material")
+        }
+    }
+    move out
+}
+
+@derive(std.Json)
+priv struct ReadinessPayload {
+    pub http_addr: str
+    pub socks_addr: Option<str>
+}
+
+pub fn network_proxy_main(
+    args: Vec<str>,
+) -> u8 needs { std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Random, std.sys.Stdio } fails { std.sys.IoError } {
+    let parsed = CliArgs.parse(args.view_of()) catch { err => {
+        std.sys.Stdio.eprintln(err.message())
+        return 2u8
+    } }
+    let .Some(cfg_path) = parsed.config else {
+        std.sys.Stdio.eprintln("codex-network-proxy: --policy-session requires an active policy socket controller")
+        return 1u8
+    }
+    let raw = std.sys.Fs.read(cfg_path) catch { err => {
+        std.sys.Stdio.eprintln("failed to read network proxy config: ${err.path}")
+        return 1u8
+    } }
+    let static_cfg = parsed.parse_config(raw.view_of()) catch { err => {
+        std.sys.Stdio.eprintln(err.message())
+        return 1u8
+    } }
+    let final_cfg = parsed.apply_overrides(static_cfg) catch { err => {
+        std.sys.Stdio.eprintln(err.message())
+        return 1u8
+    } }
+    let cs = ConfigState.new(
+        final_cfg.network,
+        final_cfg.constraints,
+        @codex-utils-path-uri@.Platform.native(),
+    ) catch { err => {
+        std.sys.Stdio.eprintln(err.message())
+        return 1u8
+    } }
+    let state = NetworkProxyState.from_static_config(
+        cs,
+        NetworkProxyAuditMetadata.default(),
+        .DefaultFalse,
+    )
+    let rt = resolve_runtime(state.state.config, state.state.executor_os) catch { err => {
+        std.sys.Stdio.eprintln(err.message())
+        return 1u8
+    } }
+    let req_http_port: Option<u16> = match parsed.http_addr {
+        .Some(a) => .Some(a.port),
+        .None => .Some(rt.http_addr.port),
+    }
+    let (listener, bound_port) = bind_loopback_proxy_listener(req_http_port) catch { err => {
+        std.sys.Stdio.eprintln(err.message())
+        return 1u8
+    } }
+    defer std.sys.Net.close_quiet(move listener)
+    if parsed.ready_file is .Some(ready_path) {
+        let socks_str: Option<str> = if state.state.config.enable_socks5 {
+            match parsed.socks_addr {
+                .Some(a) => .Some(a.to_string()),
+                .None => .Some(rt.socks_addr.to_string()),
+            }
+        } else {
+            .None
+        }
+        let payload = std.json.encode(ReadinessPayload {
+            http_addr: "127.0.0.1:$bound_port",
+            socks_addr: move socks_str,
+        })
+        std.sys.Fs.write(ready_path, std.bytes.of_str(payload))?
+    }
+    while true {
+        let conn = std.sys.Net.accept(listener) catch { _ => break }
+        defer std.sys.Net.close_quiet(move conn)
+        let _ = try handle_http_proxy_connection(conn, mut state, .None)
+    }
+    0u8
+}
+

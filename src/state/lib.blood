@@ -1,0 +1,332 @@
+
+// Maximum number of pending user submissions permitted for one thread.
+pub const MAX_QUEUE_ITEMS: u64 = 100
+
+// Maximum serialized size of one persisted thread-attachment payload.
+pub const MAX_THREAD_ATTACHMENT_PAYLOAD_BYTES: u64 = 65536
+
+/// Maximum byte length of a persisted attachment type.
+pub const MAX_THREAD_ATTACHMENT_TYPE_BYTES: u64 = 256
+
+/// Maximum byte length of a persisted stable attachment identity key.
+pub const MAX_THREAD_ATTACHMENT_IDENTITY_KEY_BYTES: u64 = 256
+
+/// Maximum number of attachments returned in one page.
+pub const MAX_THREAD_ATTACHMENT_LIST_PAGE_SIZE: u64 = 100
+
+/// Maximum number of active attachments retained for one thread.
+pub const MAX_THREAD_ATTACHMENTS_PER_THREAD: u64 = 100
+
+/// Stable UUIDv7 identifying the built-in pinned thread section.
+pub const PINNED_THREAD_SECTION_ID: str = "01984de2-8f74-7c91-a3b2-5c5e937cf318"
+
+/// User-facing name of the built-in pinned thread section.
+pub const PINNED_THREAD_SECTION_NAME: str = "Pinned"
+
+/// Environment variable for overriding the SQLite state database home directory.
+pub const SQLITE_HOME_ENV: str = "CODEX_SQLITE_HOME"
+
+/// Errors encountered during DB operations. Tags: [stage]
+pub const DB_ERROR_METRIC: str = "codex.db.error"
+/// Metrics on backfill process. Tags: [status]
+pub const DB_METRIC_BACKFILL: str = "codex.db.backfill"
+/// Metrics on backfill duration. Tags: [status]
+pub const DB_METRIC_BACKFILL_DURATION_MS: str = "codex.db.backfill.duration_ms"
+/// Confirmed SQLite quick-check corruption findings. Tags: [db]
+pub const DB_CORRUPTION_METRIC: str = "codex.sqlite.corruption.count"
+/// SQLite initialization attempts. Tags: [status, phase, db, error]
+pub const DB_INIT_METRIC: str = "codex.sqlite.init.count"
+/// SQLite initialization latency. Tags: [status, phase, db, error]
+pub const DB_INIT_DURATION_METRIC: str = "codex.sqlite.init.duration_ms"
+/// Rollout fallback attempts. Tags: [caller, reason]
+pub const DB_FALLBACK_METRIC: str = "codex.sqlite.fallback.count"
+/// SQLite log batch write attempts. Tags: [status, error]
+pub const LOG_WRITE_METRIC: str = "codex.sqlite.logs.write.count"
+/// SQLite log batch write latency. Tags: [status, error]
+pub const LOG_WRITE_DURATION_METRIC: str = "codex.sqlite.logs.write.duration_ms"
+/// Estimated bytes in each SQLite log batch. Tags: [status, error]
+pub const LOG_WRITE_BYTES_METRIC: str = "codex.sqlite.logs.write.bytes"
+/// Number of entries in each SQLite log batch. Tags: [status, error]
+pub const LOG_WRITE_ENTRIES_METRIC: str = "codex.sqlite.logs.write.entries"
+/// Largest estimated entry size in each SQLite log batch. Tags: [status, error]
+pub const LOG_WRITE_MAX_ENTRY_BYTES_METRIC: str = "codex.sqlite.logs.write.max_entry_bytes"
+/// SQLite log entries discarded before they can be queued. Tags: [reason]
+pub const LOG_QUEUE_DROPPED_METRIC: str = "codex.sqlite.logs.queue.dropped"
+
+pub const GUARDIAN_THREAD_TITLE: str = "Guardian review"
+pub const GUARDIAN_THREAD_PREVIEW: str = "Approval review"
+
+pub const MAX_GUARDIAN_REVIEW_RECORDS: u64 = 64
+pub const MAX_GUARDIAN_REVIEW_RECORDS_PER_THREAD: u64 = 8
+pub const MAX_GUARDIAN_REVIEW_BYTES: u64 = 8388608
+
+pub const ROLLOUT_IMAGES_FILENAME: str = "images_1.sqlite"
+
+@derive(std.Eq)
+pub struct StateError {
+    pub message: str
+    pub code: Option<i32> = .None
+    pub db_path: Option<str> = .None
+    pub kind: StateErrorKind = .Other
+}
+
+@derive(Copy, std.Eq)
+pub enum StateErrorKind {
+    Other,
+    InvalidInput,
+    NotFound,
+    Migration,
+    Busy,
+    Locked,
+    Corruption,
+    Full,
+    Io,
+    Serde,
+}
+
+impl std.Show for StateError {
+    fn show(e: Self, mut out: str) {
+        out.push(e.message)
+    }
+}
+
+pub fn state_err(message: str) -> StateError {
+    StateError { message: message.clone() }
+}
+
+pub fn state_err_kind(kind: StateErrorKind, message: str) -> StateError {
+    StateError { message: message.clone(), kind }
+}
+
+pub fn state_err_db(kind: StateErrorKind, code: Option<i32>, db_path: Option<str>, message: str) -> StateError {
+    StateError { message: message.clone(), code, db_path: db_path.clone(), kind }
+}
+
+priv fn wire_error(at: u64, expected: str) -> std.json.Bad {
+    std.json.Bad { at, expected: expected.clone(), found: .Other }
+}
+
+priv fn hex_digit(n: u8) -> u8 {
+    if n < 10u8 { 48u8 + n } else { 97u8 + (n - 10u8) }
+}
+
+pub fn bytes_to_hex_lower(bytes: [u8]) -> str {
+    let buf = Vec.with_capacity<u8>(bytes.len() * 2)
+    for b in bytes {
+        buf.push(hex_digit((b >> 4) & 15u8))
+        buf.push(hex_digit(b & 15u8))
+    }
+    std.bytes.to_str(buf.view_of()) catch { _ => "" }
+}
+
+pub fn str_to_hex_lower(s: str) -> str {
+    bytes_to_hex_lower(std.bytes.of_str(s))
+}
+
+/// Safe SQLite TEXT literal via CAST(X'...' AS TEXT) — immune to quoting/control/injection issues.
+pub fn sql_str(s: str) -> str {
+    if s.is_empty() { return "''" }
+    let hex = str_to_hex_lower(s)
+    "CAST(X'$hex' AS TEXT)"
+}
+
+pub fn sql_opt_str(opt: Option<str>) -> str {
+    match opt {
+        .Some(s) => sql_str(s),
+        .None => "NULL",
+    }
+}
+
+pub fn sql_i64(n: i64) -> str {
+    "$n"
+}
+
+pub fn sql_opt_i64(opt: Option<i64>) -> str {
+    match opt {
+        .Some(n) => "$n",
+        .None => "NULL",
+    }
+}
+
+pub fn sql_bool(b: bool) -> str {
+    if b { "1" } else { "0" }
+}
+
+pub fn sql_opt_bool(opt: Option<bool>) -> str {
+    match opt {
+        .Some(b) => if b { "1" } else { "0" },
+        .None => "NULL",
+    }
+}
+
+pub fn sql_blob(bytes: [u8]) -> str {
+    if bytes.is_empty() { return "X''" }
+    let hex = bytes_to_hex_lower(bytes)
+    "X'$hex'"
+}
+
+pub fn now_epoch_millis() -> i64 needs { std.sys.Clock } {
+    std.sys.Clock.wall().ns / 1000000i64
+}
+
+pub fn now_epoch_secs() -> i64 needs { std.sys.Clock } {
+    std.sys.Clock.wall().ns / 1000000000i64
+}
+
+pub fn new_uuid_v7() -> str needs { std.sys.Clock, std.sys.Random } fails { StateError } {
+    let u = std.Uuid.v7() catch { _ => fail state_err("failed to generate UUIDv7") }
+    std.text.show(u)
+}
+
+pub fn new_uuid_v4() -> str needs { std.sys.Random } fails { StateError } {
+    let u = std.Uuid.v4() catch { _ => fail state_err("failed to generate UUIDv4") }
+    std.text.show(u)
+}
+
+pub fn random_u64() -> u64 needs { std.sys.Random } fails { StateError } {
+    let b = std.sys.Random.bytes(8) catch { _ => fail state_err("random bytes unavailable") }
+    std.bytes.load_u64_le(b, 0)
+}
+
+/// Values older than 2020-01-01T00:00:00Z if interpreted as milliseconds are legacy second-precision rows.
+pub fn normalize_epoch_millis(value: i64) -> i64 {
+    let min_epoch_millis: i64 = 1577836800000i64
+    if value < min_epoch_millis {
+        if value > 9223372036854775i64 { return 9223372036854775807i64 }
+        if value < -9223372036854775i64 { return -9223372036854775808i64 }
+        value * 1000i64
+    } else {
+        value
+    }
+}
+
+pub fn epoch_millis_to_seconds(ms: i64) -> i64 {
+    if ms >= 0i64 {
+        ms / 1000i64
+    } else {
+        let q = ms / 1000i64
+        let r = ms % 1000i64
+        if r == 0i64 { q } else { q - 1i64 }
+    }
+}
+
+priv fn pad2(n: i64) -> str {
+    if n < 10i64 { "0$n" } else { "$n" }
+}
+
+priv fn pad4(n: i64) -> str {
+    if n < 10i64 { "000$n" }
+    else if n < 100i64 { "00$n" }
+    else if n < 1000i64 { "0$n" }
+    else { "$n" }
+}
+
+priv fn pad6(n: i64) -> str {
+    let s = "$n"
+    let out = ""
+    let i: u64 = s.len()
+    while i < 6 { out.push("0"); i += 1 }
+    out.push(s)
+    move out
+}
+
+priv fn pad9(n: i64) -> str {
+    let s = "$n"
+    let out = ""
+    let i: u64 = s.len()
+    while i < 9 { out.push("0"); i += 1 }
+    out.push(s)
+    move out
+}
+
+/// Howard Hinnant's civil-from-days algorithm for UTC RFC3339 microsecond formatting.
+pub fn format_rfc3339_micros(secs: i64, nanos: i64) -> str {
+    if nanos < 0i64 || nanos >= 1000000000i64 {
+        let n_str = pad9(if nanos < 0i64 { 0i64 } else { nanos })
+        return "$secs.${n_str}Z"
+    }
+    let days = if secs >= 0i64 { secs / 86400i64 } else { (secs - 86399i64) / 86400i64 }
+    let rem = secs - days * 86400i64
+    let hour = rem / 3600i64
+    let minute = (rem % 3600i64) / 60i64
+    let second = rem % 60i64
+
+    let z = days + 719468i64
+    let era = if z >= 0i64 { z / 146097i64 } else { (z - 146096i64) / 146097i64 }
+    let doe = z - era * 146097i64
+    let yoe = (doe - doe / 1460i64 + doe / 36524i64 - doe / 146096i64) / 365i64
+    let y = yoe + era * 400i64
+    let doy = doe - (365i64 * yoe + yoe / 4i64 - yoe / 100i64)
+    let mp = (5i64 * doy + 2i64) / 153i64
+    let d = doy - (153i64 * mp + 2i64) / 5i64 + 1i64
+    let m = if mp < 10i64 { mp + 3i64 } else { mp - 9i64 }
+    let year = if m <= 2i64 { y + 1i64 } else { y }
+    let micros = nanos / 1000i64
+    "${pad4(year)}-${pad2(m)}-${pad2(d)}T${pad2(hour)}:${pad2(minute)}:${pad2(second)}.${pad6(micros)}Z"
+}
+
+pub fn json_field(row: std.json.Value, key: str) -> Option<std.json.Value> {
+    let val = row.get(key) catch { _ => return .None }
+    .Some(val.clone())
+}
+
+pub fn row_opt_str(row: std.json.Value, key: str) -> Option<str> fails { StateError } {
+    let val = row.get(key) catch { _ => return .None }
+    match val {
+        .Null => .None,
+        .Str(s) => .Some(s.clone()),
+        _ => fail state_err("expected string column $key"),
+    }
+}
+
+pub fn row_str(row: std.json.Value, key: str) -> str fails { StateError } {
+    let .Some(s) = row_opt_str(row, key)? else { fail state_err("missing string column $key") }
+    move s
+}
+
+pub fn row_opt_i64(row: std.json.Value, key: str) -> Option<i64> fails { StateError } {
+    let val = row.get(key) catch { _ => return .None }
+    match val {
+        .Null => .None,
+        .Number(n) => {
+            let parsed = std.num.parse_i64(n.text) catch { _ => { fail state_err("invalid i64 column $key") } }
+            return .Some(parsed)
+        },
+        _ => fail state_err("expected integer column $key"),
+    }
+}
+
+pub fn row_i64(row: std.json.Value, key: str) -> i64 fails { StateError } {
+    let .Some(n) = row_opt_i64(row, key)? else { fail state_err("missing i64 column $key") }
+    n
+}
+
+pub fn row_opt_bool(row: std.json.Value, key: str) -> Option<bool> fails { StateError } {
+    let val = row.get(key) catch { _ => return .None }
+    match val {
+        .Null => .None,
+        .Bool(b) => .Some(b),
+        .Number(n) => {
+            let parsed = std.num.parse_i64(n.text) catch { _ => { fail state_err("invalid bool column $key") } }
+            return .Some(parsed != 0i64)
+        },
+        _ => fail state_err("expected bool column $key"),
+    }
+}
+
+pub fn row_bool(row: std.json.Value, key: str) -> bool fails { StateError } {
+    let .Some(b) = row_opt_bool(row, key)? else { fail state_err("missing bool column $key") }
+    b
+}
+
+pub fn parse_thread_id(s: str) -> @codex-protocol@.ThreadId fails { StateError } {
+    let .Ok(id) = @codex-protocol@.ThreadId.from_string(s) else {
+        fail state_err("invalid thread id: $s")
+    }
+    id
+}
+
+pub fn parse_uuid_canonical(s: str) -> str fails { StateError } {
+    let u = std.Uuid.parse(s) catch { _ => fail state_err("invalid uuid: $s") }
+    std.text.show(u)
+}

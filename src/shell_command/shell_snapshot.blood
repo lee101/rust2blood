@@ -1,0 +1,1109 @@
+// Capture, prepare credential-safe state, and render restorable shell snapshots.
+
+pub const SNAPSHOT_BROKERED_VALUE_ENV_PREFIX: str = "CODEX_NETWORK_PROXY_SNAPSHOT_BROKERED_VALUE_"
+pub const SNAPSHOT_BROKERED_UNSET_ENV_PREFIX: str = "CODEX_NETWORK_PROXY_SNAPSHOT_BROKERED_UNSET_"
+priv const BASH_SH_SNAPSHOT_HEADER: str = "# Snapshot file\n# Bash-backed sh\n"
+
+@derive(std.Eq, Copy)
+pub enum SnapshotStartup {
+    Interactive,
+    NonInteractive,
+}
+
+@derive(std.Eq, Copy)
+pub struct SnapshotCaptureOptions {
+    pub startup: SnapshotStartup
+    pub declarations: bool
+    pub environment: bool
+}
+
+/// Returns the POSIX shell helper used to resolve supported `ENV` startup paths.
+pub fn posix_env_path_expansion_function() -> str {
+    r##"__codex_snapshot_expand_env() (
+  set +u
+  __codex_snapshot_getenv() {
+    # Preserve the value separately from lookup status and its formatting newline.
+    __codex_env_expanded=$(
+      if command -v printenv >/dev/null 2>&1; then
+        printenv "$1"
+      elif [ "$1" = PATH ]; then
+        [ "${PATH+x}" = x ] && printf '%s\n' "$PATH"
+      else
+        command -p printenv "$1"
+      fi && printf '.'
+    ) || return 1
+    __codex_env_expanded=${__codex_env_expanded%?}
+    __codex_env_expanded=${__codex_env_expanded%?}
+  }
+  __codex_env_file=$1
+  case "$__codex_env_file" in
+    '~/'*) __codex_env_file="${HOME-}/${__codex_env_file#*/}" ;;
+    '${PATH%%:*}') __codex_env_file="${PATH%%:*}" ;;
+    '${PATH%%:*}/'*) __codex_env_file="${PATH%%:*}/${__codex_env_file#*/}" ;;
+    '${'*)
+      __codex_env_body=${__codex_env_file#\$\{}
+      case "$__codex_env_body" in
+        *\}*)
+          __codex_env_name=${__codex_env_body%%\}*}
+          __codex_env_suffix=${__codex_env_body#*\}}
+          case "$__codex_env_name" in
+            *:-*)
+              __codex_env_default=${__codex_env_name#*:-}
+              __codex_env_name=${__codex_env_name%%:-*}
+              __codex_env_has_default=1
+              ;;
+            *) __codex_env_has_default= ;;
+          esac
+          case "$__codex_env_name" in
+            ''|[0-9]*|*[!A-Za-z0-9_]*) ;;
+            *)
+              case "$__codex_env_suffix" in
+                ''|/*)
+                  if __codex_snapshot_getenv "$__codex_env_name" 2>/dev/null &&
+                    { [ -n "$__codex_env_expanded" ] || [ -z "$__codex_env_has_default" ]; }; then
+                    __codex_env_file="$__codex_env_expanded$__codex_env_suffix"
+                  elif [ -n "$__codex_env_has_default" ]; then
+                    __codex_env_default=$(__codex_snapshot_expand_env "$__codex_env_default")
+                    __codex_env_file="$__codex_env_default$__codex_env_suffix"
+                  fi
+                  ;;
+              esac
+              ;;
+          esac
+          ;;
+      esac
+      ;;
+    '$'*)
+      __codex_env_name=${__codex_env_file%%/*}
+      __codex_env_name=${__codex_env_name#\$}
+      case "$__codex_env_name" in
+        ''|[0-9]*|*[!A-Za-z0-9_]*) ;;
+        *)
+          if __codex_snapshot_getenv "$__codex_env_name" 2>/dev/null; then
+            if [ "$__codex_env_file" = "\$$__codex_env_name" ]; then
+              __codex_env_file=$__codex_env_expanded
+            else
+              __codex_env_file="$__codex_env_expanded/${__codex_env_file#*/}"
+            fi
+          fi
+          ;;
+      esac
+      ;;
+  esac
+  printf '%s' "$__codex_env_file"
+)"##.clone()
+}
+
+priv const SNAPSHOT_COMMAND_HELPER: str = r##"__codex_snapshot_command() {
+  if command -v "$1" >/dev/null 2>&1; then
+    "$@"
+  else
+    command -p "$@"
+  fi
+}"##
+
+priv const SNAPSHOT_ENVIRONMENT: str = r##"if command -v env >/dev/null 2>&1; then
+  "env" -0
+else
+  # Resolve the fallback separately: Bash's command -p changes the utility's PATH.
+  "$(PATH="$(command -p getconf PATH)" command -v env)" -0
+fi
+"##
+
+priv fn snapshot_exports_script(shell_type: ShellType) -> str {
+    let script = match shell_type {
+        .Bash => r##"(
+  while IFS= read -r __codex_snapshot_export_name; do
+    case "$__codex_snapshot_export_name" in
+      ""|[0-9]*|*[!A-Za-z0-9_]*|PWD|OLDPWD) continue ;;
+    esac
+    RECORD_START
+    declare -xp "$__codex_snapshot_export_name" 2>/dev/null || true
+    RECORD_END
+  done < <(compgen -e)
+)
+"##,
+        .Zsh => r##"(
+  unsetopt rcquotes
+  # Some Zsh builds do not include the zsh/parameter module.
+  for __codex_snapshot_export_name in ${(f)"$(typeset +x)"}; do
+    case "$__codex_snapshot_export_name" in
+      ""|[0-9]*|*[!A-Za-z0-9_]*|PWD|OLDPWD) continue ;;
+    esac
+    case "${(tP)__codex_snapshot_export_name}" in
+      *readonly*) continue ;;
+      *export*) ;;
+      *) continue ;;
+    esac
+    RECORD_START
+    typeset -xp "$__codex_snapshot_export_name"
+    RECORD_END
+  done
+)
+"##,
+        .Sh => r##"if export -p >/dev/null 2>&1; then
+export -p | __codex_snapshot_command awk '
+/^(export|declare -x|typeset -x) [A-Za-z_][A-Za-z0-9_]*$/ {
+  name=$0
+  sub(/^(export|declare -x|typeset -x) /, "", name)
+  if (name ~ /^(PWD|OLDPWD)$/) {
+    next
+  }
+  if (!seen[name]++) {
+    print name
+  }
+}' | while IFS= read -r __codex_snapshot_export_name; do
+  # Only the validated identifier enters eval. Set values come from the bulk environment.
+  if eval '[ "${'"$__codex_snapshot_export_name"'+x}" = x ]'; then
+    continue
+  fi
+  # Only preserve an unset export if the native shell confirms it already exists.
+  if (
+    set +a
+    set -- "$__codex_snapshot_export_name" "$(export -p)"
+    export "$1"
+    [ "$2" = "$(export -p)" ]
+  ); then
+    RECORD_START
+    printf 'export %s\n' "$__codex_snapshot_export_name"
+    RECORD_END
+  fi
+done
+fi
+"##,
+        .PowerShell | .Cmd => return "",
+    }
+    script
+        .replace("RECORD_START", r##"printf '%s\0' "$__codex_snapshot_export_name""##)
+        .replace("RECORD_END", r##"printf '\0'"##)
+}
+
+@derive(std.Eq, Copy)
+priv enum SnapshotReplay {
+    Eval,
+    Source,
+}
+
+pub fn snapshot_capture_script(
+    shell_type: ShellType,
+    options: SnapshotCaptureOptions,
+) -> Option<str> {
+    snapshot_capture_script_inner(shell_type, options, .Eval)
+}
+
+pub fn snapshot_source_capture_script(
+    shell_type: ShellType,
+    options: SnapshotCaptureOptions,
+) -> Option<str> {
+    let replay = if shell_type == .Sh { SnapshotReplay.Eval } else { SnapshotReplay.Source }
+    snapshot_capture_script_inner(shell_type, options, replay)
+}
+
+priv fn zsh_snapshot_script(startup: SnapshotStartup) -> str {
+    let st = match startup {
+        .Interactive => shell_startup_script(.Zsh),
+        .NonInteractive => "",
+    }
+    let body = r##"print '# Snapshot file'
+print '# Unset all aliases to avoid conflicts with functions'
+print 'unalias -a 2>/dev/null || true'
+print '# Functions'
+functions
+print ''
+SNAPSHOT_OPTIONS_BEGIN
+SNAPSHOT_COMMAND_HELPER
+setopt_count=$(setopt | __codex_snapshot_command wc -l | __codex_snapshot_command tr -d ' ')
+print "# setopts $setopt_count"
+setopt | __codex_snapshot_command sed 's/^/setopt /'
+print ''
+printf '\0'
+alias_count=$(\alias -L | __codex_snapshot_command wc -l | __codex_snapshot_command tr -d ' ')
+print "# aliases $alias_count"
+SNAPSHOT_ZSH_ALIASES
+print ''
+SNAPSHOT_ALIASES_END
+printf '\0'
+SNAPSHOT_EXPORTS
+printf '\0'
+SNAPSHOT_ENVIRONMENT
+"##
+    "$st$body"
+}
+
+priv fn bash_snapshot_script(startup: SnapshotStartup) -> str {
+    let st = match startup {
+        .Interactive => shell_startup_script(.Bash),
+        .NonInteractive => "",
+    }
+    let body = r##"echo '# Snapshot file'
+echo '# Unset all aliases to avoid conflicts with functions'
+echo 'unalias -a 2>/dev/null || true'
+shopt -p || true
+echo '# Functions'
+declare -f
+echo ''
+SNAPSHOT_OPTIONS_BEGIN
+SNAPSHOT_COMMAND_HELPER
+bash_opts=$(set -o | __codex_snapshot_command awk '$2=="on"{print $1}')
+bash_opt_count=$(printf '%s\n' "$bash_opts" | __codex_snapshot_command sed '/^$/d' | __codex_snapshot_command wc -l | __codex_snapshot_command tr -d ' ')
+echo "# setopts $bash_opt_count"
+if [ -n "$bash_opts" ]; then
+  printf 'set -o %s\n' $bash_opts
+fi
+echo ''
+printf '\0'
+alias_count=$(\alias -p | __codex_snapshot_command wc -l | __codex_snapshot_command tr -d ' ')
+echo "# aliases $alias_count"
+\alias -p
+echo ''
+SNAPSHOT_ALIASES_END
+printf '\0'
+SNAPSHOT_EXPORTS
+printf '\0'
+SNAPSHOT_ENVIRONMENT
+"##
+    "$st$body"
+}
+
+priv fn sh_snapshot_script(startup: SnapshotStartup) -> str {
+    let st = match startup {
+        .Interactive => {
+            let expand_fn = posix_env_path_expansion_function()
+            let runner = r##"if [ -n "${ENV-}" ]; then
+  __codex_env_file=$(__codex_snapshot_expand_env "$ENV")
+  if [ -r "$__codex_env_file" ] && [ ! -d "$__codex_env_file" ]; then
+    SNAPSHOT_STARTUP_ENVIRONMENT
+    case "$__codex_env_file" in
+      /*) . "$__codex_env_file" ;;
+      *) . "./$__codex_env_file" ;;
+    esac
+  fi
+  command unset __codex_env_file
+fi
+command unset -f __codex_snapshot_expand_env
+"##
+            "$expand_fn\n$runner"
+        },
+        .NonInteractive => "",
+    }
+    let body = r##"echo '# Snapshot file'
+if [ -n "${BASH_VERSINFO-}" ]; then
+  echo '# Bash-backed sh'
+  shopt -p || true
+fi
+echo '# Unset all aliases to avoid conflicts with functions'
+unalias -a 2>/dev/null || true
+echo '# Functions'
+if command -v typeset >/dev/null 2>&1; then
+  typeset -f
+elif command -v declare >/dev/null 2>&1; then
+  declare -f
+fi
+echo ''
+SNAPSHOT_OPTIONS_BEGIN
+SNAPSHOT_COMMAND_HELPER
+if set -o >/dev/null 2>&1; then
+  sh_opts=$(set -o | __codex_snapshot_command awk '$2=="on"{print $1}')
+  sh_opt_count=$(printf '%s\n' "$sh_opts" | __codex_snapshot_command sed '/^$/d' | __codex_snapshot_command wc -l | __codex_snapshot_command tr -d ' ')
+  echo "# setopts $sh_opt_count"
+  if [ -n "$sh_opts" ]; then
+    printf 'set -o %s\n' $sh_opts
+  fi
+else
+  echo '# setopts 0'
+fi
+echo ''
+printf '\0'
+if alias >/dev/null 2>&1; then
+  alias_count=$(alias | __codex_snapshot_command wc -l | __codex_snapshot_command tr -d ' ')
+  echo "# aliases $alias_count"
+  alias
+  echo ''
+else
+  echo '# aliases 0'
+fi
+SNAPSHOT_ALIASES_END
+printf '\0'
+SNAPSHOT_EXPORTS
+printf '\0'
+SNAPSHOT_DECLARATION_ENVIRONMENT
+printf '\0'
+SNAPSHOT_ENVIRONMENT
+"##
+    "$st$body"
+}
+
+priv fn snapshot_capture_script_inner(
+    shell_type: ShellType,
+    options: SnapshotCaptureOptions,
+    replay: SnapshotReplay,
+) -> Option<str> {
+    let script = match shell_type {
+        .Zsh => zsh_snapshot_script(options.startup),
+        .Bash => bash_snapshot_script(options.startup),
+        .Sh => sh_snapshot_script(options.startup),
+        .PowerShell | .Cmd => return .None,
+    }
+    let declarations = if options.declarations { snapshot_exports_script(shell_type) } else { "" }
+    let opts_begin = match replay { .Eval => "", .Source => r##"printf '{\n'"## }
+    let aliases_end = match replay { .Eval => "", .Source => r##"printf "case '' in '') ;; esac\n}\n""## }
+    let zsh_aliases = match replay { .Eval => r##"\alias -L"##, .Source => r##"(\setopt NO_RC_QUOTES; \alias -L)"## }
+    let decl_env = if options.declarations { SNAPSHOT_ENVIRONMENT } else { "" }
+    let startup_env = if options.declarations && options.environment {
+        r##"printf '\0CODEX_SNAPSHOT_POSIX_STARTUP\0%s\0' "$__codex_env_file"
+    SNAPSHOT_ENVIRONMENT
+    printf '\0'"##
+    } else { "" }
+    let final_env = if options.environment { SNAPSHOT_ENVIRONMENT } else { "" }
+
+    let out = script
+        .replace("SNAPSHOT_OPTIONS_BEGIN", opts_begin)
+        .replace("SNAPSHOT_ALIASES_END", aliases_end)
+        .replace("SNAPSHOT_ZSH_ALIASES", zsh_aliases)
+        .replace("SNAPSHOT_EXPORTS", declarations)
+        .replace("SNAPSHOT_DECLARATION_ENVIRONMENT", decl_env)
+        .replace("SNAPSHOT_COMMAND_HELPER", SNAPSHOT_COMMAND_HELPER)
+        .replace("SNAPSHOT_STARTUP_ENVIRONMENT", startup_env)
+        .replace("SNAPSHOT_ENVIRONMENT", final_env)
+    .Some(move out)
+}
+
+// --- Brokered credential restore script (shell_snapshot_restore.rs) ---
+
+priv fn is_valid_shell_var_name(name: str) -> bool {
+    if name.is_empty() { return false }
+    let b0 = name.byte(0)
+    if !(b0 == 95 || is_ascii_alpha(b0)) { return false }
+    for i in 1..name.len() {
+        let b = name.byte(i)
+        if !(b == 95 || is_ascii_alnum(b)) { return false }
+    }
+    true
+}
+
+pub fn build_brokered_credential_exports(env: Map<str, str>, remove_copies: bool) -> str {
+    let value_keys = Vec.new<str>()
+    let unset_keys = Vec.new<str>()
+    for k in env.keys_view() {
+        if k.starts_with(SNAPSHOT_BROKERED_VALUE_ENV_PREFIX) {
+            let var_name = k[SNAPSHOT_BROKERED_VALUE_ENV_PREFIX.len()..k.len()]
+            if is_valid_shell_var_name(var_name) {
+                value_keys.push(var_name.clone())
+            }
+        } else if k.starts_with(SNAPSHOT_BROKERED_UNSET_ENV_PREFIX) {
+            let var_name = k[SNAPSHOT_BROKERED_UNSET_ENV_PREFIX.len()..k.len()]
+            if is_valid_shell_var_name(var_name) {
+                unset_keys.push(var_name.clone())
+            }
+        }
+    }
+    value_keys.sort()
+    unset_keys.sort()
+
+    let blocks = Vec.new<str>()
+    if !value_keys.is_empty() {
+        let vlines = Vec.new<str>()
+        for i in 0..value_keys.len() {
+            let key = value_keys[i]
+            let copy_key = "$SNAPSHOT_BROKERED_VALUE_ENV_PREFIX$key"
+            let restore = "if [ -z \"$${$copy_key+x}\" ]; then exit 1; fi\nif [ -n \"$${$key+x}\" ] && [ -n \"$${$key}\" ] && [ \"$${$key}\" != \"$${$copy_key}\" ]; then export $key=\"$${$copy_key}\" || exit 1; fi\nif [ -n \"$${$key+x}\" ] && [ -n \"$${$key}\" ] && [ \"$${$key}\" != \"$${$copy_key}\" ]; then exit 1; fi"
+            if remove_copies {
+                vlines.push("$restore\nunset $copy_key || exit 1")
+            } else {
+                vlines.push(move restore)
+            }
+        }
+        blocks.push(join_str_vec(vlines.view_of(), "\n"))
+    }
+    if !unset_keys.is_empty() {
+        let ulines = Vec.new<str>()
+        for i in 0..unset_keys.len() {
+            let key = unset_keys[i]
+            let marker_key = "$SNAPSHOT_BROKERED_UNSET_ENV_PREFIX$key"
+            let restore = "if [ -z \"$${$marker_key+x}\" ]; then exit 1; fi\nif [ -n \"$${$key+x}\" ] && [ -n \"$${$key}\" ]; then unset $key || exit 1; fi\nif [ -n \"$${$key+x}\" ] && [ -n \"$${$key}\" ]; then exit 1; fi"
+            if remove_copies {
+                ulines.push("$restore\nunset $marker_key || exit 1")
+            } else {
+                ulines.push(move restore)
+            }
+        }
+        blocks.push(join_str_vec(ulines.view_of(), "\n"))
+    }
+
+    if blocks.is_empty() { return "" }
+    let exports = join_str_vec(blocks.view_of(), "\n")
+    let prefix = r##"case $- in
+  *x*) __CODEX_SNAPSHOT_BROKER_XTRACE=1; set +x ;;
+  *) __CODEX_SNAPSHOT_BROKER_XTRACE= ;;
+esac
+"##
+    let suffix = r##"
+if [ -n "$__CODEX_SNAPSHOT_BROKER_XTRACE" ]; then
+  unset __CODEX_SNAPSHOT_BROKER_XTRACE
+  set -x
+else
+  unset __CODEX_SNAPSHOT_BROKER_XTRACE
+fi"##
+    "$prefix$exports$suffix"
+}
+
+// --- CapturedSnapshot & parsing & rendering ---
+
+@derive(std.Eq)
+pub struct CapturedStartupEnvironment {
+    pub path: str
+    pub environment: Vec<u8>
+}
+
+@derive(std.Eq)
+priv struct CapturedArray {
+    span_start: u64
+    span_end: u64
+    values: Vec<Vec<u8>>
+    separator: Vec<u8>
+}
+
+@derive(std.Eq)
+priv enum CapturedExportValue {
+    Plain,
+    TiedArray(CapturedArray),
+    UnparsedArray,
+}
+
+@derive(std.Eq)
+priv struct CapturedExport {
+    source: str
+    key: str
+    value: CapturedExportValue
+}
+
+@derive(std.Eq)
+pub struct CapturedSnapshot {
+    pub startup_environment: Option<CapturedStartupEnvironment>
+    priv shell_type: ShellType
+    priv state: str
+    priv aliases: str
+    priv exports: Vec<CapturedExport>
+    pub environment: Vec<u8>
+}
+
+priv fn find_bytes_subslice(haystack: [u8], needle: [u8], from: u64) -> Option<u64> {
+    if needle.len == 0 { return .Some(from) }
+    if haystack.len < needle.len || from > haystack.len - needle.len { return .None }
+    let limit = haystack.len - needle.len
+    let i = from
+    while i <= limit {
+        let matched = true
+        for j in 0..needle.len {
+            if haystack[i + j] != needle[j] { matched = false; break }
+        }
+        if matched { return .Some(i) }
+        i += 1
+    }
+    .None
+}
+
+priv fn take_nul_record(bytes: [u8], mut pos: u64) -> Option<(u64, u64)> {
+    let i = pos
+    while i < bytes.len {
+        if bytes[i] == 0 {
+            let start = pos
+            pos = i + 1
+            return .Some((start, i))
+        }
+        i += 1
+    }
+    .None
+}
+
+priv fn copy_slice_u8(bytes: [u8], from: u64, to: u64) -> Vec<u8> {
+    let out = Vec.with_capacity<u8>(to - from)
+    for i in from..to { out.push(bytes[i]) }
+    move out
+}
+
+priv fn str_to_bytes_vec(s: str) -> Vec<u8> {
+    let out = Vec.with_capacity<u8>(s.len())
+    for i in 0..s.len() { out.push(s.byte(i)) }
+    move out
+}
+
+pub fn CapturedSnapshot.parse(shell_type: ShellType, captured: [u8]) -> Option<CapturedSnapshot> {
+    if shell_type != .Bash && shell_type != .Zsh && shell_type != .Sh {
+        return .None
+    }
+    let pos: u64 = 0
+    let startup_env: Option<CapturedStartupEnvironment> = .None
+    if shell_type == .Sh {
+        let sm_bytes = str_to_bytes_vec("\u{0}CODEX_SNAPSHOT_POSIX_STARTUP\u{0}")
+        if find_bytes_subslice(captured, sm_bytes.view_of(), pos) is .Some(found) {
+            pos = found + sm_bytes.len()
+            let .Some((ps, pe)) = take_nul_record(captured, mut pos) else { return .None }
+            let path = std.text.from_utf8_lossy(captured[ps..pe])
+            let env_start = pos
+            loop {
+                let .Some((es, ee)) = take_nul_record(captured, mut pos) else { return .None }
+                if es == ee { break }
+            }
+            let env_end = pos - 1
+            startup_env = .Some(CapturedStartupEnvironment {
+                path: move path,
+                environment: copy_slice_u8(captured, env_start, env_end),
+            })
+        }
+    }
+
+    let .Some((state_s, state_e)) = take_nul_record(captured, mut pos) else { return .None }
+    let marker = str_to_bytes_vec("# Snapshot file")
+    let state_slice = captured[state_s..state_e]
+    let .Some(m_off) = find_bytes_subslice(state_slice, marker.view_of(), 0) else { return .None }
+    let state = std.text.from_utf8_slice(state_slice[m_off..state_slice.len]) catch { _ => return .None }
+
+    let .Some((al_s, al_e)) = take_nul_record(captured, mut pos) else { return .None }
+    let aliases = std.text.from_utf8_slice(captured[al_s..al_e]) catch { _ => return .None }
+
+    let records = Vec.new<CapturedExport>()
+    loop {
+        let .Some((ks, ke)) = take_nul_record(captured, mut pos) else { return .None }
+        let key = std.text.from_utf8_slice(captured[ks..ke]) catch { _ => return .None }
+        if key.is_empty() {
+            if shell_type == .Sh {
+                loop {
+                    let .Some((es, ee)) = take_nul_record(captured, mut pos) else { return .None }
+                    if es == ee { break }
+                    let entry = captured[es..ee]
+                    let eq_opt: Option<u64> = .None
+                    for j in 0..entry.len {
+                        if entry[j] == 61 { eq_opt = .Some(j); break }
+                    }
+                    let .Some(eq) = eq_opt else { return .None }
+                    let ekey = std.text.from_utf8_slice(entry[0..eq]) catch { _ => continue }
+                    if ekey.is_empty() || ekey == "PWD" || ekey == "OLDPWD" || !is_valid_shell_var_name(ekey) {
+                        continue
+                    }
+                    let val = std.text.from_utf8_lossy(entry[(eq + 1)..entry.len])
+                    let .Some(quoted) = shlex_try_quote(val) else { return .None }
+                    records.push(CapturedExport {
+                        source: "export $ekey=$quoted\n",
+                        key: move ekey,
+                        value: .Plain,
+                    })
+                }
+            }
+            let filtered = Vec.with_capacity<CapturedExport>(records.len())
+            for rec in move records {
+                if rec.key != @codex-protocol@.CODEX_THREAD_ID_ENV_VAR
+                    && rec.key != @codex-protocol@.CODEX_TOOL_CALL_ID_ENV_VAR
+                {
+                    filtered.push(move rec)
+                }
+            }
+            return .Some(CapturedSnapshot {
+                startup_environment: move startup_env,
+                shell_type,
+                state: move state,
+                aliases: move aliases,
+                exports: move filtered,
+                environment: copy_slice_u8(captured, pos, captured.len),
+            })
+        }
+
+        let .Some((ss, se)) = take_nul_record(captured, mut pos) else { return .None }
+        let source = std.text.from_utf8_lossy(captured[ss..se])
+        let value = parse_captured_export_value(shell_type, source)
+        records.push(CapturedExport {
+            source: move source,
+            key: move key,
+            value: move value,
+        })
+    }
+}
+
+priv fn parse_captured_export_value(shell_type: ShellType, source: str) -> CapturedExportValue {
+    if shell_type != .Zsh {
+        return .Plain
+    }
+    let words = split_whitespace_vec(source)
+    let tied = false
+    for i in 1..words.len() {
+        let w = words[i]
+        if !w.starts_with("-") { break }
+        if w.contains("T") { tied = true; break }
+    }
+    if !tied { return .Plain }
+    match parse_zsh_tied_array_declaration(source) {
+        .Some(arr) => .TiedArray(move arr),
+        .None => .UnparsedArray,
+    }
+}
+
+pub fn CapturedSnapshot.render_state(s: CapturedSnapshot) -> str {
+    "${s.state}${s.aliases}"
+}
+
+pub fn CapturedSnapshot.render_script(
+    s: CapturedSnapshot,
+    policy: @codex-protocol@.ShellEnvironmentPolicy,
+) -> str {
+    let vars = Vec.with_capacity<(str, str)>(s.exports.len())
+    for e in s.exports.view_of() {
+        vars.push((e.key.clone(), ""))
+    }
+    let allowed = @codex-protocol@.create_env_from_vars(vars.view_of(), policy, .None)
+    let b = std.text.Builder.new()
+    b.push_str(s.state)
+    b.push_str(s.aliases)
+    b.push_str("# exports (native declarations)\n")
+    for e in s.exports.view_of() {
+        if allowed.contains(e.key) && !policy.set_vars.contains(e.key) {
+            b.push_str(e.source)
+        }
+    }
+    b.finish()
+}
+
+// --- Credential preparation & rendering (shell_snapshot_credentials.rs + render.rs) ---
+
+pub struct SnapshotCredentialEnvironment {
+    pub original: Map<str, str>
+    pub restored: Map<str, str>
+    pub configured: Map<str, str>
+    pub discovered: Map<str, str>
+    pub allowed: Map<str, str>
+    pub brokered_keys: Vec<str>
+    pub brokered_alias_keys: Vec<str>
+    pub allowed_brokered_keys: Vec<str>
+}
+
+@derive(std.Eq)
+pub struct PreparedSnapshot {
+    pub script: str
+    pub aliases: Map<str, str>
+    pub rejected_alias_keys: Vec<str>
+}
+
+priv enum RenderValuePart {
+    Literal(str),
+    Credential(str),
+}
+
+priv struct RenderValue {
+    parts: Vec<RenderValuePart>
+}
+
+priv fn RenderValue.render(v: RenderValue) -> Option<str> {
+    let b = std.text.Builder.new()
+    for p in v.parts.view_of() {
+        match p {
+            .Literal(lit) => {
+                let .Some(q) = shlex_try_quote(lit) else { return .None }
+                b.push_str(q)
+            },
+            .Credential(key) => {
+                b.push_str("\"$${$key-}\"")
+            },
+        }
+    }
+    let out = b.finish()
+    if out.is_empty() { .Some("''") } else { .Some(move out) }
+}
+
+priv enum RenderExport {
+    Captured(str),
+    Assignment { declaration: str, value: RenderValue },
+    Array { prefix: str, elements: Vec<RenderValue>, suffix: str },
+    ArrayBinding { key: str, declaration: str, suffix: str },
+}
+
+priv fn render_prepared_exports(state: str, aliases: str, exports: [RenderExport]) -> Option<str> {
+    let b = std.text.Builder.new()
+    b.push_str(state)
+    b.push_str(aliases)
+    if exports.len > 0 {
+        b.push_str("# exports (native declarations)\n")
+    }
+    for exp in exports {
+        match exp {
+            .Captured(src) => b.push_str(src),
+            .Assignment { declaration, value } => {
+                let .Some(rv) = value.render() else { return .None }
+                b.push_str("$declaration=$rv\n")
+            },
+            .Array { prefix, elements, suffix } => {
+                let rendered = Vec.with_capacity<str>(elements.len())
+                for el in elements.view_of() {
+                    let .Some(rv) = el.render() else { return .None }
+                    rendered.push(move rv)
+                }
+                let joined = join_str_vec(rendered.view_of(), " ")
+                b.push_str("$prefix($joined)$suffix")
+            },
+            .ArrayBinding { key, declaration, suffix } => {
+                let trimmed = suffix.trim_end()
+                b.push_str("if [ \"$${$key+x}\" = x ]; then\n$declaration$trimmed\nfi\n")
+            },
+        }
+    }
+    .Some(b.finish())
+}
+
+priv fn real_cred_val(env: SnapshotCredentialEnvironment, key: str) -> Option<str> {
+    match env.restored.lookup(key) {
+        .Some(v) => .Some(move v),
+        .None => env.configured.lookup(key),
+    }
+}
+
+priv fn build_cred_alias_assignment(
+    env: SnapshotCredentialEnvironment,
+    value: str,
+    credential_keys: [str],
+) -> Option<(RenderValue, str)> {
+    let parts = Vec.new<RenderValuePart>()
+    let normalized = std.text.Builder.new()
+    let pos: u64 = 0
+    while pos < value.len() {
+        let remaining = value[pos..value.len()]
+        let best_idx: Option<u64> = .None
+        let best_key = ""
+        let best_dummy_len: u64 = 0
+        for ck in credential_keys {
+            let .Some(dummy) = env.discovered.lookup(ck) else { continue }
+            if dummy.is_empty() { continue }
+            let .Some(real) = real_cred_val(env, ck) else { continue }
+            let allowed_key_opt: Option<str> = if list_contains_str(env.allowed_brokered_keys.view_of(), ck) {
+                .Some(ck.clone())
+            } else {
+                let found: Option<str> = .None
+                for ak in env.allowed_brokered_keys.view_of() {
+                    if real_cred_val(env, ak) == .Some(real.clone()) {
+                        found = .Some(ak.clone())
+                        break
+                    }
+                }
+                move found
+            }
+            let .Some(ak) = allowed_key_opt else { continue }
+            match try remaining.find(dummy) {
+                .Ok(idx) => {
+                    let better = match best_idx {
+                        .None => true,
+                        .Some(prev) => idx < prev,
+                    }
+                    if better {
+                        best_idx = .Some(idx)
+                        best_key = move ak
+                        best_dummy_len = dummy.len()
+                    }
+                },
+                .Err(_) => {},
+            }
+        }
+        let .Some(idx) = best_idx else {
+            parts.push(.Literal(remaining.clone()))
+            normalized.push_str(remaining)
+            break
+        }
+        if idx != 0 {
+            let prefix = remaining[0..idx]
+            parts.push(.Literal(prefix.clone()))
+            normalized.push_str(prefix)
+        }
+        parts.push(.Credential(best_key.clone()))
+        let .Some(allowed_val) = env.allowed.lookup(best_key) else { return .None }
+        normalized.push_str(allowed_val)
+        pos += idx + best_dummy_len
+    }
+    .Some((RenderValue { parts: move parts }, normalized.finish()))
+}
+
+priv fn cred_alias_is_allowed(env: SnapshotCredentialEnvironment, cred_keys: [str]) -> bool {
+    for ck in cred_keys {
+        let .Some(real) = real_cred_val(env, ck) else { return false }
+        let matched = false
+        for ak in env.allowed_brokered_keys.view_of() {
+            if real_cred_val(env, ak) == .Some(real.clone()) {
+                matched = true
+                break
+            }
+        }
+        if !matched { return false }
+    }
+    true
+}
+
+priv fn join_byte_vecs(vecs: [Vec<u8>], sep: [u8]) -> Vec<u8> {
+    let out = Vec.new<u8>()
+    for i in 0..vecs.len {
+        if i > 0 {
+            for b in sep { out.push(b) }
+        }
+        for b in vecs[i].view_of() { out.push(b) }
+    }
+    move out
+}
+
+pub fn prepare_snapshot_credentials(
+    captured: CapturedSnapshot,
+    environment: SnapshotCredentialEnvironment,
+    is_allowed_unset: str -> bool,
+    virtualize_text: str -> (bool, str),
+) -> Option<PreparedSnapshot> {
+    let cred_aliases = Map.new<str, Vec<str>>()
+    for key in environment.original.keys_view() {
+        if list_contains_str(environment.brokered_keys.view_of(), key)
+            || list_contains_str(environment.brokered_alias_keys.view_of(), key)
+            || !is_valid_shell_var_name(key)
+        {
+            continue
+        }
+        let .Some(value) = environment.original.lookup(key) else { continue }
+        let ckeys = Vec.new<str>()
+        for ck in environment.brokered_keys.view_of() {
+            let matched = false
+            if real_cred_val(environment, ck) is .Some(real) {
+                if value == real {
+                    matched = true
+                } else if !real.is_empty() && value.contains(real) {
+                    if real.len() >= 16 {
+                        matched = true
+                    } else if environment.discovered.lookup(ck) is .Some(dummy) {
+                        if environment.discovered.lookup(key) is .Some(virt) {
+                            if virt != value && virt.contains(dummy) { matched = true }
+                        }
+                    }
+                }
+            }
+            if !matched {
+                let dlist: [Option<str>; 2] = [environment.original.lookup(ck), environment.discovered.lookup(ck)]
+                for d_opt in dlist {
+                    let .Some(dummy) = d_opt else { continue }
+                    if dummy.is_empty() { continue }
+                    if value == dummy {
+                        matched = true
+                        break
+                    }
+                    if value.contains(dummy) {
+                        if dummy.len() >= 16 {
+                            matched = true
+                            break
+                        }
+                        if real_cred_val(environment, ck) is .Some(real) {
+                            let restored_s = value.replace(dummy, real)
+                            if restored_s != value {
+                                let (v_ok, v_out) = virtualize_text(restored_s)
+                                if v_ok && environment.discovered.lookup(key) == .Some(v_out) {
+                                    matched = true
+                                    break
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            if matched { ckeys.push(ck.clone()) }
+        }
+        if !ckeys.is_empty() {
+            cred_aliases.insert(key.clone(), move ckeys)
+        }
+    }
+
+    let alias_values = Map.new<str, str>()
+    let rejected_alias_keys = Vec.new<str>()
+    let invalid_export = false
+    let render_exports = Vec.new<RenderExport>()
+
+    for export in captured.exports.view_of() {
+        let line = export.source
+        let key = export.key
+
+        if (!environment.allowed.contains(key)
+            && (environment.original.contains(key) || !is_allowed_unset(key)))
+            || list_contains_str(environment.brokered_keys.view_of(), key)
+        {
+            continue
+        }
+
+        if environment.configured.contains(key) {
+            if export.value is .TiedArray(arr) {
+                let .Some(val) = environment.allowed.lookup(key) else { continue }
+                let (v_ok, v_out) = virtualize_text(val.clone())
+                if !v_ok || v_out != val {
+                    invalid_export = true
+                    render_exports.push(.Captured(line.clone()))
+                    continue
+                }
+                if cred_aliases.remove(key) is .Some(_) {
+                    alias_values.insert(key.clone(), val.clone())
+                }
+                let prefix = line[0..arr.span_start]
+                if !prefix.ends_with("=") { continue }
+                let decl = prefix[0..(prefix.len() - 1)].clone()
+                render_exports.push(.ArrayBinding {
+                    key: key.clone(),
+                    declaration: move decl,
+                    suffix: line[arr.span_end..line.len()].clone(),
+                })
+                continue
+            }
+        }
+
+        let is_disallowed = match environment.original.lookup(key) {
+            .Some(orig_val) => {
+                let (ok, _) = virtualize_text(orig_val)
+                !ok
+            },
+            .None => false,
+        }
+        if is_disallowed { continue }
+
+        if list_contains_str(environment.brokered_alias_keys.view_of(), key) {
+            if export.value is .TiedArray(arr) {
+                let prefix = line[0..arr.span_start]
+                if !prefix.ends_with("=") { continue }
+                let decl = prefix[0..(prefix.len() - 1)].clone()
+                render_exports.push(.ArrayBinding {
+                    key: key.clone(),
+                    declaration: move decl,
+                    suffix: line[arr.span_end..line.len()].clone(),
+                })
+            }
+            continue
+        }
+
+        if cred_aliases.remove(key) is .Some(ckeys) {
+            if !cred_alias_is_allowed(environment, ckeys.view_of()) {
+                rejected_alias_keys.push(key.clone())
+                continue
+            }
+            let decl = match try line.find("=") {
+                .Ok(eq) => line[0..eq].clone(),
+                .Err(_) => line.trim_end().clone(),
+            }
+            let .Some(allowed_val) = environment.allowed.lookup(key) else { continue }
+            let .Some((assignment, norm_val)) = build_cred_alias_assignment(environment, allowed_val, ckeys.view_of()) else { continue }
+            alias_values.insert(key.clone(), move norm_val)
+
+            if export.value is .TiedArray(arr) {
+                let scalar = join_byte_vecs(arr.values.view_of(), arr.separator.view_of())
+                let crosses = false
+                for ck in ckeys.view_of() {
+                    let cands: [Option<str>; 3] = [
+                        real_cred_val(environment, ck),
+                        environment.original.lookup(ck),
+                        environment.discovered.lookup(ck),
+                    ]
+                    for cand_opt in cands {
+                        let .Some(cred) = cand_opt else { continue }
+                        if cred.is_empty() { continue }
+                        let cred_bytes = str_to_bytes_vec(cred)
+                        let scan: u64 = 0
+                        while find_bytes_subslice(scalar.view_of(), cred_bytes.view_of(), scan) is .Some(start) {
+                            let contained = false
+                            let offset: u64 = 0
+                            for el in arr.values.view_of() {
+                                if offset <= start && start + cred_bytes.len() <= offset + el.len() {
+                                    contained = true
+                                    break
+                                }
+                                offset += el.len() + arr.separator.len()
+                            }
+                            if !contained { crosses = true; break }
+                            scan = start + 1
+                        }
+                        if crosses { break }
+                    }
+                    if crosses { break }
+                }
+                if crosses {
+                    invalid_export = true
+                    render_exports.push(.Captured(line.clone()))
+                    continue
+                }
+                let elements = Vec.new<RenderValue>()
+                let norm_elems = Vec.new<Vec<u8>>()
+                let elems_ok = true
+                for el in arr.values.view_of() {
+                    let text = std.text.from_utf8_slice(el.view_of()) catch { _ => { elems_ok = false; break } }
+                    let (v_ok, v_text) = virtualize_text(text)
+                    if !v_ok { elems_ok = false; break }
+                    let .Some((rv, nv)) = build_cred_alias_assignment(environment, v_text, ckeys.view_of()) else {
+                        elems_ok = false; break
+                    }
+                    elements.push(move rv)
+                    norm_elems.push(str_to_bytes_vec(nv))
+                }
+                if !elems_ok || join_byte_vecs(norm_elems.view_of(), arr.separator.view_of()) != str_to_bytes_vec(allowed_val) {
+                    invalid_export = true
+                    render_exports.push(.Captured(line.clone()))
+                    continue
+                }
+                render_exports.push(.Array {
+                    prefix: line[0..arr.span_start].clone(),
+                    elements: move elements,
+                    suffix: line[arr.span_end..line.len()].clone(),
+                })
+                continue
+            }
+            if export.value is .UnparsedArray {
+                invalid_export = true
+                render_exports.push(.Captured(line.clone()))
+                continue
+            }
+            let final_decl = if captured.shell_type == .Zsh && environment.configured.contains(key) {
+                "export $key"
+            } else { move decl }
+            render_exports.push(.Assignment { declaration: move final_decl, value: move assignment })
+            continue
+        }
+
+        if captured.shell_type == .Zsh && environment.configured.contains(key) && export.value is .Plain {
+            continue
+        }
+        render_exports.push(.Captured(line.clone()))
+    }
+
+    let .Some(snapshot) = render_prepared_exports(captured.state, captured.aliases, render_exports.view_of()) else {
+        return .None
+    }
+    if invalid_export { return .None }
+
+    for key in cred_aliases.keys_view() {
+        let .Some(ckeys) = cred_aliases.lookup(key) else { continue }
+        let is_disallowed = match environment.original.lookup(key) {
+            .Some(orig_val) => { let (ok, _) = virtualize_text(orig_val); !ok },
+            .None => false,
+        }
+        let added = false
+        if !is_disallowed && cred_alias_is_allowed(environment, ckeys.view_of()) {
+            if environment.allowed.lookup(key) is .Some(av) {
+                if build_cred_alias_assignment(environment, av, ckeys.view_of()) is .Some((_, norm)) {
+                    alias_values.insert(key.clone(), move norm)
+                    added = true
+                }
+            }
+        }
+        if !added {
+            rejected_alias_keys.push(key.clone())
+        }
+    }
+
+    let (v_ok, v_snap) = virtualize_text(snapshot.clone())
+    if !v_ok || v_snap != snapshot {
+        return .None
+    }
+
+    let .Some(words) = snapshot_literal_words(snapshot, captured.shell_type) else {
+        return .None
+    }
+    for w in words.view_of() {
+        let (ok, vw) = virtualize_text(w.clone())
+        if !ok || vw != w { return .None }
+    }
+
+    .Some(PreparedSnapshot {
+        script: move snapshot,
+        aliases: move alias_values,
+        rejected_alias_keys: move rejected_alias_keys,
+    })
+}

@@ -1,0 +1,788 @@
+// Host normalization, IP/CIDR/NAT64 classification, numeric host parsing,
+// domain wildcard matching (DomainPatternSet), canonical pattern normalization,
+// and constraint DomainPattern comparisons.
+
+@derive(Copy, std.Eq)
+pub enum IpAddr {
+    V4(u32),
+    V6 { hi: u64, lo: u64 },
+}
+
+pub fn IpAddr.from_std(ip: std.sys.IpAddr) -> IpAddr {
+    match ip {
+        .V4(v4) => {
+            let o = v4.octets()
+            let bits = (o[0].to_u32() << 24) | (o[1].to_u32() << 16) | (o[2].to_u32() << 8) | o[3].to_u32()
+            .V4(bits)
+        },
+        .V6(v6) => .V6 { hi: v6.hi, lo: v6.lo },
+    }
+}
+
+pub fn IpAddr.to_std(ip: IpAddr) -> std.sys.IpAddr {
+    match ip {
+        .V4(bits) => .V4(std.sys.Ipv4Addr.from_bits(bits)),
+        .V6 { hi, lo } => .V6(std.sys.Ipv6Addr { hi, lo }),
+    }
+}
+
+pub fn IpAddr.v4(a: u8, b: u8, c: u8, d: u8) -> IpAddr {
+    .V4((a.to_u32() << 24) | (b.to_u32() << 16) | (c.to_u32() << 8) | d.to_u32())
+}
+
+pub fn IpAddr.parse(s: str) -> Option<IpAddr> {
+    if (try std.sys.Ipv4Addr.parse(s)) is .Ok(v4) {
+        return .Some(IpAddr.from_std(.V4(v4)))
+    }
+    if (try std.sys.Ipv6Addr.parse(s)) is .Ok(v6) {
+        return .Some(.V6 { hi: v6.hi, lo: v6.lo })
+    }
+    .None
+}
+
+priv fn ipv6_segment(hi: u64, lo: u64, idx: u64) -> u16 {
+    if idx < 4 {
+        ((hi >> ((3 - idx) * 16)) & 0xffff).to_u16()
+    } else {
+        ((lo >> ((7 - idx) * 16)) & 0xffff).to_u16()
+    }
+}
+
+priv fn ipv4_to_string(bits: u32) -> str {
+    let a = ((bits >> 24) & 255).to_u64()
+    let b = ((bits >> 16) & 255).to_u64()
+    let c = ((bits >> 8) & 255).to_u64()
+    let d = (bits & 255).to_u64()
+    "$a.$b.$c.$d"
+}
+
+priv fn push_hex_u16(mut out: str, v: u16) {
+    if v == 0 {
+        out.push("0")
+        return
+    }
+    let started = false
+    let shift: u64 = 12
+    loop {
+        let nib = ((v >> shift.to_u16()) & 15).to_u8()
+        if nib != 0 || started {
+            started = true
+            let ch = if nib < 10 { (48 + nib).to_u32() } else { (87 + nib).to_u32() }
+            std.text.push_scalar(mut out, ch)
+        }
+        if shift == 0 { break }
+        shift -= 4
+    }
+}
+
+/// Canonical RFC 5952 IPv6 string formatting matching Rust `Ipv6Addr::to_string()`.
+pub fn ipv6_to_string(hi: u64, lo: u64) -> str {
+    // Rust prints IPv4-compatible (::a.b.c.d except :: and ::1) and IPv4-mapped (::ffff:a.b.c.d) with dotted quad.
+    if hi == 0 && (lo >> 32) == 0 && lo > 1 {
+        return "::${ipv4_to_string((lo & 0xffffffff).to_u32())}"
+    }
+    if hi == 0 && (lo >> 32) == 0xffff {
+        return "::ffff:${ipv4_to_string((lo & 0xffffffff).to_u32())}"
+    }
+    // Find longest run of >= 2 zero segments (leftmost wins ties).
+    let best_start: u64 = 8
+    let best_len: u64 = 0
+    let cur_start: u64 = 0
+    let cur_len: u64 = 0
+    for i in 0u64..8u64 {
+        if ipv6_segment(hi, lo, i) == 0 {
+            if cur_len == 0 { cur_start = i }
+            cur_len += 1
+            if cur_len > best_len && cur_len >= 2 {
+                best_start = cur_start
+                best_len = cur_len
+            }
+        } else {
+            cur_len = 0
+        }
+    }
+    let out = ""
+    let i: u64 = 0
+    while i < 8 {
+        if best_len >= 2 && i == best_start {
+            out.push("::")
+            i += best_len
+            continue
+        }
+        if i > 0 && !(best_len >= 2 && i == best_start + best_len) {
+            out.push(":")
+        }
+        push_hex_u16(mut out, ipv6_segment(hi, lo, i))
+        i += 1
+    }
+    move out
+}
+
+pub fn IpAddr.to_string(ip: IpAddr) -> str {
+    match ip {
+        .V4(bits) => ipv4_to_string(bits),
+        .V6 { hi, lo } => ipv6_to_string(hi, lo),
+    }
+}
+
+pub fn IpAddr.to_canonical(ip: IpAddr) -> IpAddr {
+    match ip {
+        .V4(bits) => .V4(bits),
+        .V6 { hi, lo } => {
+            // IPv4-mapped IPv6 ::ffff:a.b.c.d
+            if hi == 0 && (lo >> 32) == 0xffff {
+                .V4((lo & 0xffffffff).to_u32())
+            } else {
+                .V6 { hi, lo }
+            }
+        },
+    }
+}
+
+pub fn IpAddr.is_loopback(ip: IpAddr) -> bool {
+    match ip {
+        .V4(bits) => ((bits >> 24) & 255) == 127,
+        .V6 { hi, lo } => hi == 0 && lo == 1,
+    }
+}
+
+priv fn ipv4_in_cidr(bits: u32, a: u8, b: u8, c: u8, d: u8, prefix: u8) -> bool {
+    let base: u32 = (a.to_u32() << 24) | (b.to_u32() << 16) | (c.to_u32() << 8) | d.to_u32()
+    let mask: u32 = if prefix == 0 { 0u32 } else { 0xffffffffu32 << (32u32 - prefix.to_u32()) }
+    (bits & mask) == (base & mask)
+}
+
+priv fn ipv4_is_private(bits: u32) -> bool {
+    ipv4_in_cidr(bits, 10, 0, 0, 0, 8)
+        || ipv4_in_cidr(bits, 172, 16, 0, 0, 12)
+        || ipv4_in_cidr(bits, 192, 168, 0, 0, 16)
+}
+
+priv fn is_non_public_ipv4_bits(bits: u32) -> bool {
+    let b0 = ((bits >> 24) & 255).to_u8()
+    let b1 = ((bits >> 16) & 255).to_u8()
+    b0 == 127 // loopback
+        || ipv4_is_private(bits)
+        || (b0 == 169 && b1 == 254) // link-local
+        || bits == 0 // unspecified
+        || (b0 >= 224 && b0 <= 239) // multicast
+        || bits == 0xffffffffu32 // broadcast
+        || b0 == 0 // 0.0.0.0/8 "this network" (RFC 1122)
+        || ipv4_in_cidr(bits, 100, 64, 0, 0, 10) // CGNAT (RFC 6598)
+        || ipv4_in_cidr(bits, 192, 0, 0, 0, 24) // IETF Protocol Assignments (RFC 6890)
+        || ipv4_in_cidr(bits, 192, 0, 2, 0, 24) // TEST-NET-1 (RFC 5737)
+        || ipv4_in_cidr(bits, 198, 18, 0, 0, 15) // Benchmarking (RFC 2544)
+        || ipv4_in_cidr(bits, 198, 51, 100, 0, 24) // TEST-NET-2 (RFC 5737)
+        || ipv4_in_cidr(bits, 203, 0, 113, 0, 24) // TEST-NET-3 (RFC 5737)
+        || ipv4_in_cidr(bits, 240, 0, 0, 0, 4) // Reserved (RFC 6890)
+}
+
+priv fn ipv6_to_ipv4_rust(hi: u64, lo: u64) -> Option<u32> {
+    // Rust Ipv6Addr::to_ipv4 matches ::a.b.c.d (hi == 0 && lo>>32 == 0) AND ::ffff:a.b.c.d (hi == 0 && lo>>32 == 0xffff).
+    if hi == 0 && ((lo >> 32) == 0 || (lo >> 32) == 0xffff) {
+        return .Some((lo & 0xffffffff).to_u32())
+    }
+    .None
+}
+
+priv fn is_non_public_ipv6_bits(hi: u64, lo: u64) -> bool {
+    if ipv6_to_ipv4_rust(hi, lo) is .Some(v4) {
+        return is_non_public_ipv4_bits(v4) || (hi == 0 && lo == 1)
+    }
+    // RFC 8215 reserves 64:ff9b:1::/48 for local use.
+    if ipv6_segment(hi, lo, 0) == 0x0064
+        && ipv6_segment(hi, lo, 1) == 0xff9b
+        && ipv6_segment(hi, lo, 2) == 0x0001 {
+        return true
+    }
+    let is_loopback = hi == 0 && lo == 1
+    let is_unspecified = hi == 0 && lo == 0
+    let is_multicast = (hi >> 56) == 0xff
+    let is_unique_local = (hi >> 57) == 0x7e // fc00::/7
+    let is_unicast_link_local = (hi >> 54) == 0x3fa // fe80::/10
+    is_loopback || is_unspecified || is_multicast || is_unique_local || is_unicast_link_local
+}
+
+/// Use the embedded IPv4 destination for restrictions (RFC 6052 64:ff9b::/96 + IPv4-mapped).
+pub fn canonical_ip_for_restrictions(ip: IpAddr) -> IpAddr {
+    match ip {
+        .V4(bits) => .V4(bits),
+        .V6 { hi, lo } => {
+            if ipv6_segment(hi, lo, 0) == 0x0064
+                && ipv6_segment(hi, lo, 1) == 0xff9b
+                && ipv6_segment(hi, lo, 2) == 0
+                && ipv6_segment(hi, lo, 3) == 0
+                && ipv6_segment(hi, lo, 4) == 0
+                && ipv6_segment(hi, lo, 5) == 0 {
+                return .V4((lo & 0xffffffff).to_u32())
+            }
+            ip.to_canonical()
+        },
+    }
+}
+
+/// Classifies IP literals excluded from public network destinations; does not resolve DNS.
+pub fn is_non_public_ip(ip: IpAddr) -> bool {
+    match canonical_ip_for_restrictions(ip) {
+        .V4(bits) => is_non_public_ipv4_bits(bits),
+        .V6 { hi, lo } => is_non_public_ipv6_bits(hi, lo),
+    }
+}
+
+pub fn is_non_public_std_ip(ip: std.sys.IpAddr) -> bool {
+    is_non_public_ip(IpAddr.from_std(ip))
+}
+
+/// Private unicast ranges reachable through an upstream VPN proxy (RFC 1918 + CGNAT + ULA).
+pub fn is_private_network_ip(ip: IpAddr) -> bool {
+    match ip {
+        .V4(bits) => ipv4_is_private(bits) || ipv4_in_cidr(bits, 100, 64, 0, 0, 10),
+        .V6 { hi, lo } => {
+            if ipv6_to_ipv4_rust(hi, lo) is .Some(v4) {
+                is_private_network_ip(.V4(v4))
+            } else {
+                (hi >> 57) == 0x7e // unique-local fc00::/7
+            }
+        },
+    }
+}
+
+// ============ Host Normalization & Numeric Host Parsing ============
+
+pub fn unscoped_ip_literal(host: str) -> Option<str> {
+    let pair = std.text.split_once(host, "%") catch { _ => return .None }
+    if IpAddr.parse(pair.before) is .Some(_) {
+        return .Some(pair.before.clone())
+    }
+    .None
+}
+
+priv fn normalize_ip_literal(host: str) -> Option<str> {
+    if IpAddr.parse(host) is .Some(_) {
+        return .Some(host.clone())
+    }
+    if (try std.text.split_once(host, "%25")) is .Ok(pair) {
+        if IpAddr.parse(pair.before) is .Some(_) {
+            return .Some("${pair.before}%${pair.after}")
+        }
+    }
+    if (try std.text.split_once(host, "%")) is .Ok(pair) {
+        if IpAddr.parse(pair.before) is .Some(_) {
+            return .Some("${pair.before}%${pair.after}")
+        }
+    }
+    .None
+}
+
+priv fn normalize_dns_host_or_ip_literal(host: str) -> str {
+    let lower = std.text.ascii_lower_str(host)
+    let trimmed = trim_end_char(lower, 46)
+    if normalize_ip_literal(trimmed) is .Some(ip) {
+        return move ip
+    }
+    move trimmed
+}
+
+/// Normalize host fragments for policy matching (trim whitespace, strip ports/brackets, lowercase).
+pub fn normalize_host(host: str) -> str {
+    let trimmed = host.trim()
+    if trimmed.starts_with("[") {
+        if (try std.text.find(trimmed, "]")) is .Ok(end) {
+            return normalize_dns_host_or_ip_literal(trimmed[1..end].clone())
+        }
+    }
+    let colons: u64 = 0
+    for i in 0u64..trimmed.len() {
+        if trimmed.byte(i) == 58 { colons += 1 }
+    }
+    if colons == 1 {
+        let pair = std.text.split_once(trimmed, ":") catch { _ => return normalize_dns_host_or_ip_literal(trimmed.clone()) }
+        return normalize_dns_host_or_ip_literal(pair.before.clone())
+    }
+    normalize_dns_host_or_ip_literal(trimmed.clone())
+}
+
+@derive(std.Eq)
+pub struct Host {
+    priv value: str
+}
+
+pub fn Host.parse(input: str) -> Host fails { NetworkProxyError } {
+    let normalized = normalize_host(input)
+    if normalized.is_empty() {
+        fail .InvalidInput("host is empty")
+    }
+    Host { value: move normalized }
+}
+
+pub fn Host.as_str(h: Host) -> view str {
+    h.value
+}
+
+/// Parse a WHATWG URL IPv4 integer part (hex 0x..., octal 0..., or decimal).
+priv fn parse_whatwg_ipv4_number(part: str) -> Option<u64> {
+    if part.is_empty() { return .None }
+    let radix: u64 = 10
+    let start: u64 = 0
+    if part.len() >= 2 && part.byte(0) == 48 && (part.byte(1) == 120 || part.byte(1) == 88) {
+        radix = 16
+        start = 2
+    } else if part.len() >= 2 && part.byte(0) == 48 {
+        radix = 8
+        start = 1
+    }
+    if start == part.len() {
+        return .Some(0)
+    }
+    let val: u64 = 0
+    for i in start..part.len() {
+        let b = part.byte(i)
+        let d: u64 = if radix == 16 {
+            let .Some(h) = decode_hex_digit_opt(b) else { return .None }
+            h.to_u64()
+        } else if radix == 8 {
+            if b < 48 || b > 55 { return .None }
+            (b - 48).to_u64()
+        } else {
+            if b < 48 || b > 57 { return .None }
+            (b - 48).to_u64()
+        }
+        if val > 0xffffffffu64 { return .None }
+        val = val * radix + d
+        if val > 0xffffffffu64 { return .None }
+    }
+    .Some(val)
+}
+
+/// WHATWG URL IPv4 parser matching `url::Host::parse` for numeric host spellings.
+priv fn parse_whatwg_ipv4(host: str) -> Option<u32> {
+    let parts = std.text.split(host, ".")
+    if parts.is_empty() { return .None }
+    if parts[parts.len() - 1].is_empty() {
+        if parts.len() > 1 {
+            let _ = try parts.pop()
+        } else {
+            return .None
+        }
+    }
+    if parts.len() > 4 { return .None }
+    let numbers = Vec.with_capacity<u64>(parts.len())
+    for p in parts {
+        let .Some(n) = parse_whatwg_ipv4_number(p) else { return .None }
+        numbers.push(n)
+    }
+    let count = numbers.len()
+    for i in 0u64..(count - 1) {
+        if numbers[i] > 255 { return .None }
+    }
+    let max_last: u64 = if count == 1 { 0xffffffffu64 }
+        else if count == 2 { 0x00ffffffu64 }
+        else if count == 3 { 0x0000ffffu64 }
+        else { 255u64 }
+    let last = numbers[count - 1]
+    if last > max_last { return .None }
+    let ipv4: u64 = last
+    for i in 0u64..(count - 1) {
+        let shift = (3 - i) * 8
+        ipv4 += numbers[i] << shift
+    }
+    .Some(ipv4.to_u32())
+}
+
+/// Interpret numeric host spellings without consulting DNS (standard, shortened, integer, octal, hex IPv4).
+pub fn numeric_host_address(host: str) -> Option<IpAddr> {
+    let h = unscoped_ip_literal(host) ?? host.clone()
+    if IpAddr.parse(h) is .Some(ip) {
+        return .Some(ip)
+    }
+    if h.is_empty() || !is_ascii_digit_byte(h.byte(0)) {
+        return .None
+    }
+    for i in 0u64..h.len() {
+        let b = h.byte(i)
+        if !is_ascii_hex_byte(b) && b != 46 && b != 120 && b != 88 {
+            return .None
+        }
+    }
+    if parse_whatwg_ipv4(h) is .Some(bits) {
+        return .Some(.V4(bits))
+    }
+    .None
+}
+
+pub fn is_loopback_host(host: Host) -> bool {
+    let h = unscoped_ip_literal(host.value) ?? host.value.clone()
+    if h == "localhost" { return true }
+    if IpAddr.parse(h) is .Some(ip) {
+        return ip.is_loopback()
+    }
+    false
+}
+
+/// The local-binding exception applies only to localhost and non-public IP literals.
+pub fn is_local_literal(host: str) -> bool {
+    if host == "localhost" { return true }
+    let unscoped = unscoped_ip_literal(host) ?? host.clone()
+    if IpAddr.parse(unscoped) is .Some(ip) {
+        return is_non_public_ip(ip)
+    }
+    false
+}
+
+/// Matches the destinations in `DEFAULT_NO_PROXY_VALUE`, without resolving DNS.
+pub fn is_default_proxy_bypass_host(host: str) -> bool {
+    let h = normalize_host(host)
+    if IpAddr.parse(h) is .Some(ip) {
+        match ip {
+            .V4(bits) => bits == 0x7f000001u32 || ipv4_is_private(bits),
+            .V6 { hi, lo } => hi == 0 && lo == 1,
+        }
+    } else {
+        h == "localhost" || h.ends_with(".localhost")
+    }
+}
+
+// ============ DomainPatternSet (O(n*m) Byte Wildcard Matcher) ============
+
+@derive(Copy, std.Eq)
+pub enum GlobalWildcard {
+    Allow,
+    Reject,
+}
+
+@derive(std.Eq)
+pub struct DomainPatternSet {
+    priv patterns: Vec<str>
+    priv restricted_ip_literals: Vec<IpAddr>
+}
+
+pub fn DomainPatternSet.empty() -> DomainPatternSet {
+    DomainPatternSet { patterns: [], restricted_ip_literals: [] }
+}
+
+priv fn normalize_pattern(pattern: str) -> str {
+    let trimmed = pattern.trim()
+    if trimmed == "*" { return "*" }
+    if trimmed.starts_with("**.") {
+        let rem = normalize_host(trimmed[3..trimmed.len()].clone())
+        return "**.$rem"
+    }
+    if trimmed.starts_with("*.") {
+        let rem = normalize_host(trimmed[2..trimmed.len()].clone())
+        return "*.$rem"
+    }
+    normalize_host(trimmed.clone())
+}
+
+priv fn expand_domain_pattern(pattern: str) -> Vec<str> {
+    let trimmed = pattern.trim()
+    if trimmed.starts_with("**.") {
+        let domain = trimmed[3..trimmed.len()].trim()
+        if domain.is_empty() { return [""] }
+        return [domain.clone(), "?*.$domain"]
+    }
+    if trimmed.starts_with("*.") {
+        let domain = trimmed[2..trimmed.len()].trim()
+        if domain.is_empty() { return [""] }
+        return ["?*.$domain"]
+    }
+    [trimmed.clone()]
+}
+
+pub fn is_global_wildcard_domain_pattern(pattern: str) -> bool {
+    let normalized = normalize_pattern(pattern)
+    let expanded = expand_domain_pattern(normalized)
+    for c in expanded {
+        if c == "*" { return true }
+    }
+    false
+}
+
+priv fn validated_pattern(pattern: str, global_wildcard: GlobalWildcard) -> str fails { NetworkProxyError } {
+    if global_wildcard == .Reject && is_global_wildcard_domain_pattern(pattern) {
+        fail .InvalidPattern("unsupported global wildcard domain pattern \"*\"; use exact hosts or scoped wildcards like *.example.com or **.example.com")
+    }
+    let raw = pattern.trim()
+    for i in 0u64..raw.len() {
+        let b = raw.byte(i)
+        if b == 123 || b == 125 || b == 92 || b == 47 || b == 32 || b == 9 || b == 10 || b == 13 {
+            fail .InvalidPattern("unsupported domain pattern syntax: $pattern")
+        }
+    }
+    let host = if raw.starts_with("**.") {
+        raw[3..raw.len()].clone()
+    } else if raw.starts_with("*.") {
+        raw[2..raw.len()].clone()
+    } else {
+        raw.clone()
+    }
+    if host.contains("**") {
+        fail .InvalidPattern("unsupported repeated wildcard: $pattern")
+    }
+    if str_contains_byte(host, 91) || str_contains_byte(host, 93) {
+        if !host.starts_with("[") {
+            fail .InvalidPattern("brackets are only supported for IPv6 literals or [*]: $pattern")
+        }
+        let pair = std.text.split_once(host[1..host.len()], "]") catch {
+            _ => fail .InvalidPattern("brackets are only supported for IPv6 literals or [*]: $pattern")
+        }
+        let ip_part = pair.before
+        let suffix = pair.after
+        if str_contains_byte(ip_part, 91) || str_contains_byte(ip_part, 93)
+            || str_contains_byte(suffix, 91) || str_contains_byte(suffix, 93) {
+            fail .InvalidPattern("brackets are only supported for IPv6 literals or [*]: $pattern")
+        }
+        let norm_ip = normalize_dns_host_or_ip_literal(ip_part.clone())
+        let unscoped = if (try std.text.split_once(norm_ip, "%")) is .Ok(p) { p.before } else { norm_ip }
+        let ip_ok = norm_ip == "*" || ((try std.sys.Ipv6Addr.parse(unscoped)) is .Ok(_))
+        let suffix_all_dots = true
+        for i in 0u64..suffix.len() {
+            if suffix.byte(i) != 46 { suffix_all_dots = false; break }
+        }
+        if !ip_ok || !(suffix_all_dots || suffix.starts_with(":")) {
+            fail .InvalidPattern("brackets are only supported for IPv6 literals or [*]: $pattern")
+        }
+    }
+    let norm = normalize_pattern(pattern)
+    if norm.is_empty() || norm == "*." || norm == "**." {
+        fail .InvalidPattern("domain pattern is empty")
+    }
+    move norm
+}
+
+/// Only the latest star needs retrying: bounded O(|pattern| * |host|).
+pub fn domain_glob_matches(pattern: str, host: str) -> bool {
+    let plen = pattern.len()
+    let hlen = host.len()
+    let p: u64 = 0
+    let h: u64 = 0
+    let has_star = false
+    let star_p: u64 = 0
+    let star_h: u64 = 0
+    while h < hlen {
+        if p < plen && pattern.byte(p) == 42 {
+            has_star = true
+            star_p = p + 1
+            star_h = h
+            p += 1
+        } else if p < plen && (pattern.byte(p) == 63 || std.text.ascii_lower(pattern.byte(p)) == std.text.ascii_lower(host.byte(h))) {
+            p += 1
+            h += 1
+        } else if has_star {
+            star_h += 1
+            p = star_p
+            h = star_h
+        } else {
+            return false
+        }
+    }
+    while p < plen && pattern.byte(p) == 42 {
+        p += 1
+    }
+    p == plen
+}
+
+pub fn DomainPatternSet.new(patterns: [str], global_wildcard: GlobalWildcard) -> DomainPatternSet fails { NetworkProxyError } {
+    let compiled = Vec.new<str>()
+    let restricted_ip_literals = Vec.new<IpAddr>()
+    let seen = Map.new<str, bool>()
+    for raw in patterns {
+        let pat = validated_pattern(raw, global_wildcard)?
+        let expanded = expand_domain_pattern(pat)
+        for candidate in expanded {
+            if seen.contains(candidate) { continue }
+            seen.insert(candidate.clone(), true)
+            if !str_contains_byte(candidate, 37) {
+                if numeric_host_address(candidate) is .Some(ip) {
+                    let canon = canonical_ip_for_restrictions(ip)
+                    let already = false
+                    for existing in restricted_ip_literals {
+                        if existing == canon { already = true; break }
+                    }
+                    if !already { restricted_ip_literals.push(canon) }
+                }
+            }
+            compiled.push(candidate.clone())
+        }
+    }
+    DomainPatternSet {
+        patterns: move compiled,
+        restricted_ip_literals: move restricted_ip_literals,
+    }
+}
+
+pub fn DomainPatternSet.is_match(s: DomainPatternSet, host: str) -> bool {
+    for pat in s.patterns {
+        if domain_glob_matches(pat, host) { return true }
+    }
+    false
+}
+
+pub fn DomainPatternSet.may_restrict_ip(s: DomainPatternSet) -> bool {
+    if !s.restricted_ip_literals.is_empty() { return true }
+    for pat in s.patterns {
+        let has_wild = false
+        let all_ip_chars = true
+        let seen_dot = false
+        let tail_ok = true
+        for i in 0u64..pat.len() {
+            let b = pat.byte(i)
+            if b == 42 || b == 63 { has_wild = true }
+            if !is_ascii_hex_byte(b) && b != 58 && b != 46 && b != 42 && b != 63 {
+                all_ip_chars = false
+                break
+            }
+            if b == 46 { seen_dot = true }
+            if seen_dot && !is_ascii_digit_byte(b) && b != 46 && b != 42 && b != 63 {
+                tail_ok = false
+            }
+        }
+        if has_wild && all_ip_chars && tail_ok { return true }
+    }
+    false
+}
+
+pub fn DomainPatternSet.restricts_ip(s: DomainPatternSet, ip: IpAddr) -> bool {
+    if s.patterns.is_empty() { return false }
+    let dest = canonical_ip_for_restrictions(ip)
+    for lit in s.restricted_ip_literals {
+        if lit == dest { return true }
+    }
+    match ip.to_canonical() {
+        .V4(bits) => {
+            if s.is_match(ipv4_to_string(bits)) { return true }
+            let mapped = ipv6_to_string(0, (0xffffu64 << 32) | bits.to_u64())
+            s.is_match(mapped)
+        },
+        .V6 { hi, lo } => s.is_match(ipv6_to_string(hi, lo)),
+    }
+}
+
+pub fn compile_allowlist(patterns: [str]) -> DomainPatternSet fails { NetworkProxyError } {
+    DomainPatternSet.new(patterns, .Allow)?
+}
+
+pub fn compile_denylist(patterns: [str]) -> DomainPatternSet fails { NetworkProxyError } {
+    DomainPatternSet.new(patterns, .Reject)?
+}
+
+priv fn canonical_pattern(pattern: str, global_wildcard: GlobalWildcard) -> str fails { NetworkProxyError } {
+    let pat = validated_pattern(pattern, global_wildcard)?
+    if pat.starts_with("?*.") {
+        return "*.${pat[3..pat.len()]}"
+    }
+    move pat
+}
+
+priv fn restrictive_pattern_identity(pattern: str) -> str {
+    if (try std.sys.Ipv6Addr.parse(pattern)) is .Ok(v6) {
+        return ipv6_to_string(v6.hi, v6.lo)
+    }
+    pattern.clone()
+}
+
+/// Validate and normalize an allow selector using the proxy matcher's syntax.
+pub fn canonical_allow_pattern(pattern: str) -> str fails { NetworkProxyError } {
+    let host = canonical_pattern(pattern, .Allow)?
+    let pat_has_wild = str_contains_byte(pattern, 42) || str_contains_byte(pattern, 63)
+    let host_has_wild = str_contains_byte(host, 42) || str_contains_byte(host, 63)
+    if pat_has_wild && !host_has_wild && is_local_literal(host) {
+        if str_contains_byte(host, 58) {
+            return "[$host]:*"
+        }
+        return "$host:*"
+    }
+    move host
+}
+
+/// Validate and normalize a deny selector, including the restriction on global wildcards.
+pub fn canonical_deny_pattern(pattern: str) -> str fails { NetworkProxyError } {
+    let pat = canonical_pattern(pattern, .Reject)?
+    restrictive_pattern_identity(pat)
+}
+
+/// Review rules allow global wildcards and compare unscoped IPv6 literals by address.
+pub fn canonical_review_pattern(pattern: str) -> str fails { NetworkProxyError } {
+    let pat = canonical_pattern(pattern, .Allow)?
+    restrictive_pattern_identity(pat)
+}
+
+// ============ Constraint DomainPattern ============
+
+@derive(std.Eq)
+pub enum DomainPattern {
+    ApexAndSubdomains(str),
+    SubdomainsOnly(str),
+    Exact(str),
+}
+
+priv fn parse_domain_for_constraints(domain: str) -> str {
+    let trimmed = trim_end_char(domain.trim().clone(), 46)
+    if trimmed.is_empty() { return "" }
+    let host = if trimmed.starts_with("[") && trimmed.ends_with("]") && trimmed.len() >= 2 {
+        trimmed[1..trimmed.len() - 1].clone()
+    } else {
+        trimmed.clone()
+    }
+    if str_contains_byte(host, 42) || str_contains_byte(host, 63) || str_contains_byte(host, 37) {
+        return move trimmed
+    }
+    if IpAddr.parse(host) is .Some(ip) {
+        return match ip {
+            .V4(bits) => ipv4_to_string(bits),
+            .V6 { hi, lo } => "[${ipv6_to_string(hi, lo)}]",
+        }
+    }
+    // Validate domain via URL parser matching url::Host::parse.
+    let parsed = std.url.parse("http://$host") catch { _ => return "" }
+    if parsed.host.is_empty() { return "" }
+    parsed.host.clone()
+}
+
+pub fn DomainPattern.parse_for_constraints(input: str) -> DomainPattern {
+    let trimmed = input.trim()
+    if trimmed.is_empty() { return .Exact("") }
+    if trimmed.starts_with("**.") {
+        return .ApexAndSubdomains(parse_domain_for_constraints(trimmed[3..trimmed.len()].clone()))
+    }
+    if trimmed.starts_with("*.") {
+        return .SubdomainsOnly(parse_domain_for_constraints(trimmed[2..trimmed.len()].clone()))
+    }
+    .Exact(parse_domain_for_constraints(trimmed.clone()))
+}
+
+priv fn norm_constraint_domain(d: str) -> str {
+    std.text.ascii_lower_str(trim_end_char(d, 46))
+}
+
+priv fn is_subdomain_or_equal(child: str, parent: str) -> bool {
+    let c = norm_constraint_domain(child)
+    let p = norm_constraint_domain(parent)
+    if c == p { return true }
+    c.ends_with(".$p")
+}
+
+priv fn is_strict_subdomain(child: str, parent: str) -> bool {
+    let c = norm_constraint_domain(child)
+    let p = norm_constraint_domain(parent)
+    c != p && c.ends_with(".$p")
+}
+
+pub fn DomainPattern.allows(self_pat: DomainPattern, candidate: DomainPattern) -> bool {
+    match self_pat {
+        .Exact(domain) => match candidate {
+            .Exact(c) => norm_constraint_domain(c) == norm_constraint_domain(domain),
+            _ => false,
+        },
+        .SubdomainsOnly(domain) => match candidate {
+            .Exact(c) => is_strict_subdomain(c, domain),
+            .SubdomainsOnly(c) => is_subdomain_or_equal(c, domain),
+            .ApexAndSubdomains(c) => is_strict_subdomain(c, domain),
+        },
+        .ApexAndSubdomains(domain) => match candidate {
+            .Exact(c) => is_subdomain_or_equal(c, domain),
+            .SubdomainsOnly(c) => is_subdomain_or_equal(c, domain),
+            .ApexAndSubdomains(c) => is_subdomain_or_equal(c, domain),
+        },
+    }
+}

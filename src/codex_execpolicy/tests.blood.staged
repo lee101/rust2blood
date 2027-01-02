@@ -1,0 +1,365 @@
+namespace codex_execpolicy
+
+priv fn allow_all(_cmd: Vec<str>) -> codex_execpolicy_rules.Decision { .Allow }
+priv fn prompt_all(_cmd: Vec<str>) -> codex_execpolicy_rules.Decision { .Prompt }
+
+test "basic match and justification" {
+    provide { std.sys.Env.Empty, std.sys.MemFs() } {
+        let parser = PolicyParser.new()
+        parser.parse("test.rules", r#"
+# basic rule with comment
+prefix_rule(
+    pattern = ["git", "status"],
+)
+prefix_rule(
+    pattern = ["rm"],
+    decision = "forbidden",
+    justification = "destructive command",
+)
+prefix_rule(
+    pattern = ["ls"],
+    decision = "allow",
+    justification = "safe and commonly used",
+)
+"#)?
+        let policy = parser.build()
+
+        let e1 = policy.check(["git", "status"], allow_all)
+        assert e1.decision == .Allow
+        assert e1.matched_rules.len() == 1
+        assert e1.matched_rules[0] is .PrefixRuleMatch { matched_prefix: mp1, decision: .Allow, resolved_program: .None, justification: .None } && mp1 == ["git", "status"]
+
+        let e2 = policy.check(["rm", "-rf", "/some/folder"], allow_all)
+        assert e2.decision == .Forbidden
+        assert e2.matched_rules[0] is .PrefixRuleMatch { matched_prefix: mp2, decision: .Forbidden, justification: .Some("destructive command"), .. } && mp2 == ["rm"]
+
+        let e3 = policy.check(["ls", "-l"], prompt_all)
+        assert e3.decision == .Allow
+        assert e3.matched_rules[0] is .PrefixRuleMatch { matched_prefix: mp3, decision: .Allow, justification: .Some("safe and commonly used"), .. } && mp3 == ["ls"]
+    }
+}
+
+test "justification cannot be empty" {
+    provide { std.sys.Env.Empty, std.sys.MemFs() } {
+        let parser = PolicyParser.new()
+        let res = try parser.parse("test.rules", r#"
+prefix_rule(
+    pattern = ["ls"],
+    decision = "prompt",
+    justification = "   ",
+)
+"#)
+        let .Err(err) = res else { assert false; return }
+        let msg = "$err"
+        assert msg.contains("invalid rule: justification cannot be empty")
+        assert err.location() is .Some(loc) && loc.path == "test.rules" && loc.range.start.line == 2
+    }
+}
+
+test "parses multiple policy files and strictest decision wins" {
+    provide { std.sys.Env.Empty, std.sys.MemFs() } {
+        let parser = PolicyParser.new()
+        parser.parse("first.rules", r#"prefix_rule(pattern = ["git"], decision = "prompt")"#)?
+        parser.parse("second.rules", r#"prefix_rule(pattern = ["git", "commit"], decision = "forbidden")"#)?
+        let policy = parser.build()
+
+        let status_eval = policy.check(["git", "status"], allow_all)
+        assert status_eval.decision == .Prompt
+        assert status_eval.matched_rules.len() == 1
+
+        let commit_eval = policy.check(["git", "commit", "-m", "hi"], allow_all)
+        assert commit_eval.decision == .Forbidden
+        assert commit_eval.matched_rules.len() == 2
+
+        let multi = policy.check_multiple([["git", "status"], ["git", "commit", "-m", "hi"]], allow_all)
+        assert multi.decision == .Forbidden
+        assert multi.matched_rules.len() == 3
+    }
+}
+
+test "first token alias expands and tail aliases are not cartesian expanded" {
+    provide { std.sys.Env.Empty, std.sys.MemFs() } {
+        let parser = PolicyParser.new()
+        parser.parse("test.rules", r#"
+prefix_rule(pattern = [["bash", "sh"], ["-c", "-l"]])
+prefix_rule(pattern = ["npm", ["i", "install"], ["--legacy-peer-deps", "--no-save"]])
+"#)?
+        let policy = parser.build()
+        assert policy.rules().get_view("bash") is .Some(b) && b.len() == 1
+        assert policy.rules().get_view("sh") is .Some(s) && s.len() == 1
+        assert policy.rules().get_view("npm") is .Some(n) && n.len() == 1
+
+        let e_bash = policy.check(["bash", "-c", "echo", "hi"], prompt_all)
+        assert e_bash.decision == .Allow
+        let e_sh = policy.check(["sh", "-l", "echo", "hi"], prompt_all)
+        assert e_sh.decision == .Allow
+        let e_npm1 = policy.check(["npm", "i", "--legacy-peer-deps"], prompt_all)
+        assert e_npm1.decision == .Allow
+        let e_npm2 = policy.check(["npm", "install", "--no-save", "leftpad"], prompt_all)
+        assert e_npm2.decision == .Allow
+    }
+}
+
+test "match and not_match examples are enforced with 1-based locations" {
+    provide { std.sys.Env.Empty, std.sys.MemFs() } {
+        let parser = PolicyParser.new()
+        parser.parse("ok.rules", r#"
+prefix_rule(
+    pattern = ["git", "status"],
+    match = [["git", "status"], "git status"],
+    not_match = [
+        ["git", "--config", "color.status=always", "status"],
+        "git --config color.status=always status",
+    ],
+)
+"#)?
+        let p2 = PolicyParser.new()
+        let bad_match = try p2.parse("bad.rules", "\n\nprefix_rule(pattern = [\"git\"], match = [\"ls -la\"])\n")
+        let .Err(err1) = bad_match else { assert false; return }
+        assert err1 is .Rule(.ExampleDidNotMatch { .. })
+        let .Some(loc1) = err1.location() else { assert false; return }
+        assert loc1.path == "bad.rules" && loc1.range.start.line == 3 && loc1.range.start.column == 1
+
+        let p3 = PolicyParser.new()
+        let bad_not = try p3.parse("bad2.rules", "prefix_rule(pattern = [\"git\"], not_match = [\"git status\"])\n")
+        let .Err(err2) = bad_not else { assert false; return }
+        assert err2 is .Rule(.ExampleDidMatch { .. })
+        assert err2.location() is .Some(loc2) && loc2.range.start.line == 1
+    }
+}
+
+test "network rules compile into domain lists and reject wildcards" {
+    provide { std.sys.Env.Empty, std.sys.MemFs() } {
+        let parser = PolicyParser.new()
+        parser.parse("network.rules", r#"
+network_rule(host = "google.com", protocol = "http", decision = "allow")
+network_rule(host = "api.github.com", protocol = "https", decision = "allow")
+network_rule(host = "blocked.example.com", protocol = "https", decision = "deny")
+network_rule(host = "prompt-only.example.com", protocol = "https", decision = "prompt")
+"#)?
+        let policy = parser.build()
+        assert policy.network_rules().len() == 4
+        assert policy.network_rules()[1].protocol == .Https
+        let domains = policy.compiled_network_domains()
+        assert domains.0 == ["google.com", "api.github.com"]
+        assert domains.1 == ["blocked.example.com"]
+
+        let p2 = PolicyParser.new()
+        let res = try p2.parse("network.rules", r#"network_rule(host="*", protocol="http", decision="allow")"#)
+        let .Err(err) = res else { assert false; return }
+        assert "$err".contains("wildcards are not allowed")
+    }
+}
+
+test "host_executable parsing, validation, deduplication, and resolution" {
+    provide { std.sys.Env.Empty, std.sys.MemFs() } {
+        let parser = PolicyParser.new()
+        parser.parse("test.rules", r#"
+prefix_rule(
+    pattern = ["git", "status"],
+    decision = "prompt",
+    match = [["/usr/bin/git", "status"]],
+    not_match = [["/opt/homebrew/bin/git", "status"]],
+)
+host_executable(
+    name = "git",
+    paths = [
+        "/usr/bin/git",
+        "/usr/bin/git",
+    ],
+)
+"#)?
+        let policy = parser.build()
+        assert policy.host_executables().get_view("git") is .Some(ps) && ps.len() == 1
+
+        let ev_ok = policy.check_with_options(
+            ["/usr/bin/git", "status"],
+            allow_all,
+            codex_execpolicy_rules.MatchOptions { resolve_host_executables: true },
+        )
+        assert ev_ok.decision == .Prompt
+        assert ev_ok.matched_rules[0] is .PrefixRuleMatch { resolved_program: .Some(_), .. }
+
+        let ev_skip = policy.check_with_options(
+            ["/opt/homebrew/bin/git", "status"],
+            allow_all,
+            codex_execpolicy_rules.MatchOptions { resolve_host_executables: true },
+        )
+        assert ev_skip.decision == .Allow
+        assert ev_skip.matched_rules[0] is .HeuristicsRuleMatch { .. }
+
+        // Reject relative path
+        let p_rel = PolicyParser.new()
+        let r_rel = try p_rel.parse("t.rules", r#"host_executable(name = "git", paths = ["git"])"#)
+        assert r_rel is .Err(e) && "$e".contains("host_executable paths must be absolute")
+
+        // Reject separator in name
+        let p_sep = PolicyParser.new()
+        let r_sep = try p_sep.parse("t.rules", r#"host_executable(name = "/usr/bin/git", paths = ["/usr/bin/git"])"#)
+        assert r_sep is .Err(e) && "$e".contains("host_executable name must be a bare executable name")
+
+        // Reject mismatched basename
+        let p_base = PolicyParser.new()
+        let r_base = try p_base.parse("t.rules", r#"host_executable(name = "git", paths = ["/usr/bin/rg"])"#)
+        assert r_base is .Err(e) && "$e".contains("must have basename `git`")
+    }
+}
+
+test "canonical matching with Unicode escapes and full case folding" {
+    provide { std.sys.Env.Empty, std.sys.MemFs() } {
+        let parser = PolicyParser.new()
+        parser.parse("case.rules", r#"
+prefix_rule(pattern=[["Tool", "bash"], "Run", ["ONE", "two", "set"]], canonical_matching=True,
+            match=["TOOL rUn Two extra", "bAſh RUN one", "bash run ſet"],
+            not_match=["TOOL run three", "tool runner two"])
+prefix_rule(pattern=["café", ["résumé", "run"]], canonical_matching=True,
+            match=["CAFÉ RÉSUMÉ"], not_match=["cafe resume", "ｃafé résumé"])
+prefix_rule(pattern=["straße"], canonical_matching=True,
+            match=["STRASSE"], not_match=["STRAS SE"])
+prefix_rule(pattern=["α\u0345\u0301"], canonical_matching=True,
+            match=["άι"], not_match=["αί"])
+prefix_rule(pattern=["café"], not_match=["café"])
+prefix_rule(pattern=["set-content"], canonical_matching=True, not_match=["set-cøntent"])
+prefix_rule(pattern=["bash"], not_match=["baſh"])
+prefix_rule(pattern=["Tool", "Run"], not_match=["tool Run", "Tool run"])
+"#)?
+        let _ = parser.build()
+    }
+}
+
+test "Starlark expressions, f-strings, dicts, loops, and functions" {
+    provide { std.sys.Env.Empty, std.sys.MemFs() } {
+        let parser = PolicyParser.new()
+        parser.parse("expr.rules", r#"
+COMMON = {"safe": "allow", "bad": "forbidden"}
+def allow_git(sub):
+    prefix_rule(
+        pattern = ["git", sub],
+        decision = COMMON["safe"],
+        justification = f"allow git {sub}",
+        match = [f"git {sub} --all"],
+    )
+
+for sub in ["status", "diff", "log"]:
+    allow_git(sub)
+
+tools = [t for t in ["cat", "head", "rm"] if t != "rm"]
+prefix_rule(pattern = [tools], decision = "allow")
+"#)?
+        let policy = parser.build()
+        assert policy.check(["git", "diff"], prompt_all).decision == .Allow
+        assert policy.check(["git", "log"], prompt_all).decision == .Allow
+        assert policy.check(["cat", "a.txt"], prompt_all).decision == .Allow
+        assert policy.check(["head", "a.txt"], prompt_all).decision == .Allow
+        assert policy.check(["rm", "a.txt"], prompt_all).decision == .Prompt
+    }
+}
+
+test "blocking_append_allow_prefix_rule and blocking_append_network_rule" {
+    provide { std.sys.MemFs() } {
+        let policy_path = "/tmp/rules/default.rules"
+        std.sys.Fs.make_dir_all("/tmp")?
+
+        blocking_append_allow_prefix_rule(policy_path, ["echo", "Hello, world!"])?
+        // Dedupe exact duplicate
+        blocking_append_allow_prefix_rule(policy_path, ["echo", "Hello, world!"])?
+        let c1 = std.sys.Fs.read_text(policy_path)?
+        assert c1 == "prefix_rule(pattern=[\"echo\", \"Hello, world!\"], decision=\"allow\")\n"
+
+        // Append network rule
+        blocking_append_network_rule(
+            policy_path,
+            "Api.GitHub.com",
+            .Https,
+            .Allow,
+            .Some("Allow https_connect access to api.github.com"),
+        )?
+        let c2 = std.sys.Fs.read_text(policy_path)?
+        assert c2 == "prefix_rule(pattern=[\"echo\", \"Hello, world!\"], decision=\"allow\")\nnetwork_rule(host=\"api.github.com\", protocol=\"https\", decision=\"allow\", justification=\"Allow https_connect access to api.github.com\")\n"
+
+        // Missing trailing newline insertion
+        let p2 = "/tmp/rules/no_nl.rules"
+        std.sys.Fs.write(p2, std.bytes.of_str("prefix_rule(pattern=[\"ls\"], decision=\"allow\")"))?
+        blocking_append_allow_prefix_rule(p2, ["pwd"])?
+        assert std.sys.Fs.read_text(p2)? == "prefix_rule(pattern=[\"ls\"], decision=\"allow\")\nprefix_rule(pattern=[\"pwd\"], decision=\"allow\")\n"
+
+        // Error cases
+        assert (try blocking_append_allow_prefix_rule(p2, [])) is .Err(.EmptyPrefix)
+        let wild = try blocking_append_network_rule(p2, "*.example.com", .Https, .Allow, .None)
+        let .Err(werr) = wild else { assert false; return }
+        assert "$werr" == "invalid network rule: invalid rule: network_rule host must be a specific host; wildcards are not allowed"
+    }
+}
+
+test "sandbox migration strips banned allow rules once and writes marker" {
+    provide { std.sys.MemFs() } {
+        let banned: Vec<Vec<str>> = [
+            ["cmd.exe", "/k"],
+            ["git"],
+            ["pwsh", "-ec"],
+            ["pwsh", "-f"],
+        ]
+        let codex_home = "/home/codex"
+        let policy_path = "/home/codex/rules/default.rules"
+        std.sys.Fs.make_dir_all("/home/codex/rules")?
+        let seed_policy = r#"prefix_rule(pattern=["git"], decision="allow")
+prefix_rule(pattern=["git"], decision="prompt")
+prefix_rule(pattern=["git"], decision="deny")
+prefix_rule(pattern=["git", "status"], decision="allow")
+prefix_rule(pattern=["CMD.EXE", "/K"], decision="allow")
+prefix_rule(pattern=["PWSH", "-EC"], decision="allow")
+prefix_rule(pattern=["PwSh", "-F"], decision="allow")
+network_rule(host="api.github.com", protocol="https", decision="allow")
+"#
+        std.sys.Fs.write(policy_path, std.bytes.of_str(seed_policy))?
+
+        prefix_rule_migration(codex_home, policy_path, banned)?
+        let expected_after = r#"prefix_rule(pattern=["git"], decision="prompt")
+prefix_rule(pattern=["git"], decision="deny")
+prefix_rule(pattern=["git", "status"], decision="allow")
+network_rule(host="api.github.com", protocol="https", decision="allow")
+"#
+        assert std.sys.Fs.read_text(policy_path)? == expected_after
+        assert std.sys.Fs.read_text("/home/codex/.sandbox_migration")? == "v1\n"
+
+        // Re-running migration after marker exists must be a no-op
+        let post = "prefix_rule(pattern=[\"git\"], decision=\"allow\")\n"
+        std.sys.Fs.write(policy_path, std.bytes.of_str(post))?
+        prefix_rule_migration(codex_home, policy_path, banned)?
+        assert std.sys.Fs.read_text(policy_path)? == post
+    }
+}
+
+test "format_matches_json compact and pretty match serde_json" {
+    provide { std.sys.Env.Empty, std.sys.MemFs() } {
+        let empty_compact = format_matches_json([], false)
+        assert empty_compact == "{\"matchedRules\":[]}"
+        let empty_pretty = format_matches_json([], true)
+        assert empty_pretty == "{\n  \"matchedRules\": []\n}"
+
+        let hits: Vec<codex_execpolicy_rules.RuleMatch> = [
+            .PrefixRuleMatch {
+                matched_prefix: ["git", "status"],
+                decision: .Allow,
+                resolved_program: .None,
+                justification: .None,
+            },
+        ]
+        let compact = format_matches_json(hits, false)
+        assert compact == "{\"matchedRules\":[{\"prefixRuleMatch\":{\"matchedPrefix\":[\"git\",\"status\"],\"decision\":\"allow\"}}],\"decision\":\"allow\"}"
+        let pretty = format_matches_json(hits, true)
+        assert pretty == "{\n  \"matchedRules\": [\n    {\n      \"prefixRuleMatch\": {\n        \"matchedPrefix\": [\n          \"git\",\n          \"status\"\n        ],\n        \"decision\": \"allow\"\n      }\n    }\n  ],\n  \"decision\": \"allow\"\n}"
+    }
+}
+
+test "load_policies reads multiple files from filesystem" {
+    provide { std.sys.Env.Empty, std.sys.MemFs() } {
+        std.sys.Fs.make_dir_all("/etc/codex")?
+        std.sys.Fs.write("/etc/codex/a.rules", std.bytes.of_str("prefix_rule(pattern=[\"git\"], decision=\"prompt\")\n"))?
+        std.sys.Fs.write("/etc/codex/b.rules", std.bytes.of_str("prefix_rule(pattern=[\"git\", \"push\"], decision=\"forbidden\")\n"))?
+        let policy = load_policies(["/etc/codex/a.rules", "/etc/codex/b.rules"])?
+        let hits = policy.matches_for_command(["git", "push", "origin", "main"])
+        assert hits.len() == 2
+        assert format_matches_json(hits, false).contains("\"decision\":\"forbidden\"")
+    }
+}

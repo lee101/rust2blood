@@ -1,0 +1,981 @@
+
+// All public data models and builders for codex-state.
+// Timestamps are canonical UTC epoch milliseconds (`i64`) matching chrono DateTime<Utc> ms precision.
+
+@derive(Copy, std.Eq)
+pub enum BackfillStatus {
+    Pending,
+    Running,
+    Complete,
+}
+
+pub fn BackfillStatus.as_str(s: BackfillStatus) -> str {
+    match s {
+        .Pending => "pending",
+        .Running => "running",
+        .Complete => "complete",
+    }
+}
+
+pub fn BackfillStatus.parse(value: str) -> BackfillStatus fails { StateError } {
+    match value {
+        "pending" => .Pending,
+        "running" => .Running,
+        "complete" => .Complete,
+        _ => fail state_err("invalid backfill status: $value"),
+    }
+}
+
+@derive(std.Eq)
+pub struct BackfillState {
+    pub status: BackfillStatus = .Pending
+    pub last_watermark: Option<str> = .None
+    pub last_success_at_secs: Option<i64> = .None
+}
+
+impl std.Default for BackfillState {
+    fn default() -> Self { BackfillState {} }
+}
+
+pub fn BackfillState.from_json_row(row: std.json.Value) -> BackfillState fails { StateError } {
+    let status = BackfillStatus.parse(row_str(row, "status")?)?
+    let last_watermark = row_opt_str(row, "last_watermark")?
+    let last_success_at_secs = row_opt_i64(row, "last_success_at")?
+    BackfillState { status, last_watermark, last_success_at_secs }
+}
+
+@derive(std.Eq)
+pub struct BackfillStats {
+    pub scanned: u64 = 0
+    pub upserted: u64 = 0
+    pub failed: u64 = 0
+}
+
+@derive(Copy, std.Eq, std.Json)
+pub enum DirectionalThreadSpawnEdgeStatus {
+    @std.Json(rename: "open") Open,
+    @std.Json(rename: "closed") Closed,
+}
+
+pub fn DirectionalThreadSpawnEdgeStatus.as_str(s: DirectionalThreadSpawnEdgeStatus) -> str {
+    match s {
+        .Open => "open",
+        .Closed => "closed",
+    }
+}
+
+pub fn DirectionalThreadSpawnEdgeStatus.parse(s: str) -> DirectionalThreadSpawnEdgeStatus fails { StateError } {
+    match s {
+        "open" => .Open,
+        "closed" => .Closed,
+        _ => fail state_err("invalid directional thread spawn edge status: $s"),
+    }
+}
+
+@derive(std.Eq, std.Json)
+pub struct LogEntry {
+    pub ts: i64
+    pub ts_nanos: i64
+    pub level: str
+    pub target: str
+    pub message: Option<str> = .None
+    pub feedback_log_body: Option<str> = .None
+    pub thread_id: Option<str> = .None
+    pub process_uuid: Option<str> = .None
+    pub module_path: Option<str> = .None
+    pub file: Option<str> = .None
+    pub line: Option<i64> = .None
+}
+
+pub fn LogEntry.estimated_bytes(e: LogEntry) -> i64 {
+    let body_len: i64 = match e.feedback_log_body {
+        .Some(b) => b.len().to_i64(),
+        .None => match e.message {
+            .Some(m) => m.len().to_i64(),
+            .None => 0i64,
+        },
+    }
+    let mod_len: i64 = match e.module_path { .Some(m) => m.len().to_i64(), .None => 0i64 }
+    let file_len: i64 = match e.file { .Some(f) => f.len().to_i64(), .None => 0i64 }
+    body_len + e.level.len().to_i64() + e.target.len().to_i64() + mod_len + file_len
+}
+
+@derive(std.Eq)
+pub struct LogRow {
+    pub id: i64
+    pub ts: i64
+    pub ts_nanos: i64
+    pub level: str
+    pub target: str
+    pub message: Option<str> = .None
+    pub thread_id: Option<str> = .None
+    pub process_uuid: Option<str> = .None
+    pub file: Option<str> = .None
+    pub line: Option<i64> = .None
+}
+
+pub fn LogRow.from_json_row(row: std.json.Value) -> LogRow fails { StateError } {
+    LogRow {
+        id: row_i64(row, "id")?,
+        ts: row_i64(row, "ts")?,
+        ts_nanos: row_i64(row, "ts_nanos")?,
+        level: row_str(row, "level")?,
+        target: row_str(row, "target")?,
+        message: row_opt_str(row, "message")?,
+        thread_id: row_opt_str(row, "thread_id")?,
+        process_uuid: row_opt_str(row, "process_uuid")?,
+        file: row_opt_str(row, "file")?,
+        line: row_opt_i64(row, "line")?,
+    }
+}
+
+@derive(std.Eq)
+pub struct LogQuery {
+    pub levels_upper: Vec<str> = []
+    pub from_ts: Option<i64> = .None
+    pub to_ts: Option<i64> = .None
+    pub module_like: Vec<str> = []
+    pub file_like: Vec<str> = []
+    pub thread_ids: Vec<str> = []
+    pub search: Option<str> = .None
+    pub include_threadless: bool = false
+    pub after_id: Option<i64> = .None
+    pub limit: Option<u64> = .None
+    pub descending: bool = false
+}
+
+impl std.Default for LogQuery {
+    fn default() -> Self { LogQuery {} }
+}
+
+@derive(std.Eq)
+pub struct Stage1Output {
+    pub thread_id: @codex-protocol@.ThreadId
+    pub rollout_path: str
+    pub source_updated_at_secs: i64
+    pub raw_memory: str
+    pub rollout_summary: str
+    pub rollout_slug: Option<str> = .None
+    pub cwd: str
+    pub git_branch: Option<str> = .None
+    pub generated_at_secs: i64
+}
+
+@derive(std.Eq)
+pub enum Stage1JobClaimOutcome {
+    Claimed { ownership_token: str },
+    SkippedUpToDate,
+    SkippedRunning,
+    SkippedRetryBackoff,
+    SkippedRetryExhausted,
+}
+
+@derive(std.Eq)
+pub struct Stage1JobClaim {
+    pub thread: ThreadMetadata
+    pub ownership_token: str
+}
+
+pub struct Stage1StartupClaimParams {
+    pub scan_limit: u64
+    pub max_claimed: u64
+    pub max_age_days: i64
+    pub min_rollout_idle_hours: i64
+    pub allowed_sources: Vec<str>
+    pub lease_seconds: i64
+}
+
+@derive(std.Eq)
+pub enum Phase2JobClaimOutcome {
+    Claimed { ownership_token: str, input_watermark: i64 },
+    SkippedRetryUnavailable,
+    SkippedCooldown,
+    SkippedRunning,
+}
+
+@derive(std.Eq, std.Json)
+pub struct ProjectRoot {
+    pub path: str
+}
+
+@derive(std.Eq, std.Json)
+pub struct Project {
+    pub id: str
+    pub name: str
+    pub roots: Vec<ProjectRoot> = []
+    pub metadata: Map<str, str> = Map.new<str, str>()
+    pub position: i64 = 0
+    pub created_at_ms: i64 = 0
+    pub updated_at_ms: i64 = 0
+    pub recency_at_ms: Option<i64> = .None
+}
+
+@derive(Copy, std.Eq)
+pub enum ProjectSortKey {
+    Position,
+    RecencyAt,
+}
+
+@derive(std.Eq)
+pub struct CreatedProject {
+    pub project: Project
+    pub created: bool
+}
+
+@derive(std.Eq)
+pub struct ProjectsPage {
+    pub projects: Vec<Project>
+    pub next_cursor: Option<str> = .None
+}
+
+@derive(std.Eq)
+pub struct QueuedUserSubmissionRecord {
+    pub id: str
+    pub thread_id: @codex-protocol@.ThreadId
+    pub payload: str
+}
+
+pub fn QueuedUserSubmissionRecord.from_json_row(row: std.json.Value) -> QueuedUserSubmissionRecord fails { StateError } {
+    QueuedUserSubmissionRecord {
+        id: row_str(row, "id")?,
+        thread_id: parse_thread_id(row_str(row, "thread_id")?)?,
+        payload: row_str(row, "payload_json")?,
+    }
+}
+
+@derive(std.Eq)
+pub struct RolloutMigrationCursor {
+    pub thread_created_at: i64
+    pub thread_id: str
+}
+
+@derive(std.Eq)
+pub struct RolloutMigrationState {
+    pub last_checked_thread: Option<RolloutMigrationCursor> = .None
+}
+
+pub fn RolloutMigrationState.from_json_row(row: std.json.Value) -> RolloutMigrationState fails { StateError } {
+    let ts = row_opt_i64(row, "last_checked_thread_created_at")?
+    let tid = row_opt_str(row, "last_checked_thread_id")?
+    match (ts, tid) {
+        (.Some(thread_created_at), .Some(thread_id)) => RolloutMigrationState {
+            last_checked_thread: .Some(RolloutMigrationCursor { thread_created_at, thread_id }),
+        },
+        (.None, .None) => RolloutMigrationState { last_checked_thread: .None },
+        _ => fail state_err("rollout migration state has incomplete last checked thread"),
+    }
+}
+
+@derive(std.Eq)
+pub struct RolloutMigrationSkippedRollout {
+    pub rollout_path: str
+    pub rollout_size_bytes: i64
+    pub rollout_modified_at_ns: i64
+    pub skip_reason: str
+}
+
+pub fn RolloutMigrationSkippedRollout.from_json_row(row: std.json.Value) -> RolloutMigrationSkippedRollout fails { StateError } {
+    RolloutMigrationSkippedRollout {
+        rollout_path: row_str(row, "rollout_path")?,
+        rollout_size_bytes: row_i64(row, "rollout_size_bytes")?,
+        rollout_modified_at_ns: row_i64(row, "rollout_modified_at_ns")?,
+        skip_reason: row_str(row, "skip_reason")?,
+    }
+}
+
+@derive(std.Eq)
+pub struct ThreadAttachment {
+    pub id: str
+    pub thread_id: @codex-protocol@.ThreadId
+    pub attachment_type: str
+    pub identity_key: str
+    pub payload: std.json.Value
+    pub created_at: i64
+}
+
+@derive(std.Eq)
+pub enum AddThreadAttachmentOutcome {
+    Created(ThreadAttachment),
+    Existing(ThreadAttachment),
+}
+
+@derive(std.Eq)
+pub enum RemoveThreadAttachmentOutcome {
+    Removed(ThreadAttachment),
+    NotFound,
+}
+
+@derive(std.Eq)
+pub struct ThreadAttachmentPage {
+    pub attachments: Vec<ThreadAttachment>
+    pub next_cursor: Option<str> = .None
+}
+
+@derive(Copy, std.Eq)
+pub enum ThreadAttachmentArchiveFilter {
+    All,
+    NonArchived,
+    Archived,
+}
+
+@derive(std.Eq)
+pub struct ThreadAttachmentOwner {
+    pub thread_id: @codex-protocol@.ThreadId
+    pub archived: bool
+}
+
+@derive(std.Eq)
+pub struct ThreadAttachmentOwnerPage {
+    pub threads: Vec<ThreadAttachmentOwner>
+    pub next_cursor: Option<str> = .None
+}
+
+@derive(Copy, std.Eq, std.Json)
+pub enum ThreadGoalStatus {
+    @std.Json(rename: "active") Active,
+    @std.Json(rename: "paused") Paused,
+    @std.Json(rename: "blocked") Blocked,
+    @std.Json(rename: "usage_limited") UsageLimited,
+    @std.Json(rename: "budget_limited") BudgetLimited,
+    @std.Json(rename: "complete") Complete,
+}
+
+pub fn ThreadGoalStatus.as_str(s: ThreadGoalStatus) -> str {
+    match s {
+        .Active => "active",
+        .Paused => "paused",
+        .Blocked => "blocked",
+        .UsageLimited => "usage_limited",
+        .BudgetLimited => "budget_limited",
+        .Complete => "complete",
+    }
+}
+
+pub fn ThreadGoalStatus.is_active(s: ThreadGoalStatus) -> bool {
+    s == .Active
+}
+
+pub fn ThreadGoalStatus.is_terminal(s: ThreadGoalStatus) -> bool {
+    s == .BudgetLimited || s == .Complete
+}
+
+pub fn ThreadGoalStatus.parse(value: str) -> ThreadGoalStatus fails { StateError } {
+    match value {
+        "active" => .Active,
+        "paused" => .Paused,
+        "blocked" => .Blocked,
+        "usage_limited" => .UsageLimited,
+        "budget_limited" => .BudgetLimited,
+        "complete" => .Complete,
+        _ => fail state_err("unknown thread goal status `$value`"),
+    }
+}
+
+@derive(std.Eq)
+pub struct ThreadGoal {
+    pub thread_id: @codex-protocol@.ThreadId
+    pub goal_id: str
+    pub objective: str
+    pub status: ThreadGoalStatus
+    pub token_budget: Option<i64> = .None
+    pub tokens_used: i64 = 0
+    pub time_used_seconds: i64 = 0
+    pub created_at_ms: i64 = 0
+    pub updated_at_ms: i64 = 0
+}
+
+pub fn ThreadGoal.from_json_row(row: std.json.Value) -> ThreadGoal fails { StateError } {
+    ThreadGoal {
+        thread_id: parse_thread_id(row_str(row, "thread_id")?)?,
+        goal_id: row_str(row, "goal_id")?,
+        objective: row_str(row, "objective")?,
+        status: ThreadGoalStatus.parse(row_str(row, "status")?)?,
+        token_budget: row_opt_i64(row, "token_budget")?,
+        tokens_used: row_i64(row, "tokens_used")?,
+        time_used_seconds: row_i64(row, "time_used_seconds")?,
+        created_at_ms: normalize_epoch_millis(row_i64(row, "created_at_ms")?),
+        updated_at_ms: normalize_epoch_millis(row_i64(row, "updated_at_ms")?),
+    }
+}
+
+pub struct GoalUpdate {
+    pub objective: Option<str> = .None
+    pub status: Option<ThreadGoalStatus> = .None
+    pub token_budget: Option<Option<i64>> = .None
+    pub expected_goal_id: Option<str> = .None
+}
+
+@derive(std.Eq)
+pub enum GoalAccountingOutcome {
+    Unchanged(Option<ThreadGoal>),
+    Updated(ThreadGoal),
+}
+
+@derive(Copy, std.Eq)
+pub enum GoalAccountingMode {
+    ActiveStatusOnly,
+    ActiveOnly,
+    ActiveOrComplete,
+    ActiveOrStopped,
+}
+
+@derive(Copy, std.Eq)
+pub enum SortKey {
+    CreatedAt,
+    UpdatedAt,
+    RecencyAt,
+    SectionPosition,
+}
+
+@derive(Copy, std.Eq)
+pub enum SortDirection {
+    Asc,
+    Desc,
+}
+
+@derive(Copy, std.Eq)
+pub enum ThreadRelationFilter {
+    IncludeAttached,
+    DirectChildrenOf(@codex-protocol@.ThreadId),
+    DescendantsOf(@codex-protocol@.ThreadId),
+    AttachedThreadsOf(@codex-protocol@.ThreadId),
+}
+
+@derive(std.Eq)
+pub struct Anchor {
+    /// Timestamp in UTC epoch milliseconds (or section position when SortKey::SectionPosition).
+    pub ts_ms: i64
+    pub id: Option<@codex-protocol@.ThreadId> = .None
+}
+
+@derive(std.Eq, std.Json)
+pub struct ThreadSectionAppearance {
+    pub icon: Option<str> = .None
+    pub color: Option<str> = .None
+}
+
+@derive(std.Eq, std.Json)
+pub struct ThreadSection {
+    pub id: str
+    pub name: str
+    pub appearance: Option<ThreadSectionAppearance> = .None
+}
+
+pub fn ThreadSection.from_parts(id: str, name: str, appearance_json: Option<str>) -> ThreadSection fails { StateError } {
+    let appearance: Option<ThreadSectionAppearance> = match appearance_json {
+        .Some(raw) => {
+            let parsed = std.json.decode<ThreadSectionAppearance>(raw) catch {
+                _ => fail state_err_kind(.Serde, "invalid thread section appearance json")
+            }
+            .Some(move parsed)
+        },
+        .None => .None,
+    }
+    ThreadSection { id: id.clone(), name: name.clone(), appearance }
+}
+
+@derive(std.Eq)
+pub struct ThreadSectionsPage {
+    pub sections: Vec<ThreadSection>
+    pub next_cursor: Option<str> = .None
+}
+
+@derive(std.Eq)
+pub struct ThreadsPage {
+    pub items: Vec<ThreadMetadata>
+    pub parent_thread_ids: Map<@codex-protocol@.ThreadId, @codex-protocol@.ThreadId>
+    pub next_anchor: Option<Anchor> = .None
+    pub num_scanned_rows: u64 = 0
+}
+
+@derive(std.Eq)
+pub struct ExtractionOutcome {
+    pub metadata: ThreadMetadata
+    pub memory_mode: Option<str> = .None
+    pub parse_errors: u64 = 0
+}
+
+@derive(std.Eq)
+pub struct ThreadStateAuditRow {
+    pub id: str
+    pub rollout_path: str
+    pub archived: bool
+    pub source: str
+    pub model_provider: str
+}
+
+@derive(std.Eq, std.Json)
+pub struct ExternalAgentConfigImportSuccessRecord {
+    pub item_type: str
+    pub cwd: Option<str> = .None
+    pub source: Option<str> = .None
+    pub target: Option<str> = .None
+    pub title: Option<str> = .None
+}
+
+@derive(std.Eq, std.Json)
+pub struct ExternalAgentConfigImportFailureRecord {
+    pub item_type: str
+    pub error_type: Option<str> = .None
+    pub sub_error_type: Option<str> = .None
+    pub failure_stage: str
+    pub message: str
+    pub cwd: Option<str> = .None
+    pub source: Option<str> = .None
+}
+
+@derive(std.Eq, std.Json)
+pub struct ExternalAgentConfigImportDetailsRecord {
+    pub successes: Vec<ExternalAgentConfigImportSuccessRecord>
+    pub failures: Vec<ExternalAgentConfigImportFailureRecord>
+}
+
+@derive(std.Eq, std.Json)
+pub struct ExternalAgentConfigImportHistoryRecord {
+    pub import_id: str
+    pub provider_id: Option<str> = .None
+    pub completed_at_ms: i64
+    pub successes: Vec<ExternalAgentConfigImportSuccessRecord>
+    pub failures: Vec<ExternalAgentConfigImportFailureRecord>
+}
+
+@derive(std.Eq)
+pub struct RemoteControlEnrollmentRecord {
+    pub websocket_url: str
+    pub account_id: str
+    pub app_server_client_name: Option<str> = .None
+    pub server_id: str
+    pub environment_id: str
+    pub server_name: str
+    pub remote_control_enabled: Option<bool> = .None
+}
+
+@derive(std.Eq)
+pub struct GuardianReviewRecord {
+    pub id: str
+    pub thread_id: @codex-protocol@.ThreadId
+    pub record: Vec<u8>
+}
+
+pub fn GuardianReviewRecord.new(thread_id: @codex-protocol@.ThreadId, move record: Vec<u8>) -> GuardianReviewRecord needs { std.sys.Clock, std.sys.Random } fails { StateError } {
+    GuardianReviewRecord {
+        id: new_uuid_v7()?,
+        thread_id,
+        record: move record,
+    }
+}
+
+@derive(std.Eq)
+pub struct ThreadReadState {
+    pub first_unread_turn: Option<str> = .None
+    pub revision: str
+}
+
+@derive(Copy, std.Eq)
+pub enum ReadStateOperation {
+    Read,
+    Unread,
+}
+
+@derive(std.Eq)
+pub enum ReadStateUpdate {
+    Applied(ThreadReadState),
+    Conflict(ThreadReadState),
+    Unavailable,
+}
+
+@derive(Copy, std.Eq)
+pub enum NamespacePolicy {
+    CreateIfMissing,
+    RequireExisting,
+}
+
+/// Canonical persisted thread metadata.
+@derive(std.Eq)
+pub struct ThreadMetadata {
+    pub attached_thread_parent_id: Option<@codex-protocol@.ThreadId> = .None
+    pub originator: Option<str> = .None
+    pub creator_user_id: Option<str> = .None
+    pub creator_account_id: Option<str> = .None
+    pub id: @codex-protocol@.ThreadId
+    pub rollout_path: str
+    pub created_at_ms: i64
+    pub updated_at_ms: i64
+    pub recency_at_ms: i64
+    pub source: str
+    pub history_mode: @codex-protocol@.ThreadHistoryMode = .Legacy
+    pub thread_source: Option<@codex-protocol@.ThreadSource> = .None
+    pub agent_nickname: Option<str> = .None
+    pub agent_role: Option<str> = .None
+    pub agent_path: Option<str> = .None
+    pub model_provider: str
+    pub model: Option<str> = .None
+    pub reasoning_effort: Option<@codex-protocol@.ReasoningEffort> = .None
+    pub cwd: str
+    pub cli_version: str
+    pub title: str
+    pub name: Option<str> = .None
+    pub preview: Option<str> = .None
+    pub sandbox_policy: str
+    pub approval_mode: str
+    pub tokens_used: i64 = 0
+    pub first_user_message: Option<str> = .None
+    pub archived_at_ms: Option<i64> = .None
+    pub section: Option<ThreadSection> = .None
+    pub section_position: Option<i64> = .None
+    pub section_entered_at_ms: Option<i64> = .None
+    pub project_id: Option<str> = .None
+    pub daybreak_enabled: Option<bool> = .None
+    pub git_sha: Option<str> = .None
+    pub git_branch: Option<str> = .None
+    pub git_origin_url: Option<@codex-protocol@.SanitizedGitUrl> = .None
+}
+
+/// Preserve SQLite-owned Git fields when rollout-derived metadata is reconciled.
+pub fn ThreadMetadata.prefer_existing_git_info(mut m: ThreadMetadata, existing: ThreadMetadata) {
+    if m.history_mode == .Paginated && existing.history_mode == .Paginated {
+        m.git_sha = existing.git_sha.clone()
+        m.git_branch = existing.git_branch.clone()
+        m.git_origin_url = existing.git_origin_url.clone()
+        return
+    }
+    if existing.git_sha is .Some(_) {
+        m.git_sha = existing.git_sha.clone()
+    }
+    if existing.git_branch is .Some(_) {
+        m.git_branch = existing.git_branch.clone()
+    }
+    if existing.git_origin_url is .Some(_) {
+        m.git_origin_url = existing.git_origin_url.clone()
+    }
+}
+
+/// Preserve an existing user-facing title when reconciling rollout-derived metadata.
+pub fn ThreadMetadata.prefer_existing_explicit_title(mut m: ThreadMetadata, existing: ThreadMetadata) {
+    let existing_title = existing.title.trim()
+    if existing_title.is_empty() { return }
+    if existing.first_user_message is .Some(fum) {
+        if fum.trim() == existing_title { return }
+    }
+    let title = m.title.trim()
+    let matches_fum = match m.first_user_message {
+        .Some(fum) => fum.trim() == title,
+        .None => false,
+    }
+    if title.is_empty() || matches_fum || (title == GUARDIAN_THREAD_TITLE && metadata_is_guardian_review(m)) {
+        m.title = existing.title.clone()
+    }
+}
+
+/// Return the list of field names that differ between `m` and `other`.
+pub fn ThreadMetadata.diff_fields(m: ThreadMetadata, other: ThreadMetadata) -> Vec<str> {
+    let diffs = Vec.new<str>()
+    if m.id != other.id { diffs.push("id") }
+    if m.rollout_path != other.rollout_path { diffs.push("rollout_path") }
+    if m.created_at_ms != other.created_at_ms { diffs.push("created_at") }
+    if m.updated_at_ms != other.updated_at_ms { diffs.push("updated_at") }
+    if m.source != other.source { diffs.push("source") }
+    if m.creator_user_id != other.creator_user_id { diffs.push("creator_user_id") }
+    if m.creator_account_id != other.creator_account_id { diffs.push("creator_account_id") }
+    if m.originator != other.originator { diffs.push("originator") }
+    if m.agent_nickname != other.agent_nickname { diffs.push("agent_nickname") }
+    if m.agent_role != other.agent_role { diffs.push("agent_role") }
+    if m.agent_path != other.agent_path { diffs.push("agent_path") }
+    if m.model_provider != other.model_provider { diffs.push("model_provider") }
+    if m.model != other.model { diffs.push("model") }
+    if m.reasoning_effort != other.reasoning_effort { diffs.push("reasoning_effort") }
+    if m.cwd != other.cwd { diffs.push("cwd") }
+    if m.cli_version != other.cli_version { diffs.push("cli_version") }
+    if m.title != other.title { diffs.push("title") }
+    if m.name != other.name { diffs.push("name") }
+    if m.preview != other.preview { diffs.push("preview") }
+    if m.sandbox_policy != other.sandbox_policy { diffs.push("sandbox_policy") }
+    if m.approval_mode != other.approval_mode { diffs.push("approval_mode") }
+    if m.tokens_used != other.tokens_used { diffs.push("tokens_used") }
+    if m.first_user_message != other.first_user_message { diffs.push("first_user_message") }
+    if m.archived_at_ms != other.archived_at_ms { diffs.push("archived_at") }
+    if m.section != other.section { diffs.push("section") }
+    if m.section_position != other.section_position { diffs.push("section_position") }
+    if m.section_entered_at_ms != other.section_entered_at_ms { diffs.push("section_entered_at") }
+    if m.project_id != other.project_id { diffs.push("project_id") }
+    if m.daybreak_enabled != other.daybreak_enabled { diffs.push("daybreak_enabled") }
+    if m.git_sha != other.git_sha { diffs.push("git_sha") }
+    if m.git_branch != other.git_branch { diffs.push("git_branch") }
+    if m.git_origin_url != other.git_origin_url { diffs.push("git_origin_url") }
+    move diffs
+}
+
+priv fn parse_history_mode(s: str) -> @codex-protocol@.ThreadHistoryMode fails { StateError } {
+    match s {
+        "legacy" => .Legacy,
+        "paginated" => .Paginated,
+        _ => fail state_err("unknown thread history mode: $s"),
+    }
+}
+
+pub fn ThreadMetadata.from_json_row(row: std.json.Value) -> ThreadMetadata fails { StateError } {
+    let id = parse_thread_id(row_str(row, "id")?)?
+    let attached_parent: Option<@codex-protocol@.ThreadId> = match row_opt_str(row, "attached_thread_parent_id")? {
+        .Some(s) => .Some(parse_thread_id(s)?),
+        .None => .None,
+    }
+    let history_mode = parse_history_mode(row_str(row, "history_mode")?)?
+    let thread_source: Option<@codex-protocol@.ThreadSource> = match row_opt_str(row, "thread_source")? {
+        .Some(s) => .Some(@codex-protocol@.ThreadSource.parse(s)),
+        .None => .None,
+    }
+    let reasoning_effort: Option<@codex-protocol@.ReasoningEffort> = match row_opt_str(row, "reasoning_effort")? {
+        .Some(s) => {
+            let parsed = try @codex-protocol@.ReasoningEffort.parse(s)
+            match parsed {
+                .Ok(r) => .Some(r),
+                .Err(_) => .None,
+            }
+        },
+        .None => .None,
+    }
+    let section_id = row_opt_str(row, "section")?
+    let section_name = row_opt_str(row, "section_name")?
+    let section_appearance = row_opt_str(row, "section_appearance")?
+    let section: Option<ThreadSection> = match (section_id, section_name) {
+        (.Some(sid), .Some(sname)) => .Some(ThreadSection.from_parts(sid, sname, section_appearance)?),
+        (.None, .None) => .None,
+        (.Some(sid), .None) => fail state_err("thread references an unknown section: $sid"),
+        (.None, .Some(sname)) => fail state_err("thread has a section name without a section id: $sname"),
+    }
+    let raw_preview = row_str(row, "preview")?
+    let preview: Option<str> = if raw_preview.is_empty() { .None } else { .Some(move raw_preview) }
+    let raw_fum = row_str(row, "first_user_message")?
+    let first_user_message: Option<str> = if raw_fum.is_empty() { .None } else { .Some(move raw_fum) }
+    let archived_at_ms: Option<i64> = match row_opt_i64(row, "archived_at")? {
+        .Some(secs) => .Some(secs * 1000i64),
+        .None => .None,
+    }
+    let section_entered_at_ms: Option<i64> = match row_opt_i64(row, "section_entered_at_ms")? {
+        .Some(ms) => .Some(normalize_epoch_millis(ms)),
+        .None => .None,
+    }
+    let git_origin_url: Option<@codex-protocol@.SanitizedGitUrl> = match row_opt_str(row, "git_origin_url")? {
+        .Some(raw_url) => {
+            let parsed = try @codex-protocol@.SanitizedGitUrl.parse(raw_url)
+            match parsed {
+                .Ok(u) => .Some(u),
+                .Err(_) => .None,
+            }
+        },
+        .None => .None,
+    }
+    ThreadMetadata {
+        attached_thread_parent_id: attached_parent,
+        originator: row_opt_str(row, "originator")?,
+        creator_user_id: row_opt_str(row, "creator_user_id")?,
+        creator_account_id: row_opt_str(row, "creator_account_id")?,
+        id,
+        rollout_path: row_str(row, "rollout_path")?,
+        created_at_ms: normalize_epoch_millis(row_i64(row, "created_at")?),
+        updated_at_ms: normalize_epoch_millis(row_i64(row, "updated_at")?),
+        recency_at_ms: normalize_epoch_millis(row_i64(row, "recency_at")?),
+        source: row_str(row, "source")?,
+        history_mode,
+        thread_source,
+        agent_nickname: row_opt_str(row, "agent_nickname")?,
+        agent_role: row_opt_str(row, "agent_role")?,
+        agent_path: row_opt_str(row, "agent_path")?,
+        model_provider: row_str(row, "model_provider")?,
+        model: row_opt_str(row, "model")?,
+        reasoning_effort,
+        cwd: row_str(row, "cwd")?,
+        cli_version: row_str(row, "cli_version")?,
+        title: row_str(row, "title")?,
+        name: row_opt_str(row, "name")?,
+        preview,
+        sandbox_policy: row_str(row, "sandbox_policy")?,
+        approval_mode: row_str(row, "approval_mode")?,
+        tokens_used: row_i64(row, "tokens_used")?,
+        first_user_message,
+        archived_at_ms,
+        section,
+        section_position: row_opt_i64(row, "section_position")?,
+        section_entered_at_ms,
+        project_id: row_opt_str(row, "project_id")?,
+        daybreak_enabled: row_opt_bool(row, "daybreak_enabled")?,
+        git_sha: row_opt_str(row, "git_sha")?,
+        git_branch: row_opt_str(row, "git_branch")?,
+        git_origin_url,
+    }
+}
+
+pub fn anchor_from_item(item: ThreadMetadata, sort_key: SortKey) -> Option<Anchor> {
+    let ts_ms = match sort_key {
+        .CreatedAt => item.created_at_ms,
+        .UpdatedAt => item.updated_at_ms,
+        .RecencyAt => item.recency_at_ms,
+        .SectionPosition => match item.section_position {
+            .Some(pos) => pos,
+            .None => return .None,
+        },
+    }
+    .Some(Anchor { ts_ms, id: .Some(item.id) })
+}
+
+@derive(std.Eq)
+pub struct ThreadMetadataBuilder {
+    pub id: @codex-protocol@.ThreadId
+    pub rollout_path: str
+    pub created_at_ms: i64
+    pub source: @codex-protocol@.SessionSource
+    pub originator: Option<str> = .None
+    pub creator_user_id: Option<str> = .None
+    pub creator_account_id: Option<str> = .None
+    pub history_mode: @codex-protocol@.ThreadHistoryMode = .Legacy
+    pub thread_source: Option<@codex-protocol@.ThreadSource> = .None
+    pub agent_nickname: Option<str> = .None
+    pub agent_role: Option<str> = .None
+    pub agent_path: Option<str> = .None
+    pub model_provider: Option<str> = .None
+    pub cwd: str = ""
+    pub cli_version: str = ""
+    pub archived_at_ms: Option<i64> = .None
+    pub git_sha: Option<str> = .None
+    pub git_branch: Option<str> = .None
+    pub git_origin_url: Option<@codex-protocol@.SanitizedGitUrl> = .None
+}
+
+pub fn ThreadMetadataBuilder.new(
+    id: @codex-protocol@.ThreadId,
+    rollout_path: str,
+    created_at_ms: i64,
+    source: @codex-protocol@.SessionSource,
+) -> ThreadMetadataBuilder {
+    ThreadMetadataBuilder {
+        id,
+        rollout_path: rollout_path.clone(),
+        created_at_ms,
+        source: source.clone(),
+    }
+}
+
+pub fn ThreadMetadataBuilder.with_originator(move b: ThreadMetadataBuilder, originator: Option<str>) -> ThreadMetadataBuilder {
+    b.originator = originator.clone()
+    move b
+}
+pub fn ThreadMetadataBuilder.with_creator_user_id(move b: ThreadMetadataBuilder, v: Option<str>) -> ThreadMetadataBuilder {
+    b.creator_user_id = v.clone()
+    move b
+}
+pub fn ThreadMetadataBuilder.with_creator_account_id(move b: ThreadMetadataBuilder, v: Option<str>) -> ThreadMetadataBuilder {
+    b.creator_account_id = v.clone()
+    move b
+}
+pub fn ThreadMetadataBuilder.with_history_mode(move b: ThreadMetadataBuilder, v: @codex-protocol@.ThreadHistoryMode) -> ThreadMetadataBuilder {
+    b.history_mode = v
+    move b
+}
+pub fn ThreadMetadataBuilder.with_thread_source(move b: ThreadMetadataBuilder, v: Option<@codex-protocol@.ThreadSource>) -> ThreadMetadataBuilder {
+    b.thread_source = v.clone()
+    move b
+}
+pub fn ThreadMetadataBuilder.with_agent_nickname(move b: ThreadMetadataBuilder, v: Option<str>) -> ThreadMetadataBuilder {
+    b.agent_nickname = v.clone()
+    move b
+}
+pub fn ThreadMetadataBuilder.with_agent_role(move b: ThreadMetadataBuilder, v: Option<str>) -> ThreadMetadataBuilder {
+    b.agent_role = v.clone()
+    move b
+}
+pub fn ThreadMetadataBuilder.with_agent_path(move b: ThreadMetadataBuilder, v: Option<str>) -> ThreadMetadataBuilder {
+    b.agent_path = v.clone()
+    move b
+}
+pub fn ThreadMetadataBuilder.with_model_provider(move b: ThreadMetadataBuilder, v: Option<str>) -> ThreadMetadataBuilder {
+    b.model_provider = v.clone()
+    move b
+}
+pub fn ThreadMetadataBuilder.with_cwd(move b: ThreadMetadataBuilder, v: str) -> ThreadMetadataBuilder {
+    b.cwd = v.clone()
+    move b
+}
+pub fn ThreadMetadataBuilder.with_cli_version(move b: ThreadMetadataBuilder, v: str) -> ThreadMetadataBuilder {
+    b.cli_version = v.clone()
+    move b
+}
+pub fn ThreadMetadataBuilder.with_archived_at(move b: ThreadMetadataBuilder, v: Option<i64>) -> ThreadMetadataBuilder {
+    b.archived_at_ms = v
+    move b
+}
+pub fn ThreadMetadataBuilder.with_git_sha(move b: ThreadMetadataBuilder, v: Option<str>) -> ThreadMetadataBuilder {
+    b.git_sha = v.clone()
+    move b
+}
+pub fn ThreadMetadataBuilder.with_git_branch(move b: ThreadMetadataBuilder, v: Option<str>) -> ThreadMetadataBuilder {
+    b.git_branch = v.clone()
+    move b
+}
+pub fn ThreadMetadataBuilder.with_git_origin_url(move b: ThreadMetadataBuilder, v: Option<@codex-protocol@.SanitizedGitUrl>) -> ThreadMetadataBuilder {
+    b.git_origin_url = v.clone()
+    move b
+}
+
+pub fn ThreadMetadataBuilder.build(b: ThreadMetadataBuilder, default_provider: str) -> ThreadMetadata {
+    let source = enum_to_string(b.source)
+    let approval_mode = enum_to_string(@codex-protocol@.AskForApproval.OnRequest)
+    let created_at_ms = b.created_at_ms
+    let guardian_review = is_guardian_review_source(b.source)
+    let resolved_agent_path: Option<str> = match b.agent_path {
+        .Some(p) => .Some(p.clone()),
+        .None => match b.source.get_agent_path() {
+            .Some(ap) => .Some(std.text.show(ap)),
+            .None => .None,
+        },
+    }
+    let resolved_provider = match b.model_provider {
+        .Some(p) => p.clone(),
+        .None => default_provider.clone(),
+    }
+    let title = if guardian_review { GUARDIAN_THREAD_TITLE } else { "" }
+    let name: Option<str> = if guardian_review && b.history_mode == .Paginated {
+        .Some(GUARDIAN_THREAD_TITLE)
+    } else {
+        .None
+    }
+    let preview: Option<str> = if guardian_review { .Some(GUARDIAN_THREAD_PREVIEW) } else { .None }
+    let sandbox_policy = std.json.encode(@codex-protocol@.PermissionProfile.read_only())
+    ThreadMetadata {
+        attached_thread_parent_id: .None,
+        originator: b.originator.clone(),
+        creator_user_id: b.creator_user_id.clone(),
+        creator_account_id: b.creator_account_id.clone(),
+        id: b.id,
+        rollout_path: b.rollout_path.clone(),
+        created_at_ms,
+        updated_at_ms: created_at_ms,
+        recency_at_ms: created_at_ms,
+        source,
+        history_mode: b.history_mode,
+        thread_source: b.thread_source.clone(),
+        agent_nickname: b.agent_nickname.clone(),
+        agent_role: b.agent_role.clone(),
+        agent_path: resolved_agent_path,
+        model_provider: resolved_provider,
+        model: .None,
+        reasoning_effort: .None,
+        cwd: b.cwd.clone(),
+        cli_version: b.cli_version.clone(),
+        title,
+        name,
+        preview,
+        sandbox_policy,
+        approval_mode,
+        tokens_used: 0i64,
+        first_user_message: .None,
+        archived_at_ms: b.archived_at_ms,
+        section: .None,
+        section_position: .None,
+        section_entered_at_ms: .None,
+        project_id: .None,
+        daybreak_enabled: .None,
+        git_sha: b.git_sha.clone(),
+        git_branch: b.git_branch.clone(),
+        git_origin_url: b.git_origin_url.clone(),
+    }
+}

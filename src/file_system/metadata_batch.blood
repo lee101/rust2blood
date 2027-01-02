@@ -1,4 +1,5 @@
 
+pub const MAX_CONCURRENT_PROBES:u64 = 256
 pub const MAX_METADATA_BATCH_PROBES:u64 = 1024
 pub const MAX_METADATA_BATCH_BYTES:u64 = 1048576
 
@@ -14,16 +15,50 @@ pub fn metadata_batch_fits(paths:[@codex-utils-path-uri@.PathUri]) -> bool {
     true
 }
 
-/// Fall back to individual calls while preserving each result and request order.
+/// Fall back to individual calls with bounded concurrency (up to `MAX_CONCURRENT_PROBES = 256`)
+/// while preserving each result and exact request order.
 pub fn resolve_metadata_batch(
     paths:[@codex-utils-path-uri@.PathUri],
     options:GetMetadataOptions,
     sandbox:Option<FileSystemSandboxContext>,
-) -> Vec<Result<FileMetadata, std.sys.IoError>> needs { ExecutorFileSystem } {
-    let out = Vec.new<Result<FileMetadata, std.sys.IoError>>()
-    for path in paths {
-        let res = try ExecutorFileSystem.get_metadata(path, options, sandbox.clone())
+) -> Vec<Result<FileMetadata, std.sys.IoError>> needs { ExecutorFileSystem, std.tasks.Tasks } {
+    let n = paths.len()
+    let out = Vec.with_capacity<Result<FileMetadata, std.sys.IoError>>(n)
+    if n == 0 { return out }
+    if n == 1 {
+        let res = try ExecutorFileSystem.get_metadata(paths[0], options, sandbox.clone())
         out.push(move res)
+        return out
+    }
+    let offset:u64 = 0
+    while offset < n {
+        let end = if offset + MAX_CONCURRENT_PROBES < n { offset + MAX_CONCURRENT_PROBES } else { n }
+        let chunk_len = end - offset
+        let slots = Vec.with_capacity<Option<Result<FileMetadata, std.sys.IoError>>>(chunk_len)
+        for _ in 0..chunk_len { slots.push(.None) }
+        let results = std.sync.Mutex.new(move slots)
+        scope {
+            let handles = Vec.new_linear()
+            for local_idx in 0..chunk_len {
+                let abs_idx = offset + local_idx
+                let idx = local_idx
+                let t = fork {
+                    let res = try ExecutorFileSystem.get_metadata(paths[abs_idx], options, sandbox.clone())
+                    results.with { mut vec => vec[idx] = .Some(move res) }
+                }
+                handles.push_linear(move t)
+            }
+            Vec.drain_with(move handles) { move t => std.tasks.Task.join_ok(move t) }
+        }
+        let chunk = std.sync.Mutex.into_inner(move results)
+        for slot in chunk {
+            if slot is .Some(res) {
+                out.push(res.clone())
+            } else {
+                out.push(.Err(std.sys.io(.Other { code: 0 }, "metadata probe cancelled")))
+            }
+        }
+        offset = end
     }
     out
 }

@@ -1,0 +1,606 @@
+namespace codex_state
+
+priv fn make_test_config(dir: str) -> SqliteConfig needs { std.sys.Fs, std.sys.Env } fails { StateError } {
+    let abs = codex_utils_absolute_path.AbsolutePathBuf.from_absolute_path(dir) catch {
+        _ => { fail state_err("abs path failed") }
+    }
+    SqliteConfig.new_for_testing(abs)
+}
+
+priv fn make_thread_meta(id: codex_protocol.ThreadId, ts_ms: i64, title: str, preview: Option<str>, source: codex_protocol.SessionSource) -> ThreadMetadata {
+    let b = ThreadMetadataBuilder.new(id, "/tmp/rollout-${id}.jsonl", ts_ms, source)
+        .with_cwd("/tmp/workspace")
+        .with_cli_version("0.180.0")
+        .with_model_provider(.Some("openai"))
+    let m = b.build("openai")
+    m.title = title.clone()
+    m.preview = preview.clone()
+    m.first_user_message = preview.clone()
+    move m
+}
+
+test "delivered prompt cron, heartbeat, and delegation previews" {
+    let cron = "Automation: Daily digest\nAutomation ID: daily-1\nAutomation memory: /secret/mem\nLast run: 2027-01-01\n\nCheck CI status and summarize."
+    let item = codex_protocol.FunctionCallOutputItem {
+        id: "call_1",
+        name: "automation_run",
+        ns: .Some("agent"),
+        kind: .None,
+        is_steer: false,
+        output: .Text(cron),
+    }
+    assert delivered_prompt_preview(item) == .Some("Check CI status and summarize.")
+
+    let hb = "<heartbeat>\n  <automation_id>nightly</automation_id>\n  <current_time_iso>2027-01-02T00:00:00Z</current_time_iso>\n  <instructions>\n    Run nightly checks\n  </instructions>\n</heartbeat>"
+    let hb_item = codex_protocol.FunctionCallOutputItem {
+        id: "call_2",
+        name: "custom",
+        ns: .None,
+        kind: .Some(.Automation),
+        is_steer: false,
+        output: .Text(hb),
+    }
+    assert delivered_prompt_preview(hb_item) == .Some("    Run nightly checks")
+
+    let deleg = "<codex_delegation><source_thread_id>t-1</source_thread_id><input>Fix &lt;a&gt; &amp; &gt; b</input></codex_delegation>"
+    assert delegation_input(deleg) == .Some("Fix <a> & > b")
+    let deleg_item = codex_protocol.FunctionCallOutputItem {
+        id: "call_3",
+        name: "create_thread",
+        ns: .Some("codex_app"),
+        kind: .None,
+        is_steer: false,
+        output: .Text(deleg),
+    }
+    assert delivered_prompt_preview(deleg_item) == .Some("Fix <a> & > b")
+}
+
+test "extract rollout items and ThreadMetadataBuilder" {
+    let tid = codex_protocol.ThreadId.from_u128(0u64, 42u64)
+    let guardian_src = codex_protocol.SessionSource.SubAgent(.Other("guardian"))
+    assert is_guardian_review_source(guardian_src)
+    let m = ThreadMetadataBuilder.new(tid, "/tmp/g.jsonl", 1700000000000i64, guardian_src)
+        .with_history_mode(.Paginated)
+        .build("openai")
+    assert m.title == GUARDIAN_THREAD_TITLE
+    assert m.name == .Some(GUARDIAN_THREAD_TITLE)
+    assert m.preview == .Some(GUARDIAN_THREAD_PREVIEW)
+
+    let normal_src = codex_protocol.SessionSource.Cli
+    assert !is_guardian_review_source(normal_src)
+    let m2 = ThreadMetadataBuilder.new(tid, "/tmp/n.jsonl", 1700000000000i64, normal_src).build("openai")
+    let um_event = codex_protocol.UserMessageEvent {
+        message: "hello world",
+        images: .Some([]),
+        image_details: [],
+        file_id_details: [],
+        image_order: [],
+        local_images: [],
+        local_image_details: [],
+        audio_order: [],
+        local_audio: [],
+        text_elements: [],
+    }
+    let item = codex_history.RolloutItem.EventMsg {
+        event: .UserMessage(move um_event),
+        metadata: .None,
+    }
+    assert rollout_item_affects_thread_metadata(item)
+    apply_rollout_item(mut m2, item, "openai")
+    assert m2.title == "hello world"
+    assert m2.preview == .Some("hello world")
+    assert m2.first_user_message == .Some("hello world")
+
+    let other = m2.clone()
+    other.tokens_used = 99i64
+    other.title = "renamed"
+    let diffs = m2.diff_fields(other)
+    assert diffs.len() == 2
+    assert diffs[0] == "title"
+    assert diffs[1] == "tokens_used"
+}
+
+test "init and all 64 state migrations are idempotent" {
+    provide { std.sys.Host, std.Log.Null } {
+        let tmp = std.testing.TempDir.new()?
+        defer std.testing.TempDir.close(move tmp) catch { _ => {} }
+        let cfg = make_test_config(tmp.path())?
+        let rt = StateRuntime.init(cfg.share(), "openai")?
+        defer StateRuntime.close(move rt)
+        let rows = rt.pool.query_rows("SELECT COUNT(*) AS c FROM _sqlx_migrations;")?
+        assert row_i64(rows[0], "c")? == 64i64
+        let rt2 = StateRuntime.init(cfg.share(), "openai")?
+        defer StateRuntime.close(move rt2)
+        let rows2 = rt2.pool.query_rows("SELECT COUNT(*) AS c FROM _sqlx_migrations;")?
+        assert row_i64(rows2[0], "c")? == 64i64
+        let ic = sqlite_integrity_check(cfg, cfg.state_db_path(), .None)?
+        assert ic == .Complete(["ok"])
+    }
+}
+
+test "backfill lifecycle, lease claim, checkpoint, and completion" {
+    provide { std.sys.Host, std.Log.Null } {
+        let tmp = std.testing.TempDir.new()?
+        defer std.testing.TempDir.close(move tmp) catch { _ => {} }
+        let cfg = make_test_config(tmp.path())?
+        let rt = StateRuntime.init(cfg, "openai")?
+        defer StateRuntime.close(move rt)
+        let initial = rt.get_backfill_state()?
+        assert initial.status == .Pending
+        assert initial.last_watermark is .None
+        assert rt.try_claim_backfill(3600i64)?
+        assert !rt.try_claim_backfill(3600i64)?
+        rt.checkpoint_backfill("sessions/2027/01/01/a.jsonl")?
+        let running = rt.get_backfill_state()?
+        assert running.status == .Running
+        assert running.last_watermark == .Some("sessions/2027/01/01/a.jsonl")
+        rt.mark_backfill_complete(.Some("sessions/2027/01/02/b.jsonl"))?
+        let done = rt.get_backfill_state()?
+        assert done.status == .Complete
+        assert done.last_watermark == .Some("sessions/2027/01/02/b.jsonl")
+        assert done.last_success_at_secs is .Some(_)
+        assert !rt.try_claim_backfill(3600i64)?
+    }
+}
+
+test "threads CRUD, filtering, search, pagination, archive, and audit" {
+    provide { std.sys.Host, std.Log.Null } {
+        let tmp = std.testing.TempDir.new()?
+        defer std.testing.TempDir.close(move tmp) catch { _ => {} }
+        let cfg = make_test_config(tmp.path())?
+        let rt = StateRuntime.init(cfg.share(), "openai")?
+        defer StateRuntime.close(move rt)
+        let t1 = codex_protocol.ThreadId.from_u128(0u64, 101u64)
+        let t2 = codex_protocol.ThreadId.from_u128(0u64, 102u64)
+        let t3 = codex_protocol.ThreadId.from_u128(0u64, 103u64)
+        rt.upsert_thread(make_thread_meta(t1, 1700000001000i64, "Alpha task", .Some("alpha preview"), .Cli))?
+        rt.upsert_thread(make_thread_meta(t2, 1700000002000i64, "Beta task", .Some("beta preview"), .VSCode))?
+        rt.upsert_thread(make_thread_meta(t3, 1700000003000i64, "Gamma task", .Some("gamma preview"), .Cli))?
+
+        let got = rt.get_thread(t2)?
+        assert got is .Some(_)
+        let batch = rt.get_threads([t1, t3])?
+        assert batch.len() == 2
+
+        let page1 = rt.list_threads(2, ThreadFilterOptions {
+            allowed_sources: ["cli", "vscode"],
+            sort_key: .CreatedAt,
+            sort_direction: .Desc,
+        })?
+        assert page1.items.len() == 2
+        assert page1.items[0].id == t3
+        assert page1.items[1].id == t2
+        assert page1.next_anchor is .Some(_)
+
+        let page2 = rt.list_threads(2, ThreadFilterOptions {
+            allowed_sources: ["cli", "vscode"],
+            anchor: page1.next_anchor,
+            sort_key: .CreatedAt,
+            sort_direction: .Desc,
+        })?
+        assert page2.items.len() == 1
+        assert page2.items[0].id == t1
+        assert page2.next_anchor is .None
+
+        let search_page = rt.list_threads(10, ThreadFilterOptions {
+            search_term: .Some("Beta"),
+            sort_key: .UpdatedAt,
+            sort_direction: .Desc,
+        })?
+        assert search_page.items.len() == 1
+        assert search_page.items[0].id == t2
+
+        rt.mark_archived(t1, "/tmp/archived-101.jsonl", 1700000010000i64)?
+        let audit_rows = read_thread_state_audit_rows(cfg.share())?
+        assert audit_rows.len() == 3
+        let rollout_paths = read_thread_rollout_paths(cfg)?
+        assert rollout_paths.len() == 3
+    }
+}
+
+test "spawn edges and relation queries" {
+    provide { std.sys.Host, std.Log.Null } {
+        let tmp = std.testing.TempDir.new()?
+        defer std.testing.TempDir.close(move tmp) catch { _ => {} }
+        let cfg = make_test_config(tmp.path())?
+        let rt = StateRuntime.init(cfg, "openai")?
+        defer StateRuntime.close(move rt)
+        let root = codex_protocol.ThreadId.from_u128(0u64, 1u64)
+        let child1 = codex_protocol.ThreadId.from_u128(0u64, 2u64)
+        let grand1 = codex_protocol.ThreadId.from_u128(0u64, 3u64)
+        rt.upsert_thread(make_thread_meta(root, 1700000001000i64, "root", .Some("root"), .Cli))?
+        rt.upsert_thread(make_thread_meta(child1, 1700000002000i64, "child1", .Some("child1"), .Cli))?
+        rt.upsert_thread(make_thread_meta(grand1, 1700000003000i64, "grand1", .Some("grand1"), .Cli))?
+        rt.upsert_thread_spawn_edge(root, child1, .Open)?
+        rt.upsert_thread_spawn_edge(child1, grand1, .Open)?
+
+        let kids = rt.list_thread_spawn_children(root)?
+        assert kids.len() == 1 && kids[0] == child1
+        let descs = rt.list_thread_spawn_descendants(root)?
+        assert descs.len() == 2 && descs[0] == child1 && descs[1] == grand1
+
+        rt.set_thread_spawn_edge_status(grand1, .Closed)?
+        let open_descs = rt.list_thread_spawn_descendants_with_status(root, .Open)?
+        assert open_descs.len() == 1 && open_descs[0] == child1
+
+        let rel_page = rt.list_threads_by_relation(10, .DescendantsOf(root), ThreadFilterOptions.default())?
+        assert rel_page.items.len() == 2
+        assert rel_page.parent_thread_ids.get(grand1)? == child1
+    }
+}
+
+test "thread sections CRUD and sparse ordering" {
+    provide { std.sys.Host, std.Log.Null } {
+        let tmp = std.testing.TempDir.new()?
+        defer std.testing.TempDir.close(move tmp) catch { _ => {} }
+        let cfg = make_test_config(tmp.path())?
+        let rt = StateRuntime.init(cfg, "openai")?
+        defer StateRuntime.close(move rt)
+        let sec = rt.create_thread_section("Work", .Some(ThreadSectionAppearance { icon: .Some("briefcase"), color: .Some("blue") }))?
+        let fetched = rt.get_thread_section(sec.id)?
+        assert fetched == .Some(sec.clone())
+        let renamed = rt.rename_thread_section(sec.id, "Deep Work", .None)?
+        assert renamed is .Some(_)
+
+        assert (try rt.rename_thread_section(PINNED_THREAD_SECTION_ID, "Other", .None)) is .Err(_)
+        assert (try rt.delete_thread_section(PINNED_THREAD_SECTION_ID)) is .Err(_)
+
+        let t1 = codex_protocol.ThreadId.from_u128(0u64, 201u64)
+        let t2 = codex_protocol.ThreadId.from_u128(0u64, 202u64)
+        rt.upsert_thread(make_thread_meta(t1, 1700000001000i64, "t1", .Some("p1"), .Cli))?
+        rt.upsert_thread(make_thread_meta(t2, 1700000002000i64, "t2", .Some("p2"), .Cli))?
+        assert rt.move_thread_to_section(t1, .Some(sec.id.clone()), .None)?
+        assert rt.move_thread_to_section(t2, .Some(sec.id.clone()), .Some(t1))?
+        let ord = rt.get_thread_section_ordering([t1, t2])?
+        assert ord.len() == 2
+        assert rt.delete_thread_section(sec.id)?
+    }
+}
+
+test "projects CRUD, idempotency, move, and cursor pagination" {
+    provide { std.sys.Host, std.Log.Null } {
+        let tmp = std.testing.TempDir.new()?
+        defer std.testing.TempDir.close(move tmp) catch { _ => {} }
+        let cfg = make_test_config(tmp.path())?
+        let rt = StateRuntime.init(cfg, "openai")?
+        defer StateRuntime.close(move rt)
+        let meta = Map.new<str, str>()
+        meta.insert("env", "prod")
+        let c1 = rt.create_project("Proj A", [ProjectRoot { path: "/a" }], meta.clone(), [], "idem-1")?
+        assert c1.created
+        let c1_dup = rt.create_project("Proj A dup", [], Map.new<str, str>(), [], "idem-1")?
+        assert !c1_dup.created && c1_dup.project.id == c1.project.id
+
+        let c2 = rt.create_project("Proj B", [ProjectRoot { path: "/b" }], Map.new<str, str>(), [], "idem-2")?
+        assert c2.created
+        assert rt.move_project(c2.project.id, .Some(c1.project.id.clone()))? == .Some(true)
+
+        let page1 = rt.list_projects(.None, 1, .Position, .Asc)?
+        assert page1.projects.len() == 1 && page1.projects[0].id == c2.project.id
+        assert page1.next_cursor is .Some(_)
+        let page2 = rt.list_projects(page1.next_cursor, 1, .Position, .Asc)?
+        assert page2.projects.len() == 1 && page2.projects[0].id == c1.project.id
+        assert page2.next_cursor is .None
+
+        let deleted = rt.delete_project(c1.project.id)?
+        assert deleted is .Some(_)
+    }
+}
+
+test "thread goals and token budget accounting" {
+    provide { std.sys.Host, std.Log.Null } {
+        let tmp = std.testing.TempDir.new()?
+        defer std.testing.TempDir.close(move tmp) catch { _ => {} }
+        let cfg = make_test_config(tmp.path())?
+        let rt = StateRuntime.init(cfg, "openai")?
+        defer StateRuntime.close(move rt)
+        let tid = codex_protocol.ThreadId.from_u128(0u64, 301u64)
+        let goals = rt.thread_goals()
+        let created = goals.replace_thread_goal(tid, "ship parity", .Active, .Some(1000i64))?
+        assert created.status == .Active
+        let acc1 = goals.account_thread_goal_usage(tid, 10i64, 600i64, .ActiveOnly, .Some(created.goal_id.clone()))?
+        assert acc1 is .Updated(_)
+        let acc2 = goals.account_thread_goal_usage(tid, 5i64, 500i64, .ActiveOnly, .Some(created.goal_id.clone()))?
+        let .Updated(g2) = acc2 else { assert false; return }
+        assert g2.status == .BudgetLimited
+        assert g2.tokens_used == 1100i64
+        assert g2.time_used_seconds == 15i64
+        let deleted = goals.delete_thread_goal(tid)?
+        assert deleted is .Some(_)
+    }
+}
+
+test "memories stage1 and phase2 consolidation pipeline" {
+    provide { std.sys.Host, std.Log.Null } {
+        let tmp = std.testing.TempDir.new()?
+        defer std.testing.TempDir.close(move tmp) catch { _ => {} }
+        let cfg = make_test_config(tmp.path())?
+        let rt = StateRuntime.init(cfg, "openai")?
+        defer StateRuntime.close(move rt)
+        let tid = codex_protocol.ThreadId.from_u128(0u64, 401u64)
+        let wid = codex_protocol.ThreadId.from_u128(0u64, 402u64)
+        let now_ms = now_epoch_millis()
+        rt.upsert_thread(make_thread_meta(tid, now_ms, "mem thread", .Some("mem preview"), .Cli))?
+
+        let mem = rt.memories()
+        let claim = mem.try_claim_stage1_job(tid, wid, now_epoch_secs(), 600i64, 4)?
+        let .Claimed { ownership_token } = claim else { assert false; return }
+        assert mem.mark_stage1_job_succeeded(tid, ownership_token, now_epoch_secs(), "raw mem", "summary", .Some("slug-1"))?
+
+        let outputs = mem.list_stage1_outputs_for_global(10)?
+        assert outputs.len() == 1 && outputs[0].raw_memory == "raw mem"
+        assert mem.record_stage1_output_usage([tid])? == 1u64
+
+        let p2_claim = mem.try_claim_global_phase2_job(wid, 600i64)?
+        let .Claimed { ownership_token: p2_tok, .. } = p2_claim else { assert false; return }
+        assert mem.heartbeat_global_phase2_job(p2_tok, 900i64)?
+        assert mem.mark_global_phase2_job_succeeded(p2_tok, 100i64, outputs.view_of())?
+        assert mem.max_consolidated_thread_count()? == 1u32
+        mem.clear_memory_data()?
+        assert mem.max_consolidated_thread_count()? == 0u32
+    }
+}
+
+test "queue store enqueue, reorder, update, and delete" {
+    provide { std.sys.Host, std.Log.Null } {
+        let tmp = std.testing.TempDir.new()?
+        defer std.testing.TempDir.close(move tmp) catch { _ => {} }
+        let cfg = make_test_config(tmp.path())?
+        let rt = StateRuntime.init(cfg, "openai")?
+        defer StateRuntime.close(move rt)
+        let tid = codex_protocol.ThreadId.from_u128(0u64, 501u64)
+        let q = rt.thread_queue()
+        let a = q.enqueue(tid, "{\"msg\":\"first\"}")?
+        let b = q.enqueue(tid, "{\"msg\":\"second\"}")?
+        let page = q.list_page(tid, 0, 10)?
+        assert page.len() == 2 && page[0].id == a.id && page[1].id == b.id
+
+        q.reorder(tid, [b.id.clone(), a.id.clone()])?
+        let page2 = q.list_page(tid, 0, 10)?
+        assert page2[0].id == b.id && page2[1].id == a.id
+
+        let updated = q.update(tid, a.id, "{\"msg\":\"first-edited\"}")?
+        assert updated is .Some(_)
+        assert q.delete(tid, b.id)?
+        assert q.list_page(tid, 0, 10)?.len() == 1
+    }
+}
+
+test "thread attachments add, idempotent dedup, copy, and remove" {
+    provide { std.sys.Host, std.Log.Null } {
+        let tmp = std.testing.TempDir.new()?
+        defer std.testing.TempDir.close(move tmp) catch { _ => {} }
+        let cfg = make_test_config(tmp.path())?
+        let rt = StateRuntime.init(cfg, "openai")?
+        defer StateRuntime.close(move rt)
+        let t1 = codex_protocol.ThreadId.from_u128(0u64, 601u64)
+        let t2 = codex_protocol.ThreadId.from_u128(0u64, 602u64)
+        rt.upsert_thread(make_thread_meta(t1, 1700000001000i64, "t1", .Some("p1"), .Cli))?
+        rt.upsert_thread(make_thread_meta(t2, 1700000002000i64, "t2", .Some("p2"), .Cli))?
+        let payload = std.json.Value.parse("{\"url\":\"https://example.com\"}") catch { _ => std.json.Value.Null }
+        let r1 = rt.add_thread_attachment(t1, "file", "k1", payload.clone())?
+        assert r1 is .Created(_)
+        let r2 = rt.add_thread_attachment(t1, "file", "k1", payload.clone())?
+        assert r2 is .Existing(_)
+        rt.copy_thread_attachments(t1, t2)?
+        let owners = rt.list_thread_attachment_threads("file", "k1", .All, .None, 10)?
+        assert owners.threads.len() == 2
+        let rem = rt.remove_thread_attachment(t1, "file", "k1")?
+        assert rem is .Removed(_)
+    }
+}
+
+test "thread read state optimistic concurrency" {
+    provide { std.sys.Host, std.Log.Null } {
+        let tmp = std.testing.TempDir.new()?
+        defer std.testing.TempDir.close(move tmp) catch { _ => {} }
+        let cfg = make_test_config(tmp.path())?
+        let rt = StateRuntime.init(cfg, "openai")?
+        defer StateRuntime.close(move rt)
+        let tid = codex_protocol.ThreadId.from_u128(0u64, 701u64)
+        rt.upsert_thread(make_thread_meta(tid, 1700000001000i64, "t", .Some("p"), .Cli))?
+        let s0 = rt.thread_read_states([tid])?
+        let rs0 = s0.get(tid)?
+        assert rs0.first_unread_turn is .None
+        assert rt.publish_thread_attention(tid, "turn-1")?
+        assert !rt.publish_thread_attention(tid, "turn-1")?
+        let conflict = rt.update_thread_read_state(tid, rs0.revision, .Read)?
+        let .Conflict(current) = conflict else { assert false; return }
+        assert current.first_unread_turn == .Some("turn-1")
+        let applied = rt.update_thread_read_state(tid, current.revision, .Read)?
+        let .Applied(after) = applied else { assert false; return }
+        assert after.first_unread_turn is .None
+    }
+}
+
+test "logs insert, filter query, max_log_id, and feedback logs" {
+    provide { std.sys.Host, std.Log.Null } {
+        let tmp = std.testing.TempDir.new()?
+        defer std.testing.TempDir.close(move tmp) catch { _ => {} }
+        let cfg = make_test_config(tmp.path())?
+        let rt = StateRuntime.init(cfg, "openai")?
+        defer StateRuntime.close(move rt)
+        let e1 = LogEntry {
+            ts: 1700000000i64,
+            ts_nanos: 123456000i64,
+            level: "INFO",
+            target: "codex_core",
+            message: .Some("hello log"),
+            thread_id: .Some("thread-1"),
+            process_uuid: .Some("proc-1"),
+        }
+        let e2 = LogEntry {
+            ts: 1700000001i64,
+            ts_nanos: 0i64,
+            level: "ERROR",
+            target: "codex_core",
+            message: .Some("boom error"),
+            thread_id: .Some("thread-1"),
+            process_uuid: .Some("proc-1"),
+        }
+        rt.insert_logs([move e1, move e2])?
+        let rows = rt.query_logs(LogQuery {
+            levels_upper: ["ERROR"],
+            thread_ids: ["thread-1"],
+        })?
+        assert rows.len() == 1 && rows[0].message == .Some("boom error")
+        assert rt.max_log_id(LogQuery.default())? == 2i64
+        let fb = rt.query_feedback_logs("thread-1")?
+        let fb_str = std.bytes.to_str(fb.view_of()) catch { _ => "" }
+        assert fb_str.contains("hello log") && fb_str.contains("boom error")
+    }
+}
+
+test "rollout images store, blake3 verify, and delete" {
+    provide { std.sys.Host, std.Log.Null } {
+        let tmp = std.testing.TempDir.new()?
+        defer std.testing.TempDir.close(move tmp) catch { _ => {} }
+        let cfg = make_test_config(tmp.path())?
+        let db = RolloutImageDb.create(tmp.path(), cfg.share())?
+        let tid = codex_protocol.ThreadId.from_u128(0u64, 801u64)
+        let sid = codex_protocol.SessionId.from_thread(tid)
+        let owner = RolloutImageOwner.new(sid, tid)
+        let payload: [u8; 4] = [137u8, 80u8, 78u8, 71u8]
+        let digest = bytes_to_hex_lower(std.hash.blake3(payload))
+        let w = db.start_write(owner)
+        w.store(digest, payload)
+        w.commit()?
+        assert has_thread_images(tmp.path(), [tid])?
+        let loaded = db.load(owner, digest, 1024)?
+        assert loaded.len() == 4 && loaded[0] == 137u8
+        assert db.delete_thread_images([tid])?
+        assert !has_thread_images(tmp.path(), [tid])?
+    }
+}
+
+test "remote control, rollout migration, imports, and guardian feedback" {
+    provide { std.sys.Host, std.Log.Null } {
+        let tmp = std.testing.TempDir.new()?
+        defer std.testing.TempDir.close(move tmp) catch { _ => {} }
+        let cfg = make_test_config(tmp.path())?
+        let rt = StateRuntime.init(cfg, "openai")?
+        defer StateRuntime.close(move rt)
+
+        let rec = RemoteControlEnrollmentRecord {
+            websocket_url: "wss://example.com/rc",
+            account_id: "acct-1",
+            app_server_client_name: .Some("desktop"),
+            server_id: "srv-1",
+            environment_id: "env-1",
+            server_name: "my-mac",
+            remote_control_enabled: .Some(true),
+        }
+        rt.upsert_remote_control_enrollment(rec.clone())?
+        assert rt.get_remote_control_enrollment("wss://example.com/rc", "acct-1", .Some("desktop"))? == .Some(rec)
+        assert rt.set_remote_control_enabled("wss://example.com/rc", "acct-1", .Some("desktop"), false)? == 1u64
+        assert rt.delete_remote_control_enrollment("wss://example.com/rc", "acct-1", .Some("desktop"))? == 1u64
+
+        rt.advance_rollout_migration_state("mig-1", .Some(RolloutMigrationCursor { thread_created_at: 200i64, thread_id: "b" }))?
+        rt.advance_rollout_migration_state("mig-1", .Some(RolloutMigrationCursor { thread_created_at: 100i64, thread_id: "a" }))?
+        let ms = rt.get_rollout_migration_state("mig-1")?
+        assert ms == .Some(RolloutMigrationState { last_checked_thread: .Some(RolloutMigrationCursor { thread_created_at: 200i64, thread_id: "b" }) })
+
+        rt.record_external_agent_config_import_completed(
+            "imp-1",
+            .Some("claude"),
+            [ExternalAgentConfigImportSuccessRecord { item_type: "mcp", title: .Some("gh") }],
+            [],
+        )?
+        let hist = rt.external_agent_config_import_history_records()?
+        assert hist.len() == 1 && hist[0].import_id == "imp-1"
+
+        let tid = codex_protocol.ThreadId.from_u128(0u64, 901u64)
+        rt.upsert_thread(make_thread_meta(tid, 1700000001000i64, "g", .Some("p"), .Cli))?
+        let gr = GuardianReviewRecord.new(tid, [1u8, 2u8, 3u8])?
+        rt.record_guardian_review_failure(gr)?
+        let list = rt.list_guardian_review_records()?
+        assert list.len() == 1 && list[0].record.len() == 3
+    }
+}
+
+test "session model IDs and thread history DB" {
+    provide { std.sys.Host, std.Log.Null } {
+        let tmp = std.testing.TempDir.new()?
+        defer std.testing.TempDir.close(move tmp) catch { _ => {} }
+        let cfg = make_test_config(tmp.path())?
+        let rt = StateRuntime.init(cfg.share(), "openai")?
+        defer StateRuntime.close(move rt)
+        let sid = codex_protocol.SessionId.from_thread(codex_protocol.ThreadId.from_u128(0u64, 950u64))
+        let mapping = SessionModelIdMapping.new(sid, .Ok(.Sqlite(rt.share()))).start_short_environment_ids()?
+        defer SessionModelIdMapping.close(move mapping)
+        assert mapping.short_environment_ids()
+        assert mapping.has_stored_environment_ids()?
+        let env_key = codex_utils_model_facing_id.RegisteredEnvironmentId.new("exec-1")
+        let assigned = mapping.get_or_assign_environment(env_key.clone())?
+        mapping.validate_environment_id(env_key, assigned)?
+
+        let hist_db = ThreadHistoryDb.open(cfg)?
+        let cnt_row = hist_db.pool.query_one("SELECT COUNT(*) AS c FROM _sqlx_migrations;")?
+        assert row_i64(cnt_row, "c")? == 11i64
+    }
+}
+
+test "recovery error classification, backup, and NFS WAL-to-DELETE migration" {
+    provide { std.sys.Host, std.Log.Null } {
+        assert sqlite_error_detail_is_lock("database is locked")
+        assert sqlite_error_detail_is_lock("Database is Busy")
+        assert !sqlite_error_detail_is_lock("constraint failed")
+        assert sqlite_error_detail_is_full("database or disk is full")
+        assert sqlite_error_detail_is_full("SQLITE_FULL (code: 13)")
+        assert classify_sqlite_code("5") == "busy"
+        assert classify_sqlite_code("2067") == "constraint"
+
+        let tmp = std.testing.TempDir.new()?
+        defer std.testing.TempDir.close(move tmp) catch { _ => {} }
+        let db_path = std.path.join(tmp.path(), "state_5.sqlite")
+        std.sys.Fs.write(db_path, b"corrupt garbage bytes") catch { _ => { fail state_err("write failed") } }
+        let backups = backup_runtime_db_for_fresh_start(db_path)?
+        assert backups.len() == 1
+        assert !path_exists(db_path)
+        assert path_exists(backups[0].backup_path)
+
+        let cfg = make_test_config(tmp.path())?
+        let rt = StateRuntime.init(cfg.share(), "openai")?
+        defer StateRuntime.close(move rt)
+        let state_path = cfg.state_db_path()
+        assert NfsDbMigration.needs_migration(state_path)?
+        let mig = NfsDbMigration.lock(tmp.path())?
+        let outcome = mig.migrate(state_path, tmp.path())?
+        assert outcome is .Migrated { .. }
+        assert !NfsDbMigration.needs_migration(state_path)?
+    }
+}
+
+test "log_db layer filters sqlx targets and flushes queued entries" {
+    provide { std.sys.Host, std.Log.Null } {
+        let tmp = std.testing.TempDir.new()?
+        defer std.testing.TempDir.close(move tmp) catch { _ => {} }
+        let cfg = make_test_config(tmp.path())?
+        let rt = StateRuntime.init(cfg, "openai")?
+        defer StateRuntime.close(move rt)
+        let rt_for_layer = rt.share()
+        let layer = LogDbLayer.start(move rt_for_layer)?
+        defer LogDbLayer.close(move layer)
+        let dropped = layer.enqueue(LogEntry {
+            ts: 1700000000i64,
+            ts_nanos: 0i64,
+            level: "DEBUG",
+            target: "sqlx::query",
+            message: .Some("ignore me"),
+        })
+        assert !dropped
+        let kept = layer.enqueue(LogEntry {
+            ts: 1700000005i64,
+            ts_nanos: 0i64,
+            level: "INFO",
+            target: "codex_state",
+            message: .Some("flushed entry"),
+            thread_id: .Some("t-layer"),
+        })
+        assert kept
+        layer.flush()
+        assert !layer.has_write_failure()
+        let rows = rt.query_logs(LogQuery { thread_ids: ["t-layer"] })?
+        assert rows.len() == 1 && rows[0].message == .Some("flushed entry")
+    }
+}

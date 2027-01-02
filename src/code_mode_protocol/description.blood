@@ -1,0 +1,794 @@
+// Composes Code Mode descriptions, retaining runtime-owned tool declarations.
+
+priv const MAX_JS_SAFE_INTEGER: u64 = 9007199254740991
+priv const MAX_MIXED_MODE_DECLARATION_BYTES: u64 = 64000
+priv const OMITTED_EXEC_TOOLS_GUIDANCE: str = "Check `ALL_TOOLS` for the signatures and instructions of exec-only tools omitted here."
+priv const DEFERRED_NESTED_TOOLS_GUIDANCE: str = "Some deferred nested tools may be omitted from this description. They are still available on the global `tools` object and listed in `ALL_TOOLS`.\nTo find one, filter `ALL_TOOLS` by `name` and `description`.\n\nTool availability can change between calls."
+pub const TOOL_SEARCH_GUIDANCE: str = "Use `await tools.tool_search({query: \"...\", limit: 8})` for BM25-ranked discovery of deferred tools (up to `limit` matches; 8 by default). It returns `{tools: [{name, description}]}` with callable names and full TypeScript declarations. Print results with `text()` and inspect unfamiliar declarations before calling `tools[result.name](arguments)` in a later execution."
+priv const LEGACY_IMAGE_HELPER_DESCRIPTION: str = "`image(imageUrlOrItem: string | { image_url: string; detail?: \"auto\" | \"low\" | \"high\" | \"original\" | null } | ImageContent, detail?: \"auto\" | \"low\" | \"high\" | \"original\" | null)`: Appends an image item. `image_url` should be a base64-encoded `data:` URL. To forward an MCP tool image, pass an individual `ImageContent` block from `result.content`, for example `image(result.content[0])`. MCP image blocks may request detail with `_meta: { \"codex/imageDetail\": \"original\" }`. When provided, the second `detail` argument overrides any detail embedded in the first argument."
+priv const UNIFIED_IMAGE_HELPER_DESCRIPTION: str = "`image(imageUrlOrItem: string | { image_url: string } | ImageContent)`: Appends an image item. `image_url` should be a base64-encoded `data:` URL. To forward an MCP tool image, pass an individual `ImageContent` block from `result.content`, for example `image(result.content[0])`."
+priv const EXEC_DESCRIPTION_INTRO: str = "Run JavaScript code to orchestrate/compose tool calls\n- Evaluates the provided JavaScript code in a fresh V8 isolate as an async module.\n- All nested tools are available on the global `tools` object, for example `await tools.exec_command(...)`. Tool names are exposed as normalized JavaScript identifiers, for example `await tools.mcp__ologs__get_profile(...)`."
+priv const LEGACY_NESTED_TOOL_TYPES: str = "- Nested tool methods take either a string or an object as their input argument.\n- Nested tools return either an object or a string, based on the description."
+priv const SIGNATURE_NESTED_TOOL_TYPES: str = "- Nested tools take a string or an object. Each tool’s signature shows its argument and return types."
+priv const EXEC_DESCRIPTION_BODY_TEMPLATE: str = "- Runs raw JavaScript -- no Node, no file system, no network access, no console.\n- Accepts raw JavaScript source text, not JSON, quoted strings, or markdown code fences.\n- You may optionally start the tool input with a first-line pragma like `// @exec: {\"yield_time_ms\": 10000, \"max_output_tokens\": 1000}`.\n- `yield_time_ms` asks `exec` to yield early if the script is still running. Defaults to {{ default_exec_yield_time_ms }} ms.\n- `max_output_tokens` sets the token budget for direct `exec` results. Defaults to 10000 tokens.\n- When the JS code is fully evaluated, the isolate's lifetime ends and unawaited promises are silently discarded."
+priv const EXEC_HELPERS_TEMPLATE: str = "- Global helpers:\n- `exit()`: Immediately ends the current script successfully (like an early return from the top level).\n- `text(value: string | number | boolean | undefined | null)`: Appends a text item. Non-string values are stringified with `JSON.stringify(...)` when possible.\n- {{ image_helper }}\n- `audio(audioUrlOrItem: string | { audio_url: string } | AudioContent)`: Appends an audio item. `audio_url` should be a base64-encoded `data:` URL. To forward an MCP tool audio block, pass an individual `AudioContent` block from `result.content`, for example `audio(result.content[0])`.\n- `generatedImage(result: { image_url: string; output_hint?: string })`: Appends an image-generation result and its optional output hint. HTTP(S) URLs are not supported.\n- `store(key: string, value: any)`: stores a serializable value under a string key for later `exec` calls in the same session.\n- `load(key: string)`: returns the stored value for a string key, or `undefined` if it is missing.\n- `notify(value: string | number | boolean | undefined | null)`: immediately injects an extra `custom_tool_call_output` for the current `exec` call. Values are stringified like `text(...)`.\n- `setTimeout(callback: () => void, delayMs?: number)`: schedules a callback to run later and returns a timeout id. Pending timeouts do not keep `exec` alive by themselves; await an explicit promise if you need to wait for one.\n- `clearTimeout(timeoutId?: number)`: cancels a timeout created by `setTimeout`."
+priv const LEGACY_ALL_TOOLS: str = "- `ALL_TOOLS`: metadata for the enabled nested tools as `{ name, description }` entries."
+priv const SIGNATURE_ALL_TOOLS: str = "- `ALL_TOOLS`: metadata for the enabled nested tools as `{ name, description, signature }` entries."
+priv const EXEC_YIELD_CONTROL_GUIDANCE: str = "- `yield_control()`: yields the accumulated output to the model immediately while the script keeps running."
+priv const WAIT_DESCRIPTION_TEMPLATE: str = "- Use `wait` only after `exec` returns `Script running with cell ID ...`.\n- `cell_id` identifies the running `exec` cell to resume.\n- `yield_time_ms` controls how long to wait for more output before yielding again. Defaults to 10000 ms.\n- `max_tokens` limits how much new output this wait call returns. Defaults to 10000 tokens.\n- `terminate: true` stops the running cell; false or omitted waits for output.\n- `wait` returns only the new output since the last yield, or the final completion or termination result for that cell.\n- If the cell is still running, `wait` may yield again with the same `cell_id`.\n- If the cell has already finished, `wait` returns the completed result and closes the cell."
+priv const MCP_TYPESCRIPT_PREAMBLE: str = "type Role = \"user\" | \"assistant\";\ntype MetaObject = Record<string, unknown>;\ntype Annotations = {\n  audience?: Role[];\n  priority?: number;\n  lastModified?: string;\n};\ntype Icon = {\n  src: string;\n  mimeType?: string;\n  sizes?: string[];\n  theme?: \"light\" | \"dark\";\n};\ntype TextResourceContents = {\n  uri: string;\n  mimeType?: string;\n  _meta?: MetaObject;\n  text: string;\n};\ntype BlobResourceContents = {\n  uri: string;\n  mimeType?: string;\n  _meta?: MetaObject;\n  blob: string;\n};\ntype TextContent = {\n  type: \"text\";\n  text: string;\n  annotations?: Annotations;\n  _meta?: MetaObject;\n};\ntype ImageContent = {\n  type: \"image\";\n  data: string;\n  mimeType: string;\n  annotations?: Annotations;\n  _meta?: MetaObject;\n};\ntype AudioContent = {\n  type: \"audio\";\n  data: string;\n  mimeType: string;\n  annotations?: Annotations;\n  _meta?: MetaObject;\n};\ntype ResourceLink = {\n  icons?: Icon[];\n  name: string;\n  title?: string;\n  uri: string;\n  description?: string;\n  mimeType?: string;\n  annotations?: Annotations;\n  size?: number;\n  _meta?: MetaObject;\n  type: \"resource_link\";\n};\ntype EmbeddedResource = {\n  type: \"resource\";\n  resource: TextResourceContents | BlobResourceContents;\n  annotations?: Annotations;\n  _meta?: MetaObject;\n};\ntype ContentBlock =\n  | TextContent\n  | ImageContent\n  | AudioContent\n  | ResourceLink\n  | EmbeddedResource;\ntype CallToolResult<TStructured = { [key: string]: unknown }> = {\n  _meta?: MetaObject;\n  content: ContentBlock[];\n  isError?: boolean;\n  structuredContent?: TStructured;\n  [key: string]: unknown;\n};"
+priv const DECLARATION_HEADER: str = "\n\nexec tool declaration:\n```ts\ndeclare const tools: "
+
+pub const CODE_MODE_PRAGMA_PREFIX: str = "// @exec:"
+
+@derive(std.Eq, Copy)
+pub enum CodeModeToolKind {
+    Function,
+    Freeform,
+}
+
+impl std.Json for CodeModeToolKind {
+    fn to_json(x: Self, mut out: [u8], mut at: u64) {
+        match x {
+            .Function => "function".to_json(mut out, mut at),
+            .Freeform => "freeform".to_json(mut out, mut at),
+        }
+    }
+
+    fn from_json(bytes: [u8], mut at: u64) -> Self fails { std.json.Bad } {
+        CodeModeToolKind.from_json_at(bytes, mut at, 0)?
+    }
+
+    fn from_json_at(bytes: [u8], mut at: u64, depth: u64) -> Self fails { std.json.Bad } {
+        let s = std.Json.from_json_at<str>(bytes, mut at, depth)?
+        match s {
+            "function" => .Function,
+            "freeform" => .Freeform,
+            _ => fail wire_error(at, "CodeModeToolKind"),
+        }
+    }
+
+    fn absent() -> Self fails { std.json.Bad } {
+        fail wire_error(0, "CodeModeToolKind")
+    }
+}
+
+@derive(std.Eq)
+pub struct ToolDefinition {
+    pub name: str
+    pub tool_name: @codex-protocol@.ToolName
+    pub description: str
+    pub kind: CodeModeToolKind
+    pub signature: Option<str> = .None
+    pub input_schema: Option<std.json.Value> = .None
+    pub input_schema_max_bytes: Option<u64> = .None
+    pub output_schema: Option<std.json.Value> = .None
+}
+
+@derive(std.Json)
+priv struct IncomingToolDefinition {
+    name: str
+    tool_name: @codex-protocol@.ToolName
+    description: str
+    kind: CodeModeToolKind
+    @std.Json(default) signature: Option<str>
+    @std.Json(default) input_schema: Option<std.json.Value>
+    @std.Json(default) output_schema: Option<std.json.Value>
+}
+
+impl std.Json for ToolDefinition {
+    fn to_json(x: Self, mut out: [u8], mut at: u64) {
+        std.json.put(mut out, mut at, "{")
+        let comma = false
+        write_json_field("name", x.name, mut comma, mut out, mut at)
+        write_json_field("tool_name", x.tool_name, mut comma, mut out, mut at)
+        write_json_field("description", x.description, mut comma, mut out, mut at)
+        write_json_field("kind", x.kind, mut comma, mut out, mut at)
+        if x.signature is .Some(s) {
+            write_json_field("signature", s, mut comma, mut out, mut at)
+        }
+        write_json_field("input_schema", x.input_schema, mut comma, mut out, mut at)
+        write_json_field("output_schema", x.output_schema, mut comma, mut out, mut at)
+        std.json.put(mut out, mut at, "}")
+    }
+
+    fn from_json(bytes: [u8], mut at: u64) -> Self fails { std.json.Bad } {
+        ToolDefinition.from_json_at(bytes, mut at, 0)?
+    }
+
+    fn from_json_at(bytes: [u8], mut at: u64, depth: u64) -> Self fails { std.json.Bad } {
+        let raw = IncomingToolDefinition.from_json_at(bytes, mut at, depth)?
+        ToolDefinition {
+            name: move raw.name,
+            tool_name: move raw.tool_name,
+            description: move raw.description,
+            kind: raw.kind,
+            signature: move raw.signature,
+            input_schema: move raw.input_schema,
+            input_schema_max_bytes: .None,
+            output_schema: move raw.output_schema,
+        }
+    }
+
+    fn absent() -> Self fails { std.json.Bad } {
+        fail wire_error(0, "ToolDefinition")
+    }
+}
+
+pub fn ToolDefinition.shared_catalog(tools: [ToolDefinition]) -> Vec<ToolDefinition> {
+    let out = Vec.with_capacity<ToolDefinition>(tools.len)
+    for t in tools {
+        out.push(t.clone())
+    }
+    move out
+}
+
+@derive(std.Eq)
+pub struct ToolNamespaceDescription {
+    pub name: str
+    pub description: str
+}
+
+@derive(std.Eq)
+pub struct ExecDefinition {
+    pub key: str
+    pub description: str
+}
+
+@derive(std.Eq)
+pub struct ExecDefinitions {
+    pub entries: Vec<ExecDefinition> = Vec.new()
+    pub helper_signatures: str = ""
+}
+
+pub fn ExecDefinitions.default() -> ExecDefinitions {
+    ExecDefinitions { entries: Vec.new(), helper_signatures: "" }
+}
+
+@derive(std.Eq)
+pub struct ParsedExecSource {
+    pub code: str
+    pub yield_time_ms: Option<u64>
+    pub max_output_tokens: Option<u64>
+}
+
+priv fn parse_non_neg_u64_json(v: std.json.Value) -> Option<Option<u64>> {
+    match v {
+        .Null => .Some(.None),
+        .Number { value } => {
+            // Must be a non-negative integer (no '-', '.', 'e', 'E')
+            let txt = value.text
+            if txt.is_empty() { return .None }
+            for i in 0..txt.len() {
+                let b = txt.byte(i)
+                if b < 48 || b > 57 { return .None }
+            }
+            let n = std.text.parse_u64(txt) catch { _ => return .None }
+            .Some(.Some(n))
+        },
+        _ => .None,
+    }
+}
+
+pub fn parse_exec_source(input: str) -> Result<ParsedExecSource, str> {
+    if input.trim().is_empty() {
+        return .Err("exec expects raw JavaScript source text (non-empty). Provide JS only, optionally with first-line `// @exec: {\"yield_time_ms\": 10000, \"max_output_tokens\": 1000}`.")
+    }
+
+    let first_line: str = input.clone()
+    let rest: str = ""
+    let has_nl = false
+    for i in 0..input.len() {
+        if input.byte(i) == 10 {
+            first_line = input[0..i].clone()
+            rest = input[(i + 1)..input.len()].clone()
+            has_nl = true
+            break
+        }
+    }
+
+    let trimmed = first_line.trim_start()
+    if !trimmed.starts_with(CODE_MODE_PRAGMA_PREFIX) {
+        return .Ok(ParsedExecSource {
+            code: input.clone(),
+            yield_time_ms: .None,
+            max_output_tokens: .None,
+        })
+    }
+    let pragma = trimmed[CODE_MODE_PRAGMA_PREFIX.len()..trimmed.len()]
+
+    if !has_nl || rest.trim().is_empty() {
+        return .Err("exec pragma must be followed by JavaScript source on subsequent lines")
+    }
+
+    let directive = pragma.trim()
+    if directive.is_empty() {
+        return .Err("exec pragma must be a JSON object with supported fields `yield_time_ms` and `max_output_tokens`")
+    }
+
+    let value = std.json.Value.parse(directive) catch {
+        _ => return .Err("exec pragma must be valid JSON with supported fields `yield_time_ms` and `max_output_tokens`: invalid JSON")
+    }
+
+    let .Object { keys, values } = value else {
+        return .Err("exec pragma must be a JSON object with supported fields `yield_time_ms` and `max_output_tokens`")
+    }
+
+    let ks = std.buf.view_of(keys)
+    let vs = std.buf.view_of(values)
+    let yield_time_ms: Option<u64> = .None
+    let max_output_tokens: Option<u64> = .None
+
+    // Validate keys in sorted order to match serde_json::Map (BTreeMap) error order
+    let key_idx = Map.new<str, u64>()
+    for i in 0..ks.len {
+        key_idx.insert(ks[i].clone(), i)
+    }
+    let sorted_keys = Vec.new<str>()
+    for k in key_idx.keys_view() {
+        sorted_keys.push(k.clone())
+    }
+    sorted_keys.sort()
+
+    for i in 0..sorted_keys.len() {
+        let k = sorted_keys[i]
+        if k != "yield_time_ms" && k != "max_output_tokens" {
+            return .Err("exec pragma only supports `yield_time_ms` and `max_output_tokens`; got `$k`")
+        }
+    }
+
+    for i in 0..sorted_keys.len() {
+        let k = sorted_keys[i]
+        let .Some(idx) = key_idx.lookup(k) else { continue }
+        let v = vs[idx]
+        if k == "yield_time_ms" {
+            let .Some(parsed) = parse_non_neg_u64_json(v) else {
+                return .Err("exec pragma fields `yield_time_ms` and `max_output_tokens` must be non-negative safe integers: invalid type")
+            }
+            yield_time_ms = parsed
+        } else if k == "max_output_tokens" {
+            let .Some(parsed) = parse_non_neg_u64_json(v) else {
+                return .Err("exec pragma fields `yield_time_ms` and `max_output_tokens` must be non-negative safe integers: invalid type")
+            }
+            max_output_tokens = parsed
+        }
+    }
+
+    if yield_time_ms is .Some(yt) {
+        if yt > MAX_JS_SAFE_INTEGER {
+            return .Err("exec pragma field `yield_time_ms` must be a non-negative safe integer")
+        }
+    }
+    if max_output_tokens is .Some(mot) {
+        if mot > MAX_JS_SAFE_INTEGER {
+            return .Err("exec pragma field `max_output_tokens` must be a non-negative safe integer")
+        }
+    }
+
+    .Ok(ParsedExecSource {
+        code: move rest,
+        yield_time_ms,
+        max_output_tokens,
+    })
+}
+
+pub fn is_code_mode_nested_tool(tool_name: str) -> bool {
+    tool_name != PUBLIC_TOOL_NAME && tool_name != WAIT_TOOL_NAME
+}
+
+@derive(std.Eq, Copy)
+pub enum ImageDetailVisibility {
+    Visible,
+    Hidden,
+}
+
+@derive(std.Eq, Copy)
+pub enum DeferredToolDiscovery {
+    Catalog,
+    RankedSearch,
+}
+
+priv fn helper_signature(helper: str) -> Option<str> {
+    if !helper.starts_with("`") { return .None }
+    let rest = helper[1..helper.len()]
+    let idx = rest.find("`:") catch { _ => return .None }
+    .Some(rest[0..idx].clone())
+}
+
+priv fn saturating_sub_u64(a: u64, b: u64) -> u64 {
+    if b >= a { 0 } else { a - b }
+}
+
+pub fn build_exec_tool_description_and_definitions(
+    enabled_tools: [ToolDefinition],
+    _deferred_tools: [ToolDefinition],
+    namespace_descriptions: Map<str, ToolNamespaceDescription>,
+    default_exec_yield_time_ms: u64,
+    code_mode_only: bool,
+    image_detail_visibility: ImageDetailVisibility,
+    deferred_tool_discovery: DeferredToolDiscovery,
+    incremental_exec_enabled: bool,
+    catalog_format: ToolCatalogFormat,
+    composition: SchemaComposition,
+    messages: Option<@codex-protocol@.CodeModeToolMessages>,
+) -> (str, ExecDefinitions) {
+    let sections = Vec.new<str>()
+    let image_helper = match image_detail_visibility {
+        .Visible => LEGACY_IMAGE_HELPER_DESCRIPTION,
+        .Hidden => UNIFIED_IMAGE_HELPER_DESCRIPTION,
+    }
+    let nested_tool_types = match catalog_format {
+        .Legacy => LEGACY_NESTED_TOOL_TYPES,
+        .Structured => SIGNATURE_NESTED_TOOL_TYPES,
+    }
+    let all_tools = match catalog_format {
+        .Legacy => LEGACY_ALL_TOOLS,
+        .Structured => SIGNATURE_ALL_TOOLS,
+    }
+    let image_helper_placeholder = "{{ image_helper }}"
+    let yield_time = "$default_exec_yield_time_ms"
+
+    let description_override: Option<str> = match messages {
+        .Some(m) => match m.exec {
+            .Some(exec_msg) => exec_msg.description.clone(),
+            .None => .None,
+        },
+        .None => .None,
+    }
+
+    let definitions = ExecDefinitions.default()
+    if description_override is .Some(template) {
+        let rendered = template
+            .replace("{{ default_exec_yield_time_ms }}", yield_time)
+            .replace(image_helper_placeholder, image_helper)
+        if !rendered.is_empty() {
+            sections.push(move rendered)
+        }
+        if catalog_format == .Structured {
+            sections.push(all_tools.clone())
+        }
+        if incremental_exec_enabled && template.contains(image_helper_placeholder) {
+            definitions.helper_signatures = helper_signature(image_helper) ?? ""
+        }
+    } else {
+        let body = EXEC_DESCRIPTION_BODY_TEMPLATE
+            .replace("{{ default_exec_yield_time_ms }}", yield_time)
+            .replace(image_helper_placeholder, image_helper)
+        sections.push("$EXEC_DESCRIPTION_INTRO\n$nested_tool_types\n$body")
+        let helpers_rendered = EXEC_HELPERS_TEMPLATE
+            .replace("{{ default_exec_yield_time_ms }}", yield_time)
+            .replace(image_helper_placeholder, image_helper)
+        let helpers = "$helpers_rendered\n$all_tools\n$EXEC_YIELD_CONTROL_GUIDANCE"
+        if incremental_exec_enabled {
+            let sigs = Vec.new<str>()
+            let hlines = split_lines_raw(helpers)
+            for line in hlines.view_of() {
+                if line.starts_with("- ") {
+                    let tail = line[2..line.len()].clone()
+                    if helper_signature(tail) is .Some(sig) {
+                        sigs.push(move sig)
+                    }
+                }
+            }
+            definitions.helper_signatures = join_strs(sigs.view_of(), "\n")
+        }
+        sections.push(move helpers)
+    }
+
+    if incremental_exec_enabled && catalog_format == .Structured {
+        if !definitions.helper_signatures.is_empty() {
+            definitions.helper_signatures.push("\n")
+        }
+        definitions.helper_signatures.push("ALL_TOOLS:signature")
+    }
+
+    let default_guidance = match deferred_tool_discovery {
+        .RankedSearch => if !code_mode_only {
+            "$DEFERRED_NESTED_TOOLS_GUIDANCE\n\n$TOOL_SEARCH_GUIDANCE"
+        } else {
+            DEFERRED_NESTED_TOOLS_GUIDANCE.clone()
+        },
+        .Catalog => DEFERRED_NESTED_TOOLS_GUIDANCE.clone(),
+    }
+
+    let guidance_override: Option<str> = match messages {
+        .Some(m) => m.deferred_nested_tools_guidance.clone(),
+        .None => .None,
+    }
+    let guidance = guidance_override ?? default_guidance
+    if !guidance.is_empty() {
+        sections.push(move guidance)
+    }
+
+    if !code_mode_only && enabled_tools.len == 0 {
+        return (join_strs(sections.view_of(), "\n\n"), move definitions)
+    }
+
+    let preamble_override: Option<str> = match messages {
+        .Some(m) => m.mcp_typescript_preamble.clone(),
+        .None => .None,
+    }
+    let preamble = preamble_override ?? MCP_TYPESCRIPT_PREAMBLE.clone()
+    let shared_types: Option<str> = if !preamble.is_empty() {
+        .Some("Shared MCP Types:\n```ts\n$preamble\n```")
+    } else {
+        .None
+    }
+
+    let shared_len: u64 = match shared_types {
+        .Some(st) => st.len() + 2,
+        .None => 0,
+    }
+    let remaining_bytes = saturating_sub_u64(
+        saturating_sub_u64(MAX_MIXED_MODE_DECLARATION_BYTES, OMITTED_EXEC_TOOLS_GUIDANCE.len() + 2),
+        shared_len,
+    )
+    let omitted_tools = false
+    let nested_tool_sections = Vec.with_capacity<str>(enabled_tools.len)
+
+    if enabled_tools.len > 0 {
+        let current_namespace: Option<str> = .None
+        let seen_namespaces = Map.new<str, bool>()
+
+        for tool in enabled_tools {
+            let name = tool.name
+            let nested_description = render_code_mode_sample_for_definition(tool, composition)
+            let ns_desc_opt: Option<ToolNamespaceDescription> = match tool.tool_name.ns {
+                .Some(ns) => namespace_descriptions.lookup(ns),
+                .None => .None,
+            }
+            let next_namespace: Option<str> = match ns_desc_opt {
+                .Some(nd) => .Some(nd.name.clone()),
+                .None => .None,
+            }
+            let header: Option<str> = .None
+            if ns_desc_opt is .Some(nd) {
+                let nd_text = nd.description.trim()
+                if !nd_text.is_empty() {
+                    let is_new_seen = if incremental_exec_enabled {
+                        if seen_namespaces.contains(nd.name) {
+                            false
+                        } else {
+                            seen_namespaces.insert(nd.name.clone(), true)
+                            true
+                        }
+                    } else {
+                        false
+                    }
+                    let new_group = next_namespace != current_namespace
+                    if is_new_seen || new_group {
+                        let desc = "## ${nd.name}\n$nd_text"
+                        if is_new_seen {
+                            definitions.entries.push(ExecDefinition {
+                                key: "Namespace instructions: ${nd.name}",
+                                description: desc.clone(),
+                            })
+                        }
+                        if new_group {
+                            header = .Some(move desc)
+                        }
+                    }
+                }
+            }
+
+            let global_name = normalize_code_mode_identifier(name)
+            let trimmed_nested = nested_description.trim()
+            let heading = render_tool_heading(global_name, name)
+            let description = if trimmed_nested.is_empty() {
+                move heading
+            } else {
+                "$heading\n$trimmed_nested"
+            }
+
+            if !code_mode_only {
+                let header_bytes: u64 = match header {
+                    .Some(h) => h.len() + 2,
+                    .None => 0,
+                }
+                let bytes = header_bytes + description.len() + 2
+                if bytes > remaining_bytes {
+                    omitted_tools = true
+                    continue
+                }
+                remaining_bytes -= bytes
+            }
+
+            current_namespace = move next_namespace
+            if header is .Some(h) {
+                nested_tool_sections.push(move h)
+            }
+            if incremental_exec_enabled {
+                definitions.entries.push(ExecDefinition {
+                    key: "Tool: tools.$global_name",
+                    description: description.clone(),
+                })
+            }
+            nested_tool_sections.push(move description)
+        }
+    }
+
+    if omitted_tools {
+        sections.push(OMITTED_EXEC_TOOLS_GUIDANCE.clone())
+    }
+    if code_mode_only || !nested_tool_sections.is_empty() {
+        if shared_types is .Some(st) {
+            sections.push(move st)
+        }
+        for s in move nested_tool_sections {
+            sections.push(move s)
+        }
+    }
+
+    (join_strs(sections.view_of(), "\n\n"), move definitions)
+}
+
+pub fn build_wait_tool_description() -> str {
+    WAIT_DESCRIPTION_TEMPLATE.clone()
+}
+
+priv fn is_ascii_alpha(b: u8) -> bool {
+    (b >= 65 && b <= 90) || (b >= 97 && b <= 122)
+}
+
+priv fn is_ascii_alnum(b: u8) -> bool {
+    is_ascii_alpha(b) || (b >= 48 && b <= 57)
+}
+
+pub fn normalize_code_mode_identifier(tool_key: str) -> str {
+    if tool_key.is_empty() {
+        return "_"
+    }
+    let b = std.text.Builder.with_capacity(tool_key.len())
+    let i: u64 = 0
+    let char_idx: u64 = 0
+    while i < tool_key.len() {
+        let byte = tool_key.byte(i)
+        let clen = utf8_char_len(byte)
+        if clen == 1 {
+            let valid = if char_idx == 0 {
+                byte == 95 || byte == 36 || is_ascii_alpha(byte)
+            } else {
+                byte == 95 || byte == 36 || is_ascii_alnum(byte)
+            }
+            if valid {
+                b.push_byte(byte)
+            } else {
+                b.push_byte(95)
+            }
+        } else {
+            // Non-ASCII character is not ASCII alpha/alnum
+            b.push_byte(95)
+        }
+        i += clen
+        char_idx += 1
+    }
+    let out = b.finish()
+    if out.is_empty() { "_" } else { move out }
+}
+
+pub fn augment_tool_definition(
+    move definition: ToolDefinition,
+    composition: SchemaComposition,
+) -> ToolDefinition {
+    let def = move definition
+    if def.name != PUBLIC_TOOL_NAME {
+        def.description = render_code_mode_sample_for_definition(def, composition)
+    }
+    move def
+}
+
+@derive(std.Eq)
+pub struct EnabledToolMetadata {
+    pub signature: Option<str> = .None
+    pub tool_name: @codex-protocol@.ToolName
+    pub global_name: str
+    pub namespace_instructions: Option<str> = .None
+    pub description: str
+    pub kind: CodeModeToolKind
+}
+
+impl std.Json for EnabledToolMetadata {
+    fn to_json(x: Self, mut out: [u8], mut at: u64) {
+        std.json.put(mut out, mut at, "{")
+        let comma = false
+        if x.signature is .Some(s) {
+            write_json_field("signature", s, mut comma, mut out, mut at)
+        }
+        write_json_field("tool_name", x.tool_name, mut comma, mut out, mut at)
+        write_json_field("global_name", x.global_name, mut comma, mut out, mut at)
+        write_json_field("description", x.description, mut comma, mut out, mut at)
+        write_json_field("kind", x.kind, mut comma, mut out, mut at)
+        std.json.put(mut out, mut at, "}")
+    }
+
+    fn from_json(bytes: [u8], mut at: u64) -> Self fails { std.json.Bad } {
+        fail wire_error(at, "EnabledToolMetadata")
+    }
+
+    fn from_json_at(bytes: [u8], mut at: u64, depth: u64) -> Self fails { std.json.Bad } {
+        fail wire_error(at, "EnabledToolMetadata")
+    }
+
+    fn absent() -> Self fails { std.json.Bad } {
+        fail wire_error(0, "EnabledToolMetadata")
+    }
+}
+
+pub fn EnabledToolMetadata.shared_catalog(move tools: Vec<EnabledToolMetadata>) -> Vec<EnabledToolMetadata> {
+    move tools
+}
+
+pub fn enabled_tool_metadata(definition: ToolDefinition) -> EnabledToolMetadata {
+    EnabledToolMetadata {
+        tool_name: definition.tool_name.clone(),
+        global_name: normalize_code_mode_identifier(definition.name),
+        description: definition.description.clone(),
+        namespace_instructions: .None,
+        kind: definition.kind,
+        signature: definition.signature.clone(),
+    }
+}
+
+pub fn render_code_mode_sample(
+    description: str,
+    tool_name: str,
+    input_name: str,
+    input_type: str,
+    output_type: str,
+) -> str {
+    let signature = render_method_signature(tool_name, input_name, input_type, output_type)
+    render_description_with_signature(description, signature)
+}
+
+priv fn render_code_mode_sample_for_definition(
+    definition: ToolDefinition,
+    composition: SchemaComposition,
+) -> str {
+    let signature = render_code_mode_signature(definition, composition)
+    render_description_with_signature(definition.description, signature)
+}
+
+pub fn split_tool_declaration(description: str, signature: Option<str>) -> (str, str) {
+    if signature is .None {
+        let offset = description.rfind(DECLARATION_HEADER) catch { _ => return (description.clone(), "") }
+        return (description[0..offset].clone(), description[offset..description.len()].clone())
+    }
+    (description.clone(), "")
+}
+
+pub fn description_with_instructions(
+    description: str,
+    signature: Option<str>,
+    instructions: str,
+) -> str {
+    let (text, declaration) = split_tool_declaration(description, signature)
+    "$text\n\n$instructions$declaration"
+}
+
+priv fn render_description_with_signature(description: str, signature: str) -> str {
+    "$description$DECLARATION_HEADER{ $signature };\n```"
+}
+
+pub fn render_code_mode_signature(
+    definition: ToolDefinition,
+    composition: SchemaComposition,
+) -> str {
+    let input_name = match definition.kind {
+        .Function => "args",
+        .Freeform => "input",
+    }
+    let input_type = match definition.kind {
+        .Function => match definition.input_schema {
+            .Some(schema) => render_json_schema_to_typescript_with_budget(
+                schema,
+                definition.input_schema_max_bytes ?? DEFAULT_INPUT_SCHEMA_MAX_BYTES,
+                composition,
+                true,
+            ),
+            .None => "unknown",
+        },
+        .Freeform => "string",
+    }
+
+    let output_type = match mcp_structured_content_schema(definition.output_schema) {
+        .Some(sc_schema) => {
+            let sc_type = render_json_schema_to_typescript_with_budget(
+                sc_schema,
+                DEFAULT_INPUT_SCHEMA_MAX_BYTES,
+                composition,
+                false,
+            )
+            if sc_type == "unknown" {
+                "CallToolResult"
+            } else {
+                "CallToolResult<$sc_type>"
+            }
+        },
+        .None => match definition.output_schema {
+            .Some(schema) => render_json_schema_to_typescript_with_budget(
+                schema,
+                DEFAULT_INPUT_SCHEMA_MAX_BYTES,
+                composition,
+                false,
+            ),
+            .None => "unknown",
+        },
+    }
+    render_method_signature(definition.name, input_name, input_type, output_type)
+}
+
+priv fn render_method_signature(
+    tool_name: str,
+    input_name: str,
+    input_type: str,
+    output_type: str,
+) -> str {
+    let norm = normalize_code_mode_identifier(tool_name)
+    "$norm($input_name: $input_type): Promise<$output_type>;"
+}
+
+priv fn render_tool_heading(global_name: str, raw_name: str) -> str {
+    if global_name == raw_name {
+        "### `$global_name`"
+    } else {
+        "### `$global_name` (`$raw_name`)"
+    }
+}
+
+priv fn mcp_structured_content_schema(output_schema: Option<std.json.Value>) -> Option<std.json.Value> {
+    let .Some(os) = output_schema else { return .None }
+    let .Some(props) = os.get_view("properties") else { return .None }
+    if !props.is_object() { return .None }
+
+    let .Some(content_schema) = props.get_view("content") else { return .None }
+    if !content_schema.is_object() { return .None }
+    let content_type: Option<str> = match content_schema.get_view("type") {
+        .Some(v) => v.as_str(),
+        .None => Option.None,
+    }
+    if content_type != .Some("array") { return .None }
+
+    let items_ok = match content_schema.get_view("items") {
+        .Some(items) => if items.is_object() {
+            match items.get_view("type") {
+                .Some(t) => t.as_str() == .Some("object"),
+                .None => false,
+            }
+        } else {
+            false
+        },
+        .None => false,
+    }
+    if !items_ok { return .None }
+
+    let is_error_ok = match props.get_view("isError") {
+        .Some(s) => if s.is_object() {
+            match s.get_view("type") {
+                .Some(t) => t.as_str() == .Some("boolean"),
+                .None => false,
+            }
+        } else {
+            false
+        },
+        .None => false,
+    }
+    if !is_error_ok { return .None }
+
+    let meta_ok = match props.get_view("_meta") {
+        .Some(s) => if s.is_object() {
+            match s.get_view("type") {
+                .Some(t) => t.as_str() == .Some("object"),
+                .None => false,
+            }
+        } else {
+            false
+        },
+        .None => false,
+    }
+    if !meta_ok { return .None }
+
+    match props.get_view("structuredContent") {
+        .Some(sc) => .Some(sc.to_owned()),
+        .None => .Some(std.json.Value.Bool { value: true }),
+    }
+}

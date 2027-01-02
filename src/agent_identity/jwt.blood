@@ -1,0 +1,175 @@
+
+priv const AGENT_IDENTITY_JWT_AUDIENCE: str = "codex-app-server"
+priv const AGENT_IDENTITY_JWT_ISSUER: str = "https://chatgpt.com/codex-backend/agent-identity"
+priv const JWT_EXP_LEEWAY_SECS: u64 = 60
+
+/// Single JSON Web Key entry (supports RSA keys for RS256 verification).
+@derive(std.Eq, std.Json)
+pub struct Jwk {
+    pub kty: str
+    @std.Json(omit_empty)
+    pub kid: Option<str> = .None
+    @std.Json(rename: "use", omit_empty)
+    pub key_use: Option<str> = .None
+    @std.Json(omit_empty)
+    pub alg: Option<str> = .None
+    @std.Json(omit_empty)
+    pub n: Option<str> = .None
+    @std.Json(omit_empty)
+    pub e: Option<str> = .None
+}
+
+/// JSON Web Key Set returned by the Agent Identity JWKS endpoint.
+@derive(std.Eq, std.Json)
+pub struct JwkSet {
+    pub keys: Vec<Jwk>
+}
+
+pub fn JwkSet.find(set: JwkSet, kid: str) -> Option<Jwk> {
+    for k in set.keys {
+        if k.kid is .Some(id) && id == kid {
+            return .Some(k.clone())
+        }
+    }
+    .None
+}
+
+/// Claims carried by an Agent Identity JWT.
+@derive(std.Eq, std.Json)
+pub struct AgentIdentityJwtClaims {
+    pub iss: str
+    pub aud: str
+    pub iat: u64
+    pub exp: u64
+    pub agent_runtime_id: str
+    pub agent_private_key: str
+    pub account_id: str
+    pub chatgpt_user_id: str
+    @std.Json(omit_empty)
+    pub email: Option<str> = .None
+    pub plan_type: @codex-protocol@.AuthPlanType
+    pub chatgpt_account_is_fedramp: bool
+}
+
+@derive(std.Json)
+priv struct JwtHeader {
+    pub alg: str
+    @std.Json(omit_empty)
+    pub kid: Option<str> = .None
+}
+
+priv struct JwtParts {
+    header_b64: str
+    payload_b64: str
+    sig_b64: str
+}
+
+priv fn split_jwt(jwt: str) -> JwtParts fails { AgentIdentityError } {
+    let first = jwt.find(".") catch { _ => fail .Message("invalid agent identity JWT format") }
+    let rest1 = jwt[first + 1..jwt.len()]
+    let second_rel = rest1.find(".") catch { _ => fail .Message("invalid agent identity JWT format") }
+    let second = first + 1 + second_rel
+    let h = jwt[0..first]
+    let p = jwt[first + 1..second]
+    let s = jwt[second + 1..jwt.len()]
+    if h.is_empty() || p.is_empty() || s.is_empty() || s.contains(".") {
+        fail .Message("invalid agent identity JWT format")
+    }
+    JwtParts {
+        header_b64: h.clone(),
+        payload_b64: p.clone(),
+        sig_b64: s.clone(),
+    }
+}
+
+priv fn decode_b64url_nopad(s: str, context: str) -> Vec<u8> fails { AgentIdentityError } {
+    std.enc.base64_decode_vec(std.bytes.of_str(s), .UrlNoPad) catch {
+        _ => fail .Message(context.clone())
+    }
+}
+
+priv fn decode_agent_identity_jwt_payload(jwt: str) -> AgentIdentityJwtClaims fails { AgentIdentityError } {
+    let parts = split_jwt(jwt)?
+    let payload_bytes = decode_b64url_nopad(parts.payload_b64, "agent identity JWT payload is not valid base64url")?
+    let payload_str = std.text.from_utf8(payload_bytes) catch {
+        _ => fail .Message("agent identity JWT payload is not valid JSON")
+    }
+    std.json.decode<AgentIdentityJwtClaims>(payload_str) catch {
+        _ => fail .Message("agent identity JWT payload is not valid JSON")
+    }
+}
+
+/// Decodes and optionally verifies an Agent Identity JWT at a caller-supplied UNIX timestamp (seconds).
+pub fn decode_agent_identity_jwt_at(
+    jwt: str,
+    jwks: Option<JwkSet>,
+    now_secs: u64,
+) -> AgentIdentityJwtClaims fails { AgentIdentityError } {
+    let .Some(key_set) = jwks else {
+        return decode_agent_identity_jwt_payload(jwt)?
+    }
+    let parts = split_jwt(jwt)?
+    let header_bytes = decode_b64url_nopad(parts.header_b64, "failed to decode agent identity JWT header")?
+    let header_str = std.text.from_utf8(header_bytes) catch {
+        _ => fail .Message("failed to decode agent identity JWT header")
+    }
+    let header = std.json.decode<JwtHeader>(header_str) catch {
+        _ => fail .Message("failed to decode agent identity JWT header")
+    }
+    if header.alg != "RS256" {
+        fail .Message("failed to verify agent identity JWT: unsupported algorithm")
+    }
+    let .Some(kid) = header.kid else {
+        fail .Message("agent identity JWT header does not include a kid")
+    }
+    let .Some(jwk) = key_set.find(kid) else {
+        fail .Message("agent identity JWT kid $kid is not trusted")
+    }
+    if jwk.kty != "RSA" {
+        fail .Message("failed to build JWT decoding key")
+    }
+    let .Some(n_b64) = jwk.n else { fail .Message("failed to build JWT decoding key") }
+    let .Some(e_b64) = jwk.e else { fail .Message("failed to build JWT decoding key") }
+    let n_bytes = decode_b64url_nopad(n_b64, "failed to build JWT decoding key")?
+    let e_bytes = decode_b64url_nopad(e_b64, "failed to build JWT decoding key")?
+    let sig_bytes = decode_b64url_nopad(parts.sig_b64, "failed to verify agent identity JWT")?
+
+    let signing_input = "${parts.header_b64}.${parts.payload_b64}"
+    let digest = std.crypto.sha256(std.bytes.of_str(signing_input))
+    if !rsa_pkcs1_v15_sha256_verify(n_bytes, e_bytes, sig_bytes, digest) {
+        fail .Message("failed to verify agent identity JWT")
+    }
+
+    let payload_bytes = decode_b64url_nopad(parts.payload_b64, "agent identity JWT payload is not valid base64url")?
+    let payload_str = std.text.from_utf8(payload_bytes) catch {
+        _ => fail .Message("agent identity JWT payload is not valid JSON")
+    }
+    let claims = std.json.decode<AgentIdentityJwtClaims>(payload_str) catch {
+        _ => fail .Message("agent identity JWT payload is not valid JSON")
+    }
+    if claims.iss != AGENT_IDENTITY_JWT_ISSUER || claims.aud != AGENT_IDENTITY_JWT_AUDIENCE {
+        fail .Message("failed to verify agent identity JWT")
+    }
+    // Matches jsonwebtoken Validation::new(Algorithm::RS256) default leeway = 60s:
+    // expired when now - leeway >= exp (i.e. now >= exp + 60, saturating).
+    if now_secs >= claims.exp && (now_secs - claims.exp) >= JWT_EXP_LEEWAY_SECS {
+        fail .Message("failed to verify agent identity JWT: expired")
+    }
+    move claims
+}
+
+/// Decodes and optionally verifies an Agent Identity JWT using the current wall clock.
+pub fn decode_agent_identity_jwt(
+    jwt: str,
+    jwks: Option<JwkSet>,
+) -> AgentIdentityJwtClaims needs { std.sys.Clock } fails { AgentIdentityError } {
+    let wall_ns = std.sys.Clock.wall().ns
+    let now_secs: u64 = if wall_ns > 0 { (wall_ns / 1000000000i64).to_u64() } else { 0u64 }
+    decode_agent_identity_jwt_at(jwt, jwks, now_secs)?
+}
+
+priv fn utc_rfc3339_secs_now() -> str needs { std.sys.Clock } {
+    let wall_ns = std.sys.Clock.wall().ns
+    let secs = wall_ns / 1000000000i64
+    std.time.format_rfc3339(std.time.Timestamp { ns: secs * 1000000000i64 })
+}

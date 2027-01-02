@@ -1,0 +1,309 @@
+// Shell detection, user shell lookup, and startup scripts.
+
+@derive(std.Eq, Copy)
+pub enum ShellType {
+    Zsh,
+    Bash,
+    PowerShell,
+    Sh,
+    Cmd,
+}
+
+pub fn ShellType.name(s: ShellType) -> str {
+    match s {
+        .Zsh => "zsh",
+        .Bash => "bash",
+        .PowerShell => "powershell",
+        .Sh => "sh",
+        .Cmd => "cmd",
+    }
+}
+
+impl std.Json for ShellType {
+    fn to_json(x: Self, mut out: [u8], mut at: u64) {
+        let tag = match x {
+            .Zsh => "Zsh",
+            .Bash => "Bash",
+            .PowerShell => "PowerShell",
+            .Sh => "Sh",
+            .Cmd => "Cmd",
+        }
+        tag.to_json(mut out, mut at)
+    }
+
+    fn from_json(bytes: [u8], mut at: u64) -> Self fails { std.json.Bad } {
+        ShellType.from_json_at(bytes, mut at, 0)?
+    }
+
+    fn from_json_at(bytes: [u8], mut at: u64, depth: u64) -> Self fails { std.json.Bad } {
+        let s = std.Json.from_json_at<str>(bytes, mut at, depth)?
+        match s {
+            "Zsh" => .Zsh,
+            "Bash" => .Bash,
+            "PowerShell" => .PowerShell,
+            "Sh" => .Sh,
+            "Cmd" => .Cmd,
+            _ => fail wire_error(at, "ShellType"),
+        }
+    }
+
+    fn absent() -> Self fails { std.json.Bad } {
+        fail wire_error(0, "ShellType")
+    }
+}
+
+@derive(std.Eq, std.Json)
+pub struct DetectedShell {
+    pub shell_type: ShellType
+    pub shell_path: str
+}
+
+pub fn DetectedShell.name(s: DetectedShell) -> str {
+    s.shell_type.name()
+}
+
+/// Load the interactive configuration used by snapshot capture in a login shell.
+pub fn shell_startup_script(shell_type: ShellType) -> str {
+    match shell_type {
+        .Zsh => r##"if [[ -n "${ZDOTDIR-}" ]]; then
+  rc="$ZDOTDIR/.zshrc"
+elif [[ -n "${HOME-}" ]]; then
+  rc="$HOME/.zshrc"
+else
+  rc=
+fi
+[[ -r "$rc" ]] && . "$rc"
+"##.clone(),
+        .Bash => r##"if [ -z "${BASH_ENV-}" ] && [ -n "${HOME-}" ] && [ -r "$HOME/.bashrc" ]; then
+  . "$HOME/.bashrc"
+fi
+"##.clone(),
+        .Sh | .PowerShell | .Cmd => "",
+    }
+}
+
+// Match Rust std::path::Path::file_stem on POSIX (split on '/').
+priv fn posix_file_name(path: str) -> Option<str> {
+    // Trim trailing '/'
+    let end = path.len()
+    while end > 0 && path.byte(end - 1) == 47 {
+        end -= 1
+    }
+    if end == 0 { return .None }
+    let start = end
+    while start > 0 && path.byte(start - 1) != 47 {
+        start -= 1
+    }
+    let name = path[start..end]
+    if name == "." || name == ".." { return .None }
+    .Some(name.clone())
+}
+
+priv fn posix_file_stem(path: str) -> Option<str> {
+    let .Some(name) = posix_file_name(path) else { return .None }
+    // Find last '.' that is not at index 0
+    let dot: Option<u64> = .None
+    let i = name.len()
+    while i > 1 {
+        i -= 1
+        if name.byte(i) == 46 {
+            dot = .Some(i)
+            break
+        }
+    }
+    match dot {
+        .Some(idx) => .Some(name[0..idx].clone()),
+        .None => .Some(move name),
+    }
+}
+
+pub fn detect_shell_type(shell_path: str) -> Option<ShellType> {
+    match shell_path {
+        "zsh" => .Some(.Zsh),
+        "sh" => .Some(.Sh),
+        "cmd" => .Some(.Cmd),
+        "bash" => .Some(.Bash),
+        "pwsh" => .Some(.PowerShell),
+        "powershell" => .Some(.PowerShell),
+        _ => {
+            let .Some(stem) = posix_file_stem(shell_path) else { return .None }
+            if stem != shell_path {
+                return detect_shell_type(stem)
+            }
+            .None
+        },
+    }
+}
+
+priv fn current_uid_str() -> Option<str> needs { std.sys.Fs } {
+    let raw = std.sys.Fs.read_text("/proc/self/status") catch { _ => return .None }
+    for line in std.text.lines(raw) {
+        if line.starts_with("Uid:") {
+            let parts = split_whitespace_vec(line)
+            if parts.len() >= 2 {
+                return .Some(parts[1].clone())
+            }
+        }
+    }
+    .None
+}
+
+priv fn lookup_passwd_field(field_index: u64) -> Option<str> needs { std.sys.Fs } {
+    let .Some(uid) = current_uid_str() else { return .None }
+    let passwd = std.sys.Fs.read_text("/etc/passwd") catch { _ => return .None }
+    for line in std.text.lines(passwd) {
+        if line.is_empty() || line.starts_with("#") { continue }
+        // Format: name:pw:uid:gid:gecos:home:shell
+        let fields = Vec.new<str>()
+        let start: u64 = 0
+        for i in 0..line.len() {
+            if line.byte(i) == 58 {
+                fields.push(line[start..i].clone())
+                start = i + 1
+            }
+        }
+        fields.push(line[start..line.len()].clone())
+        if fields.len() > field_index && fields.len() >= 3 && fields[2] == uid {
+            return .Some(fields[field_index].clone())
+        }
+    }
+    .None
+}
+
+priv fn get_user_shell_path() -> Option<str> needs { std.sys.Fs } {
+    lookup_passwd_field(6)
+}
+
+/// Read the current account's home directory without consulting the environment.
+pub fn get_user_home_path() -> Option<str> needs { std.sys.Fs } {
+    let .Some(dir) = lookup_passwd_field(5) else { return .None }
+    if dir.is_empty() { return .None }
+    .Some(move dir)
+}
+
+priv fn file_exists(path: str) -> Option<str> needs { std.sys.Fs } {
+    let meta = std.sys.Fs.stat_follow_os(std.path.OsPath.from_str(path)) catch { _ => return .None }
+    if meta.kind == .File { .Some(path.clone()) } else { .None }
+}
+
+priv fn is_executable_file(path: str) -> bool needs { std.sys.Fs } {
+    let meta = std.sys.Fs.stat_follow_os(std.path.OsPath.from_str(path)) catch { _ => return false }
+    if meta.kind != .File { return false }
+    (meta.mode & 0o111u16) != 0u16
+}
+
+pub fn which_binary(binary_name: str) -> Option<str> needs { std.sys.Env, std.sys.Fs } {
+    if binary_name.is_empty() { return .None }
+    if binary_name.contains("/") {
+        if is_executable_file(binary_name) {
+            return .Some(binary_name.clone())
+        }
+        return .None
+    }
+    let .Some(path_env) = std.sys.Env.var("PATH") else { return .None }
+    let start: u64 = 0
+    loop {
+        let end = start
+        while end < path_env.len() && path_env.byte(end) != 58 {
+            end += 1
+        }
+        let dir = if end == start { "." } else { path_env[start..end] }
+        let candidate = if dir.ends_with("/") {
+            "$dir$binary_name"
+        } else {
+            "$dir/$binary_name"
+        }
+        if is_executable_file(candidate) {
+            return .Some(move candidate)
+        }
+        if end >= path_env.len() { break }
+        start = end + 1
+    }
+    .None
+}
+
+priv fn get_shell_path(shell_type: ShellType, binary_name: str, fallback_paths: [str]) -> Option<str>
+    needs { std.sys.Env, std.sys.Fs }
+{
+    if get_user_shell_path() is .Some(default_path) {
+        if detect_shell_type(default_path) == .Some(shell_type) && file_exists(default_path) is .Some(_) {
+            return .Some(move default_path)
+        }
+    }
+    if which_binary(binary_name) is .Some(found) {
+        return .Some(move found)
+    }
+    for fb in fallback_paths {
+        if file_exists(fb) is .Some(found) {
+            return .Some(move found)
+        }
+    }
+    .None
+}
+
+pub fn get_shell(shell_type: ShellType) -> Option<DetectedShell> needs { std.sys.Env, std.sys.Fs } {
+    match shell_type {
+        .Zsh => match get_shell_path(.Zsh, "zsh", ["/bin/zsh"]) {
+            .Some(p) => .Some(DetectedShell { shell_type: .Zsh, shell_path: move p }),
+            .None => .None,
+        },
+        .Bash => match get_shell_path(.Bash, "bash", ["/bin/bash", "/usr/bin/bash"]) {
+            .Some(p) => .Some(DetectedShell { shell_type: .Bash, shell_path: move p }),
+            .None => .None,
+        },
+        .Sh => match get_shell_path(.Sh, "sh", ["/bin/sh"]) {
+            .Some(p) => .Some(DetectedShell { shell_type: .Sh, shell_path: move p }),
+            .None => .None,
+        },
+        .PowerShell => {
+            let p = match get_shell_path(.PowerShell, "pwsh", ["/usr/local/bin/pwsh"]) {
+                .Some(found) => Option.Some(move found),
+                .None => get_shell_path(.PowerShell, "powershell", []),
+            }
+            match move p {
+                .Some(path) => .Some(DetectedShell { shell_type: .PowerShell, shell_path: move path }),
+                .None => .None,
+            }
+        },
+        .Cmd => match get_shell_path(.Cmd, "cmd", []) {
+            .Some(p) => .Some(DetectedShell { shell_type: .Cmd, shell_path: move p }),
+            .None => .None,
+        },
+    }
+}
+
+pub fn fallback_powershell_shell_for_windows_sandbox(_shell_path: str) -> Option<DetectedShell> {
+    // Non-Windows platforms always return None.
+    .None
+}
+
+pub fn ultimate_fallback_shell() -> DetectedShell {
+    DetectedShell { shell_type: .Sh, shell_path: "/bin/sh" }
+}
+
+pub fn get_shell_by_model_provided_path(shell_path: str) -> DetectedShell needs { std.sys.Env, std.sys.Fs } {
+    if detect_shell_type(shell_path) is .Some(st) {
+        if get_shell(st) is .Some(ds) {
+            return move ds
+        }
+    }
+    ultimate_fallback_shell()
+}
+
+pub fn default_user_shell() -> DetectedShell needs { std.sys.Env, std.sys.Fs } {
+    let path = get_user_shell_path()
+    default_user_shell_from_path(path)
+}
+
+pub fn default_user_shell_from_path(user_shell_path: Option<str>) -> DetectedShell needs { std.sys.Env, std.sys.Fs } {
+    if user_shell_path is .Some(shell) {
+        if detect_shell_type(shell) is .Some(st) {
+            if get_shell(st) is .Some(ds) {
+                return move ds
+            }
+        }
+    }
+    if get_shell(.Bash) is .Some(ds) { return move ds }
+    if get_shell(.Zsh) is .Some(ds) { return move ds }
+    ultimate_fallback_shell()
+}

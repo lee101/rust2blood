@@ -1,0 +1,143 @@
+
+pub const AUTHORIZATION_HEADER_NAME: str = "authorization"
+pub const REDACTED_HEADER_VALUE: str = "[REDACTED]"
+
+/// Returns true for `authorization` (case-insensitive) or any header name containing `cookie` (case-insensitive).
+pub fn should_redact_header(name: str) -> bool {
+    if std.text.eq_ignore_ascii_case(name, AUTHORIZATION_HEADER_NAME) {
+        return true
+    }
+    std.text.ascii_lower_str(name).contains("cookie")
+}
+
+@derive(std.Eq, std.Json)
+pub struct HeaderDump {
+    pub name: str
+    pub value: str
+}
+
+pub fn HeaderDump.from_pair(name: str, value: str) -> HeaderDump {
+    let val = if should_redact_header(name) { REDACTED_HEADER_VALUE } else { value.clone() }
+    HeaderDump { name: name.clone(), value: move val }
+}
+
+@derive(std.Json)
+pub struct RequestDump {
+    pub method: str
+    pub url: str
+    pub headers: Vec<HeaderDump>
+    pub body: std.json.Value
+}
+
+@derive(std.Json)
+pub struct ResponseDump {
+    pub status: u16
+    pub headers: Vec<HeaderDump>
+    pub body: std.json.Value
+}
+
+/// Parse body as JSON Value if valid JSON, otherwise fall back to lossy UTF-8 string Value.
+pub fn dump_body(body: [u8]) -> std.json.Value {
+    if (try std.json.Value.parse_bytes(body)) is .Ok(v) {
+        return move v
+    }
+    std.json.Value.Str { value: std.text.from_utf8_lossy(body) }
+}
+
+pub fn format_request_dump_json(method: str, url: str, headers: [(str, str)], body: [u8]) -> str {
+    let dumped_headers = Vec.new<HeaderDump>()
+    for h in headers {
+        dumped_headers.push(HeaderDump.from_pair(h.0, h.1))
+    }
+    let req = RequestDump {
+        method: method.clone(),
+        url: url.clone(),
+        headers: move dumped_headers,
+        body: dump_body(body),
+    }
+    let pretty = std.json.encode_pretty(req)
+    pretty.push("\n")
+    move pretty
+}
+
+pub fn format_response_dump_json(status: u16, headers: [(str, str)], body: [u8]) -> str {
+    let dumped_headers = Vec.new<HeaderDump>()
+    for h in headers {
+        dumped_headers.push(HeaderDump.from_pair(h.0, h.1))
+    }
+    let resp = ResponseDump {
+        status,
+        headers: move dumped_headers,
+        body: dump_body(body),
+    }
+    let pretty = std.json.encode_pretty(resp)
+    pretty.push("\n")
+    move pretty
+}
+
+priv fn pad_sequence6(seq: u64) -> str {
+    let raw = "$seq"
+    if raw.len() >= 6 { return move raw }
+    let out = ""
+    let pad = 6 - raw.len()
+    for _ in 0u64..pad { out.push("0") }
+    out.push(raw)
+    move out
+}
+
+pub struct ExchangeDumper {
+    priv dump_dir: str
+    priv next_sequence: std.sync.Shared<std.sync.Atomic<u64>>
+}
+
+pub struct ExchangeDump {
+    pub response_path: str
+}
+
+pub fn ExchangeDumper.new(dump_dir: str) -> ExchangeDumper needs { std.sys.Fs } fails { ProxyError } {
+    std.sys.Fs.make_dir_all(dump_dir) catch { err => fail .Io(err.path.clone()) }
+    ExchangeDumper {
+        dump_dir: dump_dir.clone(),
+        next_sequence: std.sync.Shared.new_atomic(1u64),
+    }
+}
+
+pub fn ExchangeDumper.share(d: ExchangeDumper) -> ExchangeDumper {
+    ExchangeDumper { dump_dir: d.dump_dir.clone(), next_sequence: d.next_sequence.share() }
+}
+
+pub fn ExchangeDumper.close(move d: ExchangeDumper) {
+    std.sync.Shared.release_atomic(move d.next_sequence)
+}
+
+pub fn ExchangeDumper.dump_request(
+    d: ExchangeDumper,
+    method: str,
+    url: str,
+    headers: [(str, str)],
+    body: [u8],
+) -> ExchangeDump needs { std.sys.Fs, std.sys.Clock } fails { ProxyError } {
+    let seq = d.next_sequence.with { atom => atom.fetch_add(1u64, .Relaxed) }
+    let wall_ns = std.sys.Clock.wall().ns
+    let ts_ms: u64 = if wall_ns > 0 { (wall_ns / 1_000_000).to_u64() } else { 0 }
+    let prefix = "${pad_sequence6(seq)}-$ts_ms"
+    let request_path = std.path.join(d.dump_dir, "$prefix-request.json")
+    let response_path = std.path.join(d.dump_dir, "$prefix-response.json")
+    let json = format_request_dump_json(method, url, headers, body)
+    let bytes = Vec.new<u8>()
+    for i in 0u64..json.len() { bytes.push(json.byte(i)) }
+    std.sys.Fs.write(request_path, bytes) catch { err => fail .Io(err.path.clone()) }
+    ExchangeDump { response_path: move response_path }
+}
+
+pub fn ExchangeDump.write_response(
+    dump: ExchangeDump,
+    status: u16,
+    headers: [(str, str)],
+    body: [u8],
+) needs { std.sys.Fs } fails { ProxyError } {
+    let json = format_response_dump_json(status, headers, body)
+    let bytes = Vec.new<u8>()
+    for i in 0u64..json.len() { bytes.push(json.byte(i)) }
+    std.sys.Fs.write(dump.response_path, bytes) catch { err => fail .Io(err.path.clone()) }
+}

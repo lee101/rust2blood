@@ -1,0 +1,235 @@
+
+pub struct H2Tunnel {
+    priv wire: Wire
+    priv conn: http.H2Conn
+    priv in_buf: std.bytes.Bytes
+    priv in_at: u64
+    priv out_buf: std.bytes.Bytes
+}
+
+pub fn H2Tunnel.close(move h2: H2Tunnel) needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
+    let H2Tunnel { wire, in_buf, out_buf, .. } = move h2
+    in_buf.zeroize()
+    out_buf.zeroize()
+    Wire.close(move wire)
+}
+
+priv fn h2_stream_error() -> TunnelError {
+    // Peer-supplied GOAWAY debug text must not reach diagnostics.
+    .Transport("HTTP/2 CONNECT stream failed")
+}
+
+priv fn h2_flush(mut h2: H2Tunnel, until: u64) needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { TunnelError } {
+    if h2.out_buf.is_empty() { return }
+    h2.wire.write_all(h2.out_buf, until)?
+    h2.out_buf.clear()
+}
+
+priv fn h2_compact_in(mut h2: H2Tunnel) {
+    if h2.in_at == 0 { return }
+    if h2.in_at >= h2.in_buf.len() {
+        h2.in_buf.clear()
+        h2.in_at = 0
+        return
+    }
+    if h2.in_at >= 32768 {
+        h2.in_buf.consume(h2.in_at)
+        h2.in_at = 0
+    }
+}
+
+/// Perform HTTP/2 client preface + wait for peer SETTINGS before sending any credentials.
+pub fn H2Tunnel.handshake(move wire: Wire, until: u64) -> H2Tunnel
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { TunnelError } {
+    if wire.alpn() != .Some("h2") {
+        Wire.close(move wire)
+        fail .Transport("proxy did not negotiate HTTP/2")
+    }
+    let cfg = http.H2Config.streaming()
+    cfg.max_header_list = MAX_FIELD_SECTION_SIZE
+    cfg.initial_stream_window = 65_535
+    cfg.connection_window = 262_144
+    let out = std.bytes.Bytes.new()
+    let conn = http.H2Conn.open(.Client, cfg, mut out)
+    let h2 = H2Tunnel { wire: move wire, conn: move conn, in_buf: std.bytes.Bytes.new(), in_at: 0, out_buf: move out }
+    let flush_res = try h2_flush(mut h2, until)
+    if flush_res is .Err(e) { H2Tunnel.close(move h2); fail move e }
+    // Wait until the peer sends at least its initial SETTINGS frame so we know the H2 peer is live.
+    while h2.conn.frames_received() == 0 {
+        let n = h2.wire.read_some(mut h2.in_buf, 16384, until) catch { e => { H2Tunnel.close(move h2); fail move e } }
+        if n == 0 {
+            H2Tunnel.close(move h2)
+            fail .Transport("HTTP/2 proxy closed during setup")
+        }
+        let step = try h2.conn.receive_stream(h2.in_buf.view_of(), mut h2.in_at, mut h2.out_buf)
+        h2_compact_in(mut h2)
+        if step is .Err(_) { H2Tunnel.close(move h2); fail .Transport("HTTP/2 proxy closed during setup") }
+        let fl = try h2_flush(mut h2, until)
+        if fl is .Err(e) { H2Tunnel.close(move h2); fail move e }
+        if h2.conn.draining() {
+            H2Tunnel.close(move h2)
+            fail .Transport("HTTP/2 proxy closed during setup")
+        }
+    }
+    move h2
+}
+
+priv fn parse_h2_status(headers: Vec<http.H2Field>) -> Option<u16> {
+    for f in headers {
+        if f.named(":status") {
+            return http.h2.parse_status_bytes(f.value.view_of())
+        }
+    }
+    .None
+}
+
+priv fn find_h2_header(headers: Vec<http.H2Field>, name: str) -> Option<str> {
+    for f in headers {
+        if f.named(name) {
+            return .Some(std.text.from_utf8_lossy(f.value.view_of()))
+        }
+    }
+    .None
+}
+
+/// Send an HTTP/2 CONNECT request and verify 2xx admission.
+pub fn H2Tunnel.admit(mut h2: H2Tunnel, req: ConnectRequest, until: u64) -> u32
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { TunnelError } {
+    let fields = Vec.new<http.H2Field>()
+    fields.push(http.H2Field.new(b":method", b"CONNECT"))
+    fields.push(http.H2Field.new(b":authority", std.bytes.of_str(req.authority).view_of()))
+    for entry in req.headers {
+        let lower = std.text.ascii_lower_str(entry.name)
+        let f = http.H2Field.new(std.bytes.of_str(lower).view_of(), std.bytes.of_str(entry.value).view_of())
+        f.never_index = entry.sensitive
+        fields.push(move f)
+    }
+    let stream_id = h2.conn.open_stream(move fields, false, mut h2.out_buf) catch { _ => fail h2_stream_error() }
+    h2_flush(mut h2, until)?
+    loop {
+        if h2.in_at < h2.in_buf.len() {
+            let ev = h2.conn.receive_stream(h2.in_buf.view_of(), mut h2.in_at, mut h2.out_buf) catch { _ => fail h2_stream_error() }
+            h2_compact_in(mut h2)
+            h2_flush(mut h2, until)?
+            if ev is .Some(event) {
+                match move event {
+                    .Headers { stream, headers, .. } => {
+                        if stream != stream_id { continue }
+                        let .Some(status) = parse_h2_status(headers) else { fail h2_stream_error() }
+                        if status < 200 || status >= 300 {
+                            let server = find_h2_header(headers, "server")
+                            h2.conn.reset(stream_id, .Cancel, mut h2.out_buf)
+                            let _ = try h2_flush(mut h2, until)
+                            fail .Setup(SetupError.connect_rejection(status, server))
+                        }
+                        return stream_id
+                    },
+                    .Reset { stream, .. } => {
+                        if stream == stream_id { fail h2_stream_error() }
+                    },
+                    .GoAway { .. } => fail .Transport("HTTP/2 proxy transport closed"),
+                    _ => {},
+                }
+                continue
+            }
+        }
+        let n = h2.wire.read_some(mut h2.in_buf, 16384, until)?
+        if n == 0 { fail .Transport("HTTP/2 proxy transport closed") }
+    }
+}
+
+/// Relay bytes over an admitted HTTP/2 CONNECT stream with bounded buffering and flow control.
+pub fn H2Tunnel.bridge(
+    mut h2: H2Tunnel,
+    stream_id: u32,
+    read_local: (mut std.bytes.Bytes, u64) -> Result<Option<u64>, TunnelError>,
+    write_local: ([u8]) -> Result<(), TunnelError>,
+    shutdown_local: () -> Result<(), TunnelError>,
+    io_timeout_ns: u64,
+) needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { TunnelError } {
+    let upload_done = false
+    let download_done = false
+    let pending_up = std.bytes.Bytes.new()
+    let up_off: u64 = 0
+    while !download_done {
+        let until = std.u64.saturating_add(std.sys.Clock.now(), io_timeout_ns)
+        // Drain any locally queued upload bytes when H2 flow-control credit allows.
+        if !upload_done && up_off >= pending_up.len() {
+            pending_up.clear()
+            up_off = 0
+            let read_res = match read_local(mut pending_up, COPY_BUFFER_SIZE) {
+                .Ok(v) => v,
+                .Err(e) => fail move e,
+            }
+            if read_res is .Some(n) {
+                if n == 0 {
+                    h2.conn.send_data(stream_id, b"", true, mut h2.out_buf) catch { _ => fail h2_stream_error() }
+                    h2_flush(mut h2, until)?
+                    upload_done = true
+                }
+            }
+        }
+        if !upload_done && up_off < pending_up.len() {
+            let credit = h2.conn.send_credit(stream_id)
+            if credit > 0 {
+                let avail = pending_up.len() - up_off
+                let cap = credit.to_u64()
+                let chunk_len = if avail < cap { avail } else { cap }
+                if chunk_len > 16384 { chunk_len = 16384 }
+                h2.conn.send_data(stream_id, pending_up.view_of()[up_off..up_off + chunk_len], false, mut h2.out_buf) catch { _ => fail h2_stream_error() }
+                up_off += chunk_len
+                h2_flush(mut h2, until)?
+            }
+        }
+        // Service inbound H2 frames.
+        let poll_deadline = if !upload_done && up_off >= pending_up.len() {
+            std.u64.saturating_add(std.sys.Clock.now(), 20_000_000)
+        } else {
+            until
+        }
+        if h2.in_at >= h2.in_buf.len() {
+            let read_net = try h2.wire.read_some(mut h2.in_buf, 16384, poll_deadline)
+            match move read_net {
+                .Ok(0) => {
+                    match shutdown_local() { .Ok(_) => {}, .Err(e) => fail move e }
+                    download_done = true
+                    break
+                },
+                .Ok(_) => {},
+                .Err(.Setup(.Timeout)) => {
+                    if !upload_done { continue }
+                    fail .Setup(.Timeout)
+                },
+                .Err(e) => fail move e,
+            }
+        }
+        loop {
+            let ev = h2.conn.receive_stream(h2.in_buf.view_of(), mut h2.in_at, mut h2.out_buf) catch { _ => fail h2_stream_error() }
+            h2_compact_in(mut h2)
+            h2_flush(mut h2, until)?
+            let .Some(event) = move ev else { break }
+            match move event {
+                .Data { stream, bytes, end_stream } => {
+                    if stream != stream_id { continue }
+                    if !bytes.is_empty() {
+                        match write_local(bytes.view_of()) { .Ok(_) => {}, .Err(e) => fail move e }
+                        h2.conn.release_stream_capacity(stream_id, bytes.len(), mut h2.out_buf) catch { _ => fail h2_stream_error() }
+                        h2_flush(mut h2, until)?
+                    }
+                    if end_stream {
+                        match shutdown_local() { .Ok(_) => {}, .Err(e) => fail move e }
+                        download_done = true
+                        break
+                    }
+                },
+                .Reset { stream, .. } => {
+                    if stream == stream_id { fail h2_stream_error() }
+                },
+                .GoAway { .. } => {
+                    if !download_done { fail .Transport("HTTP/2 proxy transport closed") }
+                },
+                _ => {},
+            }
+        }
+    }
+}

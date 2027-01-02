@@ -1,0 +1,145 @@
+pub const PUBLIC_TOOL_NAME: str = "exec"
+pub const WAIT_TOOL_NAME: str = "wait"
+
+// --- host.rs ---
+
+/// Maximum encoded gRPC message size.
+pub const MAX_FRAME_BYTES: u64 = 67108864
+/// Maximum number of unresolved delegate callbacks allowed per host connection.
+pub const MAX_PENDING_DELEGATE_CALLS: u64 = 4096
+/// Callback capacity of clients that do not advertise the larger budget.
+pub const LEGACY_MAX_PENDING_DELEGATE_CALLS: u64 = 1024
+/// Maximum aggregate text bytes retained per server-truncated observation.
+pub const BOUNDED_OUTPUT_MAX_BYTES: u64 = 1048576
+/// Maximum aggregate inline image bytes retained per server-truncated observation.
+pub const BOUNDED_OUTPUT_MAX_IMAGE_BYTES: u64 = 8388608
+/// Maximum aggregate encoded audio URL bytes retained per server-truncated observation.
+pub const BOUNDED_OUTPUT_MAX_AUDIO_BYTES: u64 = 65011712
+
+// --- catalog.rs ---
+
+@derive(std.Eq, Copy)
+pub enum ToolCatalogFormat {
+    Legacy,
+    Structured,
+}
+
+pub fn ToolCatalogFormat.default() -> ToolCatalogFormat { .Legacy }
+
+// --- process_metrics.rs ---
+
+@derive(std.Eq)
+pub struct CodeModeProcessMetrics {
+    pub process_id: u32
+    pub process_start_time_seconds: f64
+    pub cpu_seconds_total: f64
+    pub resident_memory_bytes: u64
+}
+
+@derive(std.Eq)
+pub enum CodeModeProcessMetricsSample {
+    Unsupported,
+    NotRunning,
+    Snapshot(CodeModeProcessMetrics),
+}
+
+// --- response.rs ---
+
+pub const DEFAULT_IMAGE_DETAIL: @codex-protocol@.ImageDetail = @codex-protocol@.DEFAULT_IMAGE_DETAIL
+
+priv fn wire_error(at: u64, expected: str) -> std.json.Bad {
+    std.json.Bad { at, expected: expected.clone(), found: .Other }
+}
+
+priv fn write_json_field<T: std.Json>(name: str, value: T, mut comma: bool, mut out: [u8], mut at: u64) {
+    if comma { std.json.put(mut out, mut at, ",") }
+    comma = true
+    name.to_json(mut out, mut at)
+    std.json.put(mut out, mut at, ":")
+    value.to_json(mut out, mut at)
+}
+
+@derive(std.Eq)
+pub enum FunctionCallOutputContentItem {
+    InputText { text: str },
+    InputImage { image_url: str, detail: Option<@codex-protocol@.ImageDetail> },
+    InputAudio { audio_url: str },
+}
+
+@derive(std.Json)
+priv struct IncomingContentItemTag {
+    @std.Json(rename: "type") kind: str
+}
+
+@derive(std.Json)
+priv struct IncomingInputText {
+    text: str
+}
+
+@derive(std.Json)
+priv struct IncomingInputImage {
+    image_url: str
+    @std.Json(default) detail: Option<@codex-protocol@.ImageDetail>
+}
+
+@derive(std.Json)
+priv struct IncomingInputAudio {
+    audio_url: str
+}
+
+impl std.Json for FunctionCallOutputContentItem {
+    fn to_json(x: Self, mut out: [u8], mut at: u64) {
+        std.json.put(mut out, mut at, "{")
+        let comma = false
+        match x {
+            .InputText { text } => {
+                write_json_field("type", "input_text", mut comma, mut out, mut at)
+                write_json_field("text", text, mut comma, mut out, mut at)
+            },
+            .InputImage { image_url, detail } => {
+                write_json_field("type", "input_image", mut comma, mut out, mut at)
+                write_json_field("image_url", image_url, mut comma, mut out, mut at)
+                if detail is .Some(d) {
+                    write_json_field("detail", d, mut comma, mut out, mut at)
+                }
+            },
+            .InputAudio { audio_url } => {
+                write_json_field("type", "input_audio", mut comma, mut out, mut at)
+                write_json_field("audio_url", audio_url, mut comma, mut out, mut at)
+            },
+        }
+        std.json.put(mut out, mut at, "}")
+    }
+
+    fn from_json(bytes: [u8], mut at: u64) -> Self fails { std.json.Bad } {
+        FunctionCallOutputContentItem.from_json_at(bytes, mut at, 0)?
+    }
+
+    fn from_json_at(bytes: [u8], mut at: u64, depth: u64) -> Self fails { std.json.Bad } {
+        let start = at
+        let tag = IncomingContentItemTag.from_json_at(bytes, mut at, depth)?
+        let pos = start
+        match tag.kind {
+            "input_text" => {
+                let raw = IncomingInputText.from_json_at(bytes, mut pos, depth)?
+                at = pos
+                .InputText { text: move raw.text }
+            },
+            "input_image" => {
+                let raw = IncomingInputImage.from_json_at(bytes, mut pos, depth)?
+                at = pos
+                .InputImage { image_url: move raw.image_url, detail: move raw.detail }
+            },
+            "input_audio" => {
+                let raw = IncomingInputAudio.from_json_at(bytes, mut pos, depth)?
+                at = pos
+                .InputAudio { audio_url: move raw.audio_url }
+            },
+            _ => fail wire_error(start, "FunctionCallOutputContentItem"),
+        }
+    }
+
+    fn absent() -> Self fails { std.json.Bad } {
+        fail wire_error(0, "FunctionCallOutputContentItem")
+    }
+}

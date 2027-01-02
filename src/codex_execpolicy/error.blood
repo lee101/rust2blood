@@ -1,0 +1,49 @@
+// Diagnostics for loading and validating a Starlark policy file.
+
+/// A failure to evaluate a policy file or validate its rules.
+pub enum Error {
+    Starlark {
+        message: str,
+        location: Option<@codex-execpolicy-rules@.ErrorLocation>,
+    },
+    Rule(@codex-execpolicy-rules@.Error),
+}
+
+impl std.Show for Error {
+    fn show(e: Self, mut out: str) {
+        match e {
+            .Starlark { message, .. } => out.push("starlark error: $message"),
+            .Rule(err) => out.push("$err"),
+        }
+    }
+}
+
+/// Return the one-based source range when the failure has a span.
+pub fn Error.location(e: Error) -> Option<@codex-execpolicy-rules@.ErrorLocation> {
+    match e {
+        .Starlark { location, .. } => location.clone(),
+        .Rule(err) => err.location(),
+    }
+}
+
+priv fn is_unicode_ws(c: u32) -> bool {
+    (c >= 9 && c <= 13) || c == 32 || c == 133 || c == 160 || c == 5760
+        || (c >= 8192 && c <= 8202) || c == 8232 || c == 8233
+        || c == 8239 || c == 8287 || c == 12288
+}
+
+priv fn trim_unicode(s: str) -> str {
+    let start = s.len()
+    let end: u64 = 0
+    let i: u64 = 0
+    for c in s.chars() {
+        let next = i + std.text.scalar_len(s.byte(i))
+        if !is_unicode_ws(c) {
+            if start == s.len() { start = i }
+            end = next
+        }
+        i = next
+    }
+    if start >= end { return "" }
+    s[start..end].clone()
+}

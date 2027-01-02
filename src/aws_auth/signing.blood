@@ -1,22 +1,23 @@
 
-priv fn hex_lower(bytes:[u8]) -> str {
-    let digits = "0123456789abcdef"
-    let out = ""
-    for b in bytes {
-        let hi = (b >> 4).to_u64()
-        let lo = (b & 15u8).to_u64()
-        out.push_byte(digits.byte(hi))
-        out.push_byte(digits.byte(lo))
-    }
-    out
+priv fn bytes_to_str_unchecked(buf:[u8]) -> str {
+    std.text.from_utf8_slice(buf) catch { _ => "" }
 }
 
-priv fn hex_upper_byte(b:u8) -> str {
+priv fn hex_lower(bytes:[u8]) -> str {
+    let digits = "0123456789abcdef"
+    let out = Vec.with_capacity<u8>(bytes.len() * 2)
+    for b in bytes {
+        out.push(digits.byte((b >> 4).to_u64()))
+        out.push(digits.byte((b & 15u8).to_u64()))
+    }
+    bytes_to_str_unchecked(out)
+}
+
+priv fn push_percent_encoded(mut out:Vec<u8>, b:u8) {
     let digits = "0123456789ABCDEF"
-    let out = "%"
-    out.push_byte(digits.byte((b >> 4).to_u64()))
-    out.push_byte(digits.byte((b & 15u8).to_u64()))
-    out
+    out.push(37u8)
+    out.push(digits.byte((b >> 4).to_u64()))
+    out.push(digits.byte((b & 15u8).to_u64()))
 }
 
 priv fn is_unreserved(b:u8) -> bool {
@@ -30,20 +31,32 @@ priv fn is_unreserved(b:u8) -> bool {
 }
 
 priv fn percent_encode(s:str, encode_slash:bool) -> str {
-    let out = ""
+    let out = Vec.with_capacity<u8>(s.len() + 16)
     for i in 0..s.len() {
         let b = s.byte(i)
         if is_unreserved(b) || (!encode_slash && b == 47u8) {
-            out.push_byte(b)
+            out.push(b)
         } else {
-            out.push(hex_upper_byte(b))
+            push_percent_encoded(mut out, b)
         }
     }
-    out
+    bytes_to_str_unchecked(out)
+}
+
+priv fn percent_encode_bytes(bytes:[u8]) -> str {
+    let out = Vec.with_capacity<u8>(bytes.len() + 16)
+    for b in bytes {
+        if is_unreserved(b) {
+            out.push(b)
+        } else {
+            push_percent_encoded(mut out, b)
+        }
+    }
+    bytes_to_str_unchecked(out)
 }
 
 priv fn percent_decode_raw(s:str) -> Vec<u8> {
-    let out = Vec.new<u8>()
+    let out = Vec.with_capacity<u8>(s.len())
     let i:u64 = 0
     while i < s.len() {
         if s.byte(i) == 37u8 && i + 2 < s.len() {
@@ -69,31 +82,55 @@ priv fn hex_val(b:u8) -> Option<u32> {
 }
 
 priv fn ascii_lower(s:str) -> str {
-    let out = ""
+    let out = Vec.with_capacity<u8>(s.len())
     for i in 0..s.len() {
         let b = s.byte(i)
-        if b >= 65u8 && b <= 90u8 { out.push_byte(b + 32u8) } else { out.push_byte(b) }
+        if b >= 65u8 && b <= 90u8 { out.push(b + 32u8) } else { out.push(b) }
     }
-    out
+    bytes_to_str_unchecked(out)
 }
 
 priv fn collapse_header_value(s:str) -> str {
     let trimmed = s.trim()
-    let out = ""
+    let out = Vec.with_capacity<u8>(trimmed.len())
     let in_ws = false
     for i in 0..trimmed.len() {
         let b = trimmed.byte(i)
         if b == 32u8 || b == 9u8 {
             if !in_ws {
-                out.push_byte(32u8)
+                out.push(32u8)
                 in_ws = true
             }
         } else {
-            out.push_byte(b)
+            out.push(b)
             in_ws = false
         }
     }
-    out
+    bytes_to_str_unchecked(out)
+}
+
+priv fn is_valid_http_token(s:str) -> bool {
+    if s.is_empty() { return false }
+    for i in 0..s.len() {
+        let b = s.byte(i)
+        if b <= 32u8 || b >= 127u8 { return false }
+        if b == 40u8 || b == 41u8 || b == 60u8 || b == 62u8 || b == 64u8
+            || b == 44u8 || b == 59u8 || b == 58u8 || b == 92u8 || b == 34u8
+            || b == 47u8 || b == 91u8 || b == 93u8 || b == 63u8 || b == 61u8
+            || b == 123u8 || b == 125u8
+        {
+            return false
+        }
+    }
+    true
+}
+
+priv fn is_valid_header_value(s:str) -> bool {
+    for i in 0..s.len() {
+        let b = s.byte(i)
+        if (b < 32u8 && b != 9u8) || b == 127u8 { return false }
+    }
+    true
 }
 
 // Civil date from days since 1970-01-01 (Howard Hinnant's algorithm).
@@ -131,6 +168,10 @@ priv fn pad_int(n:i64, width:u64) -> str {
     s
 }
 
+priv fn push_str_bytes(mut out:Vec<u8>, s:str) {
+    for i in 0..s.len() { out.push(s.byte(i)) }
+}
+
 priv fn canonical_query_string(raw_query:str) -> str {
     if raw_query.is_empty() { return "" }
     let pairs = Vec.new<(str, str)>()
@@ -147,27 +188,19 @@ priv fn canonical_query_string(raw_query:str) -> str {
         let ev = percent_encode_bytes(dv)
         pairs.push((move ek, move ev))
     }
-    for i in 1..pairs.len() {
-        let j = i
-        while j > 0 && (pairs[j - 1].0 > pairs[j].0 || (pairs[j - 1].0 == pairs[j].0 && pairs[j - 1].1 > pairs[j].1)) {
-            pairs.swap(j - 1, j)
-            j -= 1
-        }
-    }
-    let out = ""
+    // O(n log n) lexicographical sort by (encoded_key, encoded_value).
+    pairs.sort_by(|a:(str, str), b:(str, str)| -> std.Ordering {
+        let kc = a.0.cmp(b.0)
+        if kc != .Equal { kc } else { a.1.cmp(b.1) }
+    })
+    let out = Vec.with_capacity<u8>(raw_query.len() + pairs.len() * 2)
     for i in 0..pairs.len() {
-        if i > 0 { out.push("&") }
-        out.push("${pairs[i].0}=${pairs[i].1}")
+        if i > 0 { out.push(38u8) }
+        push_str_bytes(mut out, pairs[i].0)
+        out.push(61u8)
+        push_str_bytes(mut out, pairs[i].1)
     }
-    out
-}
-
-priv fn percent_encode_bytes(bytes:[u8]) -> str {
-    let out = ""
-    for b in bytes {
-        if is_unreserved(b) { out.push_byte(b) } else { out.push(hex_upper_byte(b)) }
-    }
-    out
+    bytes_to_str_unchecked(out)
 }
 
 priv fn hmac_bytes(key:[u8], msg:str) -> [u8; 32] {
@@ -183,8 +216,15 @@ pub fn sign_request_at(
     unix_secs:i64,
 ) -> AwsSignedRequest fails { AwsAuthError } {
     if service.trim().is_empty() { fail .EmptyService }
+    if aws_region.trim().is_empty() { fail .MissingRegion }
+    if !is_valid_http_token(request.method) {
+        fail .BuildHttpRequest { message:"invalid HTTP method '${request.method}'" }
+    }
     let parsed = std.url.parse(request.url) catch {
         _ => fail .InvalidUrl { message:request.url.clone() }
+    }
+    if parsed.host.is_empty() {
+        fail .InvalidUrl { message:request.url.clone() }
     }
     let host_hdr = parsed.host.clone()
     if parsed.port is .Some(p) {
@@ -195,11 +235,18 @@ pub fn sign_request_at(
     let payload_hash = hex_lower(std.crypto.sha256(request.body))
 
     let headers_map = Map.new<str, Vec<str>>()
-    let out_headers = request.headers.clone()
+    let out_headers = Vec.with_capacity<(str, str)>(request.headers.len() + 3)
     let has_host = false
     let has_amz_date = false
     let has_sec_tok = false
-    for pair in out_headers {
+    for pair in request.headers {
+        if !is_valid_http_token(pair.0) {
+            fail .BuildHttpRequest { message:"invalid header name '${pair.0}'" }
+        }
+        if !is_valid_header_value(pair.1) {
+            fail .InvalidHeaderValue { message:"invalid header value for '${pair.0}'" }
+        }
+        out_headers.push((pair.0.clone(), pair.1.clone()))
         let lname = ascii_lower(pair.0)
         if lname == "host" { has_host = true }
         if lname == "x-amz-date" { has_amz_date = true }
@@ -216,11 +263,14 @@ pub fn sign_request_at(
         headers_map.insert("x-amz-date", [amz_date.clone()])
     }
     if credentials.session_token is .Some(tok) && !has_sec_tok {
+        if !is_valid_header_value(tok) {
+            fail .InvalidHeaderValue { message:"invalid session token header value" }
+        }
         out_headers.push(("x-amz-security-token", tok.clone()))
         headers_map.insert("x-amz-security-token", [collapse_header_value(tok)])
     }
 
-    let sorted_names = Vec.new<str>()
+    let sorted_names = Vec.with_capacity<str>(headers_map.len())
     for k in headers_map.keys_view() {
         if k != "authorization" && k != "user-agent" && k != "x-amzn-trace-id" {
             sorted_names.push(k.clone())
@@ -228,16 +278,23 @@ pub fn sign_request_at(
     }
     std.Vec.sort(mut sorted_names)
 
-    let canonical_headers = ""
-    let signed_headers = ""
+    let canon_buf = Vec.with_capacity<u8>(sorted_names.len() * 48)
+    let signed_buf = Vec.with_capacity<u8>(sorted_names.len() * 16)
     for i in 0..sorted_names.len() {
         let k = sorted_names[i]
-        if i > 0 { signed_headers.push(";") }
-        signed_headers.push(k)
+        if i > 0 { signed_buf.push(59u8) }
+        push_str_bytes(mut signed_buf, k)
+        push_str_bytes(mut canon_buf, k)
+        canon_buf.push(58u8)
         let vals = headers_map.get(k) ?? []
-        let joined = std.text.join(vals, ",")
-        canonical_headers.push("$k:$joined\n")
+        for j in 0..vals.len() {
+            if j > 0 { canon_buf.push(44u8) }
+            push_str_bytes(mut canon_buf, vals[j])
+        }
+        canon_buf.push(10u8)
     }
+    let canonical_headers = bytes_to_str_unchecked(canon_buf)
+    let signed_headers = bytes_to_str_unchecked(signed_buf)
 
     let raw_path = if parsed.path.is_empty() { "/" } else { parsed.path.clone() }
     let canonical_uri = percent_encode(raw_path, false)

@@ -1,0 +1,94 @@
+/// Git configuration that rejects implicitly discovered bare repositories while
+/// preserving repositories selected explicitly through `GIT_DIR` or `--git-dir`.
+pub const SAFE_BARE_REPOSITORY_CONFIG: str = "safe.bareRepository=explicit"
+
+/// Default timeout for internal Git metadata commands (5 seconds).
+priv const GIT_COMMAND_TIMEOUT_NS: u64 = 5_000_000_000
+/// Upper bound on captured stdout/stderr bytes for a single Git invocation (64 MiB).
+priv const GIT_OUTPUT_LIMIT: u64 = 67_108_864
+
+priv fn disabled_hooks_path() -> str {
+    if std.os.target() is .Windows { "NUL" } else { "/dev/null" }
+}
+
+priv fn exit_success(status: std.sys.Exit) -> bool {
+    status is .Code { code: 0 }
+}
+
+priv fn exit_code_i32(status: std.sys.Exit) -> Option<i32> {
+    match status {
+        .Code { code } => .Some(code.to_i32()),
+        .Signal { .. } | .Unknown => .None,
+    }
+}
+
+priv fn write_json_field<T: std.Json>(name: str, value: T, mut comma: bool, mut out: [u8], mut at: u64) {
+    if comma { std.json.put(mut out, mut at, ",") }
+    comma = true
+    name.to_json(mut out, mut at)
+    std.json.put(mut out, mut at, ":")
+    value.to_json(mut out, mut at)
+}
+
+priv fn trim_ascii_bytes(bytes: [u8]) -> [u8] from { bytes } {
+    let start: u64 = 0
+    while start < bytes.len && is_ascii_ws(bytes[start]) { start += 1 }
+    let end = bytes.len
+    while end > start && is_ascii_ws(bytes[end - 1]) { end -= 1 }
+    bytes[start..end]
+}
+
+priv fn is_ascii_ws(b: u8) -> bool {
+    b == 32 || b == 9 || b == 10 || b == 12 || b == 13
+}
+
+priv fn bytes_starts_with(haystack: [u8], prefix: [u8]) -> bool {
+    if haystack.len < prefix.len { return false }
+    for i in 0..prefix.len {
+        if haystack[i] != prefix[i] { return false }
+    }
+    true
+}
+
+priv fn bytes_ends_with(haystack: [u8], suffix: [u8]) -> bool {
+    if haystack.len < suffix.len { return false }
+    let off = haystack.len - suffix.len
+    for i in 0..suffix.len {
+        if haystack[off + i] != suffix[i] { return false }
+    }
+    true
+}
+
+priv fn bytes_eq(a: [u8], b: [u8]) -> bool {
+    if a.len != b.len { return false }
+    for i in 0..a.len {
+        if a[i] != b[i] { return false }
+    }
+    true
+}
+
+priv fn bytes_contains(haystack: [u8], needle: u8) -> bool {
+    for b in haystack {
+        if b == needle { return true }
+    }
+    false
+}
+
+priv fn bytes_find(haystack: [u8], needle: u8) -> Option<u64> {
+    for i in 0..haystack.len {
+        if haystack[i] == needle { return .Some(i) }
+    }
+    .None
+}
+
+priv fn clone_bytes_slice(slice: [u8]) -> Vec<u8> {
+    let out = Vec.with_capacity<u8>(slice.len)
+    for b in slice { out.push(b) }
+    move out
+}
+
+priv fn str_to_bytes_vec(s: str) -> Vec<u8> {
+    let out = Vec.with_capacity<u8>(s.len())
+    for i in 0..s.len() { out.push(s.byte(i)) }
+    move out
+}

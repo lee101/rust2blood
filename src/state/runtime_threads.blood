@@ -1,0 +1,1649 @@
+
+// Thread metadata, spawn graph, listing/filtering/pagination, sections, section order,
+// projects, and thread attachments on StateRuntime.
+
+priv const EXCLUDE_ATTACHED_THREADS: str = " AND threads.attached_thread_parent_id IS NULL"
+priv const SECTION_POSITION_GAP: i64 = 1000000i64
+
+priv const THREAD_SELECT_COLUMNS: str =
+    "SELECT threads.id, threads.attached_thread_parent_id, threads.rollout_path, threads.created_at_ms AS created_at, threads.updated_at_ms AS updated_at, threads.recency_at_ms AS recency_at, threads.source, threads.originator, threads.creator_user_id, threads.creator_account_id, threads.history_mode, threads.thread_source, threads.agent_nickname, threads.agent_role, threads.agent_path, threads.model_provider, threads.model, threads.reasoning_effort, threads.cwd, threads.cli_version, threads.title, threads.name, threads.preview, threads.sandbox_policy, threads.approval_mode, threads.tokens_used, threads.first_user_message, threads.archived_at, threads.thread_section_id AS section, (SELECT thread_sections.name FROM thread_sections WHERE thread_sections.id = threads.thread_section_id) AS section_name, (SELECT thread_sections.appearance FROM thread_sections WHERE thread_sections.id = threads.thread_section_id) AS section_appearance, threads.section_position, threads.section_entered_at_ms, threads.project_id, threads.daybreak_enabled, threads.git_sha, threads.git_branch, threads.git_origin_url"
+
+pub struct ThreadFilterOptions {
+    pub included_thread_ids: Option<Vec<@codex-protocol@.ThreadId>> = .None
+    pub archived_only: bool = false
+    pub allowed_sources: Vec<str> = []
+    pub model_providers: Option<Vec<str>> = .None
+    pub cwd_filters: Option<Vec<str>> = .None
+    pub section: Option<Option<str>> = .None
+    pub project_id: Option<Option<str>> = .None
+    pub anchor: Option<Anchor> = .None
+    pub sort_key: SortKey = .UpdatedAt
+    pub sort_direction: SortDirection = .Desc
+    pub search_term: Option<str> = .None
+}
+
+impl std.Default for ThreadFilterOptions {
+    fn default() -> Self { ThreadFilterOptions {} }
+}
+
+priv fn metadata_preview(metadata: ThreadMetadata) -> str {
+    match metadata.preview {
+        .Some(p) => p.clone(),
+        .None => match metadata.first_user_message {
+            .Some(f) => f.clone(),
+            .None => "",
+        },
+    }
+}
+
+priv fn thread_spawn_parent_from_source(source: str) -> Option<@codex-protocol@.ThreadId> {
+    let parsed = try std.json.decode<@codex-protocol@.SessionSource>(source)
+    match parsed {
+        .Ok(s) => s.parent_thread_id(),
+        .Err(_) => {
+            let quoted = std.json.encode(source)
+            let parsed2 = try std.json.decode<@codex-protocol@.SessionSource>(quoted)
+            match parsed2 {
+                .Ok(s2) => s2.parent_thread_id(),
+                .Err(_) => .None,
+            }
+        },
+    }
+}
+
+priv fn allocate_monotonic_ms(mut current: i64, candidate: i64) -> i64 {
+    if candidate > current {
+        current = candidate
+        return candidate
+    }
+    if candidate + 1000i64 <= current {
+        return candidate
+    }
+    let bumped = current + 1i64
+    current = bumped
+    bumped
+}
+
+priv fn StateRuntime.allocate_thread_updated_at(rt: StateRuntime, updated_at_ms: i64) -> i64 {
+    let out: i64 = updated_at_ms
+    rt.watermarks.with_mutex { mut wm =>
+        out = allocate_monotonic_ms(mut wm.updated_at_ms, updated_at_ms)
+    }
+    out
+}
+
+pub fn StateRuntime.allocate_thread_recency_at(rt: StateRuntime, recency_at_ms: i64) -> i64 {
+    let out: i64 = recency_at_ms
+    rt.watermarks.with_mutex { mut wm =>
+        out = allocate_monotonic_ms(mut wm.recency_at_ms, recency_at_ms)
+    }
+    out
+}
+
+pub fn StateRuntime.build_thread_metadata(rt: StateRuntime, builder: ThreadMetadataBuilder) -> ThreadMetadata {
+    builder.build(rt.default_provider)
+}
+
+pub fn StateRuntime.get_thread(rt: StateRuntime, id: @codex-protocol@.ThreadId) -> Option<ThreadMetadata> needs { std.sys.Process } fails { StateError } {
+    let tid = std.text.show(id)
+    let .Some(row) = rt.pool.query_optional(
+        "$THREAD_SELECT_COLUMNS FROM threads WHERE threads.id = ${sql_str(tid)};"
+    )? else { return .None }
+    .Some(ThreadMetadata.from_json_row(row)?)
+}
+
+pub fn StateRuntime.get_threads(rt: StateRuntime, thread_ids: [@codex-protocol@.ThreadId]) -> Map<@codex-protocol@.ThreadId, ThreadMetadata> needs { std.sys.Process } fails { StateError } {
+    let result = Map.new<@codex-protocol@.ThreadId, ThreadMetadata>()
+    let offset: u64 = 0
+    while offset < thread_ids.len() {
+        let end = if offset + 999 < thread_ids.len() { offset + 999 } else { thread_ids.len() }
+        let in_list = ""
+        let i = offset
+        while i < end {
+            if i > offset { in_list.push(", ") }
+            in_list.push(sql_str(std.text.show(thread_ids[i])))
+            i += 1
+        }
+        let rows = rt.pool.query_rows("$THREAD_SELECT_COLUMNS FROM threads WHERE threads.id IN ($in_list);")?
+        for row in rows {
+            let parsed = try ThreadMetadata.from_json_row(row)
+            if parsed is .Ok(meta) {
+                result.insert(meta.id, move meta)
+            }
+        }
+        offset = end
+    }
+    move result
+}
+
+pub fn StateRuntime.mark_thread_paginated(
+    rt: StateRuntime,
+    thread_id: @codex-protocol@.ThreadId,
+    legacy_name: Option<str>,
+) -> bool needs { std.sys.Process, std.sys.Clock } fails { StateError } {
+    let tid = std.text.show(thread_id)
+    let ln = sql_opt_str(legacy_name)
+    let gtitle = sql_str(GUARDIAN_THREAD_TITLE)
+    let affected = rt.pool.exec_with_busy_retry(
+        "UPDATE threads SET history_mode = 'paginated', name = CASE WHEN name IS NULL OR trim(name) = '' THEN $ln WHEN history_mode = 'legacy' AND source = '{\"subagent\":{\"other\":\"guardian\"}}' AND name = $gtitle THEN COALESCE($ln, name) ELSE name END WHERE id = ${sql_str(tid)}"
+    )?
+    affected > 0u64
+}
+
+pub fn StateRuntime.get_thread_memory_mode(rt: StateRuntime, id: @codex-protocol@.ThreadId) -> Option<str> needs { std.sys.Process } fails { StateError } {
+    let .Some(row) = rt.pool.query_optional("SELECT memory_mode FROM threads WHERE id = ${sql_str(std.text.show(id))};")? else { return .None }
+    row_opt_str(row, "memory_mode")?
+}
+
+pub fn StateRuntime.set_thread_preview_if_empty(rt: StateRuntime, thread_id: @codex-protocol@.ThreadId, preview: str) -> bool needs { std.sys.Process, std.sys.Clock } fails { StateError } {
+    let trimmed = preview.trim()
+    if trimmed.is_empty() { return false }
+    let affected = rt.pool.exec_with_busy_retry(
+        "UPDATE threads SET preview = ${sql_str(trimmed)} WHERE id = ${sql_str(std.text.show(thread_id))} AND preview = ''"
+    )?
+    affected > 0u64
+}
+
+pub fn StateRuntime.list_attached_thread_ids(rt: StateRuntime, parent: @codex-protocol@.ThreadId) -> Vec<@codex-protocol@.ThreadId> needs { std.sys.Process } fails { StateError } {
+    let rows = rt.pool.query_rows(
+        "SELECT id FROM threads WHERE attached_thread_parent_id = ${sql_str(std.text.show(parent))};"
+    )?
+    let out = Vec.with_capacity<@codex-protocol@.ThreadId>(rows.len())
+    for row in rows { out.push(parse_thread_id(row_str(row, "id")?)?) }
+    move out
+}
+
+pub fn StateRuntime.upsert_thread_spawn_edge(
+    rt: StateRuntime,
+    parent_thread_id: @codex-protocol@.ThreadId,
+    child_thread_id: @codex-protocol@.ThreadId,
+    status: DirectionalThreadSpawnEdgeStatus,
+) needs { std.sys.Process, std.sys.Clock } fails { StateError } {
+    let _ = rt.pool.exec_with_busy_retry(
+        "INSERT INTO thread_spawn_edges (parent_thread_id, child_thread_id, status) VALUES (${sql_str(std.text.show(parent_thread_id))}, ${sql_str(std.text.show(child_thread_id))}, ${sql_str(status.as_str())}) ON CONFLICT(child_thread_id) DO UPDATE SET parent_thread_id = excluded.parent_thread_id, status = excluded.status"
+    )?
+}
+
+pub fn StateRuntime.set_thread_spawn_edge_status(
+    rt: StateRuntime,
+    child_thread_id: @codex-protocol@.ThreadId,
+    status: DirectionalThreadSpawnEdgeStatus,
+) needs { std.sys.Process, std.sys.Clock } fails { StateError } {
+    let _ = rt.pool.exec_with_busy_retry(
+        "UPDATE thread_spawn_edges SET status = ${sql_str(status.as_str())} WHERE child_thread_id = ${sql_str(std.text.show(child_thread_id))}"
+    )?
+}
+
+priv fn StateRuntime.list_spawn_children_matching(
+    rt: StateRuntime,
+    parent_thread_id: @codex-protocol@.ThreadId,
+    status: Option<DirectionalThreadSpawnEdgeStatus>,
+) -> Vec<@codex-protocol@.ThreadId> needs { std.sys.Process } fails { StateError } {
+    let sql = "SELECT child_thread_id FROM thread_spawn_edges WHERE parent_thread_id = ${sql_str(std.text.show(parent_thread_id))}"
+    if status is .Some(st) {
+        sql.push(" AND status = ${sql_str(st.as_str())}")
+    }
+    sql.push(" ORDER BY child_thread_id;")
+    let rows = rt.pool.query_rows(sql)?
+    let out = Vec.with_capacity<@codex-protocol@.ThreadId>(rows.len())
+    for row in rows { out.push(parse_thread_id(row_str(row, "child_thread_id")?)?) }
+    move out
+}
+
+pub fn StateRuntime.list_thread_spawn_children_with_status(
+    rt: StateRuntime,
+    parent_thread_id: @codex-protocol@.ThreadId,
+    status: DirectionalThreadSpawnEdgeStatus,
+) -> Vec<@codex-protocol@.ThreadId> needs { std.sys.Process } fails { StateError } {
+    rt.list_spawn_children_matching(parent_thread_id, .Some(status))?
+}
+
+pub fn StateRuntime.list_thread_spawn_children(
+    rt: StateRuntime,
+    parent_thread_id: @codex-protocol@.ThreadId,
+) -> Vec<@codex-protocol@.ThreadId> needs { std.sys.Process } fails { StateError } {
+    rt.list_spawn_children_matching(parent_thread_id, .None)?
+}
+
+priv fn StateRuntime.list_spawn_descendants_matching(
+    rt: StateRuntime,
+    root_thread_id: @codex-protocol@.ThreadId,
+    status: Option<DirectionalThreadSpawnEdgeStatus>,
+) -> Vec<@codex-protocol@.ThreadId> needs { std.sys.Process } fails { StateError } {
+    let rid = sql_str(std.text.show(root_thread_id))
+    let status_cond = match status {
+        .Some(st) => " AND status = ${sql_str(st.as_str())}",
+        .None => "",
+    }
+    let edge_status_cond = match status {
+        .Some(st) => " WHERE edge.status = ${sql_str(st.as_str())}",
+        .None => "",
+    }
+    let sql =
+        "WITH RECURSIVE subtree(child_thread_id, depth) AS (SELECT child_thread_id, 1 FROM thread_spawn_edges WHERE parent_thread_id = $rid$status_cond UNION ALL SELECT edge.child_thread_id, subtree.depth + 1 FROM thread_spawn_edges AS edge JOIN subtree ON edge.parent_thread_id = subtree.child_thread_id$edge_status_cond) SELECT child_thread_id FROM subtree ORDER BY depth ASC, child_thread_id ASC;"
+    let rows = rt.pool.query_rows(sql)?
+    let out = Vec.with_capacity<@codex-protocol@.ThreadId>(rows.len())
+    for row in rows { out.push(parse_thread_id(row_str(row, "child_thread_id")?)?) }
+    move out
+}
+
+pub fn StateRuntime.list_thread_spawn_descendants_with_status(
+    rt: StateRuntime,
+    root_thread_id: @codex-protocol@.ThreadId,
+    status: DirectionalThreadSpawnEdgeStatus,
+) -> Vec<@codex-protocol@.ThreadId> needs { std.sys.Process } fails { StateError } {
+    rt.list_spawn_descendants_matching(root_thread_id, .Some(status))?
+}
+
+pub fn StateRuntime.list_thread_spawn_descendants(
+    rt: StateRuntime,
+    root_thread_id: @codex-protocol@.ThreadId,
+) -> Vec<@codex-protocol@.ThreadId> needs { std.sys.Process } fails { StateError } {
+    rt.list_spawn_descendants_matching(root_thread_id, .None)?
+}
+
+priv fn StateRuntime.insert_spawn_edge_from_source_if_absent(
+    rt: StateRuntime,
+    child_thread_id: @codex-protocol@.ThreadId,
+    source: str,
+) needs { std.sys.Process, std.sys.Clock } fails { StateError } {
+    let .Some(parent_id) = thread_spawn_parent_from_source(source) else { return }
+    let _ = rt.pool.exec_with_busy_retry(
+        "INSERT INTO thread_spawn_edges (parent_thread_id, child_thread_id, status) VALUES (${sql_str(std.text.show(parent_id))}, ${sql_str(std.text.show(child_thread_id))}, 'open') ON CONFLICT(child_thread_id) DO NOTHING"
+    )?
+}
+
+pub fn StateRuntime.find_rollout_path_by_id(
+    rt: StateRuntime,
+    id: @codex-protocol@.ThreadId,
+    archived_only: Option<bool>,
+) -> Option<str> needs { std.sys.Process } fails { StateError } {
+    let sql = "SELECT rollout_path FROM threads WHERE id = ${sql_str(std.text.show(id))}"
+    if archived_only is .Some(true) { sql.push(" AND archived = 1") }
+    else if archived_only is .Some(false) { sql.push(" AND archived = 0") }
+    sql.push(";")
+    let .Some(row) = rt.pool.query_optional(sql)? else { return .None }
+    row_opt_str(row, "rollout_path")?
+}
+
+pub fn StateRuntime.replace_rollout_path_if_current(
+    rt: StateRuntime,
+    id: @codex-protocol@.ThreadId,
+    expected: str,
+    replacement: str,
+) -> bool needs { std.sys.Process, std.sys.Clock } fails { StateError } {
+    let affected = rt.pool.exec_with_busy_retry(
+        "UPDATE threads SET rollout_path = ${sql_str(replacement)} WHERE id = ${sql_str(std.text.show(id))} AND rollout_path = ${sql_str(expected)}"
+    )?
+    affected == 1u64
+}
+
+priv fn push_thread_filters_sql(
+    mut sql: str,
+    options: ThreadFilterOptions,
+    include_thread_id_tiebreaker: bool,
+    relation_filter: Option<ThreadRelationFilter>,
+) {
+    sql.push(" WHERE 1 = 1")
+    if options.archived_only {
+        sql.push(" AND threads.archived = 1")
+    } else {
+        sql.push(" AND threads.archived = 0")
+    }
+    let has_specific_section = match options.section {
+        .Some(.Some(_)) => true,
+        _ => false,
+    }
+    if !options.archived_only && !has_specific_section {
+        match relation_filter {
+            .None => sql.push(" AND threads.preview <> ''"),
+            .Some(.IncludeAttached) => sql.push(" AND (threads.preview <> '' OR threads.attached_thread_parent_id IS NOT NULL)"),
+            .Some(_) => {},
+        }
+    }
+    match options.section {
+        .Some(.Some(sec)) => sql.push(" AND threads.thread_section_id = ${sql_str(sec)}"),
+        .Some(.None) => sql.push(" AND threads.thread_section_id IS NULL"),
+        .None => {},
+    }
+    match options.project_id {
+        .Some(.Some(pid)) => sql.push(" AND threads.project_id = ${sql_str(pid)}"),
+        .Some(.None) => sql.push(" AND threads.project_id IS NULL"),
+        .None => {},
+    }
+    if !options.allowed_sources.is_empty() {
+        sql.push(" AND threads.source IN (")
+        let i: u64 = 0
+        while i < options.allowed_sources.len() {
+            if i > 0 { sql.push(", ") }
+            sql.push(sql_str(options.allowed_sources[i]))
+            i += 1
+        }
+        sql.push(")")
+    }
+    if options.model_providers is .Some(providers) {
+        if !providers.is_empty() {
+            sql.push(" AND threads.model_provider IN (")
+            let i: u64 = 0
+            while i < providers.len() {
+                if i > 0 { sql.push(", ") }
+                sql.push(sql_str(providers[i]))
+                i += 1
+            }
+            sql.push(")")
+        }
+    }
+    if options.cwd_filters is .Some(cwds) {
+        if cwds.is_empty() {
+            sql.push(" AND 1 = 0")
+        } else {
+            sql.push(" AND threads.cwd IN (")
+            let i: u64 = 0
+            while i < cwds.len() {
+                if i > 0 { sql.push(", ") }
+                sql.push(sql_str(cwds[i]))
+                i += 1
+            }
+            sql.push(")")
+        }
+    }
+    if options.search_term is .Some(term) {
+        let lit = sql_str(term)
+        sql.push(" AND (instr(COALESCE(threads.name, ''), $lit) > 0 OR instr(threads.title, $lit) > 0 OR instr(threads.preview, $lit) > 0)")
+    }
+    if options.anchor is .Some(anchor) {
+        let col = match options.sort_key {
+            .CreatedAt => "threads.created_at_ms",
+            .UpdatedAt => "threads.updated_at_ms",
+            .RecencyAt => "threads.recency_at_ms",
+            .SectionPosition => "threads.section_position",
+        }
+        let op = match options.sort_direction {
+            .Asc => ">",
+            .Desc => "<",
+        }
+        if include_thread_id_tiebreaker && anchor.id is .Some(_) {
+            sql.push(" AND $col $op= ${anchor.ts_ms}")
+        }
+        sql.push(" AND ($col $op ${anchor.ts_ms}")
+        if include_thread_id_tiebreaker && anchor.id is .Some(aid) {
+            sql.push(" OR ($col = ${anchor.ts_ms} AND threads.id $op ${sql_str(std.text.show(aid))})")
+        }
+        sql.push(")")
+    }
+}
+
+priv fn push_thread_order_and_limit_sql(
+    mut sql: str,
+    sort_key: SortKey,
+    sort_direction: SortDirection,
+    disable_index: bool,
+    include_thread_id_tiebreaker: bool,
+    limit: u64,
+) {
+    let col = match sort_key {
+        .CreatedAt => "threads.created_at_ms",
+        .UpdatedAt => "threads.updated_at_ms",
+        .RecencyAt => "threads.recency_at_ms",
+        .SectionPosition => "threads.section_position",
+    }
+    let dir = match sort_direction {
+        .Asc => "ASC",
+        .Desc => "DESC",
+    }
+    sql.push(" ORDER BY ")
+    if disable_index { sql.push("+") }
+    sql.push("$col $dir")
+    if include_thread_id_tiebreaker {
+        sql.push(", threads.id $dir")
+    }
+    sql.push(" LIMIT $limit")
+}
+
+pub fn StateRuntime.find_thread_by_exact_title(
+    rt: StateRuntime,
+    title: str,
+    allowed_sources: [str],
+    model_providers: Option<Vec<str>>,
+    archived_only: bool,
+    cwd: Option<str>,
+) -> Option<ThreadMetadata> needs { std.sys.Process } fails { StateError } {
+    let sources_vec = Vec.with_capacity<str>(allowed_sources.len())
+    for s in allowed_sources { sources_vec.push(s.clone()) }
+    let filters = ThreadFilterOptions {
+        archived_only,
+        allowed_sources: move sources_vec,
+        model_providers: model_providers.clone(),
+        sort_key: .UpdatedAt,
+        sort_direction: .Desc,
+    }
+    let sql = "$THREAD_SELECT_COLUMNS FROM threads"
+    push_thread_filters_sql(mut sql, filters, false, .None)
+    sql.push(EXCLUDE_ATTACHED_THREADS)
+    sql.push(" AND threads.title = ${sql_str(title)}")
+    if cwd is .Some(c) {
+        sql.push(" AND threads.cwd = ${sql_str(c)}")
+    }
+    push_thread_order_and_limit_sql(mut sql, .UpdatedAt, .Desc, false, false, 1)
+    sql.push(";")
+    let .Some(row) = rt.pool.query_optional(sql)? else { return .None }
+    .Some(ThreadMetadata.from_json_row(row)?)
+}
+
+priv fn StateRuntime.list_threads_matching(
+    rt: StateRuntime,
+    page_size: u64,
+    filters: ThreadFilterOptions,
+    relation_filter: Option<ThreadRelationFilter>,
+) -> ThreadsPage needs { std.sys.Process } fails { StateError } {
+    let limit = page_size + 1
+    let sql = ""
+    let has_included = filters.included_thread_ids is .Some(_)
+    if filters.included_thread_ids is .Some(ids) {
+        sql.push("WITH threads AS MATERIALIZED (SELECT * FROM main.threads WHERE id IN (")
+        let i: u64 = 0
+        while i < ids.len() {
+            if i > 0 { sql.push(", ") }
+            sql.push(sql_str(std.text.show(ids[i])))
+            i += 1
+        }
+        sql.push(")) ")
+    } else if relation_filter is .Some(.DescendantsOf(ancestor)) {
+        sql.push(
+            "WITH RECURSIVE subtree(child_thread_id, parent_thread_id) AS (SELECT child_thread_id, parent_thread_id FROM thread_spawn_edges WHERE parent_thread_id = ${sql_str(std.text.show(ancestor))} UNION SELECT edge.child_thread_id, edge.parent_thread_id FROM thread_spawn_edges AS edge JOIN subtree ON edge.parent_thread_id = subtree.child_thread_id) "
+        )
+    }
+    sql.push(THREAD_SELECT_COLUMNS)
+    match relation_filter {
+        .Some(.DirectChildrenOf(_)) | .Some(.DescendantsOf(_)) => {
+            if has_included {
+                sql.push(", listed_edge.parent_thread_id AS parent_thread_id FROM threads CROSS JOIN thread_spawn_edges AS listed_edge ON listed_edge.child_thread_id = threads.id")
+            } else if relation_filter is .Some(.DirectChildrenOf(_)) {
+                sql.push(", listed_edge.parent_thread_id AS parent_thread_id FROM thread_spawn_edges AS listed_edge CROSS JOIN threads ON threads.id = listed_edge.child_thread_id")
+            } else {
+                sql.push(", subtree.parent_thread_id AS parent_thread_id FROM subtree CROSS JOIN threads ON threads.id = subtree.child_thread_id")
+            }
+        },
+        .Some(.AttachedThreadsOf(_)) | .Some(.IncludeAttached) => {
+            sql.push(", NULL AS parent_thread_id FROM threads")
+        },
+        .None => sql.push(" FROM threads"),
+    }
+    push_thread_filters_sql(mut sql, filters, true, relation_filter)
+    let keep_attached = match relation_filter {
+        .Some(.AttachedThreadsOf(_)) | .Some(.IncludeAttached) => true,
+        _ => false,
+    }
+    if !keep_attached {
+        sql.push(EXCLUDE_ATTACHED_THREADS)
+    }
+    match relation_filter {
+        .Some(.DirectChildrenOf(parent_id)) => {
+            sql.push(" AND listed_edge.parent_thread_id = ${sql_str(std.text.show(parent_id))}")
+        },
+        .Some(.DescendantsOf(ancestor_id)) => {
+            if has_included {
+                sql.push(
+                    " AND EXISTS (WITH RECURSIVE ancestors(id) AS (SELECT listed_edge.parent_thread_id UNION SELECT edge.parent_thread_id FROM ancestors JOIN thread_spawn_edges AS edge ON edge.child_thread_id = ancestors.id) SELECT 1 FROM ancestors WHERE id = ${sql_str(std.text.show(ancestor_id))})"
+                )
+            }
+            sql.push(" AND threads.id != ${sql_str(std.text.show(ancestor_id))}")
+        },
+        .Some(.AttachedThreadsOf(parent_id)) => {
+            sql.push(" AND threads.attached_thread_parent_id = ${sql_str(std.text.show(parent_id))}")
+        },
+        _ => {},
+    }
+    let disable_idx = match relation_filter {
+        .Some(rel) => rel != .IncludeAttached,
+        .None => match filters.cwd_filters {
+            .Some(cwds) => cwds.len() > 1,
+            .None => false,
+        },
+    }
+    push_thread_order_and_limit_sql(mut sql, filters.sort_key, filters.sort_direction, disable_idx, true, limit)
+    sql.push(";")
+
+    let rows = rt.pool.query_rows(sql)?
+    let items = Vec.with_capacity<ThreadMetadata>(rows.len())
+    let parent_thread_ids = Map.new<@codex-protocol@.ThreadId, @codex-protocol@.ThreadId>()
+    for row in rows {
+        let item = ThreadMetadata.from_json_row(row)?
+        if relation_filter is .Some(_) {
+            if row_opt_str(row, "parent_thread_id")? is .Some(pid_str) {
+                parent_thread_ids.insert(item.id, parse_thread_id(pid_str)?)
+            }
+        }
+        items.push(move item)
+    }
+    let num_scanned_rows = items.len()
+    let next_anchor: Option<Anchor> = if items.len() > page_size {
+        if (try items.pop()) is .Ok(overflow) {
+            let _ = parent_thread_ids.remove(overflow.id)
+        }
+        if items.is_empty() { .None } else { anchor_from_item(items[items.len() - 1], filters.sort_key) }
+    } else {
+        .None
+    }
+    ThreadsPage { items, parent_thread_ids, next_anchor, num_scanned_rows }
+}
+
+pub fn StateRuntime.list_threads(rt: StateRuntime, page_size: u64, filters: ThreadFilterOptions) -> ThreadsPage needs { std.sys.Process } fails { StateError } {
+    rt.list_threads_matching(page_size, filters, .None)?
+}
+
+pub fn StateRuntime.list_threads_by_parent(
+    rt: StateRuntime,
+    page_size: u64,
+    parent_thread_id: @codex-protocol@.ThreadId,
+    filters: ThreadFilterOptions,
+) -> ThreadsPage needs { std.sys.Process } fails { StateError } {
+    rt.list_threads_matching(page_size, filters, .Some(.DirectChildrenOf(parent_thread_id)))?
+}
+
+pub fn StateRuntime.list_threads_by_relation(
+    rt: StateRuntime,
+    page_size: u64,
+    relation_filter: ThreadRelationFilter,
+    filters: ThreadFilterOptions,
+) -> ThreadsPage needs { std.sys.Process } fails { StateError } {
+    rt.list_threads_matching(page_size, filters, .Some(relation_filter))?
+}
+
+pub fn StateRuntime.list_thread_ids(
+    rt: StateRuntime,
+    limit: u64,
+    anchor: Option<Anchor>,
+    sort_key: SortKey,
+    allowed_sources: [str],
+    model_providers: Option<Vec<str>>,
+    archived_only: bool,
+) -> Vec<@codex-protocol@.ThreadId> needs { std.sys.Process } fails { StateError } {
+    let sources_vec = Vec.with_capacity<str>(allowed_sources.len())
+    for s in allowed_sources { sources_vec.push(s.clone()) }
+    let tiebreaker = sort_key == .CreatedAt || sort_key == .RecencyAt || sort_key == .SectionPosition
+    let filters = ThreadFilterOptions {
+        archived_only,
+        allowed_sources: move sources_vec,
+        model_providers: model_providers.clone(),
+        anchor: anchor.clone(),
+        sort_key,
+        sort_direction: .Desc,
+    }
+    let sql = "SELECT threads.id FROM threads"
+    push_thread_filters_sql(mut sql, filters, tiebreaker, .None)
+    sql.push(EXCLUDE_ATTACHED_THREADS)
+    push_thread_order_and_limit_sql(mut sql, sort_key, .Desc, false, tiebreaker, limit)
+    sql.push(";")
+    let rows = rt.pool.query_rows(sql)?
+    let out = Vec.with_capacity<@codex-protocol@.ThreadId>(rows.len())
+    for row in rows { out.push(parse_thread_id(row_str(row, "id")?)?) }
+    move out
+}
+
+priv fn thread_insert_values_sql(
+    metadata: ThreadMetadata,
+    updated_at_ms: i64,
+    insert_recency_at_ms: i64,
+    creation_memory_mode: str,
+) -> str {
+    let preview = metadata_preview(metadata)
+    let thread_source_opt: Option<str> = match metadata.thread_source {
+        .Some(ts) => .Some(ts.as_str()),
+        .None => .None,
+    }
+    let effort_opt: Option<str> = match metadata.reasoning_effort {
+        .Some(eff) => .Some(enum_to_string(eff)),
+        .None => .None,
+    }
+    let fum = match metadata.first_user_message { .Some(s) => s.clone(), .None => "" }
+    let archived_secs: Option<i64> = match metadata.archived_at_ms {
+        .Some(ms) => .Some(epoch_millis_to_seconds(ms)),
+        .None => .None,
+    }
+    let sec_id: Option<str> = match metadata.section {
+        .Some(sec) => .Some(sec.id.clone()),
+        .None => .None,
+    }
+    let origin_url: Option<str> = match metadata.git_origin_url {
+        .Some(u) => .Some(u.as_str().to_owned()),
+        .None => .None,
+    }
+    let attached_parent: Option<str> = match metadata.attached_thread_parent_id {
+        .Some(p) => .Some(std.text.show(p)),
+        .None => .None,
+    }
+    let out = "("
+    out.push("${sql_str(std.text.show(metadata.id))}, ")
+    out.push("${sql_str(metadata.rollout_path)}, ")
+    out.push("${epoch_millis_to_seconds(metadata.created_at_ms)}, ")
+    out.push("${epoch_millis_to_seconds(updated_at_ms)}, ")
+    out.push("${epoch_millis_to_seconds(insert_recency_at_ms)}, ")
+    out.push("${metadata.created_at_ms}, ")
+    out.push("$updated_at_ms, ")
+    out.push("$insert_recency_at_ms, ")
+    out.push("${sql_str(metadata.source)}, ")
+    out.push("${sql_opt_str(metadata.originator)}, ")
+    out.push("${sql_opt_str(metadata.creator_user_id)}, ")
+    out.push("${sql_opt_str(metadata.creator_account_id)}, ")
+    out.push("${sql_str(metadata.history_mode.as_str())}, ")
+    out.push("${sql_opt_str(thread_source_opt)}, ")
+    out.push("${sql_opt_str(metadata.agent_nickname)}, ")
+    out.push("${sql_opt_str(metadata.agent_role)}, ")
+    out.push("${sql_opt_str(metadata.agent_path)}, ")
+    out.push("${sql_str(metadata.model_provider)}, ")
+    out.push("${sql_opt_str(metadata.model)}, ")
+    out.push("${sql_opt_str(effort_opt)}, ")
+    out.push("${sql_str(metadata.cwd)}, ")
+    out.push("${sql_str(metadata.cli_version)}, ")
+    out.push("${sql_str(metadata.title)}, ")
+    out.push("${sql_opt_str(metadata.name)}, ")
+    out.push("${sql_str(preview)}, ")
+    out.push("${sql_str(metadata.sandbox_policy)}, ")
+    out.push("${sql_str(metadata.approval_mode)}, ")
+    out.push("${metadata.tokens_used}, ")
+    out.push("${sql_str(fum)}, ")
+    out.push("${sql_bool(metadata.archived_at_ms is .Some(_))}, ")
+    out.push("${sql_opt_i64(archived_secs)}, ")
+    out.push("${sql_opt_str(sec_id)}, ")
+    out.push("${sql_opt_i64(metadata.section_position)}, ")
+    out.push("${sql_opt_i64(metadata.section_entered_at_ms)}, ")
+    out.push("${sql_opt_str(metadata.git_sha)}, ")
+    out.push("${sql_opt_str(metadata.git_branch)}, ")
+    out.push("${sql_opt_str(origin_url)}, ")
+    out.push("${sql_str(creation_memory_mode)}, ")
+    out.push("${sql_opt_str(metadata.project_id)}, ")
+    out.push("${sql_opt_bool(metadata.daybreak_enabled)}, ")
+    out.push("${sql_opt_str(attached_parent)})")
+    move out
+}
+
+priv const THREAD_INSERT_COLS: str =
+    "INSERT INTO threads (id, rollout_path, created_at, updated_at, recency_at, created_at_ms, updated_at_ms, recency_at_ms, source, originator, creator_user_id, creator_account_id, history_mode, thread_source, agent_nickname, agent_role, agent_path, model_provider, model, reasoning_effort, cwd, cli_version, title, name, preview, sandbox_policy, approval_mode, tokens_used, first_user_message, archived, archived_at, thread_section_id, section_position, section_entered_at_ms, git_sha, git_branch, git_origin_url, memory_mode, project_id, daybreak_enabled, attached_thread_parent_id) VALUES "
+
+pub fn StateRuntime.insert_thread_if_absent(rt: StateRuntime, metadata: ThreadMetadata) -> bool needs { std.sys.Process, std.sys.Clock } fails { StateError } {
+    let updated_at_ms = rt.allocate_thread_updated_at(metadata.updated_at_ms)
+    let recency_at_ms = rt.allocate_thread_recency_at(metadata.recency_at_ms)
+    let vals = thread_insert_values_sql(metadata, updated_at_ms, recency_at_ms, "enabled")
+    let affected = rt.pool.exec_with_busy_retry("$THREAD_INSERT_COLS$vals ON CONFLICT(id) DO NOTHING")?
+    rt.insert_spawn_edge_from_source_if_absent(metadata.id, metadata.source)?
+    affected > 0u64
+}
+
+priv fn StateRuntime.upsert_thread_metadata_inner(
+    rt: StateRuntime,
+    metadata: ThreadMetadata,
+    creation_memory_mode: Option<str>,
+    memory_mode: Option<str>,
+    recency_at_ms: Option<i64>,
+) needs { std.sys.Process, std.sys.Clock } fails { StateError } {
+    let alloc_recency: Option<i64> = match recency_at_ms {
+        .Some(ms) => .Some(rt.allocate_thread_recency_at(ms)),
+        .None => .None,
+    }
+    let updated_at_ms = rt.allocate_thread_updated_at(metadata.updated_at_ms)
+    let insert_recency_ms = rt.allocate_thread_recency_at(metadata.recency_at_ms)
+    let cmm = match creation_memory_mode { .Some(s) => s.clone(), .None => "enabled" }
+    let vals = thread_insert_values_sql(metadata, updated_at_ms, insert_recency_ms, cmm)
+    let rec_secs_sql = match alloc_recency { .Some(ms) => sql_i64(epoch_millis_to_seconds(ms)), .None => "NULL" }
+    let rec_ms_sql = sql_opt_i64(alloc_recency)
+    let sql =
+        "$THREAD_INSERT_COLS$vals ON CONFLICT(id) DO UPDATE SET attached_thread_parent_id = COALESCE(excluded.attached_thread_parent_id, threads.attached_thread_parent_id), rollout_path = excluded.rollout_path, created_at = excluded.created_at, updated_at = excluded.updated_at, recency_at = CASE WHEN $rec_secs_sql IS NULL THEN threads.recency_at ELSE MAX($rec_secs_sql, MAX($rec_ms_sql, threads.recency_at_ms + 1) / 1000) END, created_at_ms = excluded.created_at_ms, updated_at_ms = excluded.updated_at_ms, recency_at_ms = CASE WHEN $rec_ms_sql IS NULL THEN threads.recency_at_ms ELSE MAX($rec_ms_sql, threads.recency_at_ms + 1) END, source = excluded.source, originator = COALESCE(threads.originator, excluded.originator), creator_user_id = COALESCE(threads.creator_user_id, excluded.creator_user_id), creator_account_id = COALESCE(threads.creator_account_id, excluded.creator_account_id), history_mode = CASE WHEN threads.history_mode = 'paginated' THEN threads.history_mode ELSE excluded.history_mode END, thread_source = excluded.thread_source, agent_nickname = excluded.agent_nickname, agent_role = excluded.agent_role, agent_path = excluded.agent_path, model_provider = excluded.model_provider, model = excluded.model, reasoning_effort = excluded.reasoning_effort, cwd = excluded.cwd, cli_version = excluded.cli_version, title = excluded.title, preview = COALESCE(NULLIF(excluded.preview, ''), threads.preview), sandbox_policy = excluded.sandbox_policy, approval_mode = excluded.approval_mode, tokens_used = excluded.tokens_used, first_user_message = excluded.first_user_message, archived = excluded.archived, archived_at = excluded.archived_at, git_sha = COALESCE(threads.git_sha, excluded.git_sha), git_branch = COALESCE(threads.git_branch, excluded.git_branch), git_origin_url = COALESCE(threads.git_origin_url, excluded.git_origin_url), memory_mode = COALESCE(${sql_opt_str(memory_mode)}, threads.memory_mode)"
+    let _ = rt.pool.exec_with_busy_retry(sql)?
+    rt.insert_spawn_edge_from_source_if_absent(metadata.id, metadata.source)?
+}
+
+pub fn StateRuntime.upsert_thread(rt: StateRuntime, metadata: ThreadMetadata) needs { std.sys.Process, std.sys.Clock } fails { StateError } {
+    rt.upsert_thread_metadata_inner(metadata, .None, .None, .None)?
+}
+
+pub fn StateRuntime.upsert_thread_with_observed_metadata(
+    rt: StateRuntime,
+    metadata: ThreadMetadata,
+    memory_mode: Option<str>,
+    recency_at_ms: Option<i64>,
+) needs { std.sys.Process, std.sys.Clock } fails { StateError } {
+    rt.upsert_thread_metadata_inner(metadata, memory_mode.clone(), memory_mode, recency_at_ms)?
+}
+
+pub fn StateRuntime.set_thread_daybreak_enabled(rt: StateRuntime, thread_id: @codex-protocol@.ThreadId, enabled: bool) -> bool needs { std.sys.Process, std.sys.Clock } fails { StateError } {
+    rt.pool.exec_with_busy_retry("UPDATE threads SET daybreak_enabled = ${sql_bool(enabled)} WHERE id = ${sql_str(std.text.show(thread_id))}")? > 0u64
+}
+
+pub fn StateRuntime.set_thread_memory_mode(rt: StateRuntime, thread_id: @codex-protocol@.ThreadId, memory_mode: str) -> bool needs { std.sys.Process, std.sys.Clock } fails { StateError } {
+    rt.pool.exec_with_busy_retry("UPDATE threads SET memory_mode = ${sql_str(memory_mode)} WHERE id = ${sql_str(std.text.show(thread_id))}")? > 0u64
+}
+
+pub fn StateRuntime.update_thread_title(rt: StateRuntime, thread_id: @codex-protocol@.ThreadId, title: str) -> bool needs { std.sys.Process, std.sys.Clock } fails { StateError } {
+    rt.pool.exec_with_busy_retry("UPDATE threads SET title = ${sql_str(title)} WHERE id = ${sql_str(std.text.show(thread_id))}")? > 0u64
+}
+
+pub fn StateRuntime.update_thread_name(rt: StateRuntime, thread_id: @codex-protocol@.ThreadId, name: Option<str>) -> bool needs { std.sys.Process, std.sys.Clock } fails { StateError } {
+    rt.pool.exec_with_busy_retry("UPDATE threads SET name = ${sql_opt_str(name)} WHERE id = ${sql_str(std.text.show(thread_id))}")? > 0u64
+}
+
+pub fn StateRuntime.touch_thread_updated_at(rt: StateRuntime, thread_id: @codex-protocol@.ThreadId, updated_at_ms: i64) -> bool needs { std.sys.Process, std.sys.Clock } fails { StateError } {
+    let alloc = rt.allocate_thread_updated_at(updated_at_ms)
+    rt.pool.exec_with_busy_retry(
+        "UPDATE threads SET updated_at = ${epoch_millis_to_seconds(alloc)}, updated_at_ms = $alloc WHERE id = ${sql_str(std.text.show(thread_id))}"
+    )? > 0u64
+}
+
+pub fn StateRuntime.update_thread_token_usage(
+    rt: StateRuntime,
+    metadata: ThreadMetadata,
+    updated_at_ms: i64,
+    total_tokens: i64,
+) -> bool needs { std.sys.Process, std.sys.Clock } fails { StateError } {
+    let alloc = rt.allocate_thread_updated_at(updated_at_ms)
+    let tokens = if total_tokens < 0i64 { 0i64 } else { total_tokens }
+    let no_spawn = thread_spawn_parent_from_source(metadata.source) is .None
+    rt.pool.exec_with_busy_retry(
+        "UPDATE threads SET updated_at = ${epoch_millis_to_seconds(alloc)}, updated_at_ms = $alloc, tokens_used = $tokens WHERE id = ${sql_str(std.text.show(metadata.id))} AND source = ${sql_str(metadata.source)} AND (${sql_bool(no_spawn)} OR EXISTS (SELECT 1 FROM thread_spawn_edges WHERE child_thread_id = threads.id))"
+    )? > 0u64
+}
+
+pub fn StateRuntime.touch_thread_recency_at(rt: StateRuntime, thread_id: @codex-protocol@.ThreadId, recency_at_ms: i64) -> bool needs { std.sys.Process, std.sys.Clock } fails { StateError } {
+    let alloc = rt.allocate_thread_recency_at(recency_at_ms)
+    let secs = epoch_millis_to_seconds(alloc)
+    rt.pool.exec_with_busy_retry(
+        "UPDATE threads SET recency_at = MAX($secs, MAX($alloc, recency_at_ms + 1) / 1000), recency_at_ms = MAX($alloc, recency_at_ms + 1) WHERE id = ${sql_str(std.text.show(thread_id))}"
+    )? > 0u64
+}
+
+pub fn StateRuntime.apply_allocated_thread_recency_at(rt: StateRuntime, thread_id: @codex-protocol@.ThreadId, recency_at_ms: i64) -> bool needs { std.sys.Process, std.sys.Clock } fails { StateError } {
+    let secs = epoch_millis_to_seconds(recency_at_ms)
+    rt.pool.exec_with_busy_retry(
+        "UPDATE threads SET recency_at = MAX(recency_at, $secs), recency_at_ms = MAX(recency_at_ms, $recency_at_ms) WHERE id = ${sql_str(std.text.show(thread_id))}"
+    )? > 0u64
+}
+
+pub fn StateRuntime.update_thread_git_info(
+    rt: StateRuntime,
+    thread_id: @codex-protocol@.ThreadId,
+    git_sha: Option<Option<str>>,
+    git_branch: Option<Option<str>>,
+    git_origin_url: Option<Option<@codex-protocol@.SanitizedGitUrl>>,
+) -> bool needs { std.sys.Process, std.sys.Clock } fails { StateError } {
+    let sha_set = git_sha is .Some(_)
+    let sha_val: Option<str> = match git_sha { .Some(v) => v, .None => .None }
+    let br_set = git_branch is .Some(_)
+    let br_val: Option<str> = match git_branch { .Some(v) => v, .None => .None }
+    let url_set = git_origin_url is .Some(_)
+    let url_val: Option<str> = match git_origin_url {
+        .Some(.Some(u)) => .Some(u.as_str().to_owned()),
+        _ => .None,
+    }
+    rt.pool.exec_with_busy_retry(
+        "UPDATE threads SET git_sha = CASE WHEN ${sql_bool(sha_set)} THEN ${sql_opt_str(sha_val)} ELSE git_sha END, git_branch = CASE WHEN ${sql_bool(br_set)} THEN ${sql_opt_str(br_val)} ELSE git_branch END, git_origin_url = CASE WHEN ${sql_bool(url_set)} THEN ${sql_opt_str(url_val)} ELSE git_origin_url END WHERE id = ${sql_str(std.text.show(thread_id))}"
+    )? > 0u64
+}
+
+priv fn file_modified_ms(path: str) -> Option<i64> needs { std.sys.Fs } {
+    let res = try std.sys.Fs.stat_follow_os(std.path.OsPath.from_str(path))
+    if res is .Ok(info) {
+        return .Some(info.modified.ns / 1000000i64)
+    }
+    .None
+}
+
+pub fn StateRuntime.apply_rollout_items(
+    rt: StateRuntime,
+    mut metadata: ThreadMetadata,
+    items: [@codex-history@.RolloutItem],
+    new_thread_memory_mode: Option<str>,
+    updated_at_override_ms: Option<i64>,
+) needs { std.sys.Fs, std.sys.Process, std.sys.Clock } fails { StateError } {
+    if items.is_empty() { return }
+    let thread_id = metadata.id
+    let existing = rt.get_thread(thread_id)?
+    if existing is .Some(ex) {
+        let rollout_path = metadata.rollout_path.clone()
+        metadata = ex.clone()
+        metadata.rollout_path = rollout_path
+    }
+    for item in items {
+        apply_rollout_item(mut metadata, item, rt.default_provider)
+    }
+    if existing is .Some(ex) {
+        metadata.prefer_existing_git_info(ex)
+    }
+    let updated_ms: Option<i64> = match updated_at_override_ms {
+        .Some(ms) => .Some(ms),
+        .None => file_modified_ms(metadata.rollout_path),
+    }
+    if updated_ms is .Some(ms) {
+        metadata.updated_at_ms = ms
+    }
+    if existing is .None {
+        rt.upsert_thread_metadata_inner(metadata, new_thread_memory_mode, .None, .None)?
+    } else {
+        rt.upsert_thread(metadata)?
+    }
+    if extract_memory_mode(items) is .Some(mode) {
+        let _ = rt.set_thread_memory_mode(thread_id, mode)?
+    }
+}
+
+pub fn StateRuntime.repair_archived_rollout(rt: StateRuntime, selected: ThreadMetadata, archived: str) needs { std.sys.Process, std.sys.Clock } fails { StateError } {
+    let _ = rt.pool.exec_with_busy_retry(
+        "UPDATE threads SET rollout_path = ${sql_str(archived)}, archived = 1, archived_at = updated_at WHERE id = ${sql_str(std.text.show(selected.id))} AND rollout_path = ${sql_str(selected.rollout_path)} AND archived = 0"
+    )?
+}
+
+pub fn StateRuntime.mark_archived(rt: StateRuntime, thread_id: @codex-protocol@.ThreadId, rollout_path: str, archived_at_ms: i64) needs { std.sys.Fs, std.sys.Process, std.sys.Clock } fails { StateError } {
+    let .Some(metadata) = rt.get_thread(thread_id)? else { return }
+    metadata.archived_at_ms = .Some(archived_at_ms)
+    metadata.rollout_path = rollout_path.clone()
+    if file_modified_ms(rollout_path) is .Some(ms) { metadata.updated_at_ms = ms }
+    rt.upsert_thread(metadata)?
+}
+
+pub fn StateRuntime.mark_unarchived(rt: StateRuntime, thread_id: @codex-protocol@.ThreadId, rollout_path: str) needs { std.sys.Fs, std.sys.Process, std.sys.Clock } fails { StateError } {
+    let .Some(metadata) = rt.get_thread(thread_id)? else { return }
+    metadata.archived_at_ms = .None
+    metadata.rollout_path = rollout_path.clone()
+    if file_modified_ms(rollout_path) is .Some(ms) { metadata.updated_at_ms = ms }
+    rt.upsert_thread(metadata)?
+}
+
+pub fn StateRuntime.has_thread_deletion_state(rt: StateRuntime, id: @codex-protocol@.ThreadId) -> bool needs { std.sys.Process } fails { StateError } {
+    let tid = sql_str(std.text.show(id))
+    let row = rt.pool.query_one(
+        "SELECT (EXISTS(SELECT 1 FROM threads WHERE id = $tid) OR EXISTS(SELECT 1 FROM thread_spawn_edges WHERE child_thread_id = $tid)) AS has_state;"
+    )?
+    row_bool(row, "has_state")?
+}
+
+pub fn StateRuntime.delete_thread(rt: StateRuntime, thread_id: @codex-protocol@.ThreadId) -> u64 needs { std.sys.Fs, std.sys.Process, std.sys.Clock } fails { StateError } {
+    let ids = [thread_id]
+    rt.delete_threads_strict(ids)?
+}
+
+pub fn StateRuntime.delete_threads_strict(rt: StateRuntime, thread_ids: [@codex-protocol@.ThreadId]) -> u64 needs { std.sys.Fs, std.sys.Process, std.sys.Clock } fails { StateError } {
+    if thread_ids.is_empty() { return 0u64 }
+    let logs_pool = rt.diagnostic_logs_pool()?
+    for tid in thread_ids {
+        let tid_s = std.text.show(tid)
+        let _ = logs_pool.exec_with_busy_retry("DELETE FROM logs WHERE thread_id = ${sql_str(tid_s)}")?
+        let _ = rt.thread_queue.delete_thread_queue(tid)?
+        rt.memories.delete_thread_memory(tid)?
+        if path_exists(rt.sqlite.memories_v2_db_path()) {
+            rt.memories_for_version(.V2)?.delete_thread_memory(tid)?
+        }
+        let _ = rt.thread_goals.delete_thread_goal(tid)?
+    }
+    let script = "BEGIN IMMEDIATE;\n"
+    for tid in thread_ids {
+        let lit = sql_str(std.text.show(tid))
+        script.push("DELETE FROM thread_dynamic_tools WHERE thread_id = $lit;\n")
+    }
+    for tid in thread_ids {
+        let lit = sql_str(std.text.show(tid))
+        script.push("DELETE FROM thread_spawn_edges WHERE parent_thread_id = $lit OR child_thread_id = $lit;\n")
+    }
+    let in_list = ""
+    let i: u64 = 0
+    while i < thread_ids.len() {
+        let lit = sql_str(std.text.show(thread_ids[i]))
+        if i > 0 { in_list.push(", ") }
+        in_list.push(lit)
+        script.push("DELETE FROM session_model_ids WHERE session_id = $lit;\n")
+        script.push("DELETE FROM thread_read_receipts WHERE thread_id = $lit;\n")
+        i += 1
+    }
+    script.push("DELETE FROM threads WHERE id IN ($in_list);\n")
+    script.push("SELECT changes() AS n;\n")
+    script.push("COMMIT;\n")
+    let rows = rt.pool.query_rows(script)?
+    if rows.is_empty() { return 0u64 }
+    let n = row_i64(rows[rows.len() - 1], "n")?
+    if n < 0i64 { 0u64 } else { n.to_u64() }
+}
+
+// =========================================================================
+// Thread Sections & Ordering
+// =========================================================================
+
+pub fn StateRuntime.create_thread_section(
+    rt: StateRuntime,
+    name: str,
+    appearance: Option<ThreadSectionAppearance>,
+) -> ThreadSection needs { std.sys.Process, std.sys.Clock, std.sys.Random } fails { StateError } {
+    let sec = ThreadSection { id: new_uuid_v7()?, name: name.clone(), appearance: appearance.clone() }
+    let app_json: Option<str> = match sec.appearance {
+        .Some(a) => .Some(std.json.encode(a)),
+        .None => .None,
+    }
+    let _ = rt.pool.exec_with_busy_retry(
+        "INSERT INTO thread_sections (id, name, appearance) VALUES (${sql_str(sec.id)}, ${sql_str(sec.name)}, ${sql_opt_str(app_json)})"
+    )?
+    move sec
+}
+
+pub fn StateRuntime.rename_thread_section(
+    rt: StateRuntime,
+    id: str,
+    name: str,
+    appearance: Option<Option<ThreadSectionAppearance>>,
+) -> Option<ThreadSection> needs { std.sys.Process, std.sys.Clock } fails { StateError } {
+    if id == PINNED_THREAD_SECTION_ID {
+        fail state_err_kind(.InvalidInput, "built-in pinned thread section cannot be renamed")
+    }
+    let replace_app = appearance is .Some(_)
+    let app_json: Option<str> = match appearance {
+        .Some(.Some(a)) => .Some(std.json.encode(a)),
+        _ => .None,
+    }
+    let rows = rt.pool.begin_immediate_exec(
+        "UPDATE thread_sections SET name = ${sql_str(name)}, appearance = CASE WHEN ${sql_bool(replace_app)} THEN ${sql_opt_str(app_json)} ELSE appearance END WHERE id = ${sql_str(id)} RETURNING id, name, appearance;"
+    )?
+    if rows.is_empty() { return .None }
+    .Some(ThreadSection.from_parts(row_str(rows[0], "id")?, row_str(rows[0], "name")?, row_opt_str(rows[0], "appearance")?)?)
+}
+
+pub fn StateRuntime.delete_thread_section(rt: StateRuntime, id: str) -> bool needs { std.sys.Process, std.sys.Clock } fails { StateError } {
+    if id == PINNED_THREAD_SECTION_ID {
+        fail state_err_kind(.InvalidInput, "built-in pinned thread section cannot be deleted")
+    }
+    let rows = rt.pool.begin_immediate_exec(
+        "UPDATE threads SET section_position = NULL, section_entered_at_ms = NULL WHERE thread_section_id = ${sql_str(id)};\nDELETE FROM thread_sections WHERE id = ${sql_str(id)};\nSELECT changes() AS n;"
+    )?
+    if rows.is_empty() { return false }
+    row_i64(rows[rows.len() - 1], "n")? > 0i64
+}
+
+pub fn StateRuntime.get_thread_section(rt: StateRuntime, id: str) -> Option<ThreadSection> needs { std.sys.Process } fails { StateError } {
+    let .Some(row) = rt.pool.query_optional("SELECT id, name, appearance FROM thread_sections WHERE id = ${sql_str(id)};")? else { return .None }
+    .Some(ThreadSection.from_parts(row_str(row, "id")?, row_str(row, "name")?, row_opt_str(row, "appearance")?)?)
+}
+
+pub fn StateRuntime.list_thread_sections(rt: StateRuntime, cursor: Option<str>, limit: u64) -> ThreadSectionsPage needs { std.sys.Process } fails { StateError } {
+    let page_size = if limit == 0 { 1u64 } else { limit }
+    let fetch_limit = page_size + 1
+    let cur_sql = sql_opt_str(cursor)
+    let rows = rt.pool.query_rows(
+        "SELECT id, name, appearance FROM thread_sections WHERE ($cur_sql IS NULL OR id > $cur_sql) ORDER BY id LIMIT $fetch_limit;"
+    )?
+    let sections = Vec.with_capacity<ThreadSection>(rows.len())
+    for row in rows {
+        sections.push(ThreadSection.from_parts(row_str(row, "id")?, row_str(row, "name")?, row_opt_str(row, "appearance")?)?)
+    }
+    let next_cursor: Option<str> = if sections.len() > page_size {
+        let _ = try sections.pop()
+        if sections.is_empty() { .None } else { .Some(sections[sections.len() - 1].id.clone()) }
+    } else {
+        .None
+    }
+    ThreadSectionsPage { sections, next_cursor }
+}
+
+pub fn StateRuntime.get_thread_section_ordering(
+    rt: StateRuntime,
+    thread_ids: [@codex-protocol@.ThreadId],
+) -> Map<@codex-protocol@.ThreadId, (Option<i64>, Option<i64>)> needs { std.sys.Process } fails { StateError } {
+    let out = Map.new<@codex-protocol@.ThreadId, (Option<i64>, Option<i64>)>()
+    if thread_ids.is_empty() { return move out }
+    let in_list = ""
+    let i: u64 = 0
+    while i < thread_ids.len() {
+        if i > 0 { in_list.push(", ") }
+        in_list.push(sql_str(std.text.show(thread_ids[i])))
+        i += 1
+    }
+    let rows = rt.pool.query_rows("SELECT id, section_position, section_entered_at_ms FROM threads WHERE id IN ($in_list);")?
+    for row in rows {
+        let tid = parse_thread_id(row_str(row, "id")?)?
+        let pos = row_opt_i64(row, "section_position")?
+        let entered = row_opt_i64(row, "section_entered_at_ms")?
+        out.insert(tid, (pos, entered))
+    }
+    move out
+}
+
+pub fn StateRuntime.move_thread_to_section(
+    rt: StateRuntime,
+    thread_id: @codex-protocol@.ThreadId,
+    section: Option<str>,
+    before_thread_id: Option<@codex-protocol@.ThreadId>,
+) -> bool needs { std.sys.Process, std.sys.Clock } fails { StateError } {
+    if section is .None && before_thread_id is .Some(_) {
+        fail state_err_kind(.InvalidInput, "before thread cannot be specified without a section")
+    }
+    let tid = std.text.show(thread_id)
+    let .Some(cur_row) = rt.pool.query_optional("SELECT thread_section_id FROM threads WHERE id = ${sql_str(tid)};")? else {
+        return false
+    }
+    let current_section = row_opt_str(cur_row, "thread_section_id")?
+    let .Some(sec) = section else {
+        let _ = rt.pool.exec_with_busy_retry(
+            "UPDATE threads SET thread_section_id = NULL, section_position = NULL, section_entered_at_ms = NULL WHERE id = ${sql_str(tid)}"
+        )?
+        return true
+    }
+    if rt.pool.query_optional("SELECT 1 AS ok FROM thread_sections WHERE id = ${sql_str(sec)};")? is .None {
+        fail state_err_kind(.NotFound, "section $sec does not exist")
+    }
+    let before_str: Option<str> = match before_thread_id {
+        .Some(bid) => .Some(std.text.show(bid)),
+        .None => .None,
+    }
+    if before_str == .Some(tid.clone()) {
+        fail state_err_kind(.InvalidInput, "thread $tid cannot be moved before itself")
+    }
+    if before_str is .Some(b) {
+        let b_row = rt.pool.query_optional("SELECT thread_section_id FROM threads WHERE id = ${sql_str(b)};")?
+        let b_sec: Option<str> = match b_row {
+            .Some(r) => row_opt_str(r, "thread_section_id")?,
+            .None => .None,
+        }
+        if b_sec != .Some(sec.clone()) {
+            fail state_err_kind(.InvalidInput, "before thread $b is not in section $sec")
+        }
+    }
+    // Compute sparse midpoint rank (with automatic renumbering if gap exhausted).
+    let renumbered = false
+    let position: i64 = 0i64
+    loop {
+        let computed: Option<i64> = if before_str is .Some(b) {
+            let u_row = rt.pool.query_optional("SELECT section_position FROM threads WHERE id = ${sql_str(b)} AND thread_section_id = ${sql_str(sec)};")?
+            let upper_opt: Option<i64> = match u_row { .Some(r) => row_opt_i64(r, "section_position")?, .None => .None }
+            let .Some(upper) = upper_opt else { fail state_err("before thread $b is not in section $sec") }
+            let l_row = rt.pool.query_one(
+                "SELECT MAX(section_position) AS lo FROM threads WHERE thread_section_id = ${sql_str(sec)} AND section_position < $upper AND id <> ${sql_str(tid)};"
+            )?
+            match row_opt_i64(l_row, "lo")? {
+                .Some(lower) => {
+                    if upper - lower > 1i64 { .Some(lower + (upper - lower) / 2i64) } else { .None }
+                },
+                .None => {
+                    if upper > 1i64 { .Some(upper / 2i64) } else { .None }
+                },
+            }
+        } else {
+            let m_row = rt.pool.query_one(
+                "SELECT MAX(section_position) AS mx FROM threads WHERE thread_section_id = ${sql_str(sec)} AND id <> ${sql_str(tid)};"
+            )?
+            let mx = row_opt_i64(m_row, "mx")? ?? 0i64
+            .Some(mx + SECTION_POSITION_GAP)
+        }
+        if computed is .Some(p) {
+            position = p
+            break
+        }
+        if renumbered {
+            fail state_err("section $sec has no remaining thread positions")
+        }
+        let _ = rt.pool.exec_with_busy_retry(
+            "UPDATE threads SET section_position = ranked.position FROM (SELECT id, ROW_NUMBER() OVER (ORDER BY section_position ASC, id ASC) * $SECTION_POSITION_GAP AS position FROM threads WHERE thread_section_id = ${sql_str(sec)} AND id <> ${sql_str(tid)}) AS ranked WHERE threads.id = ranked.id"
+        )?
+        renumbered = true
+    }
+    if current_section == .Some(sec.clone()) {
+        let _ = rt.pool.exec_with_busy_retry("UPDATE threads SET section_position = $position WHERE id = ${sql_str(tid)}")?
+    } else {
+        let now_ms = now_epoch_millis()
+        let _ = rt.pool.exec_with_busy_retry(
+            "UPDATE threads SET thread_section_id = ${sql_str(sec)}, section_position = $position, section_entered_at_ms = $now_ms WHERE id = ${sql_str(tid)}"
+        )?
+    }
+    true
+}
+
+// =========================================================================
+// Projects
+// =========================================================================
+
+priv const PROJECT_SELECT_SQL: str =
+    "SELECT projects.*, (SELECT MAX(recency_at_ms) FROM threads WHERE project_id = projects.id AND archived = 0) AS recency_at_ms FROM projects"
+
+priv fn project_from_row(row: std.json.Value, move roots: Vec<ProjectRoot>) -> Project fails { StateError } {
+    let meta = std.json.decode<Map<str, str>>(row_str(row, "metadata")?) catch {
+        _ => fail state_err_kind(.Serde, "invalid project metadata json")
+    }
+    Project {
+        id: row_str(row, "id")?,
+        name: row_str(row, "name")?,
+        roots,
+        metadata: move meta,
+        position: row_i64(row, "position")?,
+        created_at_ms: row_i64(row, "created_at_ms")?,
+        updated_at_ms: row_i64(row, "updated_at_ms")?,
+        recency_at_ms: row_opt_i64(row, "recency_at_ms")?,
+    }
+}
+
+priv fn StateRuntime.load_project_roots(rt: StateRuntime, project_id: str) -> Vec<ProjectRoot> needs { std.sys.Process } fails { StateError } {
+    let rows = rt.pool.query_rows("SELECT path FROM project_roots WHERE project_id = ${sql_str(project_id)} ORDER BY position ASC;")?
+    let roots = Vec.with_capacity<ProjectRoot>(rows.len())
+    for r in rows { roots.push(ProjectRoot { path: row_str(r, "path")? }) }
+    move roots
+}
+
+pub fn StateRuntime.thread_has_project(
+    rt: StateRuntime,
+    thread_id: @codex-protocol@.ThreadId,
+    staged_project_id: Option<str>,
+) -> bool needs { std.sys.Process } fails { StateError } {
+    let row = rt.pool.query_one(
+        "SELECT COALESCE((SELECT project_id IS NOT NULL FROM threads WHERE id = ${sql_str(std.text.show(thread_id))}), EXISTS (SELECT 1 FROM projects WHERE id = ${sql_opt_str(staged_project_id)})) AS has_p;"
+    )?
+    row_bool(row, "has_p")?
+}
+
+pub fn StateRuntime.set_thread_project(
+    rt: StateRuntime,
+    thread_id: str,
+    project_id: Option<str>,
+) -> Option<Option<str>> needs { std.sys.Process, std.sys.Clock } fails { StateError } {
+    if project_id is .Some(pid) {
+        let cnt = row_i64(rt.pool.query_one("SELECT COUNT(*) AS c FROM projects WHERE id = ${sql_str(pid)};")?, "c")?
+        if cnt == 0i64 { fail state_err_kind(.NotFound, "project not found: $pid") }
+    }
+    let .Some(prev_row) = rt.pool.query_optional("SELECT project_id FROM threads WHERE id = ${sql_str(thread_id)};")? else {
+        return .None
+    }
+    let prev = row_opt_str(prev_row, "project_id")?
+    if prev != project_id {
+        let _ = rt.pool.exec_with_busy_retry("UPDATE threads SET project_id = ${sql_opt_str(project_id)} WHERE id = ${sql_str(thread_id)}")?
+    }
+    .Some(move prev)
+}
+
+priv fn project_cursor_encode(project: Project, sort_key: ProjectSortKey, direction: SortDirection) -> str {
+    if sort_key == .Position && direction == .Asc {
+        return "${project.position}|${project.id}"
+    }
+    let key = match sort_key { .Position => "position", .RecencyAt => "recencyAt" }
+    let val = match sort_key {
+        .Position => "${project.position}",
+        .RecencyAt => match project.recency_at_ms { .Some(v) => "$v", .None => "null" },
+    }
+    let dir = match direction { .Asc => "asc", .Desc => "desc" }
+    "v1|$key|$dir|$val|${project.id}"
+}
+
+priv fn project_cursor_parse(cursor: str, sort_key: ProjectSortKey, direction: SortDirection) -> (Option<i64>, str) fails { StateError } {
+    let invalid = "invalid project cursor: malformed or mismatched sort anchor"
+    if cursor.len() > 128 { fail state_err_kind(.InvalidInput, invalid) }
+    let parts = Vec.new<str>()
+    for p in cursor.split("|") { parts.push(p.clone()) }
+    let expected_key = match sort_key { .Position => "position", .RecencyAt => "recencyAt" }
+    let expected_dir = match direction { .Asc => "asc", .Desc => "desc" }
+    let (val_str, id_str): (str, str) = if parts.len() == 2 && sort_key == .Position && direction == .Asc {
+        (parts[0].clone(), parts[1].clone())
+    } else if parts.len() == 5 && parts[0] == "v1" && parts[1] == expected_key && parts[2] == expected_dir {
+        (parts[3].clone(), parts[4].clone())
+    } else {
+        fail state_err_kind(.InvalidInput, invalid)
+    }
+    let parsed_val: Option<i64> = if val_str == "null" && sort_key == .RecencyAt {
+        .None
+    } else {
+        let n = std.num.parse_i64(val_str) catch { _ => fail state_err_kind(.InvalidInput, invalid) }
+        if "$n" != val_str || (sort_key == .Position && n < 0i64) {
+            fail state_err_kind(.InvalidInput, invalid)
+        }
+        .Some(n)
+    }
+    let canon = parse_uuid_canonical(id_str) catch { _ => fail state_err_kind(.InvalidInput, invalid) }
+    if canon != id_str { fail state_err_kind(.InvalidInput, invalid) }
+    (parsed_val, move id_str)
+}
+
+pub fn StateRuntime.list_projects(
+    rt: StateRuntime,
+    cursor: Option<str>,
+    limit: u64,
+    sort_key: ProjectSortKey,
+    sort_direction: SortDirection,
+) -> ProjectsPage needs { std.sys.Process } fails { StateError } {
+    if limit == 0 { fail state_err_kind(.InvalidInput, "project limit must be positive") }
+    let query_limit = limit + 1
+    let col = match sort_key { .Position => "p.position", .RecencyAt => "p.recency_at_ms" }
+    let op = match sort_direction { .Asc => ">", .Desc => "<" }
+    let dir = match sort_direction { .Asc => "ASC", .Desc => "DESC" }
+    let order_expr = match sort_key {
+        .Position => " ORDER BY p.position $dir, p.id $dir",
+        .RecencyAt => " ORDER BY p.recency_at_ms IS NULL ASC, p.recency_at_ms $dir, p.id $dir",
+    }
+    let sql = "WITH project_activity AS ($PROJECT_SELECT_SQL), page AS (SELECT * FROM project_activity p"
+    if cursor is .Some(c) {
+        let (val_opt, id_str) = project_cursor_parse(c, sort_key, sort_direction)?
+        if val_opt is .Some(v) {
+            sql.push(" WHERE ($col $op $v OR ($col = $v AND p.id $op ${sql_str(id_str)})")
+            if sort_key == .RecencyAt { sql.push(" OR p.recency_at_ms IS NULL") }
+            sql.push(")")
+        } else {
+            sql.push(" WHERE p.recency_at_ms IS NULL AND p.id $op ${sql_str(id_str)}")
+        }
+    }
+    sql.push("$order_expr LIMIT $query_limit) SELECT p.*, roots.path AS root_path FROM page p LEFT JOIN project_roots roots ON roots.project_id = p.id$order_expr, roots.position ASC;")
+    let rows = rt.pool.query_rows(sql)?
+    let projects = Vec.new<Project>()
+    for row in rows {
+        let id = row_str(row, "id")?
+        let need_push = projects.is_empty() || projects[projects.len() - 1].id != id
+        if need_push {
+            projects.push(project_from_row(row, Vec.new<ProjectRoot>())?)
+        }
+        if row_opt_str(row, "root_path")? is .Some(rpath) {
+            let last_idx = projects.len() - 1
+            projects[last_idx].roots.push(ProjectRoot { path: move rpath })
+        }
+    }
+    let next_cursor: Option<str> = if projects.len() > limit {
+        let cur = project_cursor_encode(projects[limit - 1], sort_key, sort_direction)
+        while projects.len() > limit { let _ = try projects.pop() }
+        .Some(move cur)
+    } else {
+        .None
+    }
+    ProjectsPage { projects, next_cursor }
+}
+
+pub fn StateRuntime.get_project(rt: StateRuntime, id: str) -> Option<Project> needs { std.sys.Process } fails { StateError } {
+    let .Some(row) = rt.pool.query_optional("$PROJECT_SELECT_SQL WHERE id = ${sql_str(id)};")? else { return .None }
+    let roots = rt.load_project_roots(id)?
+    .Some(project_from_row(row, move roots)?)
+}
+
+pub fn StateRuntime.get_project_by_idempotency_key(rt: StateRuntime, idempotency_key: str) -> Option<Project> needs { std.sys.Process } fails { StateError } {
+    let .Some(krow) = rt.pool.query_optional("SELECT project_id FROM project_idempotency_keys WHERE key = ${sql_str(idempotency_key)};")? else { return .None }
+    let pid = row_str(krow, "project_id")?
+    let .Some(proj) = rt.get_project(pid)? else {
+        fail state_err("idempotency key refers to deleted project: $idempotency_key")
+    }
+    .Some(move proj)
+}
+
+pub fn StateRuntime.create_project(
+    rt: StateRuntime,
+    name: str,
+    roots: Vec<ProjectRoot>,
+    metadata: Map<str, str>,
+    thread_ids: [str],
+    idempotency_key: str,
+) -> CreatedProject needs { std.sys.Process, std.sys.Clock, std.sys.Random } fails { StateError } {
+    if rt.get_project_by_idempotency_key(idempotency_key)? is .Some(existing) {
+        return CreatedProject { project: move existing, created: false }
+    }
+    for tid in thread_ids {
+        let cnt = row_i64(rt.pool.query_one("SELECT COUNT(*) AS c FROM threads WHERE id = ${sql_str(tid)};")?, "c")?
+        if cnt == 0i64 { fail state_err_kind(.NotFound, "thread not found: $tid") }
+    }
+    let id = new_uuid_v7()?
+    let now_ms = now_epoch_millis()
+    let max_pos = row_opt_i64(rt.pool.query_one("SELECT MAX(position) AS mp FROM projects;")?, "mp")? ?? -1i64
+    let position = max_pos + 1i64
+    let meta_json = std.json.encode(metadata)
+    let script =
+        "BEGIN IMMEDIATE;\nINSERT INTO projects (id, name, metadata, position, created_at_ms, updated_at_ms) VALUES (${sql_str(id)}, ${sql_str(name)}, ${sql_str(meta_json)}, $position, $now_ms, $now_ms);\n"
+    let i: u64 = 0
+    while i < roots.len() {
+        script.push("INSERT INTO project_roots (project_id, position, path) VALUES (${sql_str(id)}, $i, ${sql_str(roots[i].path)});\n")
+        i += 1
+    }
+    for tid in thread_ids {
+        script.push("UPDATE threads SET project_id = ${sql_str(id)} WHERE id = ${sql_str(tid)};\n")
+    }
+    script.push("INSERT INTO project_idempotency_keys (key, project_id, created_at_ms) VALUES (${sql_str(idempotency_key)}, ${sql_str(id)}, $now_ms);\n")
+    script.push("COMMIT;\n")
+    rt.pool.exec(script)?
+    let .Some(project) = rt.get_project(id)? else { fail state_err("created project missing") }
+    CreatedProject { project, created: true }
+}
+
+pub fn StateRuntime.update_project(
+    rt: StateRuntime,
+    id: str,
+    name: Option<str>,
+    roots: Option<Vec<ProjectRoot>>,
+    metadata: Option<Map<str, str>>,
+) -> Option<(Project, bool)> needs { std.sys.Process, std.sys.Clock } fails { StateError } {
+    let .Some(current) = rt.get_project(id)? else { return .None }
+    let next_name = match name { .Some(n) => n.clone(), .None => current.name.clone() }
+    let next_roots = match roots { .Some(r) => r.clone(), .None => current.roots.clone() }
+    let next_meta = match metadata { .Some(m) => m.clone(), .None => current.metadata.clone() }
+    if next_name == current.name && next_roots == current.roots && next_meta == current.metadata {
+        return .Some((move current, false))
+    }
+    let now_ms = now_epoch_millis()
+    let meta_json = std.json.encode(next_meta)
+    let script =
+        "BEGIN IMMEDIATE;\nUPDATE projects SET name = ${sql_str(next_name)}, metadata = ${sql_str(meta_json)}, updated_at_ms = $now_ms WHERE id = ${sql_str(id)};\n"
+    if next_roots != current.roots {
+        script.push("DELETE FROM project_roots WHERE project_id = ${sql_str(id)};\n")
+        let i: u64 = 0
+        while i < next_roots.len() {
+            script.push("INSERT INTO project_roots (project_id, position, path) VALUES (${sql_str(id)}, $i, ${sql_str(next_roots[i].path)});\n")
+            i += 1
+        }
+    }
+    script.push("COMMIT;\n")
+    rt.pool.exec(script)?
+    .Some((
+        Project {
+            id: id.clone(),
+            name: next_name,
+            roots: next_roots,
+            metadata: next_meta,
+            position: current.position,
+            created_at_ms: current.created_at_ms,
+            updated_at_ms: now_ms,
+            recency_at_ms: current.recency_at_ms,
+        },
+        true,
+    ))
+}
+
+pub fn StateRuntime.move_project(
+    rt: StateRuntime,
+    project_id: str,
+    before_project_id: Option<str>,
+) -> Option<bool> needs { std.sys.Process, std.sys.Clock } fails { StateError } {
+    let rows = rt.pool.query_rows("SELECT id FROM projects ORDER BY position ASC, id ASC;")?
+    let ids = Vec.with_capacity<str>(rows.len())
+    let cur_idx: Option<u64> = .None
+    let i: u64 = 0
+    for r in rows {
+        let pid = row_str(r, "id")?
+        if pid == project_id { cur_idx = .Some(i) }
+        ids.push(move pid)
+        i += 1
+    }
+    let .Some(found_idx) = cur_idx else { return .None }
+    if before_project_id == .Some(project_id.clone()) {
+        fail state_err_kind(.InvalidInput, "project $project_id cannot be moved before itself")
+    }
+    let orig = ids.clone()
+    let without = Vec.with_capacity<str>(ids.len())
+    let j: u64 = 0
+    while j < ids.len() {
+        if j != found_idx { without.push(ids[j].clone()) }
+        j += 1
+    }
+    let next_idx: u64 = match before_project_id {
+        .Some(b) => {
+            let pos_opt: Option<u64> = .None
+            let k: u64 = 0
+            while k < without.len() {
+                if without[k] == b { pos_opt = .Some(k); break }
+                k += 1
+            }
+            let .Some(p) = pos_opt else { fail state_err_kind(.NotFound, "before project not found: $b") }
+            p
+        },
+        .None => without.len(),
+    }
+    let reordered = Vec.with_capacity<str>(ids.len())
+    let m: u64 = 0
+    while m < without.len() {
+        if m == next_idx { reordered.push(project_id.clone()) }
+        reordered.push(without[m].clone())
+        m += 1
+    }
+    if next_idx == without.len() { reordered.push(project_id.clone()) }
+    if reordered == orig { return .Some(false) }
+    let now_ms = now_epoch_millis()
+    let script = "BEGIN IMMEDIATE;\n"
+    let p: u64 = 0
+    while p < reordered.len() {
+        script.push("UPDATE projects SET position = $p WHERE id = ${sql_str(reordered[p])};\n")
+        p += 1
+    }
+    script.push("UPDATE projects SET updated_at_ms = $now_ms WHERE id = ${sql_str(project_id)};\n")
+    script.push("COMMIT;\n")
+    rt.pool.exec(script)?
+    .Some(true)
+}
+
+pub fn StateRuntime.delete_project(rt: StateRuntime, id: str) -> Option<(Vec<str>, Vec<str>)> needs { std.sys.Process } fails { StateError } {
+    let cnt = row_i64(rt.pool.query_one("SELECT COUNT(*) AS c FROM projects WHERE id = ${sql_str(id)};")?, "c")?
+    if cnt == 0i64 { return .None }
+    let active_rows = rt.pool.query_rows("SELECT id FROM threads WHERE project_id = ${sql_str(id)} AND archived = 0 ORDER BY id ASC;")?
+    let archived_rows = rt.pool.query_rows("SELECT id FROM threads WHERE project_id = ${sql_str(id)} AND archived = 1 ORDER BY id ASC;")?
+    let active = Vec.with_capacity<str>(active_rows.len())
+    for r in active_rows { active.push(row_str(r, "id")?) }
+    let archived = Vec.with_capacity<str>(archived_rows.len())
+    for r in archived_rows { archived.push(row_str(r, "id")?) }
+    rt.pool.exec(
+        "BEGIN IMMEDIATE;\nUPDATE threads SET project_id = NULL WHERE project_id = ${sql_str(id)};\nDELETE FROM projects WHERE id = ${sql_str(id)};\nCOMMIT;\n"
+    )?
+    .Some((move active, move archived))
+}
+
+// =========================================================================
+// Thread Attachments
+// =========================================================================
+
+@derive(std.Json)
+priv struct AttachmentThreadsCursor {
+    attachment_type: str
+    identity_key: str
+    archived: Option<bool> = .None
+    thread_id: @codex-protocol@.ThreadId
+}
+
+priv fn validate_attachment_identity(attachment_type: str, identity_key: str) fails { StateError } {
+    if attachment_type.trim().is_empty() {
+        fail state_err_kind(.InvalidInput, "invalid thread attachment request: attachment type must not be empty")
+    }
+    if attachment_type.len() > MAX_THREAD_ATTACHMENT_TYPE_BYTES {
+        fail state_err_kind(.InvalidInput, "invalid thread attachment request: attachment type exceeds $MAX_THREAD_ATTACHMENT_TYPE_BYTES bytes")
+    }
+    if identity_key.trim().is_empty() {
+        fail state_err_kind(.InvalidInput, "invalid thread attachment request: attachment identity key must not be empty")
+    }
+    if identity_key.len() > MAX_THREAD_ATTACHMENT_IDENTITY_KEY_BYTES {
+        fail state_err_kind(.InvalidInput, "invalid thread attachment request: attachment identity key exceeds $MAX_THREAD_ATTACHMENT_IDENTITY_KEY_BYTES bytes")
+    }
+}
+
+priv fn attachment_from_row(row: std.json.Value) -> ThreadAttachment fails { StateError } {
+    let payload_str = row_str(row, "payload")?
+    let payload = std.json.Value.parse(payload_str) catch {
+        _ => fail state_err_kind(.Serde, "invalid persisted thread attachment payload")
+    }
+    ThreadAttachment {
+        id: row_str(row, "id")?,
+        thread_id: parse_thread_id(row_str(row, "thread_id")?)?,
+        attachment_type: row_str(row, "attachment_type")?,
+        identity_key: row_str(row, "identity_key")?,
+        payload: move payload,
+        created_at: row_i64(row, "created_at")?,
+    }
+}
+
+pub fn StateRuntime.copy_thread_attachments(
+    rt: StateRuntime,
+    source_thread_id: @codex-protocol@.ThreadId,
+    destination_thread_id: @codex-protocol@.ThreadId,
+) needs { std.sys.Process, std.sys.Clock, std.sys.Random } fails { StateError } {
+    let dst = std.text.show(destination_thread_id)
+    if rt.pool.query_optional("SELECT 1 AS ok FROM threads WHERE id = ${sql_str(dst)};")? is .None {
+        fail state_err_kind(.NotFound, "thread not found: $dst")
+    }
+    let rows = rt.pool.query_rows(
+        "SELECT attachment_type, identity_key, payload FROM thread_attachments WHERE thread_id = ${sql_str(std.text.show(source_thread_id))} ORDER BY created_at, id;"
+    )?
+    if rows.is_empty() { return }
+    let created_at = now_epoch_secs()
+    let script = "BEGIN IMMEDIATE;\n"
+    for r in rows {
+        let aid = new_uuid_v7()?
+        let atype = row_str(r, "attachment_type")?
+        let ikey = row_str(r, "identity_key")?
+        let payload = row_str(r, "payload")?
+        script.push(
+            "INSERT INTO thread_attachments (id, thread_id, attachment_type, identity_key, payload, created_at) VALUES (${sql_str(aid)}, ${sql_str(dst)}, ${sql_str(atype)}, ${sql_str(ikey)}, ${sql_str(payload)}, $created_at);\n"
+        )
+    }
+    script.push("COMMIT;\n")
+    rt.pool.exec(script)?
+}
+
+pub fn StateRuntime.add_thread_attachment(
+    rt: StateRuntime,
+    thread_id: @codex-protocol@.ThreadId,
+    attachment_type: str,
+    identity_key: str,
+    payload: std.json.Value,
+) -> AddThreadAttachmentOutcome needs { std.sys.Process, std.sys.Clock, std.sys.Random } fails { StateError } {
+    validate_attachment_identity(attachment_type, identity_key)?
+    let serialized = std.json.encode(payload)
+    if serialized.len() > MAX_THREAD_ATTACHMENT_PAYLOAD_BYTES {
+        fail state_err_kind(.InvalidInput, "invalid thread attachment request: attachment payload exceeds $MAX_THREAD_ATTACHMENT_PAYLOAD_BYTES bytes")
+    }
+    let tid = std.text.show(thread_id)
+    if rt.pool.query_optional("SELECT 1 AS ok FROM threads WHERE id = ${sql_str(tid)};")? is .None {
+        fail state_err_kind(.NotFound, "thread not found: $tid")
+    }
+    if rt.pool.query_optional(
+        "SELECT id, thread_id, attachment_type, identity_key, payload, created_at FROM thread_attachments WHERE thread_id = ${sql_str(tid)} AND attachment_type = ${sql_str(attachment_type)} AND identity_key = ${sql_str(identity_key)};"
+    )? is .Some(existing) {
+        return .Existing(attachment_from_row(existing)?)
+    }
+    let count = row_i64(rt.pool.query_one("SELECT COUNT(*) AS c FROM thread_attachments WHERE thread_id = ${sql_str(tid)};")?, "c")?
+    if count >= MAX_THREAD_ATTACHMENTS_PER_THREAD.to_i64() {
+        fail state_err_kind(.InvalidInput, "invalid thread attachment request: thread attachment identity count exceeds $MAX_THREAD_ATTACHMENTS_PER_THREAD")
+    }
+    let att = ThreadAttachment {
+        id: new_uuid_v7()?,
+        thread_id,
+        attachment_type: attachment_type.clone(),
+        identity_key: identity_key.clone(),
+        payload: payload.clone(),
+        created_at: now_epoch_secs(),
+    }
+    let _ = rt.pool.exec_with_busy_retry(
+        "INSERT INTO thread_attachments (id, thread_id, attachment_type, identity_key, payload, created_at) VALUES (${sql_str(att.id)}, ${sql_str(tid)}, ${sql_str(attachment_type)}, ${sql_str(identity_key)}, ${sql_str(serialized)}, ${att.created_at})"
+    )?
+    .Created(move att)
+}
+
+pub fn StateRuntime.remove_thread_attachment(
+    rt: StateRuntime,
+    thread_id: @codex-protocol@.ThreadId,
+    attachment_type: str,
+    identity_key: str,
+) -> RemoveThreadAttachmentOutcome needs { std.sys.Process, std.sys.Clock } fails { StateError } {
+    validate_attachment_identity(attachment_type, identity_key)?
+    let tid = std.text.show(thread_id)
+    if rt.pool.query_optional("SELECT 1 AS ok FROM threads WHERE id = ${sql_str(tid)};")? is .None {
+        fail state_err_kind(.NotFound, "thread not found: $tid")
+    }
+    let rows = rt.pool.begin_immediate_exec(
+        "DELETE FROM thread_attachments WHERE thread_id = ${sql_str(tid)} AND attachment_type = ${sql_str(attachment_type)} AND identity_key = ${sql_str(identity_key)} RETURNING id, thread_id, attachment_type, identity_key, payload, created_at;"
+    )?
+    if rows.is_empty() { return .NotFound }
+    .Removed(attachment_from_row(rows[0])?)
+}
+
+pub fn StateRuntime.list_thread_attachment_threads(
+    rt: StateRuntime,
+    attachment_type: str,
+    identity_key: str,
+    archive_filter: ThreadAttachmentArchiveFilter,
+    cursor: Option<str>,
+    limit: u64,
+) -> ThreadAttachmentOwnerPage needs { std.sys.Process } fails { StateError } {
+    validate_attachment_identity(attachment_type, identity_key)?
+    if limit == 0 || limit > MAX_THREAD_ATTACHMENT_LIST_PAGE_SIZE {
+        fail state_err_kind(.InvalidInput, "invalid thread attachment request: page limit must be between 1 and $MAX_THREAD_ATTACHMENT_LIST_PAGE_SIZE")
+    }
+    let archived: Option<bool> = match archive_filter {
+        .All => .None,
+        .NonArchived => .Some(false),
+        .Archived => .Some(true),
+    }
+    let anchor: Option<AttachmentThreadsCursor> = match cursor {
+        .Some(c) => {
+            let parsed = std.json.decode<AttachmentThreadsCursor>(c) catch {
+                _ => fail state_err_kind(.InvalidInput, "invalid thread attachment request: invalid pagination cursor")
+            }
+            if parsed.attachment_type != attachment_type || parsed.identity_key != identity_key || parsed.archived != archived {
+                fail state_err_kind(.InvalidInput, "invalid thread attachment request: invalid pagination cursor")
+            }
+            .Some(move parsed)
+        },
+        .None => .None,
+    }
+    let sql =
+        "SELECT thread_attachments.thread_id, threads.archived FROM thread_attachments JOIN threads ON threads.id = thread_attachments.thread_id WHERE thread_attachments.attachment_type = ${sql_str(attachment_type)} AND thread_attachments.identity_key = ${sql_str(identity_key)}"
+    if archived is .Some(a) {
+        sql.push(" AND threads.archived = ${sql_bool(a)}")
+    }
+    if anchor is .Some(a) {
+        sql.push(" AND thread_attachments.thread_id > ${sql_str(std.text.show(a.thread_id))}")
+    }
+    let fetch_limit = limit + 1
+    sql.push(" ORDER BY thread_attachments.thread_id ASC LIMIT $fetch_limit;")
+    let rows = rt.pool.query_rows(sql)?
+    let threads = Vec.with_capacity<ThreadAttachmentOwner>(rows.len())
+    for r in rows {
+        threads.push(ThreadAttachmentOwner {
+            thread_id: parse_thread_id(row_str(r, "thread_id")?)?,
+            archived: row_bool(r, "archived")?,
+        })
+    }
+    let next_cursor: Option<str> = if threads.len() > limit {
+        let _ = try threads.pop()
+        if threads.is_empty() { .None } else {
+            let last = threads[threads.len() - 1]
+            .Some(std.json.encode(AttachmentThreadsCursor {
+                attachment_type: attachment_type.clone(),
+                identity_key: identity_key.clone(),
+                archived,
+                thread_id: last.thread_id,
+            }))
+        }
+    } else {
+        .None
+    }
+    ThreadAttachmentOwnerPage { threads, next_cursor }
+}
+
+priv fn parse_attachment_cursor(cursor: str) -> (str, i64, str) fails { StateError } {
+    let invalid = "invalid thread attachment request: invalid pagination cursor"
+    let parts = Vec.new<str>()
+    for p in cursor.split("|") { parts.push(p.clone()) }
+    if parts.len() != 3 { fail state_err_kind(.InvalidInput, invalid) }
+    let _ = parse_thread_id(parts[0]) catch { _ => fail state_err_kind(.InvalidInput, invalid) }
+    let _ = parse_uuid_canonical(parts[2]) catch { _ => fail state_err_kind(.InvalidInput, invalid) }
+    let ts = std.num.parse_i64(parts[1]) catch { _ => fail state_err_kind(.InvalidInput, invalid) }
+    (parts[0].clone(), ts, parts[2].clone())
+}
+
+pub fn StateRuntime.list_thread_attachments(
+    rt: StateRuntime,
+    thread_id: @codex-protocol@.ThreadId,
+    cursor: Option<str>,
+    limit: u64,
+) -> ThreadAttachmentPage needs { std.sys.Process } fails { StateError } {
+    if limit == 0 || limit > MAX_THREAD_ATTACHMENT_LIST_PAGE_SIZE {
+        fail state_err_kind(.InvalidInput, "invalid thread attachment request: page limit must be between 1 and $MAX_THREAD_ATTACHMENT_LIST_PAGE_SIZE")
+    }
+    let tid = std.text.show(thread_id)
+    let sql = "SELECT id, thread_id, attachment_type, identity_key, payload, created_at FROM thread_attachments WHERE thread_id = ${sql_str(tid)}"
+    if cursor is .Some(c) {
+        let (ctid, cts, cid) = parse_attachment_cursor(c)?
+        if ctid != tid { fail state_err_kind(.InvalidInput, "invalid thread attachment request: invalid pagination cursor") }
+        sql.push(" AND (created_at, id) > ($cts, ${sql_str(cid)})")
+    }
+    let fetch_limit = limit + 1
+    sql.push(" ORDER BY created_at ASC, id ASC LIMIT $fetch_limit;")
+    let rows = rt.pool.query_rows(sql)?
+    let attachments = Vec.with_capacity<ThreadAttachment>(rows.len())
+    for r in rows { attachments.push(attachment_from_row(r)?) }
+    let next_cursor: Option<str> = if attachments.len() > limit {
+        let _ = try attachments.pop()
+        if attachments.is_empty() { .None } else {
+            let last = attachments[attachments.len() - 1]
+            .Some("${last.thread_id}|${last.created_at}|${last.id}")
+        }
+    } else {
+        .None
+    }
+    ThreadAttachmentPage { attachments, next_cursor }
+}

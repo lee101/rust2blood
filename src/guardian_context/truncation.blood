@@ -1,0 +1,119 @@
+
+// Guardian's shared UTF-8-safe prefix/suffix text truncation and observations.
+
+priv const BINARY_SEARCH_DIVISOR: u64 = 2
+
+priv fn truncate_content_to_fit(
+    mut content: SectionContent,
+    max_tokens: u64,
+    min_text_tokens: u64,
+) -> bool {
+    let original_tokens = section_content_tokens(content)
+    let .Some(original_body) = content.replace_text("") else { return false }
+    let upper = @codex-protocol@.TruncationPolicy.Bytes(original_body.len()).token_budget()
+    let lower = if min_text_tokens < upper { min_text_tokens } else { upper }
+    let selected = lower
+    while lower < upper {
+        let mid = lower + div_ceil_u64(upper - lower, BINARY_SEARCH_DIVISOR)
+        let _ = content.replace_text(truncate_text(original_body, mid))
+        if section_content_tokens(content) <= max_tokens {
+            lower = mid
+            selected = mid
+        } else {
+            upper = mid - 1
+        }
+    }
+    let _ = content.replace_text(truncate_text(original_body, selected))
+    if section_content_tokens(content) >= original_tokens {
+        let _ = content.replace_text(original_body)
+    }
+    section_content_tokens(content) <= max_tokens
+}
+
+/// Truncates text using Guardian's approximate token budget and omission marker.
+/// Retains both ends on UTF-8 boundaries.
+pub fn truncate_text(text: str, max_tokens: u64) -> str {
+    let max_bytes = @codex-protocol@.TruncationPolicy.Tokens(max_tokens).byte_budget()
+    if text.len() <= max_bytes {
+        return text.clone()
+    }
+    let omitted_tokens = @codex-protocol@.TruncationPolicy.Bytes(
+        std.u64.saturating_sub(text.len(), max_bytes)
+    ).token_budget()
+    let marker = "<truncated omitted_approx_tokens=\"${omitted_tokens}\" />"
+    if max_bytes <= marker.len() {
+        return move marker
+    }
+    let available_bytes = max_bytes - marker.len()
+    let prefix_bytes = available_bytes / 2
+    let suffix_bytes = available_bytes - prefix_bytes
+    let prefix_end = floor_char_boundary(text, prefix_bytes)
+    let suffix_start = ceil_char_boundary(text, text.len() - suffix_bytes)
+    let out = text[0..prefix_end].clone()
+    out.push(marker)
+    out.push(text[suffix_start..text.len()])
+    move out
+}
+
+/// Actual evidence reduction, reported by consumers using their existing metrics.
+@derive(std.Eq)
+pub struct TruncationObservation {
+    pub source: Option<@codex-history@.RetainedSource> = .None,
+    pub component: str,
+    pub original_bytes: u64,
+    pub retained_bytes: u64,
+}
+
+/// Net evidence bytes removed by item caps and by allocation across items.
+@derive(std.Eq)
+pub struct TruncatedBytes {
+    pub per_item: Map<ElasticSection, u64> = Map.new<ElasticSection, u64>(),
+    pub holistic: Map<ElasticSection, u64> = Map.new<ElasticSection, u64>(),
+}
+
+pub fn TruncatedBytes.default() -> TruncatedBytes { TruncatedBytes {} }
+
+pub fn TruncatedBytes.record_item(mut tb: TruncatedBytes, section: ElasticSection, original: u64, retained: u64) {
+    add_bytes(mut tb.per_item, section, std.u64.saturating_sub(original, retained))
+}
+
+pub fn TruncatedBytes.record_budget(mut tb: TruncatedBytes, section: str, retention: Retention, bytes: u64) {
+    if (try allocation_section(section, retention)) is .Ok(group) {
+        add_bytes(mut tb.holistic, group, bytes)
+    }
+}
+
+priv fn add_bytes(mut totals: Map<ElasticSection, u64>, section: ElasticSection, bytes: u64) {
+    if bytes > 0 {
+        let cur: u64 = if totals.get_view(section) is .Some(v) { v.to_owned() } else { 0u64 }
+        totals.insert(section, std.u64.saturating_add(cur, bytes))
+    }
+}
+
+priv fn write_elastic_bytes_map(m: Map<ElasticSection, u64>, mut out: [u8], mut at: u64) {
+    std.json.put(mut out, mut at, "{")
+    let comma = false
+    for section in elastic_section_all() {
+        if m.get_view(section) is .Some(v) {
+            write_field(section.wire_name(), v, mut comma, mut out, mut at)
+        }
+    }
+    std.json.put(mut out, mut at, "}")
+}
+
+impl std.Json for TruncatedBytes {
+    fn to_json(x: Self, mut out: [u8], mut at: u64) {
+        std.json.put(mut out, mut at, "{\"per_item\":")
+        write_elastic_bytes_map(x.per_item, mut out, mut at)
+        std.json.put(mut out, mut at, ",\"holistic\":")
+        write_elastic_bytes_map(x.holistic, mut out, mut at)
+        std.json.put(mut out, mut at, "}")
+    }
+    fn from_json(bytes: [u8], mut at: u64) -> Self fails { std.json.Bad } {
+        fail wire_error(at, "TruncatedBytes")
+    }
+    fn from_json_at(bytes: [u8], mut at: u64, _depth: u64) -> Self fails { std.json.Bad } {
+        fail wire_error(at, "TruncatedBytes")
+    }
+    fn absent() -> Self fails { std.json.Bad } { fail wire_error(0, "TruncatedBytes") }
+}

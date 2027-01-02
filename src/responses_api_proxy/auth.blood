@@ -1,0 +1,439 @@
+
+pub const MAX_RESPONSE_BYTES: u64 = 65_536
+pub const MAX_EXCHANGE_REQUEST_BYTES: u64 = 65_536
+pub const TOKEN_REQUEST_TIMEOUT_NS: u64 = 30_000_000_000
+pub const MAX_FEDERATED_TOKEN_LIFETIME_SECS: u64 = 3600
+pub const INITIAL_RENEWAL_BACKOFF_NS: u64 = 1_000_000_000
+pub const MAX_RENEWAL_BACKOFF_NS: u64 = 30_000_000_000
+
+/// Must be checked before reading any source credential, including stdin.
+pub fn validate_federated_upstream(upstream: str) fails { ProxyError } {
+    if upstream != OPENAI_RESPONSES_URL {
+        fail .Auth("workload identity requires the default OpenAI Responses endpoint")
+    }
+}
+
+/// Validate RFC 6750 bearer token bytes and format `"Bearer <token>"`.
+pub fn bearer_header(token: [u8]) -> str fails { ProxyError } {
+    if token.len == 0 || token.len > MAX_TOKEN_BYTES {
+        fail .Auth("invalid workload identity bearer credential")
+    }
+    for i in 0u64..token.len {
+        if !is_rfc6750_bearer_byte(token[i]) {
+            fail .Auth("invalid workload identity bearer credential")
+        }
+    }
+    let out = std.bytes.Bytes.with_capacity(7 + token.len)
+    out.push_str("Bearer ")
+    out.push_bytes(token)
+    let text = out.to_str() catch { _ => { out.zeroize(); fail .Auth("invalid workload identity bearer credential") } }
+    out.zeroize()
+    move text
+}
+
+@derive(std.Json)
+pub struct ExchangeRequest {
+    pub grant_type: str
+    pub subject_token_type: str
+    pub subject_token: str
+    pub identity_provider_id: str
+    pub service_account_id: str
+}
+
+@derive(std.Json)
+pub struct ExchangeResponse {
+    pub access_token: str
+    pub token_type: str
+    pub issued_token_type: str
+    pub expires_in: u64
+    pub expires_at: u64
+}
+
+pub fn serialize_exchange_request(
+    subject_token: str,
+    identity_provider_id: str,
+    service_account_id: str,
+) -> Vec<u8> fails { ProxyError } {
+    if subject_token.is_empty() || subject_token.len() > MAX_TOKEN_BYTES {
+        fail .Auth("workload identity source returned an invalid subject token")
+    }
+    let req = ExchangeRequest {
+        grant_type: "urn:ietf:params:oauth:grant-type:token-exchange",
+        subject_token_type: "urn:ietf:params:oauth:token-type:jwt",
+        subject_token: subject_token.clone(),
+        identity_provider_id: identity_provider_id.clone(),
+        service_account_id: service_account_id.clone(),
+    }
+    let encoded = std.json.encode(req)
+    if encoded.len() > MAX_EXCHANGE_REQUEST_BYTES {
+        fail .Auth("OpenAI workload identity exchange request exceeds 65536 bytes")
+    }
+    let out = Vec.new<u8>()
+    for i in 0u64..encoded.len() {
+        out.push(encoded.byte(i))
+    }
+    move out
+}
+
+pub struct ValidatedToken {
+    pub bearer: str
+    pub renew_after_ns: u64
+    pub expires_wall_ns: u64
+}
+
+/// Validate a token exchange response and compute proactive renewal & wall-clock expiry bounds.
+pub fn validate_exchange_response(
+    exchange: ExchangeResponse,
+    now_wall_ns: u64,
+    elapsed_ns: u64,
+) -> ValidatedToken fails { ProxyError } {
+    if !std.text.eq_ignore_ascii_case(exchange.token_type, "bearer")
+        || exchange.issued_token_type != "urn:ietf:params:oauth:token-type:access_token"
+    {
+        fail .Auth("OpenAI returned an unsupported workload identity token type")
+    }
+    if exchange.expires_in > MAX_FEDERATED_TOKEN_LIFETIME_SECS {
+        fail .Auth("OpenAI returned an invalid token lifetime")
+    }
+    let header = bearer_header(std.bytes.of_str(exchange.access_token).view_of())?
+    let max_wall_secs: u64 = 18_446_744_073
+    if exchange.expires_at > max_wall_secs {
+        fail .Auth("OpenAI returned an expired workload identity token")
+    }
+    let abs_ns = exchange.expires_at * 1_000_000_000
+    if abs_ns <= now_wall_ns {
+        fail .Auth("OpenAI returned an expired workload identity token")
+    }
+    let remaining_abs = abs_ns - now_wall_ns
+    let rel_total = exchange.expires_in * 1_000_000_000
+    if rel_total <= elapsed_ns {
+        fail .Auth("OpenAI returned an expired workload identity token")
+    }
+    let remaining_rel = rel_total - elapsed_ns
+    let remaining = if remaining_abs < remaining_rel { remaining_abs } else { remaining_rel }
+    if remaining == 0 {
+        fail .Auth("OpenAI returned an expired workload identity token")
+    }
+    let expires_wall_ns = std.u64.saturating_add(now_wall_ns, remaining)
+    let tenth = remaining / 10
+    let max_skew: u64 = 60_000_000_000
+    let skew = if tenth < max_skew { tenth } else { max_skew }
+    let renew_after_ns = remaining - skew
+    ValidatedToken {
+        bearer: move header,
+        renew_after_ns,
+        expires_wall_ns,
+    }
+}
+
+/// Non-redirecting, non-logging token HTTP client configured via codex-http-client.
+pub struct TokenClient {
+    priv follows_redirects: bool
+    priv request_logging: bool
+}
+
+pub fn TokenClient.new() -> TokenClient {
+    let builder = @codex-http-client@.client_builder.HttpClientBuilder.new()
+        .connect_timeout(10_000_000_000)
+        .without_redirects()
+        .without_request_logging()
+    let follows_redirects = builder.follows_redirects()
+    let request_logging = builder.request_logging_enabled()
+    @codex-http-client@.client_builder.HttpClientBuilder.close(move builder)
+    TokenClient { follows_redirects, request_logging }
+}
+
+pub fn TokenClient.follows_redirects(c: TokenClient) -> bool { c.follows_redirects }
+pub fn TokenClient.request_logging_enabled(c: TokenClient) -> bool { c.request_logging }
+
+/// Execute a single-hop token request without following redirects or reading error response bodies.
+pub fn TokenClient.execute_bounded(c: TokenClient, move req: http.ClientRequest, source: str) -> std.bytes.Bytes
+    needs { http.Client } fails { ProxyError } {
+    let opened = http.Client.open(req) catch { _ => fail .Auth("$source token exchange failed") }
+    let (status, _, body) = http.OpenedResponse.into_parts(move opened)
+    if status < 200 || status >= 300 {
+        http.Client.close_body_quiet(move body)
+        fail .Auth("$source token request rejected (HTTP $status)")
+    }
+    let out = std.bytes.Bytes.with_capacity(4096)
+    loop {
+        let chunk = http.Client.read_body(mut body, 16384) catch { _ => {
+            out.zeroize()
+            http.Client.close_body_quiet(move body)
+            fail .Auth("$source returned an unreadable token response")
+        } }
+        if chunk.data.len() > MAX_RESPONSE_BYTES - out.len() {
+            out.zeroize()
+            http.Client.close_body_quiet(move body)
+            fail .Auth("$source returned an oversized token response")
+        }
+        out.push_bytes(chunk.data.view_of())
+        if chunk.done {
+            http.Client.close_body_quiet(move body)
+            return move out
+        }
+    }
+}
+
+/// A sensitive Authorization header paired with its per-issuance rejection flag.
+pub struct AuthHeader {
+    pub value: str
+    priv rejected: Option<std.sync.Shared<std.sync.Atomic<bool>>>
+}
+
+pub fn AuthHeader.share(h: AuthHeader) -> AuthHeader {
+    let rej: Option<std.sync.Shared<std.sync.Atomic<bool>>> = match h.rejected {
+        .Some(flag) => .Some(flag.share()),
+        .None => .None,
+    }
+    AuthHeader { value: h.value.clone(), rejected: move rej }
+}
+
+pub fn AuthHeader.invalidate(h: AuthHeader) {
+    if h.rejected is .Some(flag) {
+        flag.with { atom => atom.store(true, .Relaxed) }
+    }
+}
+
+pub fn AuthHeader.is_rejected(h: AuthHeader) -> bool {
+    if h.rejected is .Some(flag) {
+        return flag.with { atom => atom.load(.Relaxed) }
+    }
+    false
+}
+
+pub fn AuthHeader.close(move h: AuthHeader) {
+    if move h.rejected is .Some(flag) {
+        std.sync.Shared.release_atomic(move flag)
+    }
+}
+
+priv struct CachedToken {
+    header: AuthHeader
+    renew_at_ns: u64
+    expires_at_wall_ns: u64
+}
+
+priv fn close_cached(move opt: Option<CachedToken>) {
+    match move opt {
+        .Some(c) => {
+            let CachedToken { header, .. } = move c
+            AuthHeader.close(move header)
+        },
+        .None => {},
+    }
+}
+
+priv struct RenewalFailure {
+    retry_at_ns: u64
+    delay_ns: u64
+}
+
+pub enum SubjectSource {
+    Github(GithubOidc),
+    RotatingForTest { prefix: str, counter: u64 },
+    StaticForTest(str),
+}
+
+priv struct FederatedState {
+    client: TokenClient
+    token_url: str
+    source: SubjectSource
+    provider: str
+    service_account: str
+    cached: Option<CachedToken>
+    renewal_failure: Option<RenewalFailure>
+}
+
+pub struct FederatedAuth {
+    priv state: std.sync.Shared<std.sync.Mutex<FederatedState>>
+}
+
+pub fn FederatedAuth.new(
+    move source: SubjectSource,
+    provider: str,
+    service_account: str,
+    token_url: str = OPENAI_TOKEN_URL,
+) -> FederatedAuth {
+    let st = FederatedState {
+        client: TokenClient.new(),
+        token_url: token_url.clone(),
+        source: move source,
+        provider: provider.clone(),
+        service_account: service_account.clone(),
+        cached: .None,
+        renewal_failure: .None,
+    }
+    FederatedAuth { state: std.sync.Shared.new_mutex(move st) }
+}
+
+pub fn FederatedAuth.share(f: FederatedAuth) -> FederatedAuth {
+    FederatedAuth { state: f.state.share() }
+}
+
+pub fn FederatedAuth.close(move f: FederatedAuth) {
+    std.sync.Shared.release_mutex_with(move f.state, |move st: FederatedState| {
+        close_cached(move st.cached)
+    })
+}
+
+priv fn fetch_subject(mut st: FederatedState) -> str
+    needs { http.Client } fails { ProxyError } {
+    let source = std.mem.replace(mut st.source, .StaticForTest(""))
+    match move source {
+        .Github(oidc) => {
+            let tok = try oidc.fetch_subject_token(st.client)
+            st.source = .Github(move oidc)
+            match move tok {
+                .Ok(v) => move v,
+                .Err(e) => fail move e,
+            }
+        },
+        .RotatingForTest { prefix, counter } => {
+            let next = counter + 1
+            let out = "$prefix$next"
+            st.source = .RotatingForTest { prefix: move prefix, counter: next }
+            move out
+        },
+        .StaticForTest(tok) => {
+            let out = tok.clone()
+            st.source = .StaticForTest(move tok)
+            move out
+        },
+    }
+}
+
+priv fn perform_exchange(mut st: FederatedState, now_mono_ns: u64, now_wall_ns: u64) -> CachedToken
+    needs { http.Client, std.sys.Clock } fails { ProxyError } {
+    let subject = fetch_subject(mut st)?
+    let body_bytes = serialize_exchange_request(subject, st.provider, st.service_account)?
+    let started = std.sys.Clock.now()
+    let headers = http.ClientHeaders.new()
+    headers.set("Content-Type", "application/json") catch { _ => fail .Auth("OpenAI workload identity token exchange failed") }
+    let req = http.ClientRequest {
+        method: .Post,
+        url: st.token_url.clone(),
+        headers: move headers,
+        body: .Bytes { data: move body_bytes },
+        timeout: http.ClientTimeout { connect_ms: 10_000, headers_ms: 30_000, total_ms: 30_000, idle_ms: 30_000 },
+        max_response_bytes: MAX_RESPONSE_BYTES,
+    }
+    let raw = st.client.execute_bounded(move req, "OpenAI workload identity")?
+    let exchange = std.json.decode_bytes<ExchangeResponse>(raw.view_of()) catch { _ => {
+        raw.zeroize()
+        fail .Auth("OpenAI workload identity returned an invalid token response")
+    } }
+    raw.zeroize()
+    let after = std.sys.Clock.now()
+    let elapsed = if after >= started { after - started } else { 0 }
+    let validated = validate_exchange_response(exchange, now_wall_ns, elapsed)?
+    let flag = std.sync.Shared.new_atomic(false)
+    let hdr = AuthHeader { value: move validated.bearer, rejected: .Some(move flag) }
+    CachedToken {
+        header: move hdr,
+        renew_at_ns: std.u64.saturating_add(now_mono_ns, validated.renew_after_ns),
+        expires_at_wall_ns: validated.expires_wall_ns,
+    }
+}
+
+pub fn FederatedAuth.header_at(f: FederatedAuth, now_mono_ns: u64, now_wall_ns: u64) -> AuthHeader
+    needs { http.Client, std.sys.Clock } fails { ProxyError } {
+    let outcome = f.state.with_mutex { (mut st: FederatedState) -> Result<AuthHeader, ProxyError> =>
+        if st.cached is .Some(cached) {
+            if now_mono_ns < cached.renew_at_ns && now_wall_ns < cached.expires_at_wall_ns && !cached.header.is_rejected() {
+                return .Ok(cached.header.share())
+            }
+        }
+        if st.renewal_failure is .Some(failure) && now_mono_ns < failure.retry_at_ns {
+            return .Err(.Auth("workload identity renewal temporarily unavailable; retry later"))
+        }
+        close_cached(std.mem.replace(mut st.cached, .None))
+        let exchanged = try perform_exchange(mut st, now_mono_ns, now_wall_ns)
+        match move exchanged {
+            .Ok(cached) => {
+                let out = cached.header.share()
+                close_cached(std.mem.replace(mut st.cached, .Some(move cached)))
+                st.renewal_failure = .None
+                .Ok(move out)
+            },
+            .Err(err) => {
+                let next_delay: u64 = match st.renewal_failure {
+                    .Some(prev) => {
+                        let doubled = std.u64.saturating_mul(prev.delay_ns, 2)
+                        if doubled < MAX_RENEWAL_BACKOFF_NS { doubled } else { MAX_RENEWAL_BACKOFF_NS }
+                    },
+                    .None => INITIAL_RENEWAL_BACKOFF_NS,
+                }
+                let failed_at = std.sys.Clock.now()
+                let base_mono = if failed_at > now_mono_ns { failed_at } else { now_mono_ns }
+                st.renewal_failure = .Some(RenewalFailure {
+                    retry_at_ns: std.u64.saturating_add(base_mono, next_delay),
+                    delay_ns: next_delay,
+                })
+                .Err(move err)
+            },
+        }
+    }
+    match move outcome {
+        .Ok(h) => move h,
+        .Err(e) => fail move e,
+    }
+}
+
+pub enum Auth {
+    ApiKey(str),
+    Federated(FederatedAuth),
+}
+
+pub fn Auth.share(a: Auth) -> Auth {
+    match a {
+        .ApiKey(k) => .ApiKey(k.clone()),
+        .Federated(f) => .Federated(f.share()),
+    }
+}
+
+pub fn Auth.close(move a: Auth) {
+    if move a is .Federated(f) {
+        FederatedAuth.close(move f)
+    }
+}
+
+/// Redacted debug representation matching `Auth`'s `fmt::Debug` impl.
+pub fn Auth.debug_str(a: Auth) -> str {
+    match a {
+        .ApiKey(_) => "ApiKey(\"[REDACTED]\")",
+        .Federated(_) => "Federated { state: \"[REDACTED]\" }",
+    }
+}
+
+pub fn Auth.allows_redirects(a: Auth) -> bool {
+    match a {
+        .ApiKey(_) => true,
+        .Federated(_) => false,
+    }
+}
+
+pub fn Auth.header(a: Auth) -> AuthHeader needs { http.Client, std.sys.Clock } fails { ProxyError } {
+    match a {
+        .ApiKey(k) => AuthHeader { value: k.clone(), rejected: .None },
+        .Federated(f) => {
+            let mono = std.sys.Clock.now()
+            let wall_i64 = std.sys.Clock.wall().ns
+            let wall: u64 = if wall_i64 > 0 { wall_i64.to_u64() } else { 0 }
+            f.header_at(mono, wall)?
+        },
+    }
+}
+
+pub fn Auth.from_args(args: Args) -> Auth needs { std.sys.Stdio } fails { ProxyError } {
+    if args.github_oidc {
+        validate_federated_upstream(args.upstream_url)?
+        let provider = required_nonempty(args.identity_provider_id, "--identity-provider-id")?
+        let service_account = required_nonempty(args.service_account_id, "--service-account-id")?
+        let audience = required_nonempty(args.oidc_audience, "--oidc-audience")?
+        let request_url = required_nonempty(args.github_oidc_request_url, "--github-oidc-request-url")?
+        let oidc = GithubOidc.from_stdin(request_url, audience)?
+        return .Federated(FederatedAuth.new(.Github(move oidc), provider, service_account))
+    }
+    .ApiKey(read_auth_header_from_stdin()?)
+}

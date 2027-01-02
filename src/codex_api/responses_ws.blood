@@ -1,0 +1,771 @@
+
+priv const X_CODEX_WEBSOCKET_MAX_MESSAGE_BYTES_HEADER: str = "x-codex-websocket-max-message-bytes"
+priv const X_MODELS_ETAG_HEADER: str = "x-models-etag"
+priv const WEBSOCKET_CONNECTION_LIMIT_REACHED_CODE: str = "websocket_connection_limit_reached"
+priv const WEBSOCKET_CONNECTION_LIMIT_REACHED_MESSAGE: str = "Responses websocket connection limit reached (60 minutes). Create a new websocket connection to continue."
+priv const PREVIOUS_RESPONSE_NOT_FOUND_CODE: str = "previous_response_not_found"
+priv const PREVIOUS_RESPONSE_NOT_FOUND_MESSAGE: str = "Previous response was not found. Retrying the full request."
+
+/// Close frame information captured by a handshake probe.
+@derive(std.Eq)
+pub struct ResponsesWebsocketClose {
+    pub code: str
+    pub reason: str
+}
+
+/// Result of a handshake-only Responses WebSocket probe.
+pub struct ResponsesWebsocketProbe {
+    pub url: str
+    pub status: u16
+    pub headers: @codex-http-client@.request_ids.CodexHeaderMap
+    pub reasoning_included: bool
+    pub server_model_present: bool
+    pub immediate_close: Option<ResponsesWebsocketClose> = .None
+}
+
+/// A failure stage established by typed evidence at the handshake boundary.
+@derive(std.Eq, Copy)
+pub enum ResponsesWebsocketProbeFailureStage {
+    Tls,
+    Unknown,
+}
+
+/// Probe failure with any HTTP upgrade evidence received before the failure.
+pub struct ResponsesWebsocketProbeError {
+    pub error: ApiError
+    pub stage: ResponsesWebsocketProbeFailureStage
+    pub status: Option<u16> = .None
+    pub headers: Option<@codex-http-client@.request_ids.CodexHeaderMap> = .None
+}
+
+impl std.Show for ResponsesWebsocketProbeError {
+    fn show(_err: Self, mut out: str) {
+        out.push("Responses WebSocket probe failed")
+    }
+}
+
+pub fn ResponsesWebsocketProbeError.before_upgrade(
+    move error: ApiError,
+    stage: ResponsesWebsocketProbeFailureStage,
+) -> ResponsesWebsocketProbeError {
+    ResponsesWebsocketProbeError {
+        error: move error,
+        stage,
+        status: .None,
+        headers: .None,
+    }
+}
+
+// --- Wrapped WebSocket error parsing & binding ---
+
+pub struct WrappedWebsocketError {
+    pub code: Option<str> = .None
+    pub message: Option<str> = .None
+    pub headers: Option<std.json.Value> = .None
+}
+
+pub struct WrappedWebsocketErrorEvent {
+    pub kind: str
+    pub status: Option<u16> = .None
+    pub error: Option<WrappedWebsocketError> = .None
+    pub headers: Option<std.json.Value> = .None
+}
+
+pub fn parse_wrapped_websocket_error_event(payload: str) -> Option<WrappedWebsocketErrorEvent> {
+    let val = std.json.Value.parse(payload) catch { _ => return .None }
+    if !(val is .Object { .. }) { return .None }
+    let kind = json_str_field(val, "type")?
+    if kind != "error" { return .None }
+
+    let status_val: Option<std.json.Value> = match json_field(val, "status") {
+        .Some(v) => .Some(move v),
+        .None => json_field(val, "status_code"),
+    }
+    let status: Option<u16> = match status_val {
+        .None | .Some(.Null) => .None,
+        .Some(v) => match v.as_u64() {
+            .Some(n) => if n <= 65535u64 { .Some(n.to_u16()) } else { return .None },
+            .None => return .None,
+        },
+    }
+    let error: Option<WrappedWebsocketError> = match json_field(val, "error") {
+        .None | .Some(.Null) => .None,
+        .Some(ev) => {
+            if !(ev is .Object { .. }) { return .None }
+            let code: Option<str> = match json_field(ev, "code") {
+                .None | .Some(.Null) => .None,
+                .Some(.Str { value }) => .Some(value.clone()),
+                _ => return .None,
+            }
+            let message: Option<str> = match json_field(ev, "message") {
+                .None | .Some(.Null) => .None,
+                .Some(.Str { value }) => .Some(value.clone()),
+                _ => return .None,
+            }
+            let eh = opt_non_null_field(ev, "headers")
+            .Some(WrappedWebsocketError { code: move code, message: move message, headers: move eh })
+        },
+    }
+    let headers: Option<std.json.Value> = match json_field(val, "headers") {
+        .None | .Some(.Null) => .None,
+        .Some(hv) => {
+            if !(hv is .Object { .. }) { return .None }
+            .Some(move hv)
+        },
+    }
+    .Some(WrappedWebsocketErrorEvent {
+        kind: move kind,
+        status,
+        error: move error,
+        headers: move headers,
+    })
+}
+
+pub fn map_wrapped_websocket_error_event(
+    event: WrappedWebsocketErrorEvent,
+    original_payload: str,
+) -> Option<ApiError> needs { std.sys.Clock } {
+    let err_hdrs: Option<std.json.Value> = match event.error {
+        .Some(e) => e.headers.clone(),
+        .None => .None,
+    }
+    let retry_after: Option<@codex-http-client@.retry_after.RetryAfter> = match retry_after_from_json_headers(err_hdrs) {
+        .Some(ra) => .Some(move ra),
+        .None => retry_after_from_json_headers(event.headers),
+    }
+
+    if event.error is .Some(err) {
+        if err.code is .Some(code) {
+            let fallback: Option<str> = match code {
+                "websocket_connection_limit_reached" => .Some(WEBSOCKET_CONNECTION_LIMIT_REACHED_MESSAGE),
+                "previous_response_not_found" => .Some(PREVIOUS_RESPONSE_NOT_FOUND_MESSAGE),
+                _ => .None,
+            }
+            if fallback is .Some(fb) {
+                let msg = match err.message {
+                    .Some(m) => m.clone(),
+                    .None => fb.clone(),
+                }
+                return .Some(.Retryable {
+                    message: move msg,
+                    retry_after: move retry_after,
+                })
+            }
+        }
+    }
+
+    let .Some(status) = event.status else { return .None }
+    if status < 100 || status >= 1000 || (status >= 200 && status < 300) {
+        return .None
+    }
+    let mapped_headers: Option<@codex-http-client@.request_ids.CodexHeaderMap> = match event.headers {
+        .Some(h) => .Some(json_headers_to_http_headers(h)),
+        .None => .None,
+    }
+    .Some(.Transport(.Http {
+        status: status.to_u64(),
+        url: .None,
+        headers: move mapped_headers,
+        body: .Some(original_payload.clone()),
+        retry_after: move retry_after,
+    }))
+}
+
+pub fn bind_websocket_error(
+    move error: ApiError,
+    active: Option<str>,
+    reused: bool,
+) -> ApiError {
+    if error is .Transport(.Http { status: 400, body: .Some(body_str), .. }) {
+        if (try std.json.Value.parse(body_str)) is .Ok(parsed) {
+            if parse_http_provider_error(parsed, 400) is .Some(cyber) {
+                if cyber is .CyberPolicy { .. } {
+                    error = move cyber
+                }
+            }
+        }
+    }
+    if reused {
+        if error is .CyberPolicy { message, context } {
+            if active is .None || context.response_id != active {
+                let next_ctx = context.clone()
+                next_ctx.fallback = .None
+                next_ctx.resolved_program = .None
+                next_ctx.token_usage = .None
+                error = .CyberPolicy { message: message.clone(), context: move next_ctx }
+            }
+        }
+    }
+    move error
+}
+
+pub fn safety_buffering_for_event(
+    event: ResponsesStreamEvent,
+    mut treatment: SafetyBufferingTreatment,
+) -> Option<SafetyBuffering> {
+    if event.headers is .Some(hdrs) && hdrs is .Object { .. } {
+        if treatment_from_headers(json_headers_to_http_headers(hdrs)) is .Some(updated) {
+            treatment = move updated
+        }
+    }
+    event.safety_buffering(treatment)
+}
+
+pub fn serialize_websocket_request(request: ResponsesWsRequest) -> str {
+    std.json.encode(request)
+}
+
+priv fn map_responses_ws_connect_error(
+    err: @codex-websocket-client@.WebSocketError,
+    url: std.url.Url,
+) -> (ApiError, ResponsesWebsocketProbeFailureStage) needs { std.sys.Clock } {
+    if @codex-websocket-client@.network_policy_denial(err) is .Some(denied) {
+        return (.Transport(.Policy(denied)), .Unknown)
+    }
+    match err {
+        .Tls | .CustomCa => (.Transport(.Network("TLS handshake failed")), .Tls),
+        .Http(resp) => {
+            let hdr_vec = Vec.new<@codex-http-client@.request_ids.Header>()
+            for pair in resp.headers {
+                let (k, v) = pair
+                hdr_vec.push(@codex-http-client@.request_ids.Header {
+                    name: ascii_lower(k),
+                    bytes: std.bytes.of_str(v),
+                    sensitive: false,
+                })
+            }
+            let headers = @codex-http-client@.request_ids.CodexHeaderMap.from_http(move hdr_vec)
+            let retry_after = retry_after_from_codex_headers(headers)
+            let body: Option<str> = try std.text.from_utf8_slice(resp.body)
+            (.Transport(.Http {
+                status: resp.status.to_u64(),
+                url: .Some(url.text.clone()),
+                headers: .Some(move headers),
+                body: move body,
+                retry_after: move retry_after,
+            }), .Unknown)
+        },
+        .Closed | .AbnormalClose => (.Stream("websocket closed"), .Unknown),
+        _ => (.Transport(.Network("websocket transport error")), .Unknown),
+    }
+}
+
+priv fn ws_response_codex_headers(
+    resp: @codex-websocket-client@.Response,
+) -> @codex-http-client@.request_ids.CodexHeaderMap {
+    let hdrs = Vec.new<@codex-http-client@.request_ids.Header>()
+    for pair in resp.headers {
+        let (k, v) = pair
+        hdrs.push(@codex-http-client@.request_ids.Header {
+            name: ascii_lower(k),
+            bytes: std.bytes.of_str(v),
+            sensitive: false,
+        })
+    }
+    @codex-http-client@.request_ids.CodexHeaderMap.from_http(move hdrs)
+}
+
+// --- ResponsesWebsocketConnection & ResponsesWebsocketClient ---
+
+priv struct ResponsesWsSlot {
+    conn: Option<@codex-websocket-client@.WebSocketConnection>
+    max_message_bytes: Option<u64>
+    handshake_models_etag: Option<str>
+}
+
+pub struct ResponsesWebsocketConnection {
+    pub routing_affinity: Option<@codex-http-client@.cookies.RoutingPin>
+    priv slot: std.sync.Shared<std.sync.Mutex<ResponsesWsSlot>>
+    priv idle_timeout_ms: u64
+    priv server_reasoning_included: bool
+    priv server_model: Option<str>
+    priv uses_url_host: bool
+}
+
+pub fn ResponsesWebsocketConnection.uses_url_host(c: ResponsesWebsocketConnection) -> bool {
+    c.uses_url_host
+}
+
+pub fn ResponsesWebsocketConnection.is_closed(c: ResponsesWebsocketConnection) -> bool {
+    c.slot.with_mutex { s => s.conn is .None }
+}
+
+pub fn ResponsesWebsocketConnection.close(move c: ResponsesWebsocketConnection)
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock }
+{
+    std.sync.Shared.release_mutex_with(move c.slot) { move s =>
+        if move s.conn is .Some(ws) {
+            @codex-websocket-client@.WebSocketConnection.abort(move ws)
+        }
+    }
+}
+
+priv fn replace_ws_slot(
+    mut slot: Option<@codex-websocket-client@.WebSocketConnection>,
+    move ws: @codex-websocket-client@.WebSocketConnection,
+) needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
+    let old = std.mem.replace(mut slot, .Some(move ws))
+    if move old is .Some(prev) {
+        @codex-websocket-client@.WebSocketConnection.abort(move prev)
+    }
+}
+
+priv fn step_responses_ws_driver(
+    mut d: ResponsesWsDriver,
+    mut pending: Vec<Result<ResponseEvent, ApiError>>,
+) -> bool needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.tasks.Tasks } {
+    if d.done { return false }
+    let taken = d.ws.take()
+    let .Some(ws) = move taken else { d.done = true; return false }
+    loop {
+        let next_res = try ws.next()
+        let now = std.sys.Clock.now()
+        let msg = match move next_res {
+            .Ok(.Some(m)) => move m,
+            .Ok(.None) => {
+                @codex-websocket-client@.WebSocketConnection.abort(move ws)
+                d.done = true
+                let err = d.refusal.take_pending() ?? ApiError.Stream("stream closed before response.completed")
+                pending.push(.Err(move err))
+                return false
+            },
+            .Err(err) => {
+                @codex-websocket-client@.WebSocketConnection.abort(move ws)
+                d.done = true
+                let mapped = match @codex-websocket-client@.network_policy_denial(err) {
+                    .Some(denied) => ApiError.Transport(.Policy(denied)),
+                    .None => ApiError.Stream("websocket receive failed"),
+                }
+                let final_err = d.refusal.take_pending() ?? move mapped
+                pending.push(.Err(move final_err))
+                return false
+            },
+        }
+        match move msg {
+            .Text(text) => {
+                d.received_text = true
+                let parsed = try ResponsesStreamEvent.parse(text)
+                let may_be_wrapped = match parsed {
+                    .Ok(ev) => ev.kind == "error",
+                    .Err(_) => true,
+                }
+                let obs_arg: Option<ResponsesStreamEvent> = match parsed {
+                    .Ok(ev) => .Some(ev.clone()),
+                    .Err(_) => .None,
+                }
+                if (try d.refusal.observe(obs_arg, now)) is .Err(err) {
+                    @codex-websocket-client@.WebSocketConnection.abort(move ws)
+                    d.done = true
+                    pending.push(.Err(move err))
+                    return false
+                }
+                if may_be_wrapped {
+                    if parse_wrapped_websocket_error_event(text) is .Some(wrapped) {
+                        if map_wrapped_websocket_error_event(wrapped, text.clone()) is .Some(werr) {
+                            let bound = bind_websocket_error(move werr, d.response_id, d.connection_reused)
+                            if (try d.refusal.handle_error(move bound, true, now)) is .Err(err) {
+                                @codex-websocket-client@.WebSocketConnection.abort(move ws)
+                                d.done = true
+                                pending.push(.Err(move err))
+                                return false
+                            }
+                            continue
+                        }
+                    }
+                }
+                let .Ok(event) = move parsed else { continue }
+                if event.kind == "codex.response.metadata" {
+                    if event.headers is .Some(hdrs) && hdrs is .Object { .. } {
+                        if model_refresh_hint(json_headers_to_http_headers(hdrs)) is .Some(hint) {
+                            pending.push(.Ok(move hint))
+                        }
+                    }
+                }
+                if event.turn_state() is .Some(ts_val) {
+                    if d.turn_state is .Some(ts) {
+                        ts.with_mutex { mut s => if s is .None { s = .Some(ts_val.clone()) } }
+                    }
+                }
+                let sb = safety_buffering_for_event(event, mut d.treatment)
+                let meta_events = event.metadata_events(move sb)
+                if event.kind == "codex.rate_limits" {
+                    if parse_rate_limit_event(text) is .Some(snap) {
+                        pending.push(.Ok(.RateLimits(move snap)))
+                    }
+                    if !pending.is_empty() {
+                        replace_ws_slot(mut d.ws, move ws)
+                        return true
+                    }
+                    continue
+                }
+                if event.engine_timing() is .Some(et) {
+                    d.timing_tracker.record_timing(move et)
+                }
+                let model = event.response_model()
+                let advisory = event.kind == "error"
+                let processed = try process_responses_event(event)
+                if model is .Some(m) && d.last_server_model != .Some(m.clone()) {
+                    pending.push(.Ok(.ServerModel(m.clone())))
+                    d.last_server_model = .Some(move m)
+                }
+                for me in move meta_events { pending.push(.Ok(move me)) }
+                match move processed {
+                    .Ok(.Some(ev)) => {
+                        if ev is .Created { response_id: id, .. } {
+                            d.response_id = id.clone()
+                            d.timing_tracker.record_response()
+                            pending.push(.Ok(move ev))
+                            replace_ws_slot(mut d.ws, move ws)
+                            return true
+                        } else if ev is .Completed {
+                            interrupted,
+                            response_id: rid,
+                            cyber_access_program,
+                            token_usage,
+                            usage_metadata,
+                            reasoning_removals,
+                            end_turn,
+                            ..
+                        } {
+                            let timing = d.timing_tracker.take_for_response(rid)
+                            d.slot_ref.with_mutex { mut s =>
+                                let old = std.mem.replace(mut s.conn, .Some(move ws))
+                                if move old is .Some(prev) { @codex-websocket-client@.WebSocketConnection.abort(move prev) }
+                            }
+                            d.done = true
+                            pending.push(.Ok(.Completed {
+                                interrupted,
+                                response_id: rid.clone(),
+                                cyber_access_program,
+                                engine_timing: move timing,
+                                token_usage: token_usage.clone(),
+                                usage_metadata: usage_metadata.clone(),
+                                reasoning_removals: reasoning_removals.clone(),
+                                end_turn,
+                            }))
+                            return false
+                        } else {
+                            pending.push(.Ok(move ev))
+                            replace_ws_slot(mut d.ws, move ws)
+                            return true
+                        }
+                    },
+                    .Ok(.None) => {
+                        if !pending.is_empty() {
+                            replace_ws_slot(mut d.ws, move ws)
+                            return true
+                        }
+                    },
+                    .Err(ev_err) => {
+                        let bound = bind_websocket_error(ev_err.into_api_error(), d.response_id, d.connection_reused)
+                        if (try d.refusal.handle_error(move bound, advisory, now)) is .Err(err) {
+                            @codex-websocket-client@.WebSocketConnection.abort(move ws)
+                            d.done = true
+                            pending.push(.Err(move err))
+                            return false
+                        }
+                        if !pending.is_empty() {
+                            replace_ws_slot(mut d.ws, move ws)
+                            return true
+                        }
+                    },
+                }
+            },
+            .Binary(_) => {
+                @codex-websocket-client@.WebSocketConnection.abort(move ws)
+                d.done = true
+                let err = d.refusal.take_pending() ?? ApiError.Stream("unexpected binary websocket event")
+                pending.push(.Err(move err))
+                return false
+            },
+            .Close(reason) => {
+                @codex-websocket-client@.WebSocketConnection.abort(move ws)
+                d.done = true
+                let is_too_large = match reason {
+                    .Status { code: 1009, .. } => !d.received_text,
+                    _ => false,
+                }
+                let err = if is_too_large {
+                    ApiError.WebsocketMessageTooLarge
+                } else {
+                    d.refusal.take_pending() ?? ApiError.Stream("websocket closed by server before response.completed")
+                }
+                pending.push(.Err(move err))
+                return false
+            },
+            .Ping(_) | .Pong(_) => {},
+        }
+    }
+}
+
+pub fn ResponsesWebsocketConnection.stream_request_with_observer(
+    c: ResponsesWebsocketConnection,
+    request: ResponsesWsRequest,
+    connection_reused: bool,
+    turn_state: Option<std.sync.Shared<std.sync.Mutex<Option<str>>>>,
+    on_encoded: |[u8]| -> () from {},
+) -> ResponseStream
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.tasks.Tasks }
+    fails { ApiError }
+{
+    let base_text = serialize_websocket_request(request)
+    on_encoded(std.bytes.of_str(base_text))
+    let .ResponseCreate(ws_req) = request
+    let has_cyber_fb = match ws_req.client_metadata {
+        .Some(cm) => cm.get_view(CYBER_FALLBACK_CLIENT_METADATA_KEY) is .Some(_),
+        .None => false,
+    }
+    let init_server_model: Option<str> = if has_cyber_fb { .None } else { c.server_model.clone() }
+    let warmup = ws_req.generate == .Some(false)
+    let wire_text = with_tool_results(base_text, ws_req.tool_results) ?? move base_text
+
+    let pending = Vec.new<Result<ResponseEvent, ApiError>>()
+    if move init_server_model is .Some(m) { pending.push(.Ok(.ServerModel(move m))) }
+    if c.server_reasoning_included { pending.push(.Ok(.ServerReasoningIncluded(true))) }
+
+    let slot_ref = c.slot.share()
+    let taken: Option<(@codex-websocket-client@.WebSocketConnection, Option<u64>, Option<str>)> = slot_ref.with_mutex { mut s =>
+        let raw_ws = s.conn.take()
+        let .Some(ws) = move raw_ws else { return .None }
+        let etag: Option<str> = if !warmup { std.mem.replace(mut s.handshake_models_etag, .None) } else { .None }
+        .Some((move ws, s.max_message_bytes, move etag))
+    }
+    let .Some((ws, max_bytes, etag)) = move taken else {
+        std.sync.Shared.release_mutex_with(move slot_ref) { move s =>
+            if move s.conn is .Some(conn) { @codex-websocket-client@.WebSocketConnection.abort(move conn) }
+        }
+        pending.push(.Err(.Stream("websocket connection is closed")))
+        return ResponseStream.from_events(move pending, .None)
+    }
+    if move etag is .Some(e) { pending.push(.Ok(.ModelsEtag(move e))) }
+    if max_bytes is .Some(limit) && wire_text.len() > limit {
+        slot_ref.with_mutex { mut s =>
+            let old = std.mem.replace(mut s.conn, .Some(move ws))
+            if move old is .Some(prev) { @codex-websocket-client@.WebSocketConnection.abort(move prev) }
+        }
+        std.sync.Shared.release_mutex_with(move slot_ref) { move s =>
+            if move s.conn is .Some(conn) { @codex-websocket-client@.WebSocketConnection.abort(move conn) }
+        }
+        pending.push(.Err(.WebsocketMessageTooLarge))
+        return ResponseStream.from_events(move pending, .None)
+    }
+    if (try ws.send(.Text(move wire_text))) is .Err(send_err) {
+        @codex-websocket-client@.WebSocketConnection.abort(move ws)
+        std.sync.Shared.release_mutex_with(move slot_ref) { move s =>
+            if move s.conn is .Some(conn) { @codex-websocket-client@.WebSocketConnection.abort(move conn) }
+        }
+        let mapped = match @codex-websocket-client@.network_policy_denial(send_err) {
+            .Some(denied) => ApiError.Transport(.Policy(denied)),
+            .None => ApiError.Stream("websocket send failed"),
+        }
+        pending.push(.Err(move mapped))
+        return ResponseStream.from_events(move pending, .None)
+    }
+
+    let ts_share: Option<std.sync.Shared<std.sync.Mutex<Option<str>>>> = match turn_state {
+        .Some(ts) => .Some(ts.share()),
+        .None => .None,
+    }
+    ResponseStream {
+        routing_affinity: .None,
+        upstream_request_id: .None,
+        pending: move pending,
+        pending_at: 0,
+        driver: .ResponsesWs(ResponsesWsDriver {
+            ws: .Some(move ws),
+            slot_ref: move slot_ref,
+            turn_state: move ts_share,
+            connection_reused,
+            last_server_model: .None,
+            treatment: SafetyBufferingTreatment.default(),
+            response_id: .None,
+            timing_tracker: ResponseEngineTimingTracker.new(),
+            refusal: CyberRefusal.new(),
+            received_text: false,
+            done: false,
+        }),
+    }
+}
+
+pub fn ResponsesWebsocketConnection.stream_request(
+    c: ResponsesWebsocketConnection,
+    request: ResponsesWsRequest,
+    connection_reused: bool,
+    turn_state: Option<std.sync.Shared<std.sync.Mutex<Option<str>>>>,
+) -> ResponseStream
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.tasks.Tasks }
+    fails { ApiError }
+{
+    c.stream_request_with_observer(request, connection_reused, turn_state, { _b => })?
+}
+
+pub struct ResponsesWebsocketClient {
+    pub provider: @codex-client@.Provider
+}
+
+pub fn ResponsesWebsocketClient.new(provider: @codex-client@.Provider) -> ResponsesWebsocketClient {
+    ResponsesWebsocketClient { provider: provider.clone() }
+}
+
+pub fn ResponsesWebsocketClient.connect_with_connector(
+    c: ResponsesWebsocketClient,
+    connector: @codex-websocket-client@.WebSocketConnector,
+    extra_headers: Vec<@codex-http-client@.request_body.Header>,
+    default_headers: Vec<@codex-http-client@.request_body.Header>,
+    turn_state: Option<std.sync.Shared<std.sync.Mutex<Option<str>>>>,
+) -> ResponsesWebsocketConnection
+    needs { std.os.Libc, http.HostLookup, @codex-http-client@.factory.Resolver, AuthProvider, std.tasks.Tasks, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.TlsRoots, std.sys.Random, std.sys.Env, std.sys.Fs }
+    fails { ApiError }
+{
+    let ws_url = c.provider.websocket_url_for_path(RESPONSES_PATH) catch {
+        e => fail .Stream("failed to build websocket URL: ${std.text.show(e)}")
+    }
+    let headers = merge_request_headers(c.provider.headers, extra_headers, default_headers)
+    let authed = AuthProvider.apply_auth_headers(move headers) catch { e => fail ApiError.from_auth_error(move e) }
+    let uses_url_host = !headers_contains_key(authed, "host")
+    let ws_headers = Vec.new<(str, str)>()
+    for h in authed {
+        if (try std.text.from_utf8_slice(h.value)) is .Ok(v) {
+            ws_headers.push((h.name.clone(), v.clone()))
+        }
+    }
+    let (ws_conn, resp) = connector.connect(
+        @codex-websocket-client@.Request { uri: ws_url.text.clone(), headers: move ws_headers },
+        @codex-websocket-client@.WebSocketConfig {},
+    ) catch {
+        err => {
+            let (api_err, _) = map_responses_ws_connect_error(err, ws_url)
+            fail move api_err
+        }
+    }
+    let resp_headers = ws_response_codex_headers(resp)
+    let max_message_bytes: Option<u64> = match codex_headers_get_str(resp_headers, X_CODEX_WEBSOCKET_MAX_MESSAGE_BYTES_HEADER) {
+        .Some(v) => try std.num.parse_u64(v),
+        .None => .None,
+    }
+    let reasoning_included = codex_headers_contains_key(resp_headers, X_REASONING_INCLUDED_HEADER)
+    let models_etag = codex_headers_get_str(resp_headers, X_MODELS_ETAG_HEADER)
+    let server_model = codex_headers_get_str(resp_headers, OPENAI_MODEL_HEADER)
+    if turn_state is .Some(ts) {
+        if codex_headers_get_str(resp_headers, X_CODEX_TURN_STATE_HEADER) is .Some(val) {
+            ts.with_mutex { mut s => if s is .None { s = .Some(val.clone()) } }
+        }
+    }
+    ResponsesWebsocketConnection {
+        routing_affinity: .None,
+        slot: std.sync.Shared.new_mutex(ResponsesWsSlot {
+            conn: .Some(move ws_conn),
+            max_message_bytes,
+            handshake_models_etag: move models_etag,
+        }),
+        idle_timeout_ms: c.provider.stream_idle_timeout_ms,
+        server_reasoning_included: reasoning_included,
+        server_model: move server_model,
+        uses_url_host,
+    }
+}
+
+pub fn ResponsesWebsocketClient.connect(
+    c: ResponsesWebsocketClient,
+    http_client_factory: @codex-http-client@.factory.HttpClientFactory,
+    extra_headers: Vec<@codex-http-client@.request_body.Header>,
+    default_headers: Vec<@codex-http-client@.request_body.Header>,
+    turn_state: Option<std.sync.Shared<std.sync.Mutex<Option<str>>>>,
+) -> ResponsesWebsocketConnection
+    needs { std.os.Libc, http.HostLookup, @codex-http-client@.factory.Resolver, AuthProvider, std.tasks.Tasks, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.TlsRoots, std.sys.Random, std.sys.Env, std.sys.Fs }
+    fails { ApiError }
+{
+    let connector = @codex-websocket-client@.WebSocketConnector.new(http_client_factory) catch {
+        _ => fail .Stream("failed to configure websocket TLS")
+    }
+    defer @codex-websocket-client@.WebSocketConnector.close(move connector)
+    c.connect_with_connector(connector, extra_headers, default_headers, turn_state)?
+}
+
+pub fn ResponsesWebsocketClient.probe_handshake(
+    c: ResponsesWebsocketClient,
+    http_client_factory: @codex-http-client@.factory.HttpClientFactory,
+    extra_headers: Vec<@codex-http-client@.request_body.Header>,
+    default_headers: Vec<@codex-http-client@.request_body.Header>,
+    immediate_close_timeout_ms: u64,
+) -> ResponsesWebsocketProbe
+    needs { std.os.Libc, http.HostLookup, @codex-http-client@.factory.Resolver, AuthProvider, std.tasks.Tasks, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.TlsRoots, std.sys.Random, std.sys.Env, std.sys.Fs }
+    fails { ResponsesWebsocketProbeError }
+{
+    let ws_url = c.provider.websocket_url_for_path(RESPONSES_PATH) catch {
+        e => fail ResponsesWebsocketProbeError.before_upgrade(
+            .Stream("failed to build websocket URL: ${std.text.show(e)}"),
+            .Unknown,
+        )
+    }
+    let headers = merge_request_headers(c.provider.headers, extra_headers, default_headers)
+    let authed = AuthProvider.apply_auth_headers(move headers) catch {
+        e => fail ResponsesWebsocketProbeError.before_upgrade(ApiError.from_auth_error(move e), .Unknown)
+    }
+    let ws_headers = Vec.new<(str, str)>()
+    for h in authed {
+        if (try std.text.from_utf8_slice(h.value)) is .Ok(v) {
+            ws_headers.push((h.name.clone(), v.clone()))
+        }
+    }
+    let connector = @codex-websocket-client@.WebSocketConnector.new(http_client_factory) catch {
+        _ => fail ResponsesWebsocketProbeError.before_upgrade(
+            .Stream("failed to configure websocket TLS"),
+            .Tls,
+        )
+    }
+    defer @codex-websocket-client@.WebSocketConnector.close(move connector)
+
+    let cfg = @codex-websocket-client@.WebSocketConfig {
+        io_timeout_ns: immediate_close_timeout_ms * 1000000u64,
+    }
+    let (ws_conn, resp) = connector.connect(
+        @codex-websocket-client@.Request { uri: ws_url.text.clone(), headers: move ws_headers },
+        cfg,
+    ) catch {
+        err => {
+            let (api_err, stage) = map_responses_ws_connect_error(err, ws_url)
+            fail ResponsesWebsocketProbeError.before_upgrade(move api_err, stage)
+        }
+    }
+    defer @codex-websocket-client@.WebSocketConnection.abort(move ws_conn)
+
+    let status = resp.status
+    let full_headers = ws_response_codex_headers(resp)
+    let reasoning_included = codex_headers_contains_key(full_headers, X_REASONING_INCLUDED_HEADER)
+    let server_model_present = codex_headers_get_str(full_headers, OPENAI_MODEL_HEADER) is .Some(_)
+    let tracking_headers = full_headers.copy_request_id_headers()
+
+    let immediate_close: Option<ResponsesWebsocketClose> = match try ws_conn.next() {
+        .Ok(.Some(.Close(.Status { code, reason }))) => .Some(ResponsesWebsocketClose {
+            code: std.text.show(code),
+            reason: move reason,
+        }),
+        .Ok(.Some(.Close(.NoStatus))) => .Some(ResponsesWebsocketClose {
+            code: "1005",
+            reason: "",
+        }),
+        .Ok(_) | .Err(.Timeout) | .Err(.Cancelled) => .None,
+        .Err(err) => {
+            let mapped = match @codex-websocket-client@.network_policy_denial(err) {
+                .Some(denied) => ApiError.Transport(.Policy(denied)),
+                .None => ApiError.Stream("websocket probe read failed"),
+            }
+            fail ResponsesWebsocketProbeError {
+                error: move mapped,
+                stage: .Unknown,
+                status: .Some(status),
+                headers: .Some(tracking_headers.clone()),
+            }
+        },
+    }
+
+    ResponsesWebsocketProbe {
+        url: move ws_url.text,
+        status,
+        headers: move tracking_headers,
+        reasoning_included,
+        server_model_present,
+        immediate_close: move immediate_close,
+    }
+}

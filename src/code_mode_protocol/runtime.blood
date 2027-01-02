@@ -1,0 +1,551 @@
+// Runtime request/response wire types and timing metadata.
+
+pub const DEFAULT_EXEC_YIELD_TIME_MS: u64 = 10000
+pub const DEFAULT_WAIT_YIELD_TIME_MS: u64 = 10000
+pub const DEFAULT_MAX_OUTPUT_TOKENS_PER_EXEC_CALL: u64 = 10000
+
+priv fn duration_zero() -> @codex-protocol@.Duration {
+    @codex-protocol@.Duration { secs: 0, nanos: 0 }
+}
+
+priv fn duration_is_zero(d: @codex-protocol@.Duration) -> bool {
+    d.secs == 0 && d.nanos == 0
+}
+
+@derive(std.Eq)
+pub struct ExecuteRequest {
+    pub tool_call_id: str
+    pub enabled_tools: Vec<ToolDefinition>
+    pub namespace_instructions: Map<str, str> = Map.new()
+    pub source: str
+    pub yield_time_ms: Option<u64> = .None
+    pub max_output_tokens: Option<u64> = .None
+}
+
+@derive(std.Json)
+priv struct IncomingExecuteRequest {
+    tool_call_id: str
+    enabled_tools: Vec<ToolDefinition>
+    @std.Json(default) namespace_instructions: Map<str, str>
+    source: str
+    @std.Json(default) yield_time_ms: Option<u64>
+    @std.Json(default) max_output_tokens: Option<u64>
+}
+
+impl std.Json for ExecuteRequest {
+    fn to_json(x: Self, mut out: [u8], mut at: u64) {
+        std.json.put(mut out, mut at, "{")
+        let comma = false
+        write_json_field("tool_call_id", x.tool_call_id, mut comma, mut out, mut at)
+        write_json_field("enabled_tools", x.enabled_tools, mut comma, mut out, mut at)
+        if !x.namespace_instructions.is_empty() {
+            write_json_field("namespace_instructions", x.namespace_instructions, mut comma, mut out, mut at)
+        }
+        write_json_field("source", x.source, mut comma, mut out, mut at)
+        write_json_field("yield_time_ms", x.yield_time_ms, mut comma, mut out, mut at)
+        write_json_field("max_output_tokens", x.max_output_tokens, mut comma, mut out, mut at)
+        std.json.put(mut out, mut at, "}")
+    }
+
+    fn from_json(bytes: [u8], mut at: u64) -> Self fails { std.json.Bad } {
+        ExecuteRequest.from_json_at(bytes, mut at, 0)?
+    }
+
+    fn from_json_at(bytes: [u8], mut at: u64, depth: u64) -> Self fails { std.json.Bad } {
+        let raw = IncomingExecuteRequest.from_json_at(bytes, mut at, depth)?
+        ExecuteRequest {
+            tool_call_id: move raw.tool_call_id,
+            enabled_tools: move raw.enabled_tools,
+            namespace_instructions: move raw.namespace_instructions,
+            source: move raw.source,
+            yield_time_ms: raw.yield_time_ms,
+            max_output_tokens: raw.max_output_tokens,
+        }
+    }
+
+    fn absent() -> Self fails { std.json.Bad } {
+        fail wire_error(0, "ExecuteRequest")
+    }
+}
+
+@derive(std.Eq)
+pub struct WaitRequest {
+    pub cell_id: CellId
+    pub yield_time_ms: u64
+    pub max_output_tokens: Option<u64> = .None
+}
+
+@derive(std.Json)
+priv struct IncomingWaitRequest {
+    cell_id: CellId
+    yield_time_ms: u64
+    @std.Json(default) max_output_tokens: Option<u64>
+}
+
+impl std.Json for WaitRequest {
+    fn to_json(x: Self, mut out: [u8], mut at: u64) {
+        std.json.put(mut out, mut at, "{")
+        let comma = false
+        write_json_field("cell_id", x.cell_id, mut comma, mut out, mut at)
+        write_json_field("yield_time_ms", x.yield_time_ms, mut comma, mut out, mut at)
+        if x.max_output_tokens is .Some(m) {
+            write_json_field("max_output_tokens", m, mut comma, mut out, mut at)
+        }
+        std.json.put(mut out, mut at, "}")
+    }
+
+    fn from_json(bytes: [u8], mut at: u64) -> Self fails { std.json.Bad } {
+        WaitRequest.from_json_at(bytes, mut at, 0)?
+    }
+
+    fn from_json_at(bytes: [u8], mut at: u64, depth: u64) -> Self fails { std.json.Bad } {
+        let raw = IncomingWaitRequest.from_json_at(bytes, mut at, depth)?
+        WaitRequest {
+            cell_id: move raw.cell_id,
+            yield_time_ms: raw.yield_time_ms,
+            max_output_tokens: raw.max_output_tokens,
+        }
+    }
+
+    fn absent() -> Self fails { std.json.Bad } {
+        fail wire_error(0, "WaitRequest")
+    }
+}
+
+@derive(std.Eq)
+pub struct TerminateRequest {
+    pub cell_id: CellId
+    pub max_output_tokens: Option<u64> = .None
+}
+
+pub fn TerminateRequest.from_cell_id(move cell_id: CellId) -> TerminateRequest {
+    TerminateRequest { cell_id: move cell_id, max_output_tokens: .None }
+}
+
+@derive(std.Json)
+priv struct IncomingTerminateRequest {
+    cell_id: CellId
+    @std.Json(default) max_output_tokens: Option<u64>
+}
+
+impl std.Json for TerminateRequest {
+    fn to_json(x: Self, mut out: [u8], mut at: u64) {
+        std.json.put(mut out, mut at, "{")
+        let comma = false
+        write_json_field("cell_id", x.cell_id, mut comma, mut out, mut at)
+        if x.max_output_tokens is .Some(m) {
+            write_json_field("max_output_tokens", m, mut comma, mut out, mut at)
+        }
+        std.json.put(mut out, mut at, "}")
+    }
+
+    fn from_json(bytes: [u8], mut at: u64) -> Self fails { std.json.Bad } {
+        TerminateRequest.from_json_at(bytes, mut at, 0)?
+    }
+
+    fn from_json_at(bytes: [u8], mut at: u64, depth: u64) -> Self fails { std.json.Bad } {
+        let raw = IncomingTerminateRequest.from_json_at(bytes, mut at, depth)?
+        TerminateRequest {
+            cell_id: move raw.cell_id,
+            max_output_tokens: raw.max_output_tokens,
+        }
+    }
+
+    fn absent() -> Self fails { std.json.Bad } {
+        fail wire_error(0, "TerminateRequest")
+    }
+}
+
+@derive(std.Eq, std.Json)
+pub struct WaitToPendingRequest {
+    pub cell_id: CellId
+}
+
+@derive(std.Eq)
+pub enum RuntimeResponse {
+    Yielded {
+        cell_id: CellId,
+        content_items: Vec<FunctionCallOutputContentItem>,
+        code_mode_host_duration: Option<@codex-protocol@.Duration>,
+    },
+    Terminated {
+        cell_id: CellId,
+        content_items: Vec<FunctionCallOutputContentItem>,
+        code_mode_host_duration: Option<@codex-protocol@.Duration>,
+    },
+    Result {
+        cell_id: CellId,
+        content_items: Vec<FunctionCallOutputContentItem>,
+        error_text: Option<str>,
+        result_buffered_for: @codex-protocol@.Duration,
+        code_mode_host_duration: Option<@codex-protocol@.Duration>,
+    },
+}
+
+pub fn RuntimeResponse.code_mode_host_duration(resp: RuntimeResponse) -> Option<@codex-protocol@.Duration> {
+    match resp {
+        .Yielded { code_mode_host_duration, .. } => code_mode_host_duration,
+        .Terminated { code_mode_host_duration, .. } => code_mode_host_duration,
+        .Result { code_mode_host_duration, .. } => code_mode_host_duration,
+    }
+}
+
+pub fn RuntimeResponse.with_code_mode_host_duration(
+    move resp: RuntimeResponse,
+    code_mode_host_duration: @codex-protocol@.Duration,
+) -> RuntimeResponse {
+    match move resp {
+        .Yielded { cell_id, content_items, .. } => .Yielded {
+            cell_id: move cell_id,
+            content_items: move content_items,
+            code_mode_host_duration: .Some(code_mode_host_duration),
+        },
+        .Terminated { cell_id, content_items, .. } => .Terminated {
+            cell_id: move cell_id,
+            content_items: move content_items,
+            code_mode_host_duration: .Some(code_mode_host_duration),
+        },
+        .Result { cell_id, content_items, error_text, result_buffered_for, .. } => .Result {
+            cell_id: move cell_id,
+            content_items: move content_items,
+            error_text: move error_text,
+            result_buffered_for,
+            code_mode_host_duration: .Some(code_mode_host_duration),
+        },
+    }
+}
+
+@derive(std.Json)
+priv struct IncomingYieldedOrTerminated {
+    cell_id: CellId
+    content_items: Vec<FunctionCallOutputContentItem>
+    @std.Json(default) code_mode_host_duration: Option<@codex-protocol@.Duration>
+}
+
+@derive(std.Json)
+priv struct IncomingRuntimeResult {
+    cell_id: CellId
+    content_items: Vec<FunctionCallOutputContentItem>
+    @std.Json(default) error_text: Option<str>
+    @std.Json(default) result_buffered_for: Option<@codex-protocol@.Duration>
+    @std.Json(default) code_mode_host_duration: Option<@codex-protocol@.Duration>
+}
+
+priv fn read_single_object_variant(bytes: [u8], mut at: u64, depth: u64) -> (str, u64) fails { std.json.Bad } {
+    at = std.json.skip_ws(bytes, at)
+    if at >= bytes.len || bytes[at] != 123 {
+        fail wire_error(at, "object")
+    }
+    at += 1
+    at = std.json.skip_ws(bytes, at)
+    let key = std.Json.from_json_at<str>(bytes, mut at, depth + 1)?
+    at = std.json.skip_ws(bytes, at)
+    if at >= bytes.len || bytes[at] != 58 {
+        fail wire_error(at, ":")
+    }
+    at += 1
+    at = std.json.skip_ws(bytes, at)
+    (move key, at)
+}
+
+priv fn expect_object_close(bytes: [u8], mut at: u64) fails { std.json.Bad } {
+    at = std.json.skip_ws(bytes, at)
+    if at >= bytes.len || bytes[at] != 125 {
+        fail wire_error(at, "}")
+    }
+    at += 1
+}
+
+impl std.Json for RuntimeResponse {
+    fn to_json(x: Self, mut out: [u8], mut at: u64) {
+        std.json.put(mut out, mut at, "{")
+        match x {
+            .Yielded { cell_id, content_items, code_mode_host_duration } => {
+                std.json.put(mut out, mut at, "\"Yielded\":{")
+                let comma = false
+                write_json_field("cell_id", cell_id, mut comma, mut out, mut at)
+                write_json_field("content_items", content_items, mut comma, mut out, mut at)
+                if code_mode_host_duration is .Some(d) {
+                    write_json_field("code_mode_host_duration", d, mut comma, mut out, mut at)
+                }
+                std.json.put(mut out, mut at, "}")
+            },
+            .Terminated { cell_id, content_items, code_mode_host_duration } => {
+                std.json.put(mut out, mut at, "\"Terminated\":{")
+                let comma = false
+                write_json_field("cell_id", cell_id, mut comma, mut out, mut at)
+                write_json_field("content_items", content_items, mut comma, mut out, mut at)
+                if code_mode_host_duration is .Some(d) {
+                    write_json_field("code_mode_host_duration", d, mut comma, mut out, mut at)
+                }
+                std.json.put(mut out, mut at, "}")
+            },
+            .Result { cell_id, content_items, error_text, result_buffered_for, code_mode_host_duration } => {
+                std.json.put(mut out, mut at, "\"Result\":{")
+                let comma = false
+                write_json_field("cell_id", cell_id, mut comma, mut out, mut at)
+                write_json_field("content_items", content_items, mut comma, mut out, mut at)
+                write_json_field("error_text", error_text, mut comma, mut out, mut at)
+                if !duration_is_zero(result_buffered_for) {
+                    write_json_field("result_buffered_for", result_buffered_for, mut comma, mut out, mut at)
+                }
+                if code_mode_host_duration is .Some(d) {
+                    write_json_field("code_mode_host_duration", d, mut comma, mut out, mut at)
+                }
+                std.json.put(mut out, mut at, "}")
+            },
+        }
+        std.json.put(mut out, mut at, "}")
+    }
+
+    fn from_json(bytes: [u8], mut at: u64) -> Self fails { std.json.Bad } {
+        RuntimeResponse.from_json_at(bytes, mut at, 0)?
+    }
+
+    fn from_json_at(bytes: [u8], mut at: u64, depth: u64) -> Self fails { std.json.Bad } {
+        let (tag, val_at) = read_single_object_variant(bytes, mut at, depth)?
+        at = val_at
+        let res: RuntimeResponse = match tag {
+            "Yielded" => {
+                let raw = IncomingYieldedOrTerminated.from_json_at(bytes, mut at, depth + 1)?
+                .Yielded {
+                    cell_id: move raw.cell_id,
+                    content_items: move raw.content_items,
+                    code_mode_host_duration: raw.code_mode_host_duration,
+                }
+            },
+            "Terminated" => {
+                let raw = IncomingYieldedOrTerminated.from_json_at(bytes, mut at, depth + 1)?
+                .Terminated {
+                    cell_id: move raw.cell_id,
+                    content_items: move raw.content_items,
+                    code_mode_host_duration: raw.code_mode_host_duration,
+                }
+            },
+            "Result" => {
+                let raw = IncomingRuntimeResult.from_json_at(bytes, mut at, depth + 1)?
+                .Result {
+                    cell_id: move raw.cell_id,
+                    content_items: move raw.content_items,
+                    error_text: move raw.error_text,
+                    result_buffered_for: raw.result_buffered_for ?? duration_zero(),
+                    code_mode_host_duration: raw.code_mode_host_duration,
+                }
+            },
+            _ => fail wire_error(at, "RuntimeResponse"),
+        }
+        expect_object_close(bytes, mut at)?
+        move res
+    }
+
+    fn absent() -> Self fails { std.json.Bad } {
+        fail wire_error(0, "RuntimeResponse")
+    }
+}
+
+@derive(std.Eq)
+pub enum WaitOutcome {
+    LiveCell(RuntimeResponse),
+    MissingCell(RuntimeResponse),
+}
+
+pub fn WaitOutcome.result_buffered_for(o: WaitOutcome) -> Option<@codex-protocol@.Duration> {
+    match o {
+        .LiveCell(resp) => match resp {
+            .Result { result_buffered_for, .. } => .Some(result_buffered_for),
+            _ => .None,
+        },
+        .MissingCell(_) => .None,
+    }
+}
+
+pub fn WaitOutcome.code_mode_host_duration(o: WaitOutcome) -> Option<@codex-protocol@.Duration> {
+    match o {
+        .LiveCell(r) => r.code_mode_host_duration(),
+        .MissingCell(r) => r.code_mode_host_duration(),
+    }
+}
+
+pub fn WaitOutcome.with_code_mode_host_duration(
+    move o: WaitOutcome,
+    code_mode_host_duration: @codex-protocol@.Duration,
+) -> WaitOutcome {
+    match move o {
+        .LiveCell(r) => .LiveCell(r.with_code_mode_host_duration(code_mode_host_duration)),
+        .MissingCell(r) => .MissingCell(r.with_code_mode_host_duration(code_mode_host_duration)),
+    }
+}
+
+pub fn WaitOutcome.into_runtime_response(move o: WaitOutcome) -> RuntimeResponse {
+    match move o {
+        .LiveCell(r) => move r,
+        .MissingCell(r) => move r,
+    }
+}
+
+impl std.Json for WaitOutcome {
+    fn to_json(x: Self, mut out: [u8], mut at: u64) {
+        std.json.put(mut out, mut at, "{")
+        match x {
+            .LiveCell(r) => {
+                std.json.put(mut out, mut at, "\"LiveCell\":")
+                r.to_json(mut out, mut at)
+            },
+            .MissingCell(r) => {
+                std.json.put(mut out, mut at, "\"MissingCell\":")
+                r.to_json(mut out, mut at)
+            },
+        }
+        std.json.put(mut out, mut at, "}")
+    }
+
+    fn from_json(bytes: [u8], mut at: u64) -> Self fails { std.json.Bad } {
+        WaitOutcome.from_json_at(bytes, mut at, 0)?
+    }
+
+    fn from_json_at(bytes: [u8], mut at: u64, depth: u64) -> Self fails { std.json.Bad } {
+        let (tag, val_at) = read_single_object_variant(bytes, mut at, depth)?
+        at = val_at
+        let res: WaitOutcome = match tag {
+            "LiveCell" => .LiveCell(RuntimeResponse.from_json_at(bytes, mut at, depth + 1)?),
+            "MissingCell" => .MissingCell(RuntimeResponse.from_json_at(bytes, mut at, depth + 1)?),
+            _ => fail wire_error(at, "WaitOutcome"),
+        }
+        expect_object_close(bytes, mut at)?
+        move res
+    }
+
+    fn absent() -> Self fails { std.json.Bad } {
+        fail wire_error(0, "WaitOutcome")
+    }
+}
+
+@derive(std.Eq)
+pub enum ExecuteToPendingOutcome {
+    Pending {
+        cell_id: CellId,
+        content_items: Vec<FunctionCallOutputContentItem>,
+        pending_tool_call_ids: Vec<str>,
+    },
+    Completed(RuntimeResponse),
+}
+
+@derive(std.Json)
+priv struct IncomingPendingOutcome {
+    cell_id: CellId
+    content_items: Vec<FunctionCallOutputContentItem>
+    pending_tool_call_ids: Vec<str>
+}
+
+impl std.Json for ExecuteToPendingOutcome {
+    fn to_json(x: Self, mut out: [u8], mut at: u64) {
+        std.json.put(mut out, mut at, "{")
+        match x {
+            .Pending { cell_id, content_items, pending_tool_call_ids } => {
+                std.json.put(mut out, mut at, "\"Pending\":{")
+                let comma = false
+                write_json_field("cell_id", cell_id, mut comma, mut out, mut at)
+                write_json_field("content_items", content_items, mut comma, mut out, mut at)
+                write_json_field("pending_tool_call_ids", pending_tool_call_ids, mut comma, mut out, mut at)
+                std.json.put(mut out, mut at, "}")
+            },
+            .Completed(r) => {
+                std.json.put(mut out, mut at, "\"Completed\":")
+                r.to_json(mut out, mut at)
+            },
+        }
+        std.json.put(mut out, mut at, "}")
+    }
+
+    fn from_json(bytes: [u8], mut at: u64) -> Self fails { std.json.Bad } {
+        ExecuteToPendingOutcome.from_json_at(bytes, mut at, 0)?
+    }
+
+    fn from_json_at(bytes: [u8], mut at: u64, depth: u64) -> Self fails { std.json.Bad } {
+        let (tag, val_at) = read_single_object_variant(bytes, mut at, depth)?
+        at = val_at
+        let res: ExecuteToPendingOutcome = match tag {
+            "Pending" => {
+                let raw = IncomingPendingOutcome.from_json_at(bytes, mut at, depth + 1)?
+                .Pending {
+                    cell_id: move raw.cell_id,
+                    content_items: move raw.content_items,
+                    pending_tool_call_ids: move raw.pending_tool_call_ids,
+                }
+            },
+            "Completed" => .Completed(RuntimeResponse.from_json_at(bytes, mut at, depth + 1)?),
+            _ => fail wire_error(at, "ExecuteToPendingOutcome"),
+        }
+        expect_object_close(bytes, mut at)?
+        move res
+    }
+
+    fn absent() -> Self fails { std.json.Bad } {
+        fail wire_error(0, "ExecuteToPendingOutcome")
+    }
+}
+
+@derive(std.Eq)
+pub enum WaitToPendingOutcome {
+    LiveCell(ExecuteToPendingOutcome),
+    MissingCell(RuntimeResponse),
+}
+
+impl std.Json for WaitToPendingOutcome {
+    fn to_json(x: Self, mut out: [u8], mut at: u64) {
+        std.json.put(mut out, mut at, "{")
+        match x {
+            .LiveCell(o) => {
+                std.json.put(mut out, mut at, "\"LiveCell\":")
+                o.to_json(mut out, mut at)
+            },
+            .MissingCell(r) => {
+                std.json.put(mut out, mut at, "\"MissingCell\":")
+                r.to_json(mut out, mut at)
+            },
+        }
+        std.json.put(mut out, mut at, "}")
+    }
+
+    fn from_json(bytes: [u8], mut at: u64) -> Self fails { std.json.Bad } {
+        WaitToPendingOutcome.from_json_at(bytes, mut at, 0)?
+    }
+
+    fn from_json_at(bytes: [u8], mut at: u64, depth: u64) -> Self fails { std.json.Bad } {
+        let (tag, val_at) = read_single_object_variant(bytes, mut at, depth)?
+        at = val_at
+        let res: WaitToPendingOutcome = match tag {
+            "LiveCell" => .LiveCell(ExecuteToPendingOutcome.from_json_at(bytes, mut at, depth + 1)?),
+            "MissingCell" => .MissingCell(RuntimeResponse.from_json_at(bytes, mut at, depth + 1)?),
+            _ => fail wire_error(at, "WaitToPendingOutcome"),
+        }
+        expect_object_close(bytes, mut at)?
+        move res
+    }
+
+    fn absent() -> Self fails { std.json.Bad } {
+        fail wire_error(0, "WaitToPendingOutcome")
+    }
+}
+
+@derive(std.Eq, Copy)
+pub struct MissingCodeModeHostDuration {}
+
+impl std.Show for MissingCodeModeHostDuration {
+    fn show(_x: Self, mut out: str) {
+        out.push("code-mode response is missing host duration")
+    }
+}
+
+pub fn MissingCodeModeHostDuration.message(_x: MissingCodeModeHostDuration) -> str {
+    "code-mode response is missing host duration"
+}
+
+@derive(std.Eq, std.Json)
+pub struct CodeModeNestedToolCall {
+    pub cell_id: CellId
+    pub runtime_tool_call_id: str
+    pub tool_name: @codex-protocol@.ToolName
+    pub tool_kind: CodeModeToolKind
+    pub input: Option<std.json.Value> = .None
+}

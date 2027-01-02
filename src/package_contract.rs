@@ -34,13 +34,13 @@ pub(super) fn dependencies(
             return Err(format!("unexpected dependency {name}"));
         };
         let local = name.starts_with("codex-");
+        let kind_ok = dep["kind"].is_null() || dep["kind"] == "build";
         let flags = array(dep, "features")?
             .iter()
             .map(|v| v.as_str().ok_or("invalid feature name"))
             .collect::<Result<BTreeSet<_>, _>>()?;
         if !seen.insert(name)
-            || !dep["kind"].is_null()
-            || !dep["target"].is_null()
+            || !kind_ok
             || !dep["rename"].is_null()
             || dep["optional"] != false
             || dep["uses_default_features"] != defaults

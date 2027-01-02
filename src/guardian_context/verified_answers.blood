@@ -1,0 +1,79 @@
+
+// Stateless selection of original host-verified question/answer records.
+
+@derive(std.Eq)
+pub struct RenderedVerifiedAnswers {
+    pub fragments: Vec<str>,
+    pub complete: bool,
+}
+
+pub fn render_verified_answers(context: @codex-history@.RetainedContext) -> RenderedVerifiedAnswers {
+    let complete = context.verified_answers_complete()
+    let fragments = Vec.new<str>()
+    for pair in source_order_labels(context) {
+        let order = pair.0
+        if pair.1 is .VerifiedAnswer(answer) {
+            if render_verified_answer(answer) is .Some(text) {
+                fragments.push("Retained source order: ${order}\n${text}")
+            } else {
+                complete = false
+            }
+        }
+    }
+    if !complete {
+        let _ = try fragments.insert(0, GuardianRootMessage.IncompleteVerifiedAnswers.render())
+    }
+    RenderedVerifiedAnswers { fragments: move fragments, complete }
+}
+
+pub fn render_verified_answer(answer: @codex-history@.VerifiedAnswer) -> Option<str> {
+    let text = render_original_verified_answer(answer)
+    if answer_fits(text.len()) { .Some(move text) } else { .None }
+}
+
+pub fn render_original_verified_answer(answer: @codex-history@.VerifiedAnswer) -> str {
+    let out = ""
+    for pair in answer.questions {
+        out.push(GuardianRootMessage.Assistant(pair.question.clone()).render())
+        out.push(GuardianRootMessage.User(pair.answer.clone()).render())
+    }
+    move out
+}
+
+@derive(std.Eq)
+pub struct TrustedUserAnswer {
+    pub text: str,
+    pub protected: bool,
+    pub answer_bytes: Option<u64>,
+}
+
+pub fn TrustedUserAnswer.from_str(text: str) -> TrustedUserAnswer {
+    let is_protected = text == TRUSTED_ANSWERS_START
+        || text == ">>> TRUSTED USER ANSWERS END\n"
+        || text == GuardianRootMessage.IncompleteVerifiedAnswers.render()
+    TrustedUserAnswer {
+        text: text.clone(),
+        protected: is_protected,
+        answer_bytes: .None,
+    }
+}
+
+pub fn collect_verified_answer_candidates(context: @codex-history@.RetainedContext) -> Vec<TrustedUserAnswer> {
+    let items = Vec.new<TrustedUserAnswer>()
+    if !context.verified_answers_complete() {
+        items.push(TrustedUserAnswer.from_str(GuardianRootMessage.IncompleteVerifiedAnswers.render()))
+    }
+    for pair in source_order_labels(context) {
+        let order = pair.0
+        if pair.1 is .VerifiedAnswer(answer) {
+            let text = render_original_verified_answer(answer)
+            let bytes = text.len()
+            items.push(TrustedUserAnswer {
+                protected: false,
+                answer_bytes: .Some(bytes),
+                text: "Retained source order: ${order}\n${text}",
+            })
+        }
+    }
+    move items
+}

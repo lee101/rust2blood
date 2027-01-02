@@ -1,0 +1,206 @@
+// Advisory-locked policy rule amendment helpers.
+
+pub enum AmendError {
+    EmptyPrefix,
+    InvalidNetworkRule(str),
+    MissingParent { path: str },
+    CreatePolicyDir { dir: str, source: std.sys.IoError },
+    SerializePrefix { message: str },
+    SerializeNetworkRule { message: str },
+    OpenPolicyFile { path: str, source: std.sys.IoError },
+    WritePolicyFile { path: str, source: std.sys.IoError },
+    LockPolicyFile { path: str, source: std.sys.IoError },
+    SeekPolicyFile { path: str, source: std.sys.IoError },
+    ReadPolicyFile { path: str, source: std.sys.IoError },
+    PolicyMetadata { path: str, source: std.sys.IoError },
+}
+
+impl std.Show for AmendError {
+    fn show(e: Self, mut out: str) {
+        match e {
+            .EmptyPrefix => out.push("prefix rule requires at least one token"),
+            .InvalidNetworkRule(msg) => out.push("invalid network rule: $msg"),
+            .MissingParent { path } => out.push("policy path has no parent: $path"),
+            .CreatePolicyDir { dir, source } => out.push("failed to create policy directory $dir: $source"),
+            .SerializePrefix { message } => out.push("failed to format prefix tokens: $message"),
+            .SerializeNetworkRule { message } => out.push("failed to serialize network rule field: $message"),
+            .OpenPolicyFile { path, source } => out.push("failed to open policy file $path: $source"),
+            .WritePolicyFile { path, source } => out.push("failed to write to policy file $path: $source"),
+            .LockPolicyFile { path, source } => out.push("failed to lock policy file $path: $source"),
+            .SeekPolicyFile { path, source } => out.push("failed to seek policy file $path: $source"),
+            .ReadPolicyFile { path, source } => out.push("failed to read policy file $path: $source"),
+            .PolicyMetadata { path, source } => out.push("failed to read metadata for policy file $path: $source"),
+        }
+    }
+}
+
+/// Appends an `allow` prefix rule to `policy_path` under an exclusive file lock,
+/// creating the parent directory if needed and deduplicating exact existing lines.
+pub fn blocking_append_allow_prefix_rule(
+    policy_path: str,
+    prefix: Vec<str>,
+) needs { std.sys.Fs } fails { AmendError } {
+    if prefix.is_empty() {
+        fail AmendError.EmptyPrefix
+    }
+    let tokens = Vec.new<str>()
+    for tok in prefix {
+        tokens.push(std.json.encode(tok))
+    }
+    let joined = std.text.join(tokens, ", ")
+    let rule = "prefix_rule(pattern=[$joined], decision=\"allow\")"
+    append_rule_line(policy_path, rule)?
+}
+
+/// Appends a `network_rule` to `policy_path` under an exclusive file lock,
+/// normalizing the host and deduplicating exact existing lines.
+pub fn blocking_append_network_rule(
+    policy_path: str,
+    host: str,
+    protocol: @codex-execpolicy-rules@.NetworkRuleProtocol,
+    decision: @codex-execpolicy-rules@.Decision,
+    justification: Option<str>,
+) needs { std.sys.Fs } fails { AmendError } {
+    let norm_host = @codex-execpolicy-rules@.normalize_network_rule_host(host) catch {
+        err => fail AmendError.InvalidNetworkRule("$err")
+    }
+    if justification is .Some(raw) && trim_unicode(raw).is_empty() {
+        fail AmendError.InvalidNetworkRule("justification cannot be empty")
+    }
+    let decision_str = match decision {
+        .Allow => "allow",
+        .Prompt => "prompt",
+        .PromptUser => fail AmendError.InvalidNetworkRule("prompt-user is only supported in managed command rules"),
+        .Forbidden => "deny",
+    }
+    let host_json = std.json.encode(norm_host)
+    let proto_json = std.json.encode(protocol.as_policy_string())
+    let dec_json = std.json.encode(decision_str)
+    let args: Vec<str> = [
+        "host=$host_json",
+        "protocol=$proto_json",
+        "decision=$dec_json",
+    ]
+    if justification is .Some(just) {
+        let just_json = std.json.encode(just)
+        args.push("justification=$just_json")
+    }
+    let rule = "network_rule(${std.text.join(args, ", ")})"
+    append_rule_line(policy_path, rule)?
+}
+
+priv fn rust_path_parent(path: str) -> Option<str> {
+    if path.is_empty() { return .None }
+    let end = path.len()
+    while end > 1 && path.byte(end - 1) == 47 {
+        end -= 1
+    }
+    if end == 1 && path.byte(0) == 47 {
+        return .None
+    }
+    let i = end
+    while i > 0 && path.byte(i - 1) != 47 {
+        i -= 1
+    }
+    if i == 0 {
+        return .Some("")
+    }
+    let p_end = i
+    while p_end > 1 && path.byte(p_end - 1) == 47 {
+        p_end -= 1
+    }
+    .Some(path[0..p_end].clone())
+}
+
+priv fn append_rule_line(policy_path: str, rule: str) needs { std.sys.Fs } fails { AmendError } {
+    let .Some(dir) = rust_path_parent(policy_path) else {
+        fail AmendError.MissingParent { path: policy_path.clone() }
+    }
+    std.sys.Fs.create_dir_mode(dir, 511u32) catch {
+        err => {
+            if !(err.kind is .Exists) {
+                fail AmendError.CreatePolicyDir { dir: dir.clone(), source: move err }
+            }
+        }
+    }
+    append_locked_line(policy_path, rule)?
+}
+
+priv fn read_all_fd(fd: std.os.Fd, policy_path: str) -> str needs { std.sys.Fs } fails { AmendError } {
+    let size = std.sys.Fs.size(fd) catch {
+        err => fail AmendError.ReadPolicyFile { path: policy_path.clone(), source: move err }
+    }
+    let buf = std.bytes.Bytes.with_capacity(size)
+    let pos: u64 = 0
+    while pos < size {
+        let want = std.num.min(65536u64, size - pos)
+        let n = std.sys.Fs.read_at(fd, pos, want, mut buf) catch {
+            err => fail AmendError.ReadPolicyFile { path: policy_path.clone(), source: move err }
+        }
+        if n == 0 { break }
+        pos += n
+    }
+    buf.into_str() catch {
+        _ => fail AmendError.ReadPolicyFile {
+            path: policy_path.clone(),
+            source: std.sys.io(.Invalid, "policy file is not valid UTF-8"),
+        }
+    }
+}
+
+priv fn has_exact_line(contents: str, target: str) -> bool {
+    let start: u64 = 0
+    let n = contents.len()
+    while start < n {
+        let end = contents.find_from("\n", start) ?? n
+        let line_end = end
+        if line_end > start && contents.byte(line_end - 1) == 13 {
+            line_end -= 1
+        }
+        if contents[start..line_end] == target {
+            return true
+        }
+        if end == n { break }
+        start = end + 1
+    }
+    false
+}
+
+priv fn append_locked_line(policy_path: str, line: str) needs { std.sys.Fs } fails { AmendError } {
+    let fd = std.sys.Fs.open(policy_path, .ReadWriteCreate) catch {
+        err => fail AmendError.OpenPolicyFile { path: policy_path.clone(), source: move err }
+    }
+    defer std.sys.Fs.close_quiet(move fd)
+
+    std.sys.Fs.lock(fd, .Exclusive) catch {
+        err => fail AmendError.LockPolicyFile { path: policy_path.clone(), source: move err }
+    }
+
+    let contents = read_all_fd(fd, policy_path)?
+    if has_exact_line(contents, line) {
+        return
+    }
+
+    let payload = ""
+    if !contents.is_empty() && !contents.ends_with("\n") {
+        payload.push("\n")
+    }
+    payload.push(line)
+    payload.push("\n")
+
+    let bytes = std.bytes.of_str(payload)
+    let end_offset = contents.len()
+    let written: u64 = 0
+    while written < bytes.len() {
+        let n = std.sys.Fs.write_at(fd, end_offset + written, bytes[written..bytes.len()]) catch {
+            err => fail AmendError.WritePolicyFile { path: policy_path.clone(), source: move err }
+        }
+        if n == 0 {
+            fail AmendError.WritePolicyFile {
+                path: policy_path.clone(),
+                source: std.sys.io(.Other { code: 5 }, policy_path),
+            }
+        }
+        written += n
+    }
+}

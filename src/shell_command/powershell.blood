@@ -1,0 +1,476 @@
+// PowerShell command extraction, UTF-8 prefixing, executable lookup, and literal script lowering.
+
+pub const UTF8_OUTPUT_PREFIX: str = "try { [Console]::OutputEncoding=[System.Text.Encoding]::UTF8 } catch {}\n"
+
+priv fn is_powershell_flag(flag: str) -> bool {
+    eq_ignore_ascii_case(flag, "-nologo")
+        || eq_ignore_ascii_case(flag, "-noprofile")
+        || eq_ignore_ascii_case(flag, "-command")
+        || eq_ignore_ascii_case(flag, "-c")
+}
+
+pub fn prefix_powershell_script_with_utf8(command: [str]) -> Vec<str> {
+    let .Some((_, script)) = extract_powershell_command(command) else {
+        let out = Vec.with_capacity<str>(command.len)
+        for c in command { out.push(c.clone()) }
+        return move out
+    }
+    let trimmed = script.trim_start()
+    let new_script = if trimmed.starts_with(UTF8_OUTPUT_PREFIX) {
+        script
+    } else {
+        "$UTF8_OUTPUT_PREFIX$script"
+    }
+    let out = Vec.with_capacity<str>(command.len)
+    for i in 0..(command.len - 1) {
+        out.push(command[i].clone())
+    }
+    out.push(move new_script)
+    move out
+}
+
+pub fn extract_powershell_command(command: [str]) -> Option<(str, str)> {
+    if command.len < 3 { return .None }
+    let shell = command[0]
+    if detect_shell_type(shell) != .Some(.PowerShell) {
+        return .None
+    }
+    let i: u64 = 1
+    while i + 1 < command.len {
+        let flag = command[i]
+        if !is_powershell_flag(flag) {
+            return .None
+        }
+        if eq_ignore_ascii_case(flag, "-Command") || eq_ignore_ascii_case(flag, "-c") {
+            return .Some((shell.clone(), command[i + 1].clone()))
+        }
+        i += 1
+    }
+    .None
+}
+
+pub fn parse_powershell_command_into_plain_commands(command: [str]) -> Option<Vec<Vec<str>>> {
+    let .Some((_, script)) = extract_powershell_command(command) else { return .None }
+    try_parse_powershell_commands(script)
+}
+
+pub fn parse_powershell_script_into_plain_commands(script: str) -> Option<Vec<Vec<str>>> {
+    try_parse_powershell_commands(script)
+}
+
+pub fn try_find_powershell_executable_blocking() -> Option<@codex-utils-absolute-path@.AbsolutePathBuf>
+    needs { std.sys.Env, std.sys.Fs, std.sys.Process }
+{
+    try_find_powershellish_executable_in_path(["powershell.exe"])
+}
+
+pub fn try_find_pwsh_executable_blocking() -> Option<@codex-utils-absolute-path@.AbsolutePathBuf>
+    needs { std.sys.Env, std.sys.Fs, std.sys.Process }
+{
+    try_find_powershellish_executable_in_path(["pwsh.exe"])
+}
+
+priv fn try_find_powershellish_executable_in_path(candidates: [str]) -> Option<@codex-utils-absolute-path@.AbsolutePathBuf>
+    needs { std.sys.Env, std.sys.Fs, std.sys.Process }
+{
+    for candidate in candidates {
+        let .Some(resolved) = which_binary(candidate) else { continue }
+        if !is_powershellish_executable_available(resolved) { continue }
+        let abs = @codex-utils-absolute-path@.AbsolutePathBuf.from_absolute_path(resolved) catch { _ => continue }
+        return .Some(move abs)
+    }
+    .None
+}
+
+priv fn is_powershellish_executable_available(exe: str) -> bool needs { std.sys.Process } {
+    let cmd = std.sys.command(exe)
+    std.sys.arg(mut cmd, "-NoLogo")
+    std.sys.arg(mut cmd, "-NoProfile")
+    std.sys.arg(mut cmd, "-Command")
+    std.sys.arg(mut cmd, "Write-Output ok")
+    let _ = std.sys.Process.run(cmd) catch { _ => return false }
+    true
+}
+
+// --- Pure Blood PowerShell literal command lowerer (matches powershell_tree_sitter.rs) ---
+
+priv fn has_ps_unicode_syntax_alias(script: str) -> bool {
+    // ‘ (E2 80 98), ’ (E2 80 99), “ (E2 80 9C), ” (E2 80 9D), – (E2 80 93), — (E2 80 94), ― (E2 80 95)
+    let len = script.len()
+    let i: u64 = 0
+    while i + 2 < len {
+        if script.byte(i) == 0xE2 && script.byte(i + 1) == 0x80 {
+            let b2 = script.byte(i + 2)
+            if b2 == 0x98 || b2 == 0x99 || b2 == 0x9C || b2 == 0x9D
+                || b2 == 0x93 || b2 == 0x94 || b2 == 0x95
+            {
+                return true
+            }
+        }
+        i += 1
+    }
+    false
+}
+
+priv fn is_ps_rejected_bare_byte(b: u8) -> bool {
+    // $ @ ' " ( ) { } [ ] ; | & > < ,
+    b == 36 || b == 64 || b == 39 || b == 34 || b == 40 || b == 41
+        || b == 123 || b == 125 || b == 91 || b == 93 || b == 59 || b == 124
+        || b == 38 || b == 62 || b == 60 || b == 44
+}
+
+priv fn ps_decode_backtick_byte(b: u8) -> u8 {
+    match b {
+        48 => 0,   // `0
+        97 => 7,   // `a
+        98 => 8,   // `b
+        102 => 12, // `f
+        110 => 10, // `n
+        114 => 13, // `r
+        116 => 9,  // `t
+        118 => 11, // `v
+        _ => b,
+    }
+}
+
+priv fn ps_parse_single_quoted(s: str, start: u64) -> Option<(str, u64)> {
+    let out = Vec.new<u8>()
+    let i = start + 1
+    let len = s.len()
+    while i < len {
+        let b = s.byte(i)
+        if b == 39 {
+            if i + 1 < len && s.byte(i + 1) == 39 {
+                out.push(39)
+                i += 2
+                continue
+            }
+            let text = std.text.from_utf8_slice(out.view_of()) catch { _ => return .None }
+            return .Some((move text, i + 1))
+        }
+        out.push(b)
+        i += 1
+    }
+    .None
+}
+
+priv fn ps_parse_double_quoted(s: str, start: u64) -> Option<(str, u64)> {
+    let out = Vec.new<u8>()
+    let i = start + 1
+    let len = s.len()
+    while i < len {
+        let b = s.byte(i)
+        if b == 34 {
+            let text = std.text.from_utf8_slice(out.view_of()) catch { _ => return .None }
+            return .Some((move text, i + 1))
+        }
+        if b == 36 {
+            // Variable/subexpression syntax inside expandable string
+            return .None
+        }
+        if b == 96 {
+            if i + 1 >= len { return .None }
+            let esc = s.byte(i + 1)
+            if esc == 101 { return .None } // `e (PowerShell 6+ only)
+            if esc == 117 && i + 2 < len && s.byte(i + 2) == 123 { return .None } // `u{...}
+            if esc < 128 {
+                out.push(ps_decode_backtick_byte(esc))
+                i += 2
+            } else {
+                let clen = utf8_char_len(esc)
+                for k in 0..clen {
+                    if i + 1 + k < len { out.push(s.byte(i + 1 + k)) }
+                }
+                i += 1 + clen
+            }
+            continue
+        }
+        out.push(b)
+        i += 1
+    }
+    .None
+}
+
+priv fn is_ps_token_boundary_end(s: str, pos: u64) -> bool {
+    if pos >= s.len() { return true }
+    let (ws, _) = is_unicode_ws_at(s, pos)
+    if ws { return true }
+    let b = s.byte(pos)
+    b == 59 || b == 124 || b == 38 || b == 35
+}
+
+priv fn ps_parse_bare_word(s: str, start: u64) -> Option<(str, u64)> {
+    let out = Vec.new<u8>()
+    let i = start
+    let len = s.len()
+    let had_hash = false
+    while i < len {
+        let (ws, _) = is_unicode_ws_at(s, i)
+        if ws { break }
+        let b = s.byte(i)
+        if b == 59 || b == 124 || b == 38 {
+            // In tree-sitter-powershell, `#` right before `;`/`|`/`&` is split as a comment
+            // recovery; reject embedded `#` when followed immediately by a command separator.
+            if had_hash && i > start && s.byte(i - 1) == 35 {
+                return .None
+            }
+            break
+        }
+        if b == 96 {
+            if i + 1 >= len { return .None }
+            let esc = s.byte(i + 1)
+            if esc == 101 { return .None }
+            if esc < 128 {
+                out.push(ps_decode_backtick_byte(esc))
+                i += 2
+            } else {
+                let clen = utf8_char_len(esc)
+                for k in 0..clen {
+                    if i + 1 + k < len { out.push(s.byte(i + 1 + k)) }
+                }
+                i += 1 + clen
+            }
+            continue
+        }
+        if is_ps_rejected_bare_byte(b) {
+            return .None
+        }
+        if b == 35 {
+            had_hash = true
+        }
+        out.push(b)
+        i += 1
+    }
+    if out.is_empty() { return .None }
+    let word = std.text.from_utf8_slice(out.view_of()) catch { _ => return .None }
+    .Some((move word, i))
+}
+
+priv fn ps_reject_unsupported_bare_word(word: str, is_command_name: bool) -> bool {
+    // Stop-parsing token `--%`
+    if word == "--%" { return true }
+    // Attached PowerShell parameter value: `-Path:1` (not `--foo:bar`)
+    if word.starts_with("-") && !word.starts_with("--") && word.contains(":") {
+        return true
+    }
+    // Single-dash `=` parameter like `-foo=bar` is rejected by tree-sitter-powershell
+    if word.starts_with("-") && !word.starts_with("--") && word.contains("=") {
+        return true
+    }
+    // `--flag=value`: validate it matches inline_double_dash_parameter_equals rules
+    if word.starts_with("--") {
+        match try word.find("=") {
+            .Ok(eq) => {
+                if eq <= 2 || eq + 1 >= word.len() { return true }
+                if word.contains("#") { return true }
+            },
+            .Err(_) => {},
+        }
+    }
+    // Bare `=` inside a non-`--flag=value` argument or command name (e.g. assignment `a=b` or `foo=bar`)
+    if !word.starts_with("--") && word.contains("=") {
+        return true
+    }
+    // Non-canonical numeric-leading bare word
+    if !word.is_empty() && is_ascii_digit(word.byte(0)) {
+        if !(word == "0" || (word.byte(0) != 48 && all_ascii_digits(word))) {
+            return true
+        }
+    }
+    // Negative numeric: `-1` is allowed; `-01` / `-1.5` / `-0x10` rejected if starts with `-` + digit and not canonical
+    if word.len() >= 2 && word.byte(0) == 45 && is_ascii_digit(word.byte(1)) {
+        let rest = word[1..word.len()]
+        if !(rest == "0" || (rest.byte(0) != 48 && all_ascii_digits(rest))) {
+            return true
+        }
+    }
+    // PowerShell reserved keywords in command position
+    if is_command_name {
+        let lc = to_ascii_lowercase(word)
+        match lc {
+            "using" | "param" | "begin" | "process" | "end" | "trap"
+            | "if" | "else" | "elseif" | "switch" | "for" | "foreach"
+            | "while" | "do" | "until" | "try" | "catch" | "finally"
+            | "function" | "filter" | "workflow" | "class" | "enum"
+            | "return" | "break" | "continue" | "throw" | "exit" | "data" => return true,
+            _ => {},
+        }
+    }
+    false
+}
+
+pub fn try_parse_powershell_commands(script: str) -> Option<Vec<Vec<str>>> {
+    if has_ps_unicode_syntax_alias(script) {
+        return .None
+    }
+
+    let commands = Vec.new<Vec<str>>()
+    let current = Vec.new<str>()
+    let len = script.len()
+    let i: u64 = 0
+    let can_chain = false
+    let needs_command = false
+
+    while i < len {
+        // Skip whitespace (newlines reset can_chain if not waiting for chain RHS)
+        let (ws, clen) = is_unicode_ws_at(script, i)
+        if ws {
+            let b = script.byte(i)
+            if b == 10 || b == 13 {
+                if !current.is_empty() {
+                    commands.push(move current)
+                    current = Vec.new()
+                    can_chain = false
+                    needs_command = false
+                } else if !needs_command {
+                    can_chain = false
+                }
+            }
+            i += clen
+            continue
+        }
+
+        let b = script.byte(i)
+
+        // Line comment `#...` at token boundary
+        if b == 35 {
+            if needs_command { return .None }
+            let start = i
+            while i < len && script.byte(i) != 10 && script.byte(i) != 13 {
+                i += 1
+            }
+            let comment = script[start..i].trim_start()
+            if to_ascii_lowercase(comment).starts_with("#requires") {
+                return .None
+            }
+            if !current.is_empty() {
+                commands.push(move current)
+                current = Vec.new()
+                can_chain = false
+            }
+            continue
+        }
+
+        // Block comment `<# ... #>` at token boundary
+        if b == 60 && i + 1 < len && script.byte(i + 1) == 35 {
+            if needs_command { return .None }
+            let body_start = i + 2
+            let rest = script[body_start..len]
+            let end_off = rest.find("#>") catch { _ => return .None }
+            let comment = script[i..(body_start + end_off + 2)].trim_start()
+            if to_ascii_lowercase(comment).starts_with("#requires") {
+                return .None
+            }
+            i = body_start + end_off + 2
+            continue
+        }
+
+        // Semicolon separator
+        if b == 59 {
+            if !current.is_empty() {
+                commands.push(move current)
+                current = Vec.new()
+                can_chain = false
+                needs_command = false
+            } else if needs_command {
+                return .None
+            } else {
+                can_chain = false
+            }
+            i += 1
+            continue
+        }
+
+        // Pipe `|` or `||`
+        if b == 124 {
+            if !current.is_empty() {
+                commands.push(move current)
+                current = Vec.new()
+                can_chain = true
+            }
+            if !can_chain { return .None }
+            can_chain = false
+            needs_command = true
+            if i + 1 < len && script.byte(i + 1) == 124 {
+                if i + 2 < len && script.byte(i + 2) == 124 { return .None }
+                i += 2
+            } else {
+                i += 1
+            }
+            continue
+        }
+
+        // Logical AND `&&` (single `&` is invocation operator -> reject!)
+        if b == 38 {
+            if !current.is_empty() {
+                commands.push(move current)
+                current = Vec.new()
+                can_chain = true
+            }
+            if !can_chain || i + 1 >= len || script.byte(i + 1) != 38 {
+                return .None
+            }
+            if i + 2 < len && script.byte(i + 2) == 38 { return .None }
+            can_chain = false
+            needs_command = true
+            i += 2
+            continue
+        }
+
+        // Parse one word of the current command
+        let is_bare = false
+        let word = ""
+        let next_i: u64 = i
+        if b == 39 {
+            let .Some((w, ni)) = ps_parse_single_quoted(script, i) else { return .None }
+            word = move w
+            next_i = ni
+        } else if b == 34 {
+            let .Some((w, ni)) = ps_parse_double_quoted(script, i) else { return .None }
+            word = move w
+            next_i = ni
+        } else {
+            let .Some((w, ni)) = ps_parse_bare_word(script, i) else { return .None }
+            word = move w
+            next_i = ni
+            is_bare = true
+        }
+
+        // Reject adjacent/concatenated command elements (must end at whitespace, separator, comment, or EOF)
+        if !is_ps_token_boundary_end(script, next_i) {
+            return .None
+        }
+        // Reject empty words like '' or ""
+        if word.is_empty() {
+            return .None
+        }
+        let is_cmd_name = current.is_empty()
+        if is_bare && ps_reject_unsupported_bare_word(word, is_cmd_name) {
+            return .None
+        }
+        // Even quoted `using`? No, Rust checks `command.first().eq_ignore_ascii_case("using")` after lowering!
+        if is_cmd_name && eq_ignore_ascii_case(word, "using") {
+            return .None
+        }
+        // In PowerShell, a quoted string in command position (e.g. `'echo' hi`) is a string literal expression, not a command invocation!
+        if is_cmd_name && !is_bare {
+            return .None
+        }
+
+        current.push(move word)
+        i = next_i
+        can_chain = true
+        needs_command = false
+    }
+
+    if !current.is_empty() {
+        commands.push(move current)
+    } else if needs_command {
+        return .None
+    }
+
+    if commands.is_empty() {
+        return .None
+    }
+    .Some(move commands)
+}

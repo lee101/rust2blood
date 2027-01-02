@@ -1,0 +1,223 @@
+// CLI command and JSON formatting for evaluating a command against execpolicy files.
+
+pub enum ExecPolicyCheckError {
+    ReadFailed { path: str, source: std.sys.IoError },
+    MalformedUtf8 { path: str },
+    ParseFailed { path: str, source: Error },
+    OutputFailed { source: std.sys.IoError },
+}
+
+impl std.Show for ExecPolicyCheckError {
+    fn show(e: Self, mut out: str) {
+        match e {
+            .ReadFailed { path, source } => out.push("failed to read policy at $path: $source"),
+            .MalformedUtf8 { path } => out.push("failed to read policy at $path: invalid UTF-8"),
+            .ParseFailed { path, source } => out.push("failed to parse policy at $path: $source"),
+            .OutputFailed { source } => out.push("failed to write execpolicy check output: $source"),
+        }
+    }
+}
+
+/// Arguments for evaluating a command against one or more execpolicy files.
+pub struct ExecPolicyCheckCommand {
+    /// Paths to execpolicy rule files to evaluate (repeatable).
+    pub rules: Vec<str>,
+    /// Pretty-print the JSON output.
+    pub pretty: bool = false,
+    /// Resolve absolute program paths against basename rules, gated by any
+    /// `host_executable()` definitions in the loaded policy files.
+    pub resolve_host_executables: bool = false,
+    /// Command tokens to check against the policy.
+    pub command: Vec<str>,
+}
+
+@derive(std.Json)
+priv struct ExecPolicyCheckOutput {
+    @std.Json(rename:"matchedRules") matched_rules: Vec<@codex-execpolicy-rules@.RuleMatch>,
+    @std.Json(omit_empty) decision: Option<@codex-execpolicy-rules@.Decision>,
+}
+
+/// Load and parse one or more policy files into a combined `Policy`.
+pub fn load_policies(
+    policy_paths: Vec<str>,
+) -> @codex-execpolicy-rules@.Policy needs { std.sys.Fs, std.sys.Env } fails { ExecPolicyCheckError } {
+    let parser = PolicyParser.new()
+    for policy_path in policy_paths {
+        let contents = std.sys.Fs.read_text(policy_path) catch {
+            std.Malformed { .. } => fail ExecPolicyCheckError.MalformedUtf8 { path: policy_path.clone() },
+            err => fail ExecPolicyCheckError.ReadFailed { path: policy_path.clone(), source: move err },
+        }
+        parser.parse(policy_path, contents) catch {
+            err => fail ExecPolicyCheckError.ParseFailed { path: policy_path.clone(), source: move err }
+        }
+    }
+    parser.build()
+}
+
+/// Format matched rules as compact or 2-space pretty-printed JSON matching `serde_json`.
+pub fn format_matches_json(
+    matched_rules: Vec<@codex-execpolicy-rules@.RuleMatch>,
+    pretty: bool,
+) -> str {
+    let max_decision: Option<@codex-execpolicy-rules@.Decision> = .None
+    for m in matched_rules {
+        let d = m.decision()
+        match max_decision {
+            .None => max_decision = .Some(d),
+            .Some(cur) => {
+                if d > cur { max_decision = .Some(d) }
+            }
+        }
+    }
+    let compact = std.json.encode(ExecPolicyCheckOutput {
+        matched_rules: matched_rules.clone(),
+        decision: max_decision,
+    })
+    if pretty {
+        pretty_format_json(compact)
+    } else {
+        move compact
+    }
+}
+
+/// Load the policies for this command, evaluate the command, and write JSON output to stdout.
+pub fn ExecPolicyCheckCommand.run(
+    cmd: ExecPolicyCheckCommand,
+) needs { std.sys.Fs, std.sys.Env, std.sys.Stdio } fails { ExecPolicyCheckError } {
+    let policy = load_policies(cmd.rules)?
+    let matched_rules = policy.matches_for_command_with_options(
+        cmd.command,
+        @codex-execpolicy-rules@.MatchOptions {
+            resolve_host_executables: cmd.resolve_host_executables,
+        },
+    )
+    let json = format_matches_json(matched_rules, cmd.pretty)
+    json.push("\n")
+    std.sys.Stdio.write_out(json) catch {
+        err => fail ExecPolicyCheckError.OutputFailed { source: move err }
+    }
+}
+
+priv fn push_indent(mut out: str, depth: u64) {
+    for _ in 0..depth {
+        out.push("  ")
+    }
+}
+
+/// Single-pass 2-space pretty printer for valid compact JSON matching `serde_json::to_string_pretty`.
+priv fn pretty_format_json(compact: str) -> str {
+    let out = ""
+    let depth: u64 = 0
+    let in_str = false
+    let escape = false
+    let i: u64 = 0
+    let n = compact.len()
+    while i < n {
+        let b = compact.byte(i)
+        if in_str {
+            let step = std.text.scalar_len(b)
+            out.push(compact[i..i + step])
+            if escape {
+                escape = false
+            } else if b == 92 {
+                escape = true
+            } else if b == 34 {
+                in_str = false
+            }
+            i += step
+            continue
+        }
+        if b == 34 {
+            in_str = true
+            out.push("\"")
+            i += 1
+        } else if b == 123 || b == 91 {
+            // '{' or '['
+            let close_b: u8 = if b == 123 { 125 } else { 93 }
+            if i + 1 < n && compact.byte(i + 1) == close_b {
+                out.push(compact[i..i + 2])
+                i += 2
+            } else {
+                out.push(compact[i..i + 1])
+                depth += 1
+                out.push("\n")
+                push_indent(mut out, depth)
+                i += 1
+            }
+        } else if b == 125 || b == 93 {
+            // '}' or ']'
+            if depth > 0 { depth -= 1 }
+            out.push("\n")
+            push_indent(mut out, depth)
+            out.push(compact[i..i + 1])
+            i += 1
+        } else if b == 44 {
+            // ','
+            out.push(",\n")
+            push_indent(mut out, depth)
+            i += 1
+        } else if b == 58 {
+            // ':'
+            out.push(": ")
+            i += 1
+        } else {
+            let step = std.text.scalar_len(b)
+            out.push(compact[i..i + step])
+            i += step
+        }
+    }
+    move out
+}
+
+/// CLI entrypoint matching `codex-execpolicy` binary (`src/main.rs`).
+pub fn execpolicy_main(args: Vec<str>) -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Stdio } fails { std.sys.IoError } {
+    if args.len() < 2 || args[1] != "check" {
+        std.sys.Stdio.eprintln("usage: codex-execpolicy check -r <RULES>... [--pretty] [--resolve-host-executables] <COMMAND>...")
+        return 2u8
+    }
+    let rules = Vec.new<str>()
+    let pretty = false
+    let resolve_host_executables = false
+    let command = Vec.new<str>()
+    let i: u64 = 2
+    let positional = false
+    while i < args.len() {
+        let arg = args[i]
+        if !positional && arg == "--" {
+            positional = true
+            i += 1
+            continue
+        }
+        if !positional && (arg == "-r" || arg == "--rules") && i + 1 < args.len() {
+            rules.push(args[i + 1].clone())
+            i += 2
+            continue
+        }
+        if !positional && arg == "--pretty" {
+            pretty = true
+            i += 1
+            continue
+        }
+        if !positional && arg == "--resolve-host-executables" {
+            resolve_host_executables = true
+            i += 1
+            continue
+        }
+        positional = true
+        command.push(arg.clone())
+        i += 1
+    }
+    let cmd = ExecPolicyCheckCommand {
+        rules: move rules,
+        pretty: pretty,
+        resolve_host_executables: resolve_host_executables,
+        command: move command,
+    }
+    cmd.run() catch {
+        err => {
+            std.sys.Stdio.eprintln("$err")
+            return 1u8
+        }
+    }
+    0u8
+}

@@ -1,0 +1,685 @@
+
+// Shared helpers, exact U128 arithmetic, UTF-8 / Rust Debug / JSON helpers,
+// and core registry/scope/input/error types for codex-guardian-context.
+
+@derive(Copy, std.Eq)
+pub struct U128 {
+    pub hi: u64,
+    pub lo: u64,
+}
+
+pub fn U128.zero() -> U128 { U128 { hi: 0, lo: 0 } }
+pub fn U128.from_u64(v: u64) -> U128 { U128 { hi: 0, lo: v } }
+
+pub fn U128.cmp(a: U128, b: U128) -> std.Ordering {
+    if a.hi < b.hi { return .Less }
+    if a.hi > b.hi { return .Greater }
+    if a.lo < b.lo { return .Less }
+    if a.lo > b.lo { return .Greater }
+    .Equal
+}
+
+pub fn U128.add(a: U128, b: U128) -> U128 {
+    let lo = std.u64.wrapping_add(a.lo, b.lo)
+    let carry: u64 = if lo < a.lo { 1 } else { 0 }
+    U128 { hi: std.u64.wrapping_add(std.u64.wrapping_add(a.hi, b.hi), carry), lo }
+}
+
+pub fn U128.saturating_sub(a: U128, b: U128) -> U128 {
+    if U128.cmp(a, b) is .Less { return U128.zero() }
+    let borrow: u64 = if a.lo < b.lo { 1 } else { 0 }
+    U128 {
+        hi: std.u64.wrapping_sub(std.u64.wrapping_sub(a.hi, b.hi), borrow),
+        lo: std.u64.wrapping_sub(a.lo, b.lo),
+    }
+}
+
+pub fn U128.min(a: U128, b: U128) -> U128 {
+    if U128.cmp(a, b) is .Greater { b } else { a }
+}
+
+pub fn U128.mul_u64_u64(a: u64, b: u64) -> U128 {
+    let a_lo = a & 0xffffffffu64
+    let a_hi = a >> 32
+    let b_lo = b & 0xffffffffu64
+    let b_hi = b >> 32
+
+    let p0 = a_lo * b_lo
+    let p1 = a_lo * b_hi
+    let p2 = a_hi * b_lo
+    let p3 = a_hi * b_hi
+
+    let mid = (p0 >> 32) + (p1 & 0xffffffffu64) + (p2 & 0xffffffffu64)
+    let lo = (p0 & 0xffffffffu64) | ((mid & 0xffffffffu64) << 32)
+    let hi = p3 + (p1 >> 32) + (p2 >> 32) + (mid >> 32)
+    U128 { hi, lo }
+}
+
+pub fn U128.mul_u64(a: U128, b: u64) -> U128 {
+    let low_prod = U128.mul_u64_u64(a.lo, b)
+    let hi_prod = std.u64.wrapping_mul(a.hi, b)
+    U128 { hi: std.u64.wrapping_add(low_prod.hi, hi_prod), lo: low_prod.lo }
+}
+
+pub fn U128.div_rem(a: U128, b: U128) -> Option<(U128, U128)> {
+    if b.hi == 0 && b.lo == 0 { return .None }
+    if a.hi == 0 && b.hi == 0 {
+        return .Some((U128.from_u64(a.lo / b.lo), U128.from_u64(a.lo % b.lo)))
+    }
+    let q_hi: u64 = 0
+    let q_lo: u64 = 0
+    let rem = U128.zero()
+    let bit: u64 = 128
+    while bit > 0 {
+        bit -= 1
+        // rem = (rem << 1) | bit_at(a, bit)
+        let new_rem_hi = (rem.hi << 1) | (rem.lo >> 63)
+        let next_bit: u64 = if bit >= 64 {
+            (a.hi >> (bit - 64)) & 1u64
+        } else {
+            (a.lo >> bit) & 1u64
+        }
+        let new_rem_lo = (rem.lo << 1) | next_bit
+        rem = U128 { hi: new_rem_hi, lo: new_rem_lo }
+        if !(U128.cmp(rem, b) is .Less) {
+            rem = U128.saturating_sub(rem, b)
+            if bit >= 64 {
+                q_hi = q_hi | (1u64 << (bit - 64))
+            } else {
+                q_lo = q_lo | (1u64 << bit)
+            }
+        }
+    }
+    .Some((U128 { hi: q_hi, lo: q_lo }, rem))
+}
+
+pub fn U128.to_string(v: U128) -> str {
+    if v.hi == 0 { return "${v.lo}" }
+    let ten = U128.from_u64(10)
+    let cur = v
+    let digits = Vec.new<u8>()
+    while cur.hi != 0 || cur.lo != 0 {
+        let .Some((q, r)) = U128.div_rem(cur, ten) else { break }
+        digits.push((48u64 + r.lo).to_u8())
+        cur = q
+    }
+    digits.reverse()
+    let out = ""
+    for d in digits {
+        out.push_byte(d)
+    }
+    move out
+}
+
+priv fn wire_error(at: u64, expected: str) -> std.json.Bad {
+    std.json.Bad { at, expected: expected.clone(), found: .Other }
+}
+
+priv fn write_field<T: std.Json>(key: str, value: T, mut comma: bool, mut out: [u8], mut at: u64) {
+    if comma { std.json.put(mut out, mut at, ",") }
+    std.json.put_str(mut out, mut at, key)
+    std.json.put(mut out, mut at, ":")
+    std.Json.to_json<T>(value, mut out, mut at)
+    comma = true
+}
+
+priv fn div_ceil_u64(a: u64, b: u64) -> u64 {
+    if a == 0 { return 0 }
+    (a - 1) / b + 1
+}
+
+priv fn midpoint_u64(a: u64, b: u64) -> u64 {
+    if a <= b { a + (b - a) / 2 } else { b + (a - b) / 2 }
+}
+
+priv fn floor_char_boundary(s: str, limit: u64) -> u64 {
+    if limit >= s.len() { return s.len() }
+    let pos = limit
+    while pos > 0 && (s.byte(pos) & 192u8) == 128u8 {
+        pos -= 1
+    }
+    pos
+}
+
+priv fn ceil_char_boundary(s: str, limit: u64) -> u64 {
+    if limit >= s.len() { return s.len() }
+    let pos = limit
+    while pos < s.len() && (s.byte(pos) & 192u8) == 128u8 {
+        pos += 1
+    }
+    pos
+}
+
+priv fn is_ascii_ws(b: u8) -> bool {
+    b == 32u8 || b == 9u8 || b == 10u8 || b == 13u8 || b == 12u8 || b == 11u8
+}
+
+priv fn is_trimmed_empty(s: str) -> bool {
+    let i: u64 = 0
+    while i < s.len() {
+        let ch = std.text.decode_char(s, i)
+        if !std.text.is_whitespace(ch.c) { return false }
+        i += ch.len
+    }
+    true
+}
+
+// Exact match for Rust's str::lines()
+priv fn split_rust_lines(s: str) -> Vec<str> {
+    let out = Vec.new<str>()
+    if s.is_empty() { return move out }
+    let start: u64 = 0
+    let i: u64 = 0
+    while i < s.len() {
+        if s.byte(i) == 10u8 {
+            let end = if i > start && s.byte(i - 1) == 13u8 { i - 1 } else { i }
+            out.push(s[start..end].clone())
+            start = i + 1
+        }
+        i += 1
+    }
+    if start < s.len() {
+        out.push(s[start..s.len()].clone())
+    }
+    move out
+}
+
+priv fn strip_suffix_str(s: str, suffix: str) -> Option<str> {
+    if s.ends_with(suffix) {
+        .Some(s[0..s.len() - suffix.len()].clone())
+    } else {
+        .None
+    }
+}
+
+priv fn strip_prefix_str(s: str, prefix: str) -> Option<str> {
+    if s.starts_with(prefix) {
+        .Some(s[prefix.len()..s.len()].clone())
+    } else {
+        .None
+    }
+}
+
+priv fn hex_lower_u32(v: u32) -> str {
+    let digits = "0123456789abcdef"
+    if v == 0u32 { return "0" }
+    let buf = Vec.new<u8>()
+    let cur = v
+    while cur > 0u32 {
+        let nib = (cur & 15u32).to_u64()
+        buf.push(digits.byte(nib))
+        cur = cur >> 4
+    }
+    buf.reverse()
+    let out = ""
+    for b in buf { out.push_byte(b) }
+    move out
+}
+
+priv fn is_unicode_control(c: u32) -> bool {
+    c <= 0x1fu32 || (c >= 0x7fu32 && c <= 0x9fu32)
+}
+
+priv fn push_escape_debug_char(mut out: str, c: u32, escape_single_quote: bool) {
+    if c == 9u32 { out.push("\\t"); return }
+    if c == 13u32 { out.push("\\r"); return }
+    if c == 10u32 { out.push("\\n"); return }
+    if c == 92u32 { out.push("\\\\"); return }
+    if c == 34u32 { out.push("\\\""); return }
+    if c == 39u32 && escape_single_quote { out.push("\\'"); return }
+    if c == 0u32 { out.push("\\0"); return }
+    out.push("\\u{")
+    out.push(hex_lower_u32(c))
+    out.push("}")
+}
+
+// Exact match for Rust's format!("{s:?}") on &str
+priv fn debug_quote_str(s: str) -> str {
+    let out = "\""
+    let i: u64 = 0
+    while i < s.len() {
+        let ch = std.text.decode_char(s, i)
+        if ch.c == 34u32 || ch.c == 92u32 || is_unicode_control(ch.c)
+            || ch.c == 0x2028u32 || ch.c == 0x2029u32 {
+            push_escape_debug_char(mut out, ch.c, false)
+        } else {
+            out.push(s[i..i + ch.len])
+        }
+        i += ch.len
+    }
+    out.push("\"")
+    move out
+}
+
+// Exact match for transcript_record.rs write_quoted_line
+priv fn write_quoted_line_str(text: str) -> str {
+    let out = "\""
+    let i: u64 = 0
+    while i < text.len() {
+        let ch = std.text.decode_char(text, i)
+        if is_unicode_control(ch.c) || ch.c == 34u32 || ch.c == 92u32
+            || ch.c == 0x2028u32 || ch.c == 0x2029u32 {
+            push_escape_debug_char(mut out, ch.c, false)
+        } else {
+            out.push(text[i..i + ch.len])
+        }
+        i += ch.len
+    }
+    out.push("\"")
+    move out
+}
+
+// Exact sorted-key JSON serialization matching serde_json::Value::sort_all_objects()
+// + to_string() / format!("{v:#}").
+priv fn write_sorted_json_value(mut out: str, v: std.json.Value, pretty: bool, indent: u64) {
+    match v {
+        .List { items } => {
+            if items.len() == 0 {
+                out.push("[]")
+                return
+            }
+            out.push("[")
+            for i in 0..items.len() {
+                if i != 0 { out.push(",") }
+                if pretty {
+                    out.push("\n")
+                    for _ in 0..(indent + 2) { out.push(" ") }
+                }
+                write_sorted_json_value(mut out, items[i], pretty, indent + 2)
+            }
+            if pretty {
+                out.push("\n")
+                for _ in 0..indent { out.push(" ") }
+            }
+            out.push("]")
+        },
+        .Object { keys, values } => {
+            if keys.len() == 0 {
+                out.push("{}")
+                return
+            }
+            let index = Map.new<str, u64>()
+            for i in 0..keys.len() {
+                index.insert(keys[i].clone(), i)
+            }
+            let names = index.keys()
+            names.sort()
+            out.push("{")
+            for i in 0..names.len() {
+                if i != 0 { out.push(",") }
+                if pretty {
+                    out.push("\n")
+                    for _ in 0..(indent + 2) { out.push(" ") }
+                }
+                out.push(std.json.encode(names[i]))
+                if pretty { out.push(": ") } else { out.push(":") }
+                if index.get_view(names[i]) is .Some(j) {
+                    write_sorted_json_value(mut out, values[j], pretty, indent + 2)
+                }
+            }
+            if pretty {
+                out.push("\n")
+                for _ in 0..indent { out.push(" ") }
+            }
+            out.push("}")
+        },
+        _ => {
+            out.push(std.json.encode(v))
+        },
+    }
+}
+
+priv fn json_value_sorted_compact(v: std.json.Value) -> str {
+    let out = ""
+    write_sorted_json_value(mut out, v, false, 0)
+    move out
+}
+
+priv fn json_value_sorted_pretty(v: std.json.Value) -> str {
+    let out = ""
+    write_sorted_json_value(mut out, v, true, 0)
+    move out
+}
+
+priv fn json_object_remove_key(move v: std.json.Value, target_key: str) -> (std.json.Value, Option<std.json.Value>) {
+    if v is .Object { keys, values } {
+        let next_keys = std.buf.new<str>()
+        let next_vals = std.buf.new<std.json.Value>()
+        let removed: Option<std.json.Value> = .None
+        for i in 0..keys.len() {
+            if keys[i] == target_key {
+                removed = .Some(values[i].clone())
+            } else {
+                next_keys.push(keys[i].clone())
+                next_vals.push(values[i].clone())
+            }
+        }
+        return (.Object { keys: move next_keys, values: move next_vals }, move removed)
+    }
+    (move v, .None)
+}
+
+priv fn json_object_set_key(move v: std.json.Value, key: str, move val: std.json.Value) -> std.json.Value {
+    if v is .Object { keys, values } {
+        let next_keys = std.buf.new<str>()
+        let next_vals = std.buf.new<std.json.Value>()
+        let replaced = false
+        for i in 0..keys.len() {
+            if keys[i] == key {
+                if !replaced {
+                    next_keys.push(key.clone())
+                    next_vals.push(val.clone())
+                    replaced = true
+                }
+            } else {
+                next_keys.push(keys[i].clone())
+                next_vals.push(values[i].clone())
+            }
+        }
+        if !replaced {
+            next_keys.push(key.clone())
+            next_vals.push(move val)
+        }
+        return .Object { keys: move next_keys, values: move next_vals }
+    }
+    move v
+}
+
+priv fn fragment_to_response_item(
+    role: str,
+    kind: str,
+    move body: @codex-protocol@.ContentItem,
+    start_marker: str,
+    end_marker: str,
+) -> @codex-protocol@.ResponseItem {
+    let rendered = if start_marker.is_empty() && end_marker.is_empty() {
+        move body
+    } else {
+        match move body {
+            .InputText { text } => {
+                let out = start_marker.clone()
+                out.push(text)
+                out.push(end_marker)
+                @codex-protocol@.ContentItem.InputText { text: move out }
+            },
+            other => move other,
+        }
+    }
+    let meta = @codex-protocol@.InternalChatMessageMetadataPassthrough {
+        content_item_kinds: .Some([@codex-protocol@.ContentItemKind { value: kind.clone() }]),
+        content_item_metadata: .Some([@codex-protocol@.ContentItemMetadata.harness()]),
+    }
+    @codex-protocol@.ResponseItem.Message {
+        encrypted_content: .None,
+        status: .None,
+        id: .None,
+        role: role.clone(),
+        content: [move rendered],
+        phase: .None,
+        internal_chat_message_metadata_passthrough: .Some(move meta),
+    }
+}
+
+/// Consumer for which a Guardian context is composed.
+@derive(Copy, std.Eq)
+pub enum ContextTarget {
+    Sync,
+    Async,
+}
+
+/// Consumers to which a context section contributes.
+@derive(Copy, std.Eq)
+pub enum SectionScope {
+    Shared,
+    SyncOnly,
+    AsyncOnly,
+}
+
+pub fn SectionScope.includes(scope: SectionScope, target: ContextTarget) -> bool {
+    match scope {
+        .Shared => true,
+        .SyncOnly => target is .Sync,
+        .AsyncOnly => target is .Async,
+    }
+}
+
+/// Selects evidence by its source, independently of the review target.
+@derive(Copy, std.Eq)
+pub enum HistoryScope {
+    Conversation,
+    Actor,
+    ShadowMail,
+}
+
+/// One response item with its retained provenance, host-owned metadata, and audio transcripts.
+@derive(std.Eq)
+pub struct SectionHistoryItem {
+    pub item: @codex-protocol@.ResponseItem,
+    pub source: Option<@codex-history@.RetainedSource> = .None,
+    pub metadata: Option<@codex-history@.CodexHarnessMetadata> = .None,
+    pub audio_transcripts: Vec<AudioTranscript> = [],
+    pub selected_exec_output: bool = false,
+}
+
+/// Repeatable snapshot of host-owned conversation history supplied to contributors.
+@derive(std.Eq)
+pub struct SectionHistory {
+    pub scope: HistoryScope = .Conversation,
+    pub entries: Vec<SectionHistoryItem> = [],
+    pub retained_context: Option<@codex-history@.RetainedContext> = .None,
+}
+
+pub fn SectionHistory.default() -> SectionHistory { SectionHistory {} }
+
+pub fn SectionHistory.from_items(items: Vec<@codex-protocol@.ResponseItem>) -> SectionHistory {
+    let entries = Vec.with_capacity<SectionHistoryItem>(items.len())
+    for item in items {
+        entries.push(SectionHistoryItem { item: item.clone() })
+    }
+    SectionHistory { scope: .Conversation, entries: move entries, retained_context: .None }
+}
+
+pub fn SectionHistory.from_envelopes(envelopes: Vec<@codex-history@.ResponseItemEnvelope>) -> SectionHistory {
+    let entries = Vec.with_capacity<SectionHistoryItem>(envelopes.len())
+    for env in envelopes {
+        let source: Option<@codex-history@.RetainedSource> = if env.metadata is .Some(m) { m.retained_source.clone() } else { .None }
+        entries.push(SectionHistoryItem {
+            item: env.item.clone(),
+            source: move source,
+            metadata: env.metadata.clone(),
+        })
+    }
+    SectionHistory { scope: .Conversation, entries: move entries, retained_context: .None }
+}
+
+pub fn SectionHistory.scope(h: SectionHistory) -> HistoryScope { h.scope }
+
+pub fn SectionHistory.items(h: SectionHistory) -> Vec<@codex-protocol@.ResponseItem> {
+    let out = Vec.with_capacity<@codex-protocol@.ResponseItem>(h.entries.len())
+    for e in h.entries { out.push(e.item.clone()) }
+    move out
+}
+
+pub fn SectionHistory.items_with_sources(h: SectionHistory) -> Vec<SectionHistoryItem> {
+    h.entries.clone()
+}
+
+pub fn SectionHistory.retained_context(h: SectionHistory) -> Option<@codex-history@.RetainedContext> {
+    h.retained_context.clone()
+}
+
+pub fn SectionHistory.render_original_assistant(
+    _h: SectionHistory,
+    message: @codex-history@.RetainedUserMessage,
+) -> Option<GuardianRootMessage> {
+    if message.complete { .Some(.Assistant(message.text.clone())) } else { .None }
+}
+
+pub fn SectionHistory.render_retained_assistant(
+    _h: SectionHistory,
+    message: @codex-history@.RetainedUserMessage,
+) -> Option<GuardianRootMessage> {
+    retained_assistant_message(message)
+}
+
+/// Host inputs available while one Guardian context section is built.
+@derive(std.Eq)
+pub struct SectionInput {
+    pub target: ContextTarget,
+    pub history: SectionHistory,
+    pub transcript: ConversationTranscriptConfig,
+    pub selected_exec_call_ids: Vec<str> = [],
+    pub root_conversation: Vec<GuardianRootMessage> = [],
+    pub root_conversation_candidates: Option<RootConversationInput> = .None,
+    pub trusted_user_answers: Vec<TrustedUserAnswer> = [],
+    pub planned_action: Option<PlannedAction> = .None,
+    pub permissions: Option<PermissionContext> = .None,
+    pub previous_reviews: Option<PreviousReviews> = .None,
+    pub trusted_tool: Option<TrustedTool> = .None,
+    pub trusted_skill_paths: Vec<str> = [],
+    pub images: Option<TranscriptImageInput> = .None,
+    pub node_repl: Option<NodeReplContext> = .None,
+}
+
+/// A section could not provide the evidence needed for a valid review context.
+@derive(std.Eq)
+pub enum SectionError {
+    ConflictingNativeMessage,
+    SectionMinimumTotalExceeded { total: U128 },
+    MissingRequiredEvidence { section: str },
+    UnsupportedDelivery { section: str },
+    EvidenceLimitExceeded { section: str },
+}
+
+pub fn SectionError.display(err: SectionError) -> str {
+    match err {
+        .SectionMinimumTotalExceeded { total } => {
+            let t = total.to_string()
+            "elastic section minimums total ${t} tokens, exceeding the limit of ${DEFAULT_MAX_INPUT_TOKENS}"
+        },
+        .ConflictingNativeMessage => "conflicting native messages or tool calls share an ID",
+        .MissingRequiredEvidence { section } => "missing required evidence for section ${section}",
+        .UnsupportedDelivery { section } => "unsupported delivery for section ${section}",
+        .EvidenceLimitExceeded { section } => "evidence exceeds limits for section ${section}",
+    }
+}
+
+/// Built-in contributors for Guardian context assembly.
+@derive(Copy, std.Eq)
+pub enum SectionContributor {
+    PreviousReviews,
+    TrustedTool,
+    TrustedSkills,
+    RootConversation,
+    SenderUserMessages,
+    RetainedUserInstructions,
+    TrustedUserAnswers,
+    ConversationTranscript,
+    TranscriptImages,
+    NodeReplEvidence,
+    PermissionContext,
+    PlannedAction(SectionScope),
+}
+
+pub fn SectionContributor.scope(c: SectionContributor) -> SectionScope {
+    match c {
+        .PreviousReviews => .AsyncOnly,
+        .TrustedTool => .AsyncOnly,
+        .TrustedSkills => .AsyncOnly,
+        .RootConversation => .Shared,
+        .SenderUserMessages => .Shared,
+        .RetainedUserInstructions => .Shared,
+        .TrustedUserAnswers => .Shared,
+        .ConversationTranscript => .Shared,
+        .TranscriptImages => .Shared,
+        .NodeReplEvidence => .SyncOnly,
+        .PermissionContext => .Shared,
+        .PlannedAction(s) => s,
+    }
+}
+
+pub fn SectionContributor.contribute(c: SectionContributor, input: SectionInput) -> Option<ContextSection> fails { SectionError } {
+    match c {
+        .PreviousReviews => contribute_previous_reviews(input),
+        .TrustedTool => contribute_trusted_tool(input),
+        .TrustedSkills => contribute_trusted_skills(input),
+        .RootConversation => contribute_root_conversation(input),
+        .SenderUserMessages => contribute_sender_user_messages(input),
+        .RetainedUserInstructions => contribute_retained_user_instructions(input),
+        .TrustedUserAnswers => contribute_trusted_user_answers(input),
+        .ConversationTranscript => contribute_conversation_transcript(input),
+        .TranscriptImages => contribute_transcript_images(input),
+        .NodeReplEvidence => contribute_node_repl_evidence(input),
+        .PermissionContext => contribute_permission_context(input)?,
+        .PlannedAction(s) => contribute_planned_action(s, input)?,
+    }
+}
+
+priv struct RegisteredContributor {
+    sources: Vec<HistoryScope>,
+    contributor: SectionContributor,
+}
+
+/// Ordered collection of independently scoped Guardian section contributors.
+pub struct SectionRegistry {
+    priv contributors: Vec<RegisteredContributor>,
+}
+
+pub fn SectionRegistry.default() -> SectionRegistry {
+    SectionRegistry { contributors: [] }
+}
+
+pub fn SectionRegistry.register(mut reg: SectionRegistry, contributor: SectionContributor) {
+    reg.register_for([.Conversation], contributor)
+}
+
+priv fn SectionRegistry.register_for(mut reg: SectionRegistry, move sources: Vec<HistoryScope>, contributor: SectionContributor) {
+    reg.contributors.push(RegisteredContributor { sources: move sources, contributor })
+}
+
+/// Shared registry of built-in Guardian sections in exact canonical order.
+pub fn default_registry() -> SectionRegistry {
+    let reg = SectionRegistry.default()
+    reg.register(.PreviousReviews)
+    reg.register(.TrustedTool)
+    reg.register(.TrustedSkills)
+    reg.register_for([.Conversation, .Actor, .ShadowMail], .RootConversation)
+    reg.register(.SenderUserMessages)
+    reg.register_for([.Conversation, .Actor, .ShadowMail], .RetainedUserInstructions)
+    reg.register(.TrustedUserAnswers)
+    reg.register_for([.Conversation, .Actor, .ShadowMail], .ConversationTranscript)
+    reg.register(.TranscriptImages)
+    reg.register(.NodeReplEvidence)
+    reg.register_for([.Conversation, .Actor], .PermissionContext)
+    reg.register_for([.Conversation, .Actor], .PlannedAction(.Shared))
+    reg.register_for([.Conversation, .Actor], .PlannedAction(.SyncOnly))
+    move reg
+}
+
+priv fn scopes_contain(sources: [HistoryScope], target: HistoryScope) -> bool {
+    for s in sources {
+        if s == target { return true }
+    }
+    false
+}
+
+pub fn SectionRegistry.collect(reg: SectionRegistry, input: SectionInput) -> Vec<ContextSection> fails { SectionError } {
+    let source = input.history.scope
+    let out = Vec.new<ContextSection>()
+    for entry in reg.contributors {
+        if scopes_contain(entry.sources, source) && entry.contributor.scope().includes(input.target) {
+            if entry.contributor.contribute(input)? is .Some(section) {
+                out.push(move section)
+            }
+        }
+    }
+    move out
+}
+
+pub fn SectionRegistry.prepare(reg: SectionRegistry, input: SectionInput) -> CollectedContext fails { SectionError } {
+    let sections = reg.collect(input)?
+    if input.history.scope == .Actor && input.planned_action is .Some(_) {
+        let _ = try sections.insert(0, .PendingActionIntro)
+    }
+    CollectedContext { sections: move sections }
+}

@@ -1,0 +1,381 @@
+
+priv const WAG_TOKEN_TYPE: str = "urn:ietf:params:oauth:token-type:wag"
+priv const TOKEN_EXCHANGE_GRANT_TYPE: str = "urn:ietf:params:oauth:grant-type:token-exchange"
+priv const MAX_ISSUER_LEAD_SECS: u64 = 5
+priv const MAX_GRANT_LIFETIME_SECS: u64 = 60
+
+/// Selected from trusted managed requirements, never from a token response.
+@derive(std.Eq)
+pub struct WorkloadGrantRoute {
+    pub federation_rule_id: str
+    pub workspace_id: str
+    pub wif_token_endpoint: str
+    pub platform_issuer: str
+    pub broker_issuer: str
+    pub broker_token_endpoint: str
+    pub partner_issuer: str
+}
+
+/// The sole credential returned to the calling workload. Never persist as login state.
+@derive(std.Eq)
+pub struct WorkloadGrant {
+    priv assertion: str
+}
+
+pub fn WorkloadGrant.assertion(grant: WorkloadGrant) -> view str from { grant } {
+    grant.assertion
+}
+
+impl std.Show for WorkloadGrant {
+    fn show(_g: Self, mut out: str) {
+        out.push("WorkloadGrant([redacted])")
+    }
+}
+
+impl std.Json for WorkloadGrant {
+    fn to_json(g: Self, mut out: [u8], mut at: u64) {
+        std.json.put(mut out, mut at, "{\"assertion\":")
+        g.assertion.to_json(mut out, mut at)
+        std.json.put(mut out, mut at, "}")
+    }
+    fn from_json(_bytes: [u8], mut at: u64) -> Self fails { std.json.Bad } {
+        fail std.json.Bad { at, expected: "WorkloadGrant", found: .Open }
+    }
+    fn from_json_at(_bytes: [u8], mut at: u64, _depth: u64) -> Self fails { std.json.Bad } {
+        fail std.json.Bad { at, expected: "WorkloadGrant", found: .Open }
+    }
+    fn absent() -> Self fails { std.json.Bad } {
+        fail std.json.Bad { at: 0, expected: "WorkloadGrant", found: .Missing }
+    }
+}
+
+/// Parsed and validated WAG JWT claims.
+@derive(std.Eq)
+pub struct GrantClaims {
+    pub iss: str
+    pub sub: str
+    pub aud: str
+    pub jti: str
+    pub scope: Option<str>
+    pub has_resource: bool
+    pub nbf: Option<u64>
+    pub iat: u64
+    pub exp: u64
+    pub platform_iss: Option<str>
+}
+
+/// Parsed grant response envelope alongside its validated JWT claims.
+pub struct ValidatedGrantResponse {
+    pub access_token: str
+    pub expires_in: u64
+    pub expires_at: Option<u64>
+    pub broker_token_endpoint: Option<str>
+    pub broker_issuer: Option<str>
+    pub has_scope: bool
+    pub has_resource: bool
+    pub partner_issuer: Option<str>
+    pub chatgpt_account_id: Option<str>
+    pub wif_product: Option<str>
+    pub claims: GrantClaims
+}
+
+/// Validates grant issuance/expiry window: allows <= 5s future `iat` skew, never extends `exp`.
+pub fn valid_grant_window(iat: u64, exp: u64, expires_in: u64, now: u64) -> bool {
+    let lead = if iat > now { iat - now } else { 0u64 }
+    let span = if exp > iat { exp - iat } else { 0u64 }
+    lead <= MAX_ISSUER_LEAD_SECS
+        && exp > now
+        && expires_in > 0
+        && span >= expires_in
+        && span <= MAX_GRANT_LIFETIME_SECS
+}
+
+priv fn decode_jwt_json_part(part: str) -> std.json.Value fails { WorkloadIdentityError } {
+    let bytes = std.enc.base64_decode_vec(std.bytes.of_str(part), .UrlNoPad) catch {
+        _ => fail .InvalidExchangeResponse
+    }
+    decode_strict_json_object(bytes)?
+}
+
+priv fn json_has_non_null(obj: std.json.Value, key: str) -> bool {
+    match try obj.get(key) {
+        .Ok(val) => !(val is .Null),
+        .Err(_) => false,
+    }
+}
+
+/// Parses and validates a WAG grant JSON response at a caller-supplied UNIX timestamp (seconds).
+pub fn parse_and_validate_grant_response_at(
+    bytes: [u8],
+    now_secs: u64,
+) -> ValidatedGrantResponse fails { WorkloadIdentityError } {
+    let obj = decode_strict_json_object(bytes)?
+    let access_token = json_req_str(obj, "access_token")?
+    let issued_token_type = json_req_str(obj, "issued_token_type")?
+    let token_type = json_req_str(obj, "token_type")?
+    let expires_in = json_req_u64(obj, "expires_in")?
+    let expires_at = json_opt_u64(obj, "expires_at")?
+    let broker_token_endpoint = json_opt_str(obj, "broker_token_endpoint")?
+    let broker_issuer = json_opt_str(obj, "broker_issuer")?
+    let partner_issuer = json_opt_str(obj, "partner_issuer")?
+    let chatgpt_account_id = json_opt_str(obj, "chatgpt_account_id")?
+    let has_scope = json_has_non_null(obj, "scope")
+    let has_resource = json_has_non_null(obj, "resource")
+    let has_refresh_token = json_has_non_null(obj, "refresh_token")
+    let has_id_token = json_has_non_null(obj, "id_token")
+    let wif_product: Option<str> = match try obj.get("wif_product") {
+        .Err(_) => .None,
+        .Ok(.Null) => .None,
+        .Ok(.Str(s)) => {
+            if s != "chatgpt" && s != "api" { fail .InvalidExchangeResponse }
+            .Some(s.clone())
+        },
+        .Ok(_) => fail .InvalidExchangeResponse,
+    }
+
+    if issued_token_type != WAG_TOKEN_TYPE
+        || !std.text.eq_ignore_ascii_case(token_type, "N_A")
+        || has_refresh_token
+        || has_id_token
+        || access_token.len() > MAX_ASSERTION_BYTES
+    {
+        fail .InvalidExchangeResponse
+    }
+
+    let first = access_token.find(".") catch { _ => fail .InvalidExchangeResponse }
+    let rest1 = access_token[first + 1..access_token.len()]
+    let second_rel = rest1.find(".") catch { _ => fail .InvalidExchangeResponse }
+    let second = first + 1 + second_rel
+    let h_part = access_token[0..first]
+    let c_part = access_token[first + 1..second]
+    let sig_part = access_token[second + 1..access_token.len()]
+    if sig_part.is_empty() || sig_part.contains(".") {
+        fail .InvalidExchangeResponse
+    }
+    let _ = std.enc.base64_decode_vec(std.bytes.of_str(sig_part), .UrlNoPad) catch {
+        _ => fail .InvalidExchangeResponse
+    }
+
+    let header_obj = decode_jwt_json_part(h_part)?
+    let typ = json_req_str(header_obj, "typ")?
+    let alg = json_req_str(header_obj, "alg")?
+    let typ_ok = std.text.eq_ignore_ascii_case(typ, "oauth-wag+jwt")
+        || std.text.eq_ignore_ascii_case(typ, "application/oauth-wag+jwt")
+    let alg_ok = alg == "ES256" || alg == "RS256" || alg == "PS256"
+    if !typ_ok || !alg_ok {
+        fail .InvalidExchangeResponse
+    }
+
+    let claims_obj = decode_jwt_json_part(c_part)?
+    let iss = json_req_str(claims_obj, "iss")?
+    let sub = json_req_str(claims_obj, "sub")?
+    let aud = json_req_str(claims_obj, "aud")?
+    let jti = json_req_str(claims_obj, "jti")?
+    let c_scope = json_opt_str(claims_obj, "scope")?
+    let c_has_resource = json_has_non_null(claims_obj, "resource")
+    let nbf = json_opt_u64(claims_obj, "nbf")?
+    let iat = json_req_u64(claims_obj, "iat")?
+    let exp = json_req_u64(claims_obj, "exp")?
+    let platform_iss = json_opt_str(claims_obj, "platform_iss")?
+
+    if iss.is_empty() || sub.is_empty() || aud.is_empty() || jti.is_empty() {
+        fail .InvalidExchangeResponse
+    }
+    if c_scope is .Some(sc) && sc.trim().is_empty() {
+        fail .InvalidExchangeResponse
+    }
+    if nbf is .Some(n) && n > now_secs {
+        fail .InvalidExchangeResponse
+    }
+    if !valid_grant_window(iat, exp, expires_in, now_secs) {
+        fail .InvalidExchangeResponse
+    }
+    if (expires_at ?? exp) != exp {
+        fail .InvalidExchangeResponse
+    }
+
+    ValidatedGrantResponse {
+        access_token: move access_token,
+        expires_in,
+        expires_at,
+        broker_token_endpoint: move broker_token_endpoint,
+        broker_issuer: move broker_issuer,
+        has_scope,
+        has_resource,
+        partner_issuer: move partner_issuer,
+        chatgpt_account_id: move chatgpt_account_id,
+        wif_product: move wif_product,
+        claims: GrantClaims {
+            iss: move iss,
+            sub: move sub,
+            aud: move aud,
+            jti: move jti,
+            scope: move c_scope,
+            has_resource: c_has_resource,
+            nbf,
+            iat,
+            exp,
+            platform_iss: move platform_iss,
+        },
+    }
+}
+
+/// Encodes the `application/x-www-form-urlencoded` body for the second-hop broker grant exchange.
+pub fn encode_grant_exchange_form_body(subject_token: str, audience: str) -> str {
+    let out = ""
+    append_form_pair(mut out, "grant_type", TOKEN_EXCHANGE_GRANT_TYPE)
+    append_form_pair(mut out, "subject_token", subject_token)
+    append_form_pair(mut out, "subject_token_type", WAG_TOKEN_TYPE)
+    append_form_pair(mut out, "requested_token_type", WAG_TOKEN_TYPE)
+    append_form_pair(mut out, "audience", audience)
+    move out
+}
+
+priv fn has_whitespace_or_control(s: str) -> bool {
+    let pos: u64 = 0
+    while pos < s.len() {
+        let dec = std.text.decode_char(s, pos)
+        let c = dec.c
+        if c <= 32u32 || c == 127u32 || (c >= 128u32 && c <= 159u32) || std.text.is_whitespace(c) {
+            return true
+        }
+        pos += dec.len
+    }
+    false
+}
+
+/// Strictly parses a grant route URL, rejecting syntax repairs (whitespace, control chars, backslashes, missing `//`).
+pub fn parse_strict_route_url(value: str, allow_loopback: bool) -> std.url.Url fails { WorkloadIdentityError } {
+    if value.is_empty() || has_whitespace_or_control(value) || value.contains("\\") {
+        fail .InvalidExchangeResponse
+    }
+    let sep = value.find("://") catch { _ => fail .InvalidExchangeResponse }
+    if sep == 0 { fail .InvalidExchangeResponse }
+    // Ensure scheme before "://" contains only valid scheme chars and no extra ":" before it.
+    let scheme_part = value[0..sep]
+    if !std.text.eq_ignore_ascii_case(scheme_part, "https") && !std.text.eq_ignore_ascii_case(scheme_part, "http") {
+        fail .InvalidExchangeResponse
+    }
+    let after = value[sep + 3..value.len()]
+    if after.is_empty() || after.starts_with("/") {
+        fail .InvalidExchangeResponse
+    }
+    let url = std.url.parse(value) catch { _ => fail .InvalidExchangeResponse }
+    let is_loopback = validate_token_url(url) catch { _ => fail .InvalidExchangeResponse }
+    if is_loopback && !allow_loopback {
+        fail .InvalidExchangeResponse
+    }
+    move url
+}
+
+priv fn wall_secs_now() -> u64 needs { std.sys.Clock } fails { WorkloadIdentityError } {
+    let ns = std.sys.Clock.wall().ns
+    if ns < 0 { fail .InvalidExchangeResponse }
+    (ns / 1000000000i64).to_u64()
+}
+
+/// Requests a fresh enterprise workload grant via two-hop WIF + broker token exchange.
+pub fn WorkloadIdentityExchange.workload_grant(
+    ex: WorkloadIdentityExchange,
+    route: WorkloadGrantRoute,
+    broker_factory: @codex-http-client@.factory.HttpClientFactory,
+) -> WorkloadGrant needs { std.sys.Clock, std.sys.Fs, std.tasks.Tasks, @codex-http-client@.transport.HttpTransport, SpiffeTransport } fails { WorkloadIdentityError } {
+    if route.workspace_id.trim().is_empty()
+        || route.federation_rule_id != ex.config.federation_rule_id
+        || route.broker_issuer == route.partner_issuer
+        || route.platform_issuer == route.broker_issuer
+    {
+        fail .InvalidExchangeResponse
+    }
+    let local = validate_token_url(ex.token_url)?
+    let endpoint = parse_strict_route_url(route.broker_token_endpoint, local)?
+    let _ = parse_strict_route_url(route.platform_issuer, local)?
+    let _ = parse_strict_route_url(route.broker_issuer, local)?
+    let _ = parse_strict_route_url(route.partner_issuer, local)?
+    let wif_ep = parse_strict_route_url(route.wif_token_endpoint, local)?
+    if wif_ep.text != ex.token_url.text || endpoint.text == ex.token_url.text {
+        fail .InvalidExchangeResponse
+    }
+
+    let broker_policy = broker_factory.network_policy()
+    defer @codex-http-client@.network_policy.NetworkPolicy.close(move broker_policy)
+    if !ex.network_policy.is_managed() || !broker_policy.is_managed() {
+        fail .Policy(.Unavailable)
+    }
+    let permit = broker_policy.acquire(endpoint) catch {
+        denied => fail .Policy(denied)
+    }
+    defer @codex-http-client@.network_policy.NetworkPermit.close(move permit)
+    permit.check() catch { denied => fail .Policy(denied) }
+
+    let first_outcome: Option<Result<Vec<u8>, WorkloadIdentityError>> = .None
+    scope {
+        let stop = std.tasks.scope_token()
+        scope {
+            let watcher = fork {
+                permit.revoked()
+                if (try permit.check()) is .Err(_) { stop.cancel() }
+            }
+            first_outcome = .Some(try acquire_wif_bytes(ex, .Some(route.broker_issuer.clone())))
+            std.tasks.Task.cancel(move watcher)
+        }
+    }
+    permit.check() catch { denied => fail .Policy(denied) }
+    let .Some(first_raw_res) = move first_outcome else { fail .Policy(.Revoked) }
+    let first_raw = (move first_raw_res)?
+    let now1 = wall_secs_now()?
+    let first = parse_and_validate_grant_response_at(first_raw, now1)?
+
+    if first.broker_token_endpoint is .Some(advertised) {
+        let adv_url = parse_strict_route_url(advertised, local)?
+        if adv_url.text != endpoint.text {
+            fail .InvalidExchangeResponse
+        }
+    }
+    if first.wif_product != .Some("chatgpt")
+        || first.expires_at != .Some(first.claims.exp)
+        || first.chatgpt_account_id != .Some(route.workspace_id.clone())
+        || first.claims.iss != route.platform_issuer
+        || first.claims.aud != route.broker_issuer
+        || first.has_scope
+        || first.has_resource
+        || (first.broker_issuer is .Some(bi) && bi != route.broker_issuer)
+        || first.claims.scope is .Some(_)
+        || first.claims.has_resource
+        || (first.partner_issuer is .Some(pi) && pi != route.partner_issuer)
+    {
+        fail .InvalidExchangeResponse
+    }
+
+    let body = encode_grant_exchange_form_body(first.access_token, route.partner_issuer)
+    let second_outcome: Option<Result<Vec<u8>, WorkloadIdentityError>> = .None
+    scope {
+        let stop = std.tasks.scope_token()
+        scope {
+            let watcher = fork {
+                permit.revoked()
+                if (try permit.check()) is .Err(_) { stop.cancel() }
+            }
+            second_outcome = .Some(try post_form_bytes(endpoint, body))
+            std.tasks.Task.cancel(move watcher)
+        }
+    }
+    permit.check() catch { denied => fail .Policy(denied) }
+    let .Some(second_raw_res) = move second_outcome else { fail .Policy(.Revoked) }
+    let second_raw = (move second_raw_res)?
+    let now2 = wall_secs_now()?
+    let second = parse_and_validate_grant_response_at(second_raw, now2)?
+
+    if second.claims.aud != route.partner_issuer
+        || second.claims.iss != first.claims.aud
+        || second.claims.platform_iss != .Some(first.claims.iss.clone())
+        || second.claims.exp > first.claims.exp
+        || second.claims.jti == first.claims.jti
+    {
+        fail .InvalidExchangeResponse
+    }
+
+    WorkloadGrant {
+        assertion: move second.access_token,
+    }
+}

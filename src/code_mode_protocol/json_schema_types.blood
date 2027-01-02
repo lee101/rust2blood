@@ -1,0 +1,1041 @@
+// JSON Schema to TypeScript type rendering with recursion, ref, and work-budget bounds.
+
+priv const MAX_LOCAL_REF_EXPANSIONS_PER_PATH: u64 = 2
+priv const MAX_TOTAL_LOCAL_REF_EXPANSIONS: u64 = 32
+pub const DEFAULT_INPUT_SCHEMA_MAX_BYTES: u64 = 16000
+priv const RENDER_WORK_MULTIPLIER: u64 = 4
+
+@derive(std.Eq, Copy)
+pub enum SchemaComposition {
+    Legacy,
+    IntersectSiblings,
+}
+
+pub fn SchemaComposition.default() -> SchemaComposition { .Legacy }
+
+@derive(std.Eq)
+priv enum SchemaContext {
+    Standalone,
+    Composition,
+    TypedComposition(str),
+}
+
+pub fn render_json_schema_to_typescript(schema: std.json.Value) -> str {
+    render_json_schema_to_typescript_with_budget(
+        schema,
+        DEFAULT_INPUT_SCHEMA_MAX_BYTES,
+        .Legacy,
+        false,
+    )
+}
+
+pub fn render_json_schema_to_typescript_with_budget(
+    schema: std.json.Value,
+    max_bytes: u64,
+    composition: SchemaComposition,
+    show_numeric_bounds: bool,
+) -> str {
+    let renderer = JsonSchemaTypeRenderer.new(schema, max_bytes, composition, show_numeric_bounds)
+    let rendered = renderer.render_root()
+    if te_rendered_len(rendered) > max_bytes {
+        "unknown"
+    } else {
+        te_render_string(rendered)
+    }
+}
+
+priv struct JsonSchemaTypeRenderer {
+    root: std.json.Value
+    composition: SchemaComposition
+    nested_schema_resource_depth: u64
+    active_local_ref_expansions: Map<str, u64>
+    remaining_local_ref_expansions: u64
+    remaining_render_work_bytes: u64
+    render_work_budget_exhausted: bool
+    show_numeric_bounds: bool
+}
+
+priv fn JsonSchemaTypeRenderer.new(
+    root: std.json.Value,
+    max_bytes: u64,
+    composition: SchemaComposition,
+    show_numeric_bounds: bool,
+) -> JsonSchemaTypeRenderer {
+    JsonSchemaTypeRenderer {
+        root: root.clone(),
+        composition,
+        nested_schema_resource_depth: 0,
+        active_local_ref_expansions: Map.new<str, u64>(),
+        remaining_local_ref_expansions: MAX_TOTAL_LOCAL_REF_EXPANSIONS,
+        remaining_render_work_bytes: saturating_mul_u64(max_bytes, RENDER_WORK_MULTIPLIER),
+        render_work_budget_exhausted: false,
+        show_numeric_bounds,
+    }
+}
+
+priv fn JsonSchemaTypeRenderer.render_root(mut r: JsonSchemaTypeRenderer) -> TypeExpression {
+    let root = r.root.clone()
+    r.render_in_context(root, .Standalone, true)
+}
+
+priv fn JsonSchemaTypeRenderer.render(mut r: JsonSchemaTypeRenderer, schema: std.json.Value) -> TypeExpression {
+    r.render_in_context(schema, .Standalone, false)
+}
+
+priv fn json_obj_has_key(v: std.json.Value, key: str) -> bool {
+    v.get_view(key) is .Some(_)
+}
+
+priv fn JsonSchemaTypeRenderer.render_in_context(
+    mut r: JsonSchemaTypeRenderer,
+    schema: std.json.Value,
+    context: SchemaContext,
+    is_root: bool,
+) -> TypeExpression {
+    if r.render_work_budget_exhausted {
+        return te_unknown()
+    }
+    let enters_nested = !is_root && json_obj_has_key(schema, "$$id")
+    if enters_nested {
+        r.nested_schema_resource_depth += 1
+    }
+    let rendered = match schema {
+        .Bool { value } => if value { te_unknown() } else { te_atom("never") },
+        .Object { .. } => r.render_map(schema, context),
+        _ => te_unknown(),
+    }
+    if enters_nested {
+        r.nested_schema_resource_depth -= 1
+    }
+    r.finish_render(move rendered)
+}
+
+priv fn JsonSchemaTypeRenderer.render_map(
+    mut r: JsonSchemaTypeRenderer,
+    map: std.json.Value,
+    context: SchemaContext,
+) -> TypeExpression {
+    if r.render_work_budget_exhausted {
+        return te_unknown()
+    }
+    if json_obj_has_key(map, "$$ref") {
+        return r.render_ref(map, context)
+    }
+    if map.get_view("const") is .Some(val) {
+        return te_atom(r.render_literal(val))
+    }
+    if map.get_view("enum") is .Some(enum_val) {
+        if enum_val is .List { items } {
+            let rendered = Vec.new<TypeExpression>()
+            for item in std.buf.view_of(items) {
+                let literal = r.render_literal(item)
+                if r.render_work_budget_exhausted {
+                    return te_unknown()
+                }
+                if !r.consume_render_work(literal.len()) {
+                    return te_unknown()
+                }
+                rendered.push(te_atom(literal))
+            }
+            if !rendered.is_empty() {
+                return te_union(move rendered)
+            }
+        }
+    }
+
+    let is_typed_ctx = context is .TypedComposition(_)
+    if r.composition == .IntersectSiblings && !json_obj_has_key(map, "type") && !is_typed_ctx {
+        let keys: [str; 2] = ["anyOf", "oneOf"]
+        for ki in 0..2u64 {
+            let key = keys[ki]
+            let .Some(var_val) = map.get_view(key) else { continue }
+            let .List { items } = var_val else { continue }
+            let vars = std.buf.view_of(items)
+            if vars.len == 0 { continue }
+            let all_typed = true
+            for v in vars {
+                let has_str_type = match v.get_view("type") {
+                    .Some(t) => t.is_str(),
+                    .None => false,
+                }
+                if !has_str_type {
+                    all_typed = false
+                    break
+                }
+            }
+            if all_typed {
+                let parts = Vec.new<TypeExpression>()
+                for variant in vars {
+                    if r.render_work_budget_exhausted {
+                        return te_unknown()
+                    }
+                    if variant.get_view("type") is .Some(tv) {
+                        if tv.as_str() is .Some(ty) {
+                            let part = r.render_composition(
+                                map,
+                                .TypedComposition(ty),
+                                .Some((key.clone(), variant.clone())),
+                            )
+                            parts.push(r.finish_render(move part))
+                        }
+                    }
+                }
+                return te_union(move parts)
+            }
+        }
+    }
+
+    r.render_composition(map, context, .None)
+}
+
+priv fn JsonSchemaTypeRenderer.render_composition(
+    mut r: JsonSchemaTypeRenderer,
+    map: std.json.Value,
+    context: SchemaContext,
+    distributed_union: Option<(str, std.json.Value)>,
+) -> TypeExpression {
+    let branch_context = match r.composition {
+        .Legacy => SchemaContext.Standalone,
+        .IntersectSiblings => {
+            let map_type: Option<str> = match map.get_view("type") {
+                .Some(t) => t.as_str(),
+                .None => Option.None,
+            }
+            match map_type {
+                .Some(ty) => SchemaContext.TypedComposition(ty),
+                .None => if context == .Standalone { SchemaContext.Composition } else { context.clone() },
+            }
+        },
+    }
+
+    let intersections = Vec.new<TypeExpression>()
+    let comp_keys: [str; 3] = ["anyOf", "oneOf", "allOf"]
+    for ki in 0..3u64 {
+        let key = comp_keys[ki]
+        let variants = Vec.new<std.json.Value>()
+        let matched_dist = false
+        if distributed_union is .Some((dk, dv)) {
+            if dk == key {
+                matched_dist = true
+                if is_plain_schema_type(dv) {
+                    continue
+                }
+                variants.push(dv.clone())
+            }
+        }
+        if !matched_dist {
+            let .Some(var_val) = map.get_view(key) else { continue }
+            let .List { items } = var_val else { continue }
+            for v in std.buf.view_of(items) {
+                variants.push(v.clone())
+            }
+        }
+        if variants.is_empty() {
+            continue
+        }
+
+        let parts = Vec.new<TypeExpression>()
+        for i in 0..variants.len() {
+            if r.render_work_budget_exhausted {
+                return te_unknown()
+            }
+            let part = r.render_in_context(variants[i], branch_context, false)
+            parts.push(move part)
+        }
+        if branch_context == .Standalone {
+            if key == "allOf" {
+                return legacy_all_of(move parts)
+            } else {
+                return te_union(move parts)
+            }
+        }
+        if key == "allOf" {
+            for p in move parts {
+                intersections.push(move p)
+            }
+        } else {
+            intersections.push(te_union(move parts))
+        }
+    }
+
+    if intersections.is_empty() {
+        return r.render_base_type(map, context)
+    }
+
+    // Consecutive dedup (matching Rust Vec::dedup)
+    let deduped = Vec.new<TypeExpression>()
+    for item in move intersections {
+        let dup = if deduped.is_empty() {
+            false
+        } else {
+            deduped[deduped.len() - 1] == item
+        }
+        if !dup {
+            deduped.push(move item)
+        }
+    }
+
+    let base = r.render_base_type(map, branch_context)
+    let already_included = false
+    for i in 0..deduped.len() {
+        if te_includes(deduped[i], base) {
+            already_included = true
+            break
+        }
+    }
+    if !te_is_unknown(base) && !already_included {
+        let final_terms = Vec.new<TypeExpression>()
+        final_terms.push(move base)
+        for item in move deduped {
+            final_terms.push(move item)
+        }
+        return te_intersection(move final_terms)
+    }
+    te_intersection(move deduped)
+}
+
+priv fn JsonSchemaTypeRenderer.render_base_type(
+    mut r: JsonSchemaTypeRenderer,
+    map: std.json.Value,
+    context: SchemaContext,
+) -> TypeExpression {
+    if map.get_view("type") is .Some(schema_type) {
+        if schema_type is .List { items } {
+            let rendered = Vec.new<TypeExpression>()
+            for item in std.buf.view_of(items) {
+                if item.as_str() is .Some(st) {
+                    if r.render_work_budget_exhausted {
+                        return te_unknown()
+                    }
+                    rendered.push(r.render_type_keyword(map, st, context))
+                }
+            }
+            if !rendered.is_empty() {
+                return te_union(move rendered)
+            }
+        }
+        if schema_type.as_str() is .Some(st) {
+            return r.render_type_keyword(map, st, context)
+        }
+    }
+
+    if context is .TypedComposition(ty) {
+        return r.render_type_keyword(map, ty, context)
+    }
+
+    let is_obj = json_obj_has_key(map, "properties")
+        || json_obj_has_key(map, "additionalProperties")
+        || json_obj_has_key(map, "required")
+    let is_arr = json_obj_has_key(map, "items") || json_obj_has_key(map, "prefixItems")
+
+    if (is_obj || is_arr) && context == .Composition {
+        let obj_t = r.render_object(map, context)
+        let arr_t = r.render_array(map)
+        let types: Vec<TypeExpression> = [
+            te_atom("null"),
+            te_atom("boolean"),
+            te_atom("number"),
+            te_atom("string"),
+            move arr_t,
+            move obj_t,
+        ]
+        return te_union(move types)
+    }
+    if is_obj {
+        return r.render_object(map, context)
+    }
+    if is_arr {
+        return r.render_array(map)
+    }
+    te_unknown()
+}
+
+priv fn JsonSchemaTypeRenderer.render_ref(
+    mut r: JsonSchemaTypeRenderer,
+    map: std.json.Value,
+    context: SchemaContext,
+) -> TypeExpression {
+    let referenced_type = te_unknown()
+    if r.nested_schema_resource_depth == 0 {
+        if map.get_view("$$ref") is .Some(ref_val) {
+            if ref_val.as_str() is .Some(ref_str) {
+                if local_json_pointer(ref_str) is .Some(pointer) {
+                    let active_expansions = r.active_local_ref_expansions.lookup(pointer) ?? 0
+                    if active_expansions >= MAX_LOCAL_REF_EXPANSIONS_PER_PATH || r.remaining_local_ref_expansions == 0 {
+                        referenced_type = te_unknown()
+                    } else {
+                        let target_opt = if pointer.is_empty() {
+                            Option.Some(r.root.clone())
+                        } else {
+                            resolve_json_pointer(r.root, pointer)
+                        }
+                        if target_opt is .Some(target) {
+                            r.remaining_local_ref_expansions -= 1
+                            r.active_local_ref_expansions.insert(pointer.clone(), active_expansions + 1)
+                            let target_is_root = pointer.is_empty()
+                            referenced_type = r.render_in_context(target, context, target_is_root)
+                            if active_expansions == 0 {
+                                let _ = r.active_local_ref_expansions.remove(pointer)
+                            } else {
+                                r.active_local_ref_expansions.insert(pointer, active_expansions)
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    if r.render_work_budget_exhausted {
+        return te_unknown()
+    }
+
+    // Build siblings object excluding $ref, $defs, definitions
+    let builder = std.json.object()
+    let has_renderable = false
+    if map is .Object { keys, values } {
+        let ks = std.buf.view_of(keys)
+        let vs = std.buf.view_of(values)
+        for i in 0..ks.len {
+            let k = ks[i]
+            if k != "$$ref" && k != "$$defs" && k != "definitions" {
+                if is_renderable_schema_keyword(k) {
+                    has_renderable = true
+                }
+                builder.push(k.clone(), vs[i].clone())
+            }
+        }
+    }
+    if !has_renderable {
+        return move referenced_type
+    }
+
+    let siblings = builder.finish()
+    let sibling_type = r.render_map(siblings, context)
+    if te_is_unknown(referenced_type) {
+        move sibling_type
+    } else if te_is_unknown(sibling_type) {
+        move referenced_type
+    } else if r.composition == .Legacy {
+        let left = te_render_string(referenced_type)
+        let right = te_render_string(sibling_type)
+        te_atom("($left) & ($right)")
+    } else {
+        te_intersection([move referenced_type, move sibling_type])
+    }
+}
+
+priv fn JsonSchemaTypeRenderer.render_type_keyword(
+    mut r: JsonSchemaTypeRenderer,
+    map: std.json.Value,
+    schema_type: str,
+    context: SchemaContext,
+) -> TypeExpression {
+    match schema_type {
+        "string" => te_atom("string"),
+        "number" | "integer" => {
+            if !r.show_numeric_bounds {
+                return te_atom("number")
+            }
+            let min_opt: Option<str> = match map.get_view("minimum") {
+                .Some(v) => match v {
+                    .Number { value } => .Some(value.text.clone()),
+                    _ => .None,
+                },
+                .None => .None,
+            }
+            let max_opt: Option<str> = match map.get_view("maximum") {
+                .Some(v) => match v {
+                    .Number { value } => .Some(value.text.clone()),
+                    _ => .None,
+                },
+                .None => .None,
+            }
+            match (min_opt, max_opt) {
+                (.Some(min_s), .Some(max_s)) => TypeExpression.AnnotatedAtom {
+                    ty: "number",
+                    annotation: "minimum: $min_s, maximum: $max_s",
+                },
+                (.Some(min_s), .None) => TypeExpression.AnnotatedAtom {
+                    ty: "number",
+                    annotation: "minimum: $min_s",
+                },
+                (.None, .Some(max_s)) => TypeExpression.AnnotatedAtom {
+                    ty: "number",
+                    annotation: "maximum: $max_s",
+                },
+                (.None, .None) => te_atom("number"),
+            }
+        },
+        "boolean" => te_atom("boolean"),
+        "null" => te_atom("null"),
+        "array" => r.render_array(map),
+        "object" => r.render_object(map, context),
+        _ => te_unknown(),
+    }
+}
+
+priv fn JsonSchemaTypeRenderer.render_array(
+    mut r: JsonSchemaTypeRenderer,
+    map: std.json.Value,
+) -> TypeExpression {
+    if map.get_view("items") is .Some(items) {
+        let item_type = r.render(items)
+        if r.render_work_budget_exhausted {
+            return te_unknown()
+        }
+        let s = te_render_string(item_type)
+        return te_atom("Array<$s>")
+    }
+    if map.get_view("prefixItems") is .Some(pitems) {
+        if pitems is .List { items } {
+            let item_types = Vec.new<str>()
+            for item in std.buf.view_of(items) {
+                if r.render_work_budget_exhausted {
+                    return te_unknown()
+                }
+                item_types.push(te_render_string(r.render(item)))
+            }
+            if !item_types.is_empty() {
+                let joined = join_strs(item_types.view_of(), ", ")
+                return te_atom("[$joined]")
+            }
+        }
+    }
+    te_atom("unknown[]")
+}
+
+priv fn JsonSchemaTypeRenderer.append_additional_properties_line(
+    mut r: JsonSchemaTypeRenderer,
+    mut lines: Vec<str>,
+    map: std.json.Value,
+    properties_empty: bool,
+    line_prefix: str,
+) -> bool {
+    if map.get_view("additionalProperties") is .Some(ap) {
+        let prop_type_opt: Option<TypeExpression> = match ap {
+            .Bool { value } => if value { .Some(te_unknown()) } else { .None },
+            _ => .Some(r.render(ap)),
+        }
+        if prop_type_opt is .Some(pt) {
+            let rendered_pt = te_render_string(pt)
+            return r.push_render_line(mut lines, "${line_prefix}[key: string]: $rendered_pt;")
+        }
+    } else if properties_empty {
+        return r.push_render_line(mut lines, "${line_prefix}[key: string]: unknown;")
+    }
+    true
+}
+
+priv fn JsonSchemaTypeRenderer.render_object_property(
+    mut r: JsonSchemaTypeRenderer,
+    name: str,
+    value: std.json.Value,
+    required: [str],
+) -> str {
+    if name.len() > r.remaining_render_work_bytes {
+        r.render_work_budget_exhausted = true
+        return "unknown"
+    }
+    let is_req = false
+    for req_name in required {
+        if req_name == name {
+            is_req = true
+            break
+        }
+    }
+    let opt = if is_req { "" } else { "?" }
+    let prop_name = render_json_schema_property_name(name)
+    let prop_type = r.render(value)
+    if r.render_work_budget_exhausted {
+        return "unknown"
+    }
+    let pt_str = te_render_string(prop_type)
+    "$prop_name$opt: $pt_str;"
+}
+
+priv fn JsonSchemaTypeRenderer.render_object(
+    mut r: JsonSchemaTypeRenderer,
+    map: std.json.Value,
+    context: SchemaContext,
+) -> TypeExpression {
+    let required = Vec.new<str>()
+    if map.get_view("required") is .Some(req_val) {
+        if req_val is .List { items } {
+            for item in std.buf.view_of(items) {
+                if item.as_str() is .Some(s) {
+                    required.push(move s)
+                }
+            }
+        }
+    }
+
+    let prop_map = Map.new<str, std.json.Value>()
+    let properties_empty = true
+    if map.get_view("properties") is .Some(props_val) {
+        if props_val is .Object { keys, values } {
+            let ks = std.buf.view_of(keys)
+            let vs = std.buf.view_of(values)
+            if ks.len > 0 { properties_empty = false }
+            for i in 0..ks.len {
+                prop_map.insert(ks[i].clone(), vs[i].clone())
+            }
+        }
+    }
+
+    if r.composition == .IntersectSiblings {
+        let add_prop: std.json.Value = match map.get_view("additionalProperties") {
+            .Some(v) => if v.is_object() { v.to_owned() } else { std.json.Value.Bool { value: true } },
+            .None => std.json.Value.Bool { value: true },
+        }
+        for i in 0..required.len() {
+            let req_name = required[i]
+            if !prop_map.contains(req_name) {
+                prop_map.insert(req_name.clone(), add_prop.clone())
+            }
+        }
+    }
+
+    // Collect and sort keys (matching Rust BTreeMap order)
+    let sorted_keys = Vec.new<str>()
+    for k in prop_map.keys_view() {
+        sorted_keys.push(k.clone())
+    }
+    sorted_keys.sort()
+
+    let any_desc = false
+    for i in 0..sorted_keys.len() {
+        if prop_map.get_view(sorted_keys[i]) is .Some(v) {
+            if has_property_description(v) {
+                any_desc = true
+                break
+            }
+        }
+    }
+
+    if any_desc {
+        let lines = Vec.new<str>()
+        if !r.push_render_line(mut lines, "{") {
+            return te_unknown()
+        }
+        for i in 0..sorted_keys.len() {
+            let name = sorted_keys[i]
+            let .Some(value) = prop_map.get_view(name) else { continue }
+            if value.get_view("description") is .Some(desc_v) {
+                if desc_v.as_str() is .Some(desc) {
+                    let desc_lines = split_lines_raw(desc)
+                    for dl in desc_lines.view_of() {
+                        let trimmed = dl.trim()
+                        if trimmed.is_empty() { continue }
+                        if saturating_add_u64(trimmed.len(), 5) > r.remaining_render_work_bytes
+                            || !r.push_render_line(mut lines, "  // $trimmed")
+                        {
+                            return te_unknown()
+                        }
+                    }
+                }
+            }
+            let prop_line = r.render_object_property(name, value, required.view_of())
+            if r.render_work_budget_exhausted
+                || !r.push_render_line(mut lines, "  $prop_line")
+            {
+                return te_unknown()
+            }
+        }
+        if !r.append_additional_properties_line(mut lines, map, properties_empty, "  ")
+            || !r.push_render_line(mut lines, "}")
+        {
+            return te_unknown()
+        }
+        return te_atom(join_strs(lines.view_of(), "\n"))
+    }
+
+    let lines = Vec.new<str>()
+    for i in 0..sorted_keys.len() {
+        let name = sorted_keys[i]
+        let .Some(value) = prop_map.get_view(name) else { continue }
+        let prop_line = r.render_object_property(name, value, required.view_of())
+        if r.render_work_budget_exhausted || !r.push_render_line(mut lines, prop_line) {
+            return te_unknown()
+        }
+    }
+
+    let ap_is_open = match map.get_view("additionalProperties") {
+        .Some(v) => v.as_bool() == .Some(true),
+        .None => true,
+    }
+    if context != .Standalone && properties_empty && ap_is_open {
+        let open_object = te_union([
+            te_atom("{ [key: string]: unknown }"),
+            te_intersection([
+                te_atom("object"),
+                te_atom("{ [Symbol.iterator]?: never }"),
+            ]),
+        ])
+        if lines.is_empty() {
+            return move open_object
+        } else {
+            let joined = join_strs(lines.view_of(), " ")
+            let props_expr = te_atom("{ $joined }")
+            return te_intersection([move props_expr, move open_object])
+        }
+    }
+
+    if !r.append_additional_properties_line(mut lines, map, properties_empty, "") {
+        return te_unknown()
+    }
+
+    if lines.is_empty() {
+        let ap_is_false = match map.get_view("additionalProperties") {
+            .Some(v) => v.as_bool() == .Some(false),
+            .None => false,
+        }
+        if context != .Standalone && ap_is_false && !json_obj_has_key(map, "patternProperties") {
+            return te_atom("Record<string, never>")
+        } else {
+            return te_atom("{}")
+        }
+    }
+
+    let joined = join_strs(lines.view_of(), " ")
+    te_atom("{ $joined }")
+}
+
+priv fn JsonSchemaTypeRenderer.finish_render(
+    mut r: JsonSchemaTypeRenderer,
+    move rendered: TypeExpression,
+) -> TypeExpression {
+    if r.consume_render_work(te_rendered_len(rendered)) {
+        move rendered
+    } else {
+        te_unknown()
+    }
+}
+
+priv fn JsonSchemaTypeRenderer.render_literal(
+    mut r: JsonSchemaTypeRenderer,
+    value: std.json.Value,
+) -> str {
+    if json_literal_serialization_upper_bound(value) > r.remaining_render_work_bytes {
+        r.render_work_budget_exhausted = true
+        "unknown"
+    } else {
+        render_json_schema_literal(value)
+    }
+}
+
+priv fn JsonSchemaTypeRenderer.consume_render_work(
+    mut r: JsonSchemaTypeRenderer,
+    rendered_bytes: u64,
+) -> bool {
+    if rendered_bytes > r.remaining_render_work_bytes {
+        r.render_work_budget_exhausted = true
+        false
+    } else {
+        r.remaining_render_work_bytes -= rendered_bytes
+        true
+    }
+}
+
+priv fn JsonSchemaTypeRenderer.push_render_line(
+    mut r: JsonSchemaTypeRenderer,
+    mut lines: Vec<str>,
+    line: str,
+) -> bool {
+    if !r.consume_render_work(line.len()) {
+        return false
+    }
+    lines.push(line.clone())
+    true
+}
+
+priv fn is_plain_schema_type(schema: std.json.Value) -> bool {
+    let .Object { keys, values } = schema else { return false }
+    let ks = std.buf.view_of(keys)
+    let vs = std.buf.view_of(values)
+    for i in 0..ks.len {
+        let k = ks[i]
+        if k == "type" { continue }
+        if k == "properties" {
+            if vs[i] is .Object { keys: pk, .. } {
+                if std.buf.view_of(pk).len == 0 { continue }
+            }
+        }
+        return false
+    }
+    true
+}
+
+priv fn legacy_all_of(move parts: Vec<TypeExpression>) -> TypeExpression {
+    let rendered = Vec.new<str>()
+    for p in move parts {
+        let src = te_render_string(p)
+        if src.contains(" | ") {
+            rendered.push("($src)")
+        } else {
+            rendered.push(move src)
+        }
+    }
+    te_atom(join_strs(rendered.view_of(), " & "))
+}
+
+priv fn local_json_pointer(reference: str) -> Option<str> {
+    if !reference.starts_with("#") {
+        return .None
+    }
+    let fragment = reference[1..reference.len()]
+    let .Some(pointer) = percent_decode_uri_fragment(fragment) else {
+        return .None
+    }
+    if pointer.is_empty() || pointer.starts_with("/") {
+        .Some(move pointer)
+    } else {
+        .None
+    }
+}
+
+priv fn decode_hex_digit(digit: u8) -> Option<u8> {
+    if digit >= 48 && digit <= 57 { return .Some(digit - 48) }
+    if digit >= 97 && digit <= 102 { return .Some(digit - 97 + 10) }
+    if digit >= 65 && digit <= 70 { return .Some(digit - 65 + 10) }
+    .None
+}
+
+priv fn percent_decode_uri_fragment(fragment: str) -> Option<str> {
+    let out = Vec.new<u8>()
+    let i: u64 = 0
+    while i < fragment.len() {
+        let b = fragment.byte(i)
+        if b == 37 {
+            if i + 2 >= fragment.len() { return .None }
+            let .Some(hi) = decode_hex_digit(fragment.byte(i + 1)) else { return .None }
+            let .Some(lo) = decode_hex_digit(fragment.byte(i + 2)) else { return .None }
+            out.push((hi << 4) | lo)
+            i += 3
+        } else {
+            out.push(b)
+            i += 1
+        }
+    }
+    let decoded = std.text.from_utf8_slice(out.view_of()) catch { _ => return .None }
+    .Some(move decoded)
+}
+
+priv fn unescape_pointer_segment(seg: str) -> str {
+    // RFC 6901: ~1 -> /, then ~0 -> ~
+    let b = std.text.Builder.with_capacity(seg.len())
+    let i: u64 = 0
+    while i < seg.len() {
+        let c = seg.byte(i)
+        if c == 126 && i + 1 < seg.len() {
+            let next = seg.byte(i + 1)
+            if next == 49 {
+                b.push_byte(47)
+                i += 2
+                continue
+            } else if next == 48 {
+                b.push_byte(126)
+                i += 2
+                continue
+            }
+        }
+        b.push_str_range(seg, i, utf8_char_len(c))
+        i += utf8_char_len(c)
+    }
+    b.finish()
+}
+
+priv fn utf8_char_len(first: u8) -> u64 {
+    if first < 128 { 1 }
+    else if first < 224 { 2 }
+    else if first < 240 { 3 }
+    else { 4 }
+}
+
+priv fn parse_pointer_array_index(seg: str) -> Option<u64> {
+    if seg.is_empty() { return .None }
+    if seg.len() > 1 && seg.byte(0) == 48 { return .None }
+    for i in 0..seg.len() {
+        let b = seg.byte(i)
+        if b < 48 || b > 57 { return .None }
+    }
+    let idx = std.text.parse_u64(seg) catch { _ => return .None }
+    .Some(idx)
+}
+
+priv fn resolve_json_pointer(root: std.json.Value, pointer: str) -> Option<std.json.Value> {
+    if pointer.is_empty() {
+        return .Some(root.clone())
+    }
+    if !pointer.starts_with("/") {
+        return .None
+    }
+    let cur = root.clone()
+    let pos: u64 = 1
+    loop {
+        let next_slash = pos
+        while next_slash < pointer.len() && pointer.byte(next_slash) != 47 {
+            next_slash += 1
+        }
+        let raw_seg = pointer[pos..next_slash]
+        let seg = unescape_pointer_segment(raw_seg)
+        let next_cur: Option<std.json.Value> = match cur {
+            .Object { .. } => match cur.get_view(seg) {
+                .Some(v) => .Some(v.to_owned()),
+                .None => .None,
+            },
+            .List { items } => {
+                let s = std.buf.view_of(items)
+                match parse_pointer_array_index(seg) {
+                    .Some(idx) => if idx < s.len { .Some(s[idx].clone()) } else { .None },
+                    .None => .None,
+                }
+            },
+            _ => .None,
+        }
+        let .Some(found) = next_cur else { return .None }
+        cur = move found
+        if next_slash >= pointer.len() {
+            return .Some(move cur)
+        }
+        pos = next_slash + 1
+    }
+}
+
+priv fn is_renderable_schema_keyword(key: str) -> bool {
+    match key {
+        "const" | "enum" | "anyOf" | "oneOf" | "allOf" | "type"
+        | "properties" | "additionalProperties" | "required" | "items" | "prefixItems" => true,
+        _ => false,
+    }
+}
+
+priv fn has_property_description(value: std.json.Value) -> bool {
+    match value.get_view("description") {
+        .Some(v) => match v.as_str() {
+            .Some(s) => !s.is_empty(),
+            .None => false,
+        },
+        .None => false,
+    }
+}
+
+priv fn render_json_schema_property_name(name: str) -> str {
+    if normalize_code_mode_identifier(name) == name {
+        name.clone()
+    } else {
+        std.json.encode(name)
+    }
+}
+
+priv fn write_canonical_json_literal(value: std.json.Value, mut b: std.text.Builder) {
+    match value {
+        .Null => b.push_str("null"),
+        .Bool { value: bv } => b.push_str(if bv { "true" } else { "false" }),
+        .Number { value: nv } => b.push_str(nv.text),
+        .Str { value: sv } => b.push_str(std.json.encode(sv)),
+        .List { items } => {
+            b.push_byte(91)
+            let s = std.buf.view_of(items)
+            for i in 0..s.len {
+                if i > 0 { b.push_byte(44) }
+                write_canonical_json_literal(s[i], mut b)
+            }
+            b.push_byte(93)
+        },
+        .Object { keys, values } => {
+            // Sort keys to match serde_json::Map (BTreeMap) order
+            let ks = std.buf.view_of(keys)
+            let vs = std.buf.view_of(values)
+            let idx_map = Map.new<str, u64>()
+            for i in 0..ks.len {
+                idx_map.insert(ks[i].clone(), i)
+            }
+            let sorted_keys = Vec.new<str>()
+            for k in idx_map.keys_view() {
+                sorted_keys.push(k.clone())
+            }
+            sorted_keys.sort()
+            b.push_byte(123)
+            for i in 0..sorted_keys.len() {
+                if i > 0 { b.push_byte(44) }
+                let k = sorted_keys[i]
+                b.push_str(std.json.encode(k))
+                b.push_byte(58)
+                if idx_map.lookup(k) is .Some(orig_i) {
+                    write_canonical_json_literal(vs[orig_i], mut b)
+                }
+            }
+            b.push_byte(125)
+        },
+    }
+}
+
+priv fn render_json_schema_literal(value: std.json.Value) -> str {
+    let b = std.text.Builder.new()
+    write_canonical_json_literal(value, mut b)
+    b.finish()
+}
+
+priv fn json_literal_serialization_upper_bound(value: std.json.Value) -> u64 {
+    match value {
+        .Null => 4,
+        .Bool { value: bv } => if bv { 4 } else { 5 },
+        .Number { value: nv } => nv.text.len(),
+        .Str { value: sv } => saturating_add_u64(saturating_mul_u64(sv.len(), 6), 2),
+        .List { items } => {
+            let size: u64 = 2
+            for item in std.buf.view_of(items) {
+                size = saturating_add_u64(
+                    saturating_add_u64(size, 1),
+                    json_literal_serialization_upper_bound(item),
+                )
+            }
+            size
+        },
+        .Object { keys, values } => {
+            let ks = std.buf.view_of(keys)
+            let vs = std.buf.view_of(values)
+            let size: u64 = 2
+            for i in 0..ks.len {
+                size = saturating_add_u64(
+                    saturating_add_u64(
+                        saturating_add_u64(size, 4),
+                        saturating_mul_u64(ks[i].len(), 6),
+                    ),
+                    json_literal_serialization_upper_bound(vs[i]),
+                )
+            }
+            size
+        },
+    }
+}
+
+priv fn join_strs(items: [str], sep: str) -> str {
+    let b = std.text.Builder.new()
+    for i in 0..items.len {
+        if i > 0 { b.push_str(sep) }
+        b.push_str(items[i])
+    }
+    b.finish()
+}
+
+priv fn split_lines_raw(s: str) -> Vec<str> {
+    // Matches Rust str::lines(): splits on \n or \r\n, omitting trailing empty line after final \n
+    let out = Vec.new<str>()
+    if s.is_empty() { return move out }
+    let start: u64 = 0
+    let i: u64 = 0
+    while i < s.len() {
+        if s.byte(i) == 10 {
+            let end = if i > start && s.byte(i - 1) == 13 { i - 1 } else { i }
+            out.push(s[start..end].clone())
+            start = i + 1
+        }
+        i += 1
+    }
+    if start < s.len() {
+        out.push(s[start..s.len()].clone())
+    }
+    move out
+}

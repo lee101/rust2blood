@@ -1,0 +1,1466 @@
+
+priv const X_REASONING_INCLUDED_HEADER: str = "x-reasoning-included"
+priv const X_CODEX_TURN_STATE_HEADER: str = "x-codex-turn-state"
+priv const OPENAI_MODEL_HEADER: str = "openai-model"
+priv const TRUSTED_ACCESS_FOR_CYBER_VERIFICATION: str = "trusted_access_for_cyber"
+
+pub enum SsePollOutcome {
+    Event,
+    EndOfStream,
+    TransportError(str),
+    Timeout,
+}
+
+/// Generic SSE poll telemetry.
+pub trait SseTelemetry {
+    fn on_sse_poll(mut t: Self, outcome: SsePollOutcome, duration_ns: u64)
+}
+
+/// Telemetry for Responses WebSocket transport.
+pub trait WebsocketTelemetry {
+    fn on_ws_request(mut t: Self, duration_ns: u64, error: Option<ApiError>, connection_reused: bool)
+    fn on_ws_receive_failure(mut t: Self, duration_ns: u64)
+    fn on_ws_text_event(mut t: Self, text: str, kind: Option<str>, duration_ns: u64)
+}
+
+/// Single-pass ASCII case-insensitive match for `try again in\s*(\d+(?:\.\d+)?)\s*(s|ms|seconds?)`.
+/// Returns delay in nanoseconds (matching Rust `Duration::try_from_secs_f64` / `Duration::from_millis`).
+pub fn try_parse_retry_delay_ns(message: str) -> Option<u64> {
+    let needle = "try again in"
+    let nlen = needle.len()
+    let mlen = message.len()
+    if mlen < nlen { return .None }
+    let i: u64 = 0
+    while i + nlen <= mlen {
+        let matched = true
+        for j in 0..nlen {
+            let b = message.byte(i + j)
+            let lower = if b >= 65 && b <= 90 { b + 32 } else { b }
+            if lower != needle.byte(j) { matched = false; break }
+        }
+        if matched {
+            let p = i + nlen
+            while p < mlen {
+                let c = message.byte(p)
+                if c == 32 || c == 9 || c == 10 || c == 13 || c == 11 || c == 12 { p += 1 } else { break }
+            }
+            let num_start = p
+            while p < mlen && message.byte(p) >= 48 && message.byte(p) <= 57 { p += 1 }
+            if p == num_start { i += 1; continue }
+            if p + 1 < mlen && message.byte(p) == 46 && message.byte(p + 1) >= 48 && message.byte(p + 1) <= 57 {
+                p += 1
+                while p < mlen && message.byte(p) >= 48 && message.byte(p) <= 57 { p += 1 }
+            }
+            let num_end = p
+            while p < mlen {
+                let c = message.byte(p)
+                if c == 32 || c == 9 || c == 10 || c == 13 || c == 11 || c == 12 { p += 1 } else { break }
+            }
+            // Match regex `(s|ms|seconds?)` with Rust regex-lite left-to-right alternation priority:
+            // Note: `s` is first in `(s|ms|seconds?)`! Wait: in regex-lite, `s` matches before `seconds?`,
+            // and both `s` and `seconds?` go to the `unit == "s" || unit.starts_with("second")` branch!
+            // `ms` only matches if next two ASCII-lowercased bytes are "ms".
+            let is_ms = false
+            let is_sec = false
+            if p < mlen {
+                let c0 = message.byte(p)
+                let l0 = if c0 >= 65 && c0 <= 90 { c0 + 32 } else { c0 }
+                if l0 == 115 { // 's'
+                    is_sec = true
+                } else if l0 == 109 && p + 1 < mlen { // 'm'
+                    let c1 = message.byte(p + 1)
+                    let l1 = if c1 >= 65 && c1 <= 90 { c1 + 32 } else { c1 }
+                    if l1 == 115 { is_ms = true }
+                }
+            }
+            if is_sec || is_ms {
+                let num_str = message[num_start..num_end]
+                let val = std.num.parse_f64(num_str) catch { _ => return .None }
+                if !is_finite_f64(val) || val < 0.0 { return .None }
+                if is_sec {
+                    let whole = val.floor()
+                    if whole >= 18446744073.0 { return .None }
+                    let frac = ((val - whole) * 1000000000.0).round()
+                    let s_u64 = whole.to_u64()
+                    let n_u64 = frac.to_u64()
+                    if n_u64 >= 1000000000u64 {
+                        return .Some((s_u64 + 1) * 1000000000u64 + (n_u64 - 1000000000u64))
+                    }
+                    return .Some(s_u64 * 1000000000u64 + n_u64)
+                } else {
+                    // Rust: Duration::from_millis(value as u64)
+                    let ms = val.to_u64()
+                    if ms > std.u64.MAX / 1000000u64 { return .None }
+                    return .Some(ms * 1000000u64)
+                }
+            }
+        }
+        i += 1
+    }
+    .None
+}
+
+priv fn retry_after_from_json_headers(
+    headers: Option<std.json.Value>,
+) -> Option<@codex-http-client@.retry_after.RetryAfter> needs { std.sys.Clock } {
+    let .Some(h) = headers else { return .None }
+    if !(h is .Object { .. }) { return .None }
+    retry_after_from_codex_headers(json_headers_to_http_headers(h))
+}
+
+priv fn validate_failed_error_schema(err: std.json.Value) -> Option<(Option<str>, Option<str>)> {
+    if !(err is .Object { .. }) { return .None }
+    // Keep decoding unused fields so malformed types produce a stream error just like Rust `Error`.
+    if json_field(err, "type") is .Some(v) && !(v is .Null) && !(v is .Str { .. }) { return .None }
+    let code: Option<str> = match json_field(err, "code") {
+        .None | .Some(.Null) => .None,
+        .Some(.Str { value }) => .Some(value.clone()),
+        _ => return .None,
+    }
+    let message: Option<str> = match json_field(err, "message") {
+        .None | .Some(.Null) => .None,
+        .Some(.Str { value }) => .Some(value.clone()),
+        _ => return .None,
+    }
+    if json_field(err, "plan_type") is .Some(v) && !(v is .Null) && !(v is .Str { .. }) { return .None }
+    if json_field(err, "resets_at") is .Some(v) && !(v is .Null) && v.as_i64() is .None { return .None }
+    .Some((move code, move message))
+}
+
+/// Classifies recognized statusless error events without treating unknown notifications as failures.
+pub fn parse_error_event(
+    error_opt: Option<std.json.Value>,
+    headers_opt: Option<std.json.Value>,
+) -> Option<ApiError> needs { std.sys.Clock } {
+    if parse_terminal_provider_error(error_opt, .None) is .Some(err) {
+        return .Some(move err)
+    }
+    let .Some(error) = error_opt else { return .None }
+    let code = json_str_field(error, "code")?
+    if code == "policy_capacity_unavailable" || code == "server_is_overloaded" {
+        let ra: Option<@codex-http-client@.retry_after.RetryAfter> = match retry_after_from_json_headers(json_field(error, "headers")) {
+            .Some(v) => .Some(move v),
+            .None => retry_after_from_json_headers(headers_opt),
+        }
+        if code == "policy_capacity_unavailable" {
+            return .Some(.PolicyCapacityUnavailable { retry_after: move ra })
+        }
+        return .Some(.ServerOverloaded { retry_after: move ra })
+    }
+    .None
+}
+
+pub fn parse_failed_response(
+    response_opt: Option<std.json.Value>,
+) -> ApiError needs { std.sys.Clock } {
+    let error_opt: Option<std.json.Value> = match response_opt {
+        .Some(resp) => json_field(resp, "error"),
+        .None => .None,
+    }
+    let retry_after_hdr: Option<@codex-http-client@.retry_after.RetryAfter> = match error_opt {
+        .Some(err) => retry_after_from_json_headers(json_field(err, "headers")),
+        .None => .None,
+    }
+    if parse_terminal_provider_error(error_opt, .None) is .Some(err) {
+        return move err
+    }
+    let parsed: Option<(Option<str>, Option<str>)> = match error_opt {
+        .Some(err) => validate_failed_error_schema(err),
+        .None => .None,
+    }
+    let .Some((code, message)) = move parsed else {
+        let msg = "response.failed event received"
+        if retry_after_hdr is .Some(_) {
+            return .Retryable { message: move msg, retry_after: move retry_after_hdr }
+        }
+        return .Stream(move msg)
+    }
+    match code {
+        .Some("policy_capacity_unavailable") => .PolicyCapacityUnavailable { retry_after: move retry_after_hdr },
+        .Some("server_is_overloaded") => .ServerOverloaded { retry_after: move retry_after_hdr },
+        .Some("rate_limit_exceeded") | .Some("slow_down") => {
+            let ra: Option<@codex-http-client@.retry_after.RetryAfter> = match move retry_after_hdr {
+                .Some(v) => .Some(move v),
+                .None => match message {
+                    .Some(m) => match try_parse_retry_delay_ns(m) {
+                        .Some(ns) => @codex-http-client@.retry_after.from_delay(
+                            @codex-http-client@.retry_after.TimeParts { seconds: ns / 1000000000u64, nanos: ns % 1000000000u64 },
+                        ),
+                        .None => .None,
+                    },
+                    .None => .None,
+                },
+            }
+            .RateLimitExceeded {
+                message: message ?? "",
+                retry_after: move ra,
+            }
+        },
+        _ => .Retryable {
+            message: message ?? "",
+            retry_after: move retry_after_hdr,
+        },
+    }
+}
+
+pub struct ResponsesStreamEvent {
+    pub kind: str
+    pub headers: Option<std.json.Value> = .None
+    pub metadata: Option<std.json.Value> = .None
+    pub timing_metrics: Option<std.json.Value> = .None
+    pub response: Option<std.json.Value> = .None
+    pub response_id: Option<std.json.Value> = .None
+    pub daybreak_recovery: Option<std.json.Value> = .None
+    pub error: Option<std.json.Value> = .None
+    pub item: Option<std.json.Value> = .None
+    pub item_id: Option<str> = .None
+    pub call_id: Option<str> = .None
+    pub delta: Option<str> = .None
+    pub text: Option<str> = .None
+    pub summary_index: Option<i64> = .None
+    pub content_index: Option<i64> = .None
+    pub safety_buffering: Option<std.json.Value> = .None
+}
+
+priv fn opt_non_null_field(obj: std.json.Value, key: str) -> Option<std.json.Value> {
+    match json_field(obj, key) {
+        .Some(.Null) | .None => .None,
+        .Some(v) => .Some(move v),
+    }
+}
+
+priv fn opt_typed_str_field(obj: std.json.Value, key: str) -> Option<str> fails { std.json.Bad } {
+    match json_field(obj, key) {
+        .None | .Some(.Null) => .None,
+        .Some(.Str { value }) => .Some(value.clone()),
+        _ => fail json_bad(0, "expected string field"),
+    }
+}
+
+priv fn opt_typed_i64_field(obj: std.json.Value, key: str) -> Option<i64> fails { std.json.Bad } {
+    match json_field(obj, key) {
+        .None | .Some(.Null) => .None,
+        .Some(v) => match v.as_i64() {
+            .Some(n) => .Some(n),
+            .None => fail json_bad(0, "expected i64 field"),
+        },
+    }
+}
+
+pub fn ResponsesStreamEvent.parse(payload: str) -> ResponsesStreamEvent fails { std.json.Bad } {
+    let val = std.json.Value.parse(payload)?
+    if !(val is .Object { .. }) {
+        fail json_bad(0, "expected object")
+    }
+    let .Some(kind) = json_str_field(val, "type") else {
+        fail json_bad(0, "missing type")
+    }
+    // Preserve explicit nulls on `response`, `response_id`, `daybreak_recovery`, `safety_buffering`
+    // matching Rust's `deserialize_present_value`.
+    ResponsesStreamEvent {
+        kind: move kind,
+        headers: opt_non_null_field(val, "headers"),
+        metadata: opt_non_null_field(val, "metadata"),
+        timing_metrics: opt_non_null_field(val, "timing_metrics"),
+        response: json_field(val, "response"),
+        response_id: json_field(val, "response_id"),
+        daybreak_recovery: json_field(val, "daybreak_recovery"),
+        error: opt_non_null_field(val, "error"),
+        item: opt_non_null_field(val, "item"),
+        item_id: opt_typed_str_field(val, "item_id")?,
+        call_id: opt_typed_str_field(val, "call_id")?,
+        delta: opt_typed_str_field(val, "delta")?,
+        text: opt_typed_str_field(val, "text")?,
+        summary_index: opt_typed_i64_field(val, "summary_index")?,
+        content_index: opt_typed_i64_field(val, "content_index")?,
+        safety_buffering: json_field(val, "safety_buffering"),
+    }
+}
+
+pub fn ResponsesStreamEvent.kind(e: ResponsesStreamEvent) -> view str { e.kind }
+
+priv fn json_value_as_string(value: std.json.Value) -> Option<str> {
+    match value {
+        .Str { value: s } => .Some(s.clone()),
+        .List { items } => {
+            let view_items = std.buf.view_of(items)
+            if view_items.is_empty() { return .None }
+            json_value_as_string(view_items[0])
+        },
+        _ => .None,
+    }
+}
+
+priv fn header_openai_model_value_from_json(value: std.json.Value) -> Option<str> {
+    let .Object { keys, values } = value else { return .None }
+    let ks = std.buf.view_of(keys)
+    let vs = std.buf.view_of(values)
+    for i in 0..ks.len() {
+        if std.text.eq_ignore_ascii_case(ks[i], "openai-model")
+            || std.text.eq_ignore_ascii_case(ks[i], "x-openai-model")
+        {
+            if json_value_as_string(vs[i]) is .Some(m) { return .Some(move m) }
+        }
+    }
+    .None
+}
+
+priv fn header_turn_state_value_from_json(value: std.json.Value) -> Option<str> {
+    let .Object { keys, values } = value else { return .None }
+    let ks = std.buf.view_of(keys)
+    let vs = std.buf.view_of(values)
+    for i in 0..ks.len() {
+        if std.text.eq_ignore_ascii_case(ks[i], X_CODEX_TURN_STATE_HEADER) {
+            if json_value_as_string(vs[i]) is .Some(s) { return .Some(move s) }
+        }
+    }
+    .None
+}
+
+pub fn ResponsesStreamEvent.response_model(e: ResponsesStreamEvent) -> Option<str> {
+    if e.response is .Some(resp) {
+        if json_field(resp, "headers") is .Some(hdrs) {
+            if header_openai_model_value_from_json(hdrs) is .Some(m) {
+                return .Some(move m)
+            }
+        }
+    }
+    if e.headers is .Some(hdrs) {
+        return header_openai_model_value_from_json(hdrs)
+    }
+    .None
+}
+
+pub fn ResponsesStreamEvent.turn_state(e: ResponsesStreamEvent) -> Option<str> {
+    if e.kind != "response.metadata" { return .None }
+    let .Some(hdrs) = e.headers else { return .None }
+    header_turn_state_value_from_json(hdrs)
+}
+
+pub fn ResponsesStreamEvent.engine_timing(e: ResponsesStreamEvent) -> Option<ResponseEngineTiming> {
+    if e.kind != "responsesapi.websocket_timing" { return .None }
+    let .Some(metrics) = e.timing_metrics else { return .None }
+    parse_engine_timing(metrics)
+}
+
+priv fn model_verifications_from_json_value(value: std.json.Value) -> Option<Vec<@codex-protocol@.ModelVerification>> {
+    let .List { items } = value else { return .None }
+    let out = Vec.new<@codex-protocol@.ModelVerification>()
+    for item in std.buf.view_of(items) {
+        if item is .Str { value: s } && s == TRUSTED_ACCESS_FOR_CYBER_VERIFICATION {
+            let dup = false
+            for existing in out {
+                if existing == .TrustedAccessForCyber { dup = true; break }
+            }
+            if !dup { out.push(.TrustedAccessForCyber) }
+        }
+    }
+    if out.is_empty() { .None } else { .Some(move out) }
+}
+
+pub fn ResponsesStreamEvent.model_verifications(e: ResponsesStreamEvent) -> Option<Vec<@codex-protocol@.ModelVerification>> {
+    if e.kind != "response.metadata" { return .None }
+    let .Some(meta) = e.metadata else { return .None }
+    let rec = json_field(meta, "openai_verification_recommendation")?
+    model_verifications_from_json_value(rec)
+}
+
+pub fn ResponsesStreamEvent.turn_moderation_metadata(e: ResponsesStreamEvent) -> Option<@codex-protocol@.TurnModerationMetadataEvent> {
+    if e.kind != "response.metadata" { return .None }
+    let .Some(meta) = e.metadata else { return .None }
+    let mod_meta = json_field(meta, "openai_chatgpt_moderation_metadata")?
+    .Some(@codex-protocol@.TurnModerationMetadataEvent { metadata: move mod_meta })
+}
+
+pub fn ResponsesStreamEvent.safety_buffering(
+    e: ResponsesStreamEvent,
+    treatment: SafetyBufferingTreatment,
+) -> Option<SafetyBuffering> {
+    let source: Option<std.json.Value> = if e.safety_buffering is .Some(v) {
+        .Some(v.clone())
+    } else if e.kind == "response.metadata" {
+        let .Some(meta) = e.metadata else { return .None }
+        let t = json_str_field(meta, "type")?
+        if t == "safety_buffering" {
+            .Some(meta.clone())
+        } else if t == "safety_buffering_released" {
+            return .Some(SafetyBuffering {
+                use_cases: [],
+                reasons: [],
+                show_buffering_ui: false,
+                faster_model: .None,
+            })
+        } else {
+            return .None
+        }
+    } else {
+        return .None
+    }
+    let .Some(val) = move source else { return .None }
+    if !(val is .Object { .. }) { return .None }
+    let retry_model_present = json_has_key(val, "retry_model")
+    let buffering = parse_safety_buffering_value(val)?
+    buffering.show_buffering_ui = true
+    if !retry_model_present {
+        buffering.faster_model = treatment.faster_model.clone()
+    }
+    .Some(move buffering)
+}
+
+pub fn ResponsesStreamEvent.metadata_events(
+    e: ResponsesStreamEvent,
+    move safety_buffering: Option<SafetyBuffering>,
+) -> Vec<ResponseEvent> {
+    let out = Vec.new<ResponseEvent>()
+    if e.model_verifications() is .Some(vs) {
+        out.push(.ModelVerifications(move vs))
+    }
+    if e.turn_moderation_metadata() is .Some(tm) {
+        out.push(.TurnModerationMetadata(move tm))
+    }
+    if move safety_buffering is .Some(sb) {
+        out.push(.SafetyBuffering(move sb))
+    }
+    if e.kind == "response.metadata" {
+        let rid: Option<str> = match e.response_id {
+            .Some(.Str { value }) => .Some(value.clone()),
+            _ => .None,
+        }
+        if parse_guardian_assessment(rid, e.metadata) is .Some(g) {
+            out.push(.GuardianAssessment(move g))
+        }
+    }
+    move out
+}
+
+pub enum ResponsesEventError {
+    Api(ApiError),
+}
+
+pub fn ResponsesEventError.into_api_error(move err: ResponsesEventError) -> ApiError {
+    match move err {
+        .Api(e) => move e,
+    }
+}
+
+priv fn parse_reasoning_removals(response: std.json.Value) -> Option<Vec<(ReasoningRemovalReason, i64)>> {
+    let trans_val = json_field(response, "input_transformations")?
+    let .List { items } = trans_val else { return .None }
+    let counts: [i64; 6] = [0i64; 6]
+    for item in std.buf.view_of(items) {
+        if json_str_field(item, "type") != .Some("reasoning")
+            || json_str_field(item, "action") != .Some("removed")
+        {
+            continue
+        }
+        let idx: u64 = match json_str_field(item, "reason") {
+            .Some("organization_mismatch") => 0,
+            .Some("end_user_mismatch") => 1,
+            .Some("model_mismatch") => 2,
+            .Some("prefix_mismatch") => 3,
+            .Some("turn_boundary") => 4,
+            _ => 5,
+        }
+        counts[idx] += 1
+    }
+    let reasons = ReasoningRemovalReason.all()
+    let out = Vec.new<(ReasoningRemovalReason, i64)>()
+    for i in 0..6u64 {
+        if counts[i] > 0 {
+            out.push((reasons[i], counts[i]))
+        }
+    }
+    .Some(move out)
+}
+
+pub fn resolved_cyber_program(
+    response: std.json.Value,
+    envelope_id: Option<std.json.Value>,
+) -> Option<@codex-protocol@.CyberAccessProgram> {
+    if envelope_id is .Some(id) {
+        if json_field(response, "id") != .Some(id.clone()) { return .None }
+    }
+    let programs = json_field(response, "access_programs")?
+    if programs is .Null { return .Some(.Standard) }
+    let cyber = json_field(programs, "cyber")?
+    let decoded = std.json.decode<@codex-protocol@.CyberAccessProgram>(cyber.encode()) catch { _ => return .None }
+    .Some(decoded)
+}
+
+@derive(std.Json)
+priv struct ResponseCompletedInputTokensDetails {
+    cached_tokens: i64
+    @std.Json(default) cache_write_tokens: i64
+}
+
+@derive(std.Json)
+priv struct ResponseCompletedOutputTokensDetails {
+    reasoning_tokens: i64
+}
+
+@derive(std.Json)
+priv struct ResponseCompletedUsage {
+    input_tokens: i64
+    input_tokens_details: Option<ResponseCompletedInputTokensDetails> = .None
+    output_tokens: i64
+    output_tokens_details: Option<ResponseCompletedOutputTokensDetails> = .None
+    total_tokens: i64
+    codex_rollout_budget_units: Option<std.json.Number> = .None
+}
+
+priv fn usage_to_token_usage(move u: ResponseCompletedUsage) -> @codex-protocol@.TokenUsage {
+    let cached: i64 = 0
+    let cache_write: i64 = 0
+    if u.input_tokens_details is .Some(d) {
+        cached = d.cached_tokens
+        cache_write = d.cache_write_tokens
+    }
+    let reasoning: i64 = match u.output_tokens_details {
+        .Some(d) => d.reasoning_tokens,
+        .None => 0,
+    }
+    @codex-protocol@.TokenUsage {
+        input_tokens: u.input_tokens,
+        cached_input_tokens: cached,
+        cache_write_input_tokens: cache_write,
+        output_tokens: u.output_tokens,
+        reasoning_output_tokens: reasoning,
+        total_tokens: u.total_tokens,
+        codex_rollout_budget_units: move u.codex_rollout_budget_units,
+    }
+}
+
+@derive(std.Json)
+priv struct ResponseCompletedWire {
+    id: str
+    usage: Option<ResponseCompletedUsage> = .None
+    usage_metadata: Option<@codex-protocol@.ResponseUsageMetadata> = .None
+    end_turn: Option<bool> = .None
+}
+
+pub fn process_responses_event(
+    event: ResponsesStreamEvent,
+) -> Option<ResponseEvent> needs { std.sys.Clock } fails { ResponsesEventError } {
+    match event.kind {
+        "error" => {
+            if parse_error_event(event.error, event.headers) is .Some(err) {
+                let ambiguous = event.daybreak_recovery is .Some(_) || event.response is .Some(_)
+                err.bind_cyber_failure(event.response_id, ambiguous)
+                fail .Api(move err)
+            }
+        },
+        "response.output_item.done" => {
+            if event.item is .Some(item_val) {
+                if (try std.json.decode<@codex-protocol@.ResponseItem>(item_val.encode())) is .Ok(item) {
+                    return .Some(.OutputItemDone(move item))
+                }
+            }
+        },
+        "response.output_text.delta" => {
+            if event.delta is .Some(delta) {
+                return .Some(.OutputTextDelta(delta.clone()))
+            }
+        },
+        "response.custom_tool_call_input.delta" => {
+            let resolved_id: Option<str> = match event.item_id {
+                .Some(id) => .Some(id.clone()),
+                .None => event.call_id.clone(),
+            }
+            if event.delta is .Some(delta) && resolved_id is .Some(item_id) {
+                return .Some(.ToolCallInputDelta {
+                    item_id: move item_id,
+                    call_id: event.call_id.clone(),
+                    delta: delta.clone(),
+                })
+            }
+        },
+        "response.reasoning_summary_text.delta" => {
+            if event.delta is .Some(delta) && event.summary_index is .Some(summary_index) {
+                return .Some(.ReasoningSummaryDelta {
+                    delta: delta.clone(),
+                    summary_index,
+                })
+            }
+        },
+        "response.reasoning_summary_text.done" => {
+            if event.item_id is .Some(item_id) && event.text is .Some(text) && event.summary_index is .Some(summary_index) {
+                return .Some(.ReasoningSummaryDone {
+                    item_id: item_id.clone(),
+                    text: text.clone(),
+                    summary_index,
+                })
+            }
+        },
+        "response.reasoning_text.delta" => {
+            if event.delta is .Some(delta) && event.content_index is .Some(content_index) {
+                return .Some(.ReasoningContentDelta {
+                    delta: delta.clone(),
+                    content_index,
+                })
+            }
+        },
+        "response.created" => {
+            if event.response is .Some(resp) && !(resp is .Null) {
+                let response_id = json_str_field(resp, "id")
+                let cap = resolved_cyber_program(resp, event.response_id)
+                return .Some(.Created {
+                    response_id: move response_id,
+                    cyber_access_program: cap,
+                })
+            }
+        },
+        "response.failed" => {
+            let err = parse_failed_response(event.response)
+            if err is .CyberPolicy { message: cyber_msg, context: orig_ctx } && event.response is .Some(resp) {
+                let context = orig_ctx.clone()
+                let response_id: Option<str> = match json_str_field(resp, "id") {
+                    .Some(id) => if !trim_str(id).is_empty() { .Some(move id) } else { .None },
+                    .None => .None,
+                }
+                let id_mismatch = event.response_id is .Some(eid) && json_field(resp, "id") != .Some(eid.clone())
+                if response_id is .None || json_str_field(resp, "status") != .Some("failed") || id_mismatch {
+                    context.fallback = .None
+                    fail .Api(.CyberPolicy { message: cyber_msg.clone(), context: move context })
+                }
+                context.response_id = move response_id
+                context.token_usage = match json_field(resp, "usage") {
+                    .Some(u) => match try std.json.decode<ResponseCompletedUsage>(u.encode()) {
+                        .Ok(parsed_u) => .Some(usage_to_token_usage(move parsed_u)),
+                        .Err(_) => .None,
+                    },
+                    .None => .None,
+                }
+                context.resolved_program = resolved_cyber_program(resp, event.response_id)
+                let output_empty = match json_field(resp, "output") {
+                    .Some(.List { items }) => std.buf.view_of(items).is_empty(),
+                    _ => false,
+                }
+                if event.daybreak_recovery is .Some(_)
+                    || context.resolved_program != .Some(.Standard)
+                    || json_has_key(resp, "daybreak_recovery")
+                    || !output_empty
+                {
+                    context.fallback = .None
+                }
+                fail .Api(.CyberPolicy { message: cyber_msg.clone(), context: move context })
+            }
+            fail .Api(move err)
+        },
+        "response.completed" | "response.incomplete" => {
+            let interrupted = event.kind == "response.incomplete"
+            if interrupted {
+                let reason_opt: Option<str> = match event.response {
+                    .Some(resp) => match json_field(resp, "incomplete_details") {
+                        .Some(details) => json_str_field(details, "reason"),
+                        .None => .None,
+                    },
+                    .None => .None,
+                }
+                let reason = reason_opt ?? "unknown"
+                if reason == "content_filter" {
+                    fail .Api(.ContentFilter)
+                }
+                if reason != "interrupted" {
+                    let response_id: Option<str> = match event.response {
+                        .Some(resp) => json_str_field(resp, "id"),
+                        .None => .None,
+                    }
+                    let token_usage: Option<@codex-protocol@.TokenUsage> = match event.response {
+                        .Some(resp) => match json_field(resp, "usage") {
+                            .Some(u) => match try std.json.decode<ResponseCompletedUsage>(u.encode()) {
+                                .Ok(parsed_u) => .Some(usage_to_token_usage(move parsed_u)),
+                                .Err(_) => .None,
+                            },
+                            .None => .None,
+                        },
+                        .None => .None,
+                    }
+                    let partial_output = Vec.new<std.json.Value>()
+                    if event.response is .Some(resp) {
+                        if json_field(resp, "output") is .Some(.List { items }) {
+                            for item in std.buf.view_of(items) {
+                                if json_str_field(item, "status") == .Some("incomplete") {
+                                    partial_output.push(item.clone())
+                                }
+                            }
+                        }
+                    }
+                    fail .Api(.ResponseIncomplete(@codex-protocol@.ResponseIncompleteError {
+                        partial_output: move partial_output,
+                        reason: move reason,
+                        response_id: move response_id,
+                        token_usage: move token_usage,
+                    }))
+                }
+            }
+            if event.response is .Some(resp_val) && !(resp_val is .Null) {
+                let cyber_access_program = resolved_cyber_program(resp_val, event.response_id)
+                let removals = parse_reasoning_removals(resp_val)
+                let metadata: Option<std.json.Value> = match json_field(resp_val, "usage") {
+                    .Some(u) => if !(u is .Null) { .Some(move u) } else { .None },
+                    .None => .None,
+                }
+                let parsed = std.json.decode<ResponseCompletedWire>(resp_val.encode()) catch {
+                    e => fail .Api(.Stream("failed to parse ResponseCompleted: ${std.text.show(e)}"))
+                }
+                let usage_meta: Option<@codex-protocol@.ResponseUsageMetadata> = match move parsed.usage_metadata {
+                    .Some(um) => {
+                        if metadata is .Some(m) { um.metadata = .Some(move m) }
+                        .Some(move um)
+                    },
+                    .None => match move metadata {
+                        .Some(m) => .Some(@codex-protocol@.ResponseUsageMetadata {
+                            amount: .None,
+                            metadata: .Some(move m),
+                        }),
+                        .None => .None,
+                    },
+                }
+                let tok_usage: Option<@codex-protocol@.TokenUsage> = match move parsed.usage {
+                    .Some(u) => .Some(usage_to_token_usage(move u)),
+                    .None => .None,
+                }
+                let end_turn: Option<bool> = if interrupted { .Some(false) } else { parsed.end_turn }
+                return .Some(.Completed {
+                    interrupted,
+                    response_id: move parsed.id,
+                    cyber_access_program,
+                    engine_timing: .None,
+                    token_usage: move tok_usage,
+                    usage_metadata: move usage_meta,
+                    reasoning_removals: move removals,
+                    end_turn,
+                })
+            }
+        },
+        "response.output_item.added" => {
+            if event.item is .Some(item_val) {
+                if (try std.json.decode<@codex-protocol@.ResponseItem>(item_val.encode())) is .Ok(item) {
+                    return .Some(.OutputItemAdded(move item))
+                }
+            }
+        },
+        "response.reasoning_summary_part.added" => {
+            if event.summary_index is .Some(summary_index) {
+                return .Some(.ReasoningSummaryPartAdded { summary_index })
+            }
+        },
+        _ => {},
+    }
+    .None
+}
+
+// --- CyberRefusal advisory tracker ---
+
+priv struct PendingCyberRefusal {
+    error: ApiError
+    deadline_ns: u64
+}
+
+pub struct CyberRefusal {
+    priv unsafe_to_retry: bool = false
+    priv response_id: Option<str> = .None
+    priv conflicting_ids: bool = false
+    priv pending: Option<PendingCyberRefusal> = .None
+}
+
+pub fn CyberRefusal.new() -> CyberRefusal { CyberRefusal {} }
+
+pub fn CyberRefusal.poll_timeout_ns(r: CyberRefusal, idle_timeout_ns: u64, now_ns: u64) -> u64 {
+    if r.pending is .Some(p) {
+        let left = if p.deadline_ns > now_ns { p.deadline_ns - now_ns } else { 0u64 }
+        return if left < idle_timeout_ns { left } else { idle_timeout_ns }
+    }
+    idle_timeout_ns
+}
+
+pub fn CyberRefusal.take_pending(mut r: CyberRefusal) -> Option<ApiError> {
+    match std.mem.replace(mut r.pending, .None) {
+        .Some(p) => .Some(move p.error),
+        .None => .None,
+    }
+}
+
+pub fn CyberRefusal.observe(
+    mut r: CyberRefusal,
+    event_opt: Option<ResponsesStreamEvent>,
+    now_ns: u64,
+) fails { ApiError } {
+    if r.pending is .Some(p) {
+        let kind_ok = match event_opt {
+            .Some(ev) => ev.kind == "response.failed" || ev.kind == "responsesapi.websocket_timing",
+            .None => false,
+        }
+        if now_ns >= p.deadline_ns || !kind_ok {
+            if r.take_pending() is .Some(err) {
+                fail move err
+            }
+        }
+    }
+    let .Some(event) = event_opt else {
+        r.unsafe_to_retry = true
+        return
+    }
+    match event.kind {
+        "response.created" | "response.in_progress" => {
+            let .Some(resp) = event.response else {
+                r.conflicting_ids = true
+                return
+            }
+            let id: Option<str> = match json_str_field(resp, "id") {
+                .Some(s) => if !trim_str(s).is_empty() { .Some(move s) } else { .None },
+                .None => .None,
+            }
+            let env_mismatch = match event.response_id {
+                .Some(eid) => match eid {
+                    .Str { value } => Option<str>.Some(value.clone()) != id,
+                    _ => true,
+                },
+                .None => false,
+            }
+            let prev_mismatch = r.response_id is .Some(prev) && Option<str>.Some(prev.clone()) != id
+            if id is .None || env_mismatch || prev_mismatch {
+                r.conflicting_ids = true
+            }
+            if r.response_id is .None {
+                r.response_id = move id
+            }
+            let has_output = match json_field(resp, "output") {
+                .Some(.List { items }) => !std.buf.view_of(items).is_empty(),
+                .Some(_) => true,
+                .None => false,
+            }
+            if has_output || resolved_cyber_program(resp, event.response_id) != .Some(.Standard) {
+                r.unsafe_to_retry = true
+            }
+        },
+        _ => {
+            if r.unsafe_to_retry { return }
+            match event.kind {
+                "error" => {
+                    let is_cyber = match event.error {
+                        .Some(e) => json_str_field(e, "code") == .Some("cyber_policy"),
+                        .None => false,
+                    }
+                    r.unsafe_to_retry = !is_cyber
+                },
+                "response.failed"
+                | "response.metadata"
+                | "codex.response.metadata"
+                | "codex.rate_limits"
+                | "responsesapi.websocket_timing" => {},
+                _ => { r.unsafe_to_retry = true },
+            }
+        },
+    }
+}
+
+pub fn CyberRefusal.handle_error(
+    mut r: CyberRefusal,
+    move error: ApiError,
+    advisory: bool,
+    now_ns: u64,
+) fails { ApiError } {
+    if error is .CyberPolicy { message, context } && !advisory {
+        let id_conflict = r.response_id is .Some(rid) && Option<str>.Some(rid.clone()) != context.response_id
+        if r.conflicting_ids || id_conflict {
+            error = .CyberPolicy { message: message.clone(), context: @codex-protocol@.CyberPolicyContext {} }
+        }
+    }
+    if r.take_pending() is .Some(pending) {
+        let matches_pair = match pending {
+            .CyberPolicy { context: first, .. } => match error {
+                .CyberPolicy { context: last, .. } =>
+                    last.response_id is .Some(_) && (first.response_id is .None || first.response_id == last.response_id),
+                _ => false,
+            },
+            _ => false,
+        }
+        if !matches_pair {
+            fail move pending
+        }
+    }
+    if error is .CyberPolicy { message, context } {
+        let next_ctx = context.clone()
+        if advisory && next_ctx.fallback is .Some(_) {
+            next_ctx.fallback = .None
+            r.pending = .Some(PendingCyberRefusal {
+                error: .CyberPolicy { message: message.clone(), context: move next_ctx },
+                deadline_ns: std.u64.saturating_add(now_ns, 3000000000u64),
+            })
+            return
+        }
+        if r.unsafe_to_retry {
+            next_ctx.fallback = .None
+            fail .CyberPolicy { message: message.clone(), context: move next_ctx }
+        }
+    }
+    fail move error
+}
+
+// --- Synchronous / streaming Responses & Chat SSE processors ---
+
+/// Processes a complete Responses SSE text payload into ordered `Result<ResponseEvent, ApiError>` items.
+pub fn process_responses_sse_text(
+    sse_text: str,
+    headers: @codex-http-client@.request_ids.CodexHeaderMap,
+) -> Vec<Result<ResponseEvent, ApiError>> needs { std.sys.Clock } {
+    let out = Vec.new<Result<ResponseEvent, ApiError>>()
+    let rate_limits = parse_all_rate_limits(headers)
+    let refresh_hint = model_refresh_hint(headers)
+    let server_model = codex_headers_get_str(headers, OPENAI_MODEL_HEADER)
+    let reasoning_included = codex_headers_contains_key(headers, X_REASONING_INCLUDED_HEADER)
+    let treatment = treatment_from_headers(headers) ?? SafetyBufferingTreatment.default()
+
+    if server_model is .Some(m) { out.push(.Ok(.ServerModel(move m))) }
+    for snap in move rate_limits { out.push(.Ok(.RateLimits(move snap))) }
+    if refresh_hint is .Some(hint) { out.push(.Ok(move hint)) }
+    if reasoning_included { out.push(.Ok(.ServerReasoningIncluded(true))) }
+
+    let decoder = @codex-client@.SseDecoder.new()
+    let at: u64 = 0
+    let last_server_model: Option<str> = .None
+    let refusal = CyberRefusal.new()
+    let completed = false
+
+    loop {
+        let .Some(data) = decoder.next(sse_text, mut at) else { break }
+        let now = std.sys.Clock.now()
+        let parsed = try ResponsesStreamEvent.parse(data)
+        match move parsed {
+            .Ok(event) => {
+                if (try refusal.observe(.Some(event.clone()), now)) is .Err(err) {
+                    out.push(.Err(move err))
+                    return move out
+                }
+                let sb = event.safety_buffering(treatment)
+                let meta_events = event.metadata_events(move sb)
+                if event.response_model() is .Some(m) {
+                    if last_server_model != .Some(m.clone()) {
+                        out.push(.Ok(.ServerModel(m.clone())))
+                        last_server_model = .Some(move m)
+                    }
+                }
+                for me in move meta_events { out.push(.Ok(move me)) }
+                let advisory = event.kind == "error"
+                match try process_responses_event(event) {
+                    .Ok(.Some(ev)) => {
+                        let is_comp = ev is .Completed { .. }
+                        out.push(.Ok(move ev))
+                        if is_comp { completed = true; break }
+                    },
+                    .Ok(.None) => {},
+                    .Err(ev_err) => {
+                        if (try refusal.handle_error(ev_err.into_api_error(), advisory, now)) is .Err(err) {
+                            out.push(.Err(move err))
+                            return move out
+                        }
+                    },
+                }
+            },
+            .Err(_) => {
+                if (try refusal.observe(.None, now)) is .Err(err) {
+                    out.push(.Err(move err))
+                    return move out
+                }
+            },
+        }
+    }
+    if !completed {
+        if refusal.take_pending() is .Some(err) {
+            out.push(.Err(move err))
+        } else {
+            out.push(.Err(.Stream("stream closed before response.completed")))
+        }
+    }
+    move out
+}
+
+priv fn step_responses_sse_driver(
+    mut d: ResponsesSseDriver,
+    mut pending: Vec<Result<ResponseEvent, ApiError>>,
+) -> bool needs { @codex-http-client@.transport.Driver, std.tasks.Tasks, std.sys.Clock } {
+    if d.done { return false }
+    loop {
+        let next = d.sse.next()
+        let now = std.sys.Clock.now()
+        let data: str = match move next {
+            .Some(.Ok(payload)) => move payload,
+            .Some(.Err(.Timeout)) => {
+                d.done = true
+                let err = d.refusal.take_pending() ?? ApiError.Stream("idle timeout waiting for SSE")
+                pending.push(.Err(move err))
+                return false
+            },
+            .Some(.Err(.Stream(msg))) => {
+                d.done = true
+                let err = d.refusal.take_pending() ?? {
+                    if msg == "stream closed before completion" {
+                        ApiError.Stream("stream closed before response.completed")
+                    } else {
+                        ApiError.Stream(move msg)
+                    }
+                }
+                pending.push(.Err(move err))
+                return false
+            },
+            .None => {
+                d.done = true
+                let err = d.refusal.take_pending() ?? ApiError.Stream("stream closed before response.completed")
+                pending.push(.Err(move err))
+                return false
+            },
+        }
+        let parsed = try ResponsesStreamEvent.parse(data)
+        match move parsed {
+            .Ok(event) => {
+                if (try d.refusal.observe(.Some(event.clone()), now)) is .Err(err) {
+                    d.done = true
+                    pending.push(.Err(move err))
+                    return false
+                }
+                let sb = event.safety_buffering(d.treatment)
+                let meta_events = event.metadata_events(move sb)
+                if event.response_model() is .Some(m) {
+                    if d.last_server_model != .Some(m.clone()) {
+                        pending.push(.Ok(.ServerModel(m.clone())))
+                        d.last_server_model = .Some(move m)
+                    }
+                }
+                for me in move meta_events { pending.push(.Ok(move me)) }
+                let advisory = event.kind == "error"
+                match try process_responses_event(event) {
+                    .Ok(.Some(ev)) => {
+                        let is_comp = ev is .Completed { .. }
+                        pending.push(.Ok(move ev))
+                        if is_comp { d.done = true }
+                        return !d.done
+                    },
+                    .Ok(.None) => {
+                        if !pending.is_empty() { return true }
+                    },
+                    .Err(ev_err) => {
+                        if (try d.refusal.handle_error(ev_err.into_api_error(), advisory, now)) is .Err(err) {
+                            d.done = true
+                            pending.push(.Err(move err))
+                            return false
+                        }
+                        if !pending.is_empty() { return true }
+                    },
+                }
+            },
+            .Err(_) => {
+                if (try d.refusal.observe(.None, now)) is .Err(err) {
+                    d.done = true
+                    pending.push(.Err(move err))
+                    return false
+                }
+            },
+        }
+    }
+}
+
+pub fn spawn_response_stream(
+    move stream_response: @codex-http-client@.transport.LiveStream,
+    idle_timeout_ms: u64,
+    turn_state: Option<std.sync.Shared<std.sync.Mutex<Option<str>>>>,
+) -> ResponseStream {
+    let headers = stream_response.headers.clone()
+    let rate_limit_snapshots = parse_all_rate_limits(headers)
+    let refresh_hint = model_refresh_hint(headers)
+    let server_model = codex_headers_get_str(headers, OPENAI_MODEL_HEADER)
+    let reasoning_included = codex_headers_contains_key(headers, X_REASONING_INCLUDED_HEADER)
+    let upstream_request_id = headers.preferred_request_id()
+    let treatment = treatment_from_headers(headers) ?? SafetyBufferingTreatment.default()
+
+    if turn_state is .Some(ts) {
+        if codex_headers_get_str(headers, X_CODEX_TURN_STATE_HEADER) is .Some(val) {
+            ts.with_mutex { mut slot =>
+                if slot is .None { slot = .Some(val.clone()) }
+            }
+        }
+    }
+
+    let pending = Vec.new<Result<ResponseEvent, ApiError>>()
+    if move server_model is .Some(m) { pending.push(.Ok(.ServerModel(move m))) }
+    for snap in move rate_limit_snapshots { pending.push(.Ok(.RateLimits(move snap))) }
+    if move refresh_hint is .Some(hint) { pending.push(.Ok(move hint)) }
+    if reasoning_included { pending.push(.Ok(.ServerReasoningIncluded(true))) }
+
+    let sse = @codex-client@.SseStream.open(move stream_response, idle_timeout_ms)
+    ResponseStream {
+        routing_affinity: .None,
+        upstream_request_id: move upstream_request_id,
+        pending: move pending,
+        pending_at: 0,
+        driver: .ResponsesSse(ResponsesSseDriver {
+            sse: move sse,
+            treatment: move treatment,
+            last_server_model: .None,
+            refusal: CyberRefusal.new(),
+            done: false,
+        }),
+    }
+}
+
+// --- Chat Completions SSE parser ---
+
+priv struct ChatToolCallState {
+    index: u64
+    id: Option<str> = .None
+    name: Option<str> = .None
+    arguments: str = ""
+}
+
+priv fn sort_chat_tool_calls(move calls: Vec<ChatToolCallState>) -> Vec<ChatToolCallState> {
+    let n = calls.len()
+    if n <= 1 { return move calls }
+    // Merge sort in O(n log n) by index to match Rust BTreeMap<usize, ToolCallState>
+    let width: u64 = 1
+    let buf = Vec.with_capacity<ChatToolCallState>(n)
+    for _ in 0..n { buf.push(ChatToolCallState { index: 0 }) }
+    while width < n {
+        let left: u64 = 0
+        while left < n {
+            let mid = if left + width < n { left + width } else { n }
+            let right = if left + width * 2 < n { left + width * 2 } else { n }
+            let i = left
+            let j = mid
+            let k = left
+            while i < mid && j < right {
+                if calls[i].index <= calls[j].index {
+                    buf[k] = calls[i].clone()
+                    i += 1
+                } else {
+                    buf[k] = calls[j].clone()
+                    j += 1
+                }
+                k += 1
+            }
+            while i < mid { buf[k] = calls[i].clone(); i += 1; k += 1 }
+            while j < right { buf[k] = calls[j].clone(); j += 1; k += 1 }
+            left = right
+        }
+        for idx in 0..n { calls[idx] = buf[idx].clone() }
+        width *= 2
+    }
+    move calls
+}
+
+pub fn process_chat_sse_text(
+    sse_text: str,
+    tool_mapping: Map<str, ChatToolIdentity>,
+) -> Vec<Result<ResponseEvent, ApiError>> {
+    let out = Vec.new<Result<ResponseEvent, ApiError>>()
+    let decoder = @codex-client@.SseDecoder.new()
+    let at: u64 = 0
+    let text = ""
+    let reasoning = ""
+    let text_started = false
+    let reasoning_started = false
+    let tool_calls = Vec.new<ChatToolCallState>()
+    let tool_index_pos = Map.new<u64, u64>()
+
+    loop {
+        let .Some(raw_data) = decoder.next(sse_text, mut at) else { break }
+        let data = trim_str(raw_data)
+        if data.is_empty() { continue }
+        if data == "[DONE]" || data == "DONE" { break }
+        let .Ok(val) = try std.json.Value.parse(data) else { continue }
+        let .Some(.List { items: choices }) = json_field(val, "choices") else { continue }
+        for choice in std.buf.view_of(choices) {
+            if json_str_field(choice, "finish_reason") == .Some("length") {
+                out.push(.Err(.ContextWindowExceeded))
+                return move out
+            }
+            let .Some(delta) = json_field(choice, "delta") else { continue }
+            if json_str_field(delta, "content") is .Some(chunk) {
+                if !text_started {
+                    text_started = true
+                    out.push(.Ok(.OutputItemAdded(.Message {
+                        encrypted_content: .None,
+                        status: .None,
+                        id: .None,
+                        role: "assistant",
+                        content: [],
+                        phase: .None,
+                        internal_chat_message_metadata_passthrough: .None,
+                    })))
+                }
+                text.push(chunk)
+                out.push(.Ok(.OutputTextDelta(move chunk)))
+            }
+            let rc: Option<str> = match json_str_field(delta, "reasoning_content") {
+                .Some(c) => .Some(move c),
+                .None => json_str_field(delta, "reasoning"),
+            }
+            if rc is .Some(chunk) {
+                if !reasoning_started {
+                    reasoning_started = true
+                    out.push(.Ok(.OutputItemAdded(.Reasoning {
+                        id: .None,
+                        summary: [],
+                        content: .Some([]),
+                        encrypted_content: .None,
+                        internal_chat_message_metadata_passthrough: .None,
+                    })))
+                }
+                reasoning.push(chunk)
+                out.push(.Ok(.ReasoningContentDelta {
+                    delta: move chunk,
+                    content_index: 0,
+                }))
+            }
+            if json_field(delta, "tool_calls") is .Some(.List { items: calls }) {
+                for call in std.buf.view_of(calls) {
+                    let idx = json_u64_field(call, "index") ?? tool_calls.len()
+                    let pos: u64 = match try tool_index_pos.get(idx) {
+                        .Ok(p) => p,
+                        .Err(_) => {
+                            let new_pos = tool_calls.len()
+                            tool_calls.push(ChatToolCallState { index: idx })
+                            tool_index_pos.insert(idx, new_pos)
+                            new_pos
+                        },
+                    }
+                    if json_str_field(call, "id") is .Some(id) {
+                        tool_calls[pos].id = .Some(move id)
+                    }
+                    if json_field(call, "function") is .Some(func) {
+                        if json_str_field(func, "name") is .Some(name) && !name.is_empty() {
+                            tool_calls[pos].name = .Some(move name)
+                        }
+                        if json_str_field(func, "arguments") is .Some(args) {
+                            tool_calls[pos].arguments.push(args)
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    if !reasoning.is_empty() {
+        out.push(.Ok(.OutputItemDone(.Reasoning {
+            id: .None,
+            summary: [],
+            content: .Some([.ReasoningText { text: move reasoning }]),
+            encrypted_content: .None,
+            internal_chat_message_metadata_passthrough: .None,
+        })))
+    }
+    if !text.is_empty() {
+        out.push(.Ok(.OutputItemDone(.Message {
+            encrypted_content: .None,
+            status: .None,
+            id: .None,
+            role: "assistant",
+            content: [.OutputText { text: move text, annotations: .None, logprobs: .None }],
+            phase: .None,
+            internal_chat_message_metadata_passthrough: .None,
+        })))
+    }
+    let sorted_calls = sort_chat_tool_calls(move tool_calls)
+    for call in move sorted_calls {
+        let .Some(name) = move call.name else { continue }
+        let cid = call.id ?? "tool-call-${call.index}"
+        match try restore_tool_call(tool_mapping, name, call.arguments, cid) {
+            .Ok(item) => out.push(.Ok(.OutputItemDone(move item))),
+            .Err(err) => out.push(.Err(move err)),
+        }
+    }
+    out.push(.Ok(.Completed {
+        interrupted: false,
+        response_id: "",
+        cyber_access_program: .None,
+        engine_timing: .None,
+        token_usage: .None,
+        usage_metadata: .None,
+        reasoning_removals: .None,
+        end_turn: .None,
+    }))
+    move out
+}
+
+priv fn flush_chat_sse_final(
+    mut d: ChatSseDriver,
+    mut pending: Vec<Result<ResponseEvent, ApiError>>,
+) {
+    d.done = true
+    if !d.reasoning.is_empty() {
+        let reasoning = std.mem.take(mut d.reasoning)
+        pending.push(.Ok(.OutputItemDone(.Reasoning {
+            id: .None,
+            summary: [],
+            content: .Some([.ReasoningText { text: move reasoning }]),
+            encrypted_content: .None,
+            internal_chat_message_metadata_passthrough: .None,
+        })))
+    }
+    if !d.text.is_empty() {
+        let text = std.mem.take(mut d.text)
+        pending.push(.Ok(.OutputItemDone(.Message {
+            encrypted_content: .None,
+            status: .None,
+            id: .None,
+            role: "assistant",
+            content: [.OutputText { text: move text, annotations: .None, logprobs: .None }],
+            phase: .None,
+            internal_chat_message_metadata_passthrough: .None,
+        })))
+    }
+    let sorted_calls = sort_chat_tool_calls(std.mem.replace(mut d.tool_calls, []))
+    for call in move sorted_calls {
+        let .Some(name) = move call.name else { continue }
+        let cid = call.id ?? "tool-call-${call.index}"
+        match try restore_tool_call(d.tool_mapping, name, call.arguments, cid) {
+            .Ok(item) => pending.push(.Ok(.OutputItemDone(move item))),
+            .Err(err) => pending.push(.Err(move err)),
+        }
+    }
+    pending.push(.Ok(.Completed {
+        interrupted: false,
+        response_id: "",
+        cyber_access_program: .None,
+        engine_timing: .None,
+        token_usage: .None,
+        usage_metadata: .None,
+        reasoning_removals: .None,
+        end_turn: .None,
+    }))
+}
+
+priv fn step_chat_sse_driver(
+    mut d: ChatSseDriver,
+    mut pending: Vec<Result<ResponseEvent, ApiError>>,
+) -> bool needs { @codex-http-client@.transport.Driver, std.tasks.Tasks } {
+    if d.done { return false }
+    loop {
+        let next = d.sse.next()
+        let raw_data: str = match move next {
+            .Some(.Ok(payload)) => move payload,
+            .Some(.Err(.Timeout)) => {
+                d.done = true
+                pending.push(.Err(.Stream("idle timeout waiting for SSE")))
+                return false
+            },
+            .Some(.Err(.Stream(msg))) => {
+                if msg == "stream closed before completion" {
+                    flush_chat_sse_final(mut d, mut pending)
+                    return false
+                }
+                d.done = true
+                pending.push(.Err(.Stream(move msg)))
+                return false
+            },
+            .None => {
+                flush_chat_sse_final(mut d, mut pending)
+                return false
+            },
+        }
+        let data = trim_str(raw_data)
+        if data.is_empty() { continue }
+        if data == "[DONE]" || data == "DONE" {
+            flush_chat_sse_final(mut d, mut pending)
+            return false
+        }
+        let .Ok(val) = try std.json.Value.parse(data) else { continue }
+        let .Some(.List { items: choices }) = json_field(val, "choices") else { continue }
+        for choice in std.buf.view_of(choices) {
+            if json_str_field(choice, "finish_reason") == .Some("length") {
+                d.done = true
+                pending.push(.Err(.ContextWindowExceeded))
+                return false
+            }
+            let .Some(delta) = json_field(choice, "delta") else { continue }
+            if json_str_field(delta, "content") is .Some(chunk) {
+                if !d.text_started {
+                    d.text_started = true
+                    pending.push(.Ok(.OutputItemAdded(.Message {
+                        encrypted_content: .None,
+                        status: .None,
+                        id: .None,
+                        role: "assistant",
+                        content: [],
+                        phase: .None,
+                        internal_chat_message_metadata_passthrough: .None,
+                    })))
+                }
+                d.text.push(chunk)
+                pending.push(.Ok(.OutputTextDelta(move chunk)))
+            }
+            let rc: Option<str> = match json_str_field(delta, "reasoning_content") {
+                .Some(c) => .Some(move c),
+                .None => json_str_field(delta, "reasoning"),
+            }
+            if rc is .Some(chunk) {
+                if !d.reasoning_started {
+                    d.reasoning_started = true
+                    pending.push(.Ok(.OutputItemAdded(.Reasoning {
+                        id: .None,
+                        summary: [],
+                        content: .Some([]),
+                        encrypted_content: .None,
+                        internal_chat_message_metadata_passthrough: .None,
+                    })))
+                }
+                d.reasoning.push(chunk)
+                pending.push(.Ok(.ReasoningContentDelta {
+                    delta: move chunk,
+                    content_index: 0,
+                }))
+            }
+            if json_field(delta, "tool_calls") is .Some(.List { items: calls }) {
+                for call in std.buf.view_of(calls) {
+                    let idx = json_u64_field(call, "index") ?? d.tool_calls.len()
+                    let pos: u64 = match try d.tool_index_pos.get(idx) {
+                        .Ok(p) => p,
+                        .Err(_) => {
+                            let new_pos = d.tool_calls.len()
+                            d.tool_calls.push(ChatToolCallState { index: idx })
+                            d.tool_index_pos.insert(idx, new_pos)
+                            new_pos
+                        },
+                    }
+                    if json_str_field(call, "id") is .Some(id) {
+                        d.tool_calls[pos].id = .Some(move id)
+                    }
+                    if json_field(call, "function") is .Some(func) {
+                        if json_str_field(func, "name") is .Some(name) && !name.is_empty() {
+                            d.tool_calls[pos].name = .Some(move name)
+                        }
+                        if json_str_field(func, "arguments") is .Some(args) {
+                            d.tool_calls[pos].arguments.push(args)
+                        }
+                    }
+                }
+            }
+        }
+        if !pending.is_empty() { return true }
+    }
+}
+
+pub fn spawn_chat_stream(
+    move stream_response: @codex-http-client@.transport.LiveStream,
+    idle_timeout_ms: u64,
+    tool_mapping: Map<str, ChatToolIdentity>,
+) -> ResponseStream {
+    let upstream_request_id = stream_response.headers.request_id()
+    let sse = @codex-client@.SseStream.open(move stream_response, idle_timeout_ms)
+    ResponseStream {
+        routing_affinity: .None,
+        upstream_request_id: move upstream_request_id,
+        pending: [],
+        pending_at: 0,
+        driver: .ChatSse(ChatSseDriver {
+            sse: move sse,
+            tool_mapping: tool_mapping.clone(),
+            text: "",
+            reasoning: "",
+            text_started: false,
+            reasoning_started: false,
+            tool_calls: [],
+            tool_index_pos: Map.new<u64, u64>(),
+            done: false,
+        }),
+    }
+}

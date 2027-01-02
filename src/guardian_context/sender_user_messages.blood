@@ -1,0 +1,27 @@
+
+// Both reviewers consume the same host-rendered, delivery-bound sender evidence.
+
+priv fn contribute_sender_user_messages(input: SectionInput) -> Option<ContextSection> {
+    let .Some(ctx) = input.history.retained_context else { return .None }
+    let .Some(snapshot) = ctx.sender_user_messages() else { return .None }
+    let text = if snapshot.text.is_empty() {
+        "Host: No sender evidence fits the configured budget. Do not infer permission from missing sender evidence.\n"
+    } else {
+        snapshot.text.clone()
+    }
+    let source: Option<@codex-history@.RetainedSource> =
+        if !snapshot.text.is_empty() && !snapshot.receiver_message_id.is_empty() {
+            .Some(@codex-history@.RetainedSource {
+                id: @codex-history@.RetainedSourceId {
+                    role: .Sender,
+                    turn_id: snapshot.receiver_turn_id.clone(),
+                    message_id: snapshot.receiver_message_id.clone(),
+                },
+                revision: @codex-protocol@.ResponseItemId.from_server(snapshot.receiver_message_id.clone()),
+                complete: true,
+            })
+        } else {
+            .None
+        }
+    .Some(.SenderUserMessages { text: move text, source: move source })
+}

@@ -1,0 +1,136 @@
+
+// Display text for delegated and scheduled prompts.
+
+// Extract a thread preview without exposing scheduling metadata.
+pub fn delivered_prompt_preview(output: @codex-protocol@.FunctionCallOutputItem) -> Option<str> {
+    if automation_instructions(output.kind, output.ns, output.name, output.output) is .Some(instructions) {
+        return .Some(instructions)
+    }
+    let legacy_delegation = (output.ns == .Some("codex_app") || output.ns == .Some("codex_tui"))
+        && (output.name == "create_thread" || output.name == "send_message_to_thread")
+    let text = match (output.output, output.kind) {
+        (.Text(t), .Some(.Delegation)) => t.clone(),
+        (body, .None) => {
+            if !legacy_delegation { return .None }
+            let .Some(t) = body.to_text() else { return .None }
+            move t
+        },
+        _ => return .None,
+    }
+    let preview = match delegation_input(text) {
+        .Some(inner) => inner,
+        .None => text.clone(),
+    }
+    if preview.trim().is_empty() { .None } else { .Some(move preview) }
+}
+
+/// Return the displayable part of a scheduled prompt. Unknown formats stay
+/// hidden because the full output can contain memory paths and run metadata.
+pub fn automation_instructions(
+    kind: Option<@codex-protocol@.FunctionCallOutputKind>,
+    ns: Option<str>,
+    name: str,
+    output: @codex-protocol@.FunctionCallOutputBody,
+) -> Option<str> {
+    let .Text(text) = output else { return .None }
+    let is_automation = match kind {
+        .Some(.Automation) => true,
+        .Some(.Delegation) | .Some(.ToolResult) => false,
+        .None => (ns == .Some("agent") && name == "automation_run")
+            || (ns == .Some("codex_app") && name == "automation_update"),
+    }
+    if !is_automation { return .None }
+    let instructions = match cron_instructions(text) {
+        .Some(s) => s,
+        .None => match heartbeat_instructions(text) {
+            .Some(s) => s,
+            .None => return .None,
+        },
+    }
+    if instructions.trim().is_empty() { .None } else { .Some(move instructions) }
+}
+
+priv fn split_once_str(s: str, needle: str) -> Option<(str, str)> {
+    let idx = s.find(needle) catch { _ => return .None }
+    .Some((s[0..idx].clone(), s[idx + needle.len()..s.len()].clone()))
+}
+
+priv fn rsplit_once_str(s: str, needle: str) -> Option<(str, str)> {
+    let idx = s.rfind(needle) catch { _ => return .None }
+    .Some((s[0..idx].clone(), s[idx + needle.len()..s.len()].clone()))
+}
+
+priv fn strip_prefix_str(s: str, prefix: str) -> Option<str> {
+    if !s.starts_with(prefix) { return .None }
+    .Some(s[prefix.len()..s.len()].clone())
+}
+
+priv fn strip_suffix_str(s: str, suffix: str) -> Option<str> {
+    if !s.ends_with(suffix) { return .None }
+    .Some(s[0..s.len() - suffix.len()].clone())
+}
+
+// Desktop's renderAutomationRun writes four lines of metadata and a blank line.
+priv fn cron_instructions(text: str) -> Option<str> {
+    let .Some((line1, rest1)) = split_once_str(text, "\n") else { return .None }
+    if !line1.starts_with("Automation: ") { return .None }
+    let .Some((line2, rest2)) = split_once_str(rest1, "\n") else { return .None }
+    if !line2.starts_with("Automation ID: ") { return .None }
+    let .Some((line3, rest3)) = split_once_str(rest2, "\n") else { return .None }
+    if !line3.starts_with("Automation memory: ") { return .None }
+    let .Some((line4, rest4)) = split_once_str(rest3, "\n") else { return .None }
+    if !line4.starts_with("Last run: ") { return .None }
+    let .Some((line5, instructions)) = split_once_str(rest4, "\n") else { return .None }
+    if !line5.trim().is_empty() { return .None }
+    if instructions.contains("\nAutomation memory: ") && instructions.contains("\nLast run: ") {
+        return .None
+    }
+    .Some(move instructions)
+}
+
+priv fn heartbeat_instructions(text: str) -> Option<str> {
+    let trimmed = text.trim()
+    let .Some(inner1) = strip_prefix_str(trimmed, "<heartbeat>") else { return .None }
+    let .Some(inner2) = strip_suffix_str(inner1, "</heartbeat>") else { return .None }
+    let fields = inner2.trim().clone()
+    if strip_prefix_str(fields, "<automation_id>") is .Some(rest) {
+        let .Some((_, after_id)) = split_once_str(rest, "</automation_id>") else { return .None }
+        fields = after_id.trim_start().clone()
+    }
+    let .Some(after_ct_open) = strip_prefix_str(fields, "<current_time_iso>") else { return .None }
+    let .Some((_, body)) = split_once_str(after_ct_open, "</current_time_iso>") else { return .None }
+    let body_trimmed = body.trim_start()
+    let .Some(after_inst_open) = strip_prefix_str(body_trimmed, "<instructions>") else { return .None }
+    let .Some(instructions) = strip_suffix_str(after_inst_open, "</instructions>") else { return .None }
+    if split_once_str(instructions, "\n") is .Some((opening, rest)) {
+        if opening.trim().is_empty() {
+            if rsplit_once_str(rest, "\n") is .Some((prompt, closing)) {
+                if closing.trim().is_empty() {
+                    if strip_suffix_str(prompt, "\r") is .Some(stripped) {
+                        return .Some(move stripped)
+                    }
+                    return .Some(move prompt)
+                }
+            }
+        }
+    }
+    .Some(move instructions)
+}
+
+/// Decode the task text for display without treating the envelope as proof of who sent it.
+pub fn delegation_input(text: str) -> Option<str> {
+    let trimmed = text.trim()
+    let .Some(inner1) = strip_prefix_str(trimmed, "<codex_delegation>") else { return .None }
+    let .Some(inner2) = strip_suffix_str(inner1, "</codex_delegation>") else { return .None }
+    let body = inner2.trim()
+    let .Some(after_src_open) = strip_prefix_str(body, "<source_thread_id>") else { return .None }
+    let .Some((_, fields)) = split_once_str(after_src_open, "</source_thread_id>") else { return .None }
+    let .Some((_, after_input_open)) = split_once_str(fields, "<input>") else { return .None }
+    let .Some(input) = strip_suffix_str(after_input_open, "</input>") else { return .None }
+    .Some(
+        input
+            .replace("&lt;", "<")
+            .replace("&gt;", ">")
+            .replace("&amp;", "&")
+    )
+}

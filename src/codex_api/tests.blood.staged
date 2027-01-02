@@ -1,0 +1,468 @@
+namespace codex_api
+
+priv fn make_codex_headers(pairs: Vec<(str, str)>) -> codex_http_client.request_ids.CodexHeaderMap {
+    let out = Vec.new<codex_http_client.request_ids.Header>()
+    for pair in pairs {
+        let (k, v) = pair
+        out.push(codex_http_client.request_ids.Header {
+            name: k.clone(),
+            bytes: std.bytes.of_str(v),
+            sensitive: false,
+        })
+    }
+    codex_http_client.request_ids.CodexHeaderMap.from_http(move out)
+}
+
+priv fn test_provider() -> codex_client.Provider {
+    codex_client.Provider {
+        name: "OpenAI",
+        base_url: "https://api.openai.com/v1",
+        query_params: [],
+        headers: [],
+        retry: codex_client.RetryConfig {
+            max_attempts: 1,
+            base_delay_ms: 1,
+            retry_429: true,
+            retry_5xx: true,
+            retry_transport: true,
+        },
+        stream_idle_timeout_ms: 5000,
+    }
+}
+
+test "azure provider detection" {
+    assert is_azure_responses_provider("Azure", .Some("https://example.com"))
+    assert is_azure_responses_provider("azure", .None)
+    assert is_azure_responses_provider("custom", .Some("https://foo.openai.azure.com/openai"))
+    assert is_azure_responses_provider("custom", .Some("https://foo.cognitiveservices.azure.cn/openai"))
+    assert is_azure_responses_provider("custom", .Some("https://foo.aoai.azure.com/openai"))
+    assert is_azure_responses_provider("custom", .Some("https://foo.openai.azure-api.net/openai"))
+    assert is_azure_responses_provider("custom", .Some("https://foo.z01.azurefd.net/"))
+    assert is_azure_responses_provider("custom", .Some("https://foo.windows.net/openai"))
+    assert !is_azure_responses_provider("openai", .Some("https://api.openai.com/v1"))
+    assert !is_azure_responses_provider("test", .Some("https://myproxy.azurewebsites.net/openai"))
+}
+
+test "session and realtime headers" {
+    let hdrs = build_session_headers(.Some("sess-1"), .Some("thr-2"))
+    assert headers_get_str(hdrs, "session-id") == .Some("sess-1")
+    assert headers_get_str(hdrs, "thread-id") == .Some("thr-2")
+
+    let rt = build_realtime_thread_headers("s1", "t1", .Some(.Feature("voice_call")))
+    assert headers_get_str(rt, "session-id") == .Some("s1")
+    assert headers_get_str(rt, "thread-id") == .Some("t1")
+    assert headers_get_str(rt, X_CODEX_TURN_METADATA_HEADER) == .Some("{\"thread_source\":\"voice_call\"}")
+
+    assert subagent_header(.Some(.SubAgent(.Review))) == .Some("review")
+    assert subagent_header(.Some(.SubAgent(.Compact))) == .Some("compact")
+    assert subagent_header(.Some(.SubAgent(.MemoryConsolidation))) == .Some("memory_consolidation")
+    assert subagent_header(.Some(.SubAgent(.Other("custom_agent")))) == .Some("custom_agent")
+    assert subagent_header(.Some(.Cli)) is .None
+}
+
+test "auth provider static and no auth" {
+    provide { NoAuth } {
+        let t = auth_header_telemetry()?
+        assert !t.attached
+        assert t.name is .None
+    }
+    let auth = StaticAuth {
+        bearer_token: .Some("tok-123"),
+        account_id: .Some("acct-9"),
+    }
+    provide { StaticAuthProvider(auth) } {
+        let t = auth_header_telemetry()?
+        assert t.attached
+        assert t.name == .Some("authorization")
+        let hdrs = AuthProvider.apply_auth_headers([])?
+        assert headers_get_str(hdrs, "authorization") == .Some("Bearer tok-123")
+        assert headers_get_str(hdrs, "chatgpt-account-id") == .Some("acct-9")
+    }
+}
+
+test "rate limits headers and ws event" {
+    let headers = make_codex_headers([
+        ("x-codex-primary-used-percent", "12.5"),
+        ("x-codex-primary-window-minutes", "60"),
+        ("x-codex-primary-reset-at", "1704069000"),
+        ("x-codex-secondary-primary-used-percent", "80"),
+        ("x-codex-secondary-limit-name", "gpt-5.2-codex"),
+        ("x-codex-credits-has-credits", "true"),
+        ("x-codex-credits-unlimited", "false"),
+        ("x-codex-credits-balance", "42.00"),
+        ("x-codex-promo-message", "  Upgrade now  "),
+        ("x-codex-rate-limit-reached-type", "rate_limit_reached"),
+    ])
+    let all = parse_all_rate_limits(headers)
+    assert all.len() == 2
+    assert all[0].limit_id == .Some("codex")
+    assert all[0].primary is .Some(p) && p.used_percent == 12.5 && p.window_minutes == .Some(60)
+    assert all[0].credits is .Some(c) && c.has_credits && !c.unlimited && c.balance == .Some("42.00")
+    assert all[1].limit_id == .Some("codex_secondary")
+    assert all[1].limit_name == .Some("gpt-5.2-codex")
+    assert parse_promo_message(headers) == .Some("Upgrade now")
+    assert parse_rate_limit_reached_type(headers) == .Some(.RateLimitReached)
+
+    let ev_json = "{\"type\":\"codex.rate_limits\",\"metered_limit_name\":\"codex-pro\",\"rate_limits\":{\"primary\":{\"used_percent\":55.0,\"window_minutes\":300,\"reset_at\":1700000000}}}"
+    let parsed = parse_rate_limit_event(ev_json)
+    assert parsed is .Some(snap) && snap.limit_id == .Some("codex_pro")
+}
+
+test "api error classification and bridge" {
+    let body = std.json.Value.parse("{\"error\":{\"code\":\"context_length_exceeded\",\"message\":\"too long\"}}") ?? std.json.Value.Null
+    let parsed = parse_http_provider_error(body, 400)
+    assert parsed is .Some(.ContextWindowExceeded)
+
+    let mapped = map_api_error(.Transport(.Http {
+        status: 400,
+        url: .None,
+        headers: .None,
+        body: .Some("{\"error\":{\"type\":\"invalid_request_error\",\"code\":\"unsupported_value\",\"message\":\"bad\"}}"),
+        retry_after: .None,
+    }))
+    assert mapped.kind() == .InvalidRequest
+    assert mapped.subreason() == .Some(.UnsupportedValue)
+
+    let cf_mapped = map_api_error(.Api { status: 403, message: "Cloudflare blocked this request" })
+    assert cf_mapped.kind() == .UnexpectedStatus
+    assert std.text.show(cf_mapped).contains("Access blocked by Cloudflare")
+
+    let spend = map_api_error(.Transport(.Http {
+        status: 429,
+        url: .None,
+        headers: .None,
+        body: .Some("{\"error\":{\"code\":\"project_spend_limit_exceeded\"}}"),
+        retry_after: .None,
+    }))
+    assert spend.kind() == .APISpendLimitExceeded
+
+    let audio_kind = audio_input_error_kind("audio_too_large", .Some("Audio duration 12.5 exceeds maximum duration of 10."))
+    assert audio_kind == .RecordingTooLong
+    assert audio_input_error_kind("audio_too_large", .Some("The combined audio input is too large.")) == .CombinedTooLarge
+    assert audio_input_error_kind("audio_too_large", .Some("Audio must be less than 25 MB in size.")) == .Recording
+    assert audio_input_error_kind("audio_too_large", .Some("Some unknown limit")) == .UnknownSizeLimit
+}
+
+test "retry delay parser" {
+    assert try_parse_retry_delay_ns("Rate limit reached. Please try again in 2.5s.") == .Some(2500000000u64)
+    assert try_parse_retry_delay_ns("Please TRY AGAIN IN 350ms soon") == .Some(350000000u64)
+    assert try_parse_retry_delay_ns("try again in 10 seconds") == .Some(10000000000u64)
+    assert try_parse_retry_delay_ns("try again in 1 second") == .Some(1000000000u64)
+    assert try_parse_retry_delay_ns("no retry hint here") is .None
+}
+
+test "responses sse stream decoding" {
+    provide { std.sys.Clock.Test } {
+        let sse = "data: {\"type\":\"response.created\",\"response\":{\"id\":\"resp_1\",\"access_programs\":{\"cyber\":\"standard\"}}}\n\n"
+        sse.push("data: {\"type\":\"response.output_text.delta\",\"delta\":\"Hello \"}\n\n")
+        sse.push("data: {\"type\":\"response.output_text.delta\",\"delta\":\"world\"}\n\n")
+        sse.push("data: {\"type\":\"response.completed\",\"response\":{\"id\":\"resp_1\",\"end_turn\":true,\"usage\":{\"input_tokens\":10,\"input_tokens_details\":{\"cached_tokens\":2},\"output_tokens\":5,\"output_tokens_details\":{\"reasoning_tokens\":1},\"total_tokens\":15}}}\n\n")
+
+        let headers = make_codex_headers([
+            ("openai-model", "gpt-5.4"),
+            ("x-models-etag", "\"etag-1\""),
+            ("x-reasoning-included", "true"),
+        ])
+        let events = process_responses_sse_text(sse, headers)
+        let saw_model = false
+        let saw_etag = false
+        let saw_reasoning = false
+        let text = ""
+        let saw_completed = false
+        for item in events {
+            let .Ok(ev) = item else { assert false; return }
+            match ev {
+                .ServerModel(m) => { assert m == "gpt-5.4"; saw_model = true },
+                .ModelsEtag(e) => { assert e == "\"etag-1\""; saw_etag = true },
+                .ServerReasoningIncluded(v) => { assert v; saw_reasoning = true },
+                .OutputTextDelta(d) => text.push(d),
+                .Completed { response_id, token_usage, end_turn, .. } => {
+                    assert response_id == "resp_1"
+                    assert end_turn == .Some(true)
+                    assert token_usage is .Some(u) && u.input_tokens == 10 && u.cached_input_tokens == 2 && u.reasoning_output_tokens == 1
+                    saw_completed = true
+                },
+                _ => {},
+            }
+        }
+        assert saw_model && saw_etag && saw_reasoning && saw_completed
+        assert text == "Hello world"
+    }
+}
+
+test "chat request builder and sse round trip" {
+    let input: Vec<codex_protocol.ResponseItem> = [
+        .Message {
+            encrypted_content: .None,
+            status: .None,
+            id: .None,
+            role: "developer",
+            content: [.InputText { text: "dev note" }],
+            phase: .None,
+            internal_chat_message_metadata_passthrough: .None,
+        },
+        .Message {
+            encrypted_content: .None,
+            status: .None,
+            id: .None,
+            role: "user",
+            content: [.InputText { text: "hi" }],
+            phase: .None,
+            internal_chat_message_metadata_passthrough: .None,
+        },
+    ]
+    let builder = ChatRequestBuilder.new("deepseek-v4", "be helpful", input, [])
+        .session_id(.Some("sess-99"))
+        .reasoning(.Some("max"), true)
+    let req = builder.build(test_provider())?
+    assert headers_get_str(req.headers, "session-id") == .Some("sess-99")
+    assert json_str_field(req.body, "model") == .Some("deepseek-v4")
+    assert json_str_field(req.body, "reasoning_effort") == .Some("max")
+
+    let chat_sse = "data: {\"choices\":[{\"delta\":{\"reasoning_content\":\"think\"}}]}\n\n"
+    chat_sse.push("data: {\"choices\":[{\"delta\":{\"content\":\"answer\"}}]}\n\n")
+    chat_sse.push("data: {\"choices\":[{\"delta\":{\"tool_calls\":[{\"index\":0,\"id\":\"call-1\",\"function\":{\"name\":\"run\",\"arguments\":\"{}\"}}]}}]}\n\n")
+    chat_sse.push("data: [DONE]\n\n")
+    let events = process_chat_sse_text(chat_sse, req.tool_mapping)
+    let saw_done_msg = false
+    let saw_done_call = false
+    for ev in events {
+        if ev is .Ok(.OutputItemDone(.Message { .. })) { saw_done_msg = true }
+        if ev is .Ok(.OutputItemDone(.FunctionCall { call_id, .. })) && call_id == "call-1" { saw_done_call = true }
+    }
+    assert saw_done_msg && saw_done_call
+}
+
+test "responses api request serialization and reasoning" {
+    let req = ResponsesApiRequest {
+        model: "gpt-5.4",
+        stream: true,
+        input: [],
+        tool_choice: "auto",
+        parallel_tool_calls: true,
+        reasoning: .Some(Reasoning {
+            effort: .Some(.Custom("2048")),
+            summary: .Some(.Concise),
+            context: .Some(.CurrentTurn),
+        }),
+        store: false,
+        include: ["reasoning.encrypted_content"],
+        prompt_cache_options: .Some(PromptCacheOptions { ttl: .TwelveHours }),
+        text: create_text_param_for_request(.Some(.High), .None, false),
+        access_programs: .Some(AccessPrograms.from_cyber(.DaybreakBlue)),
+    }
+    let encoded = std.json.encode(req)
+    assert encoded.starts_with("{\"model\":\"gpt-5.4\",\"stream\":true")
+    assert encoded.contains("\"effort\":2048")
+    assert encoded.contains("\"context\":\"current_turn\"")
+    assert encoded.contains("\"ttl\":\"12h\"")
+    assert encoded.contains("\"cyber\":\"daybreak_blue\"")
+    assert !encoded.contains("request_country")
+}
+
+test "with_tool_results preserves order" {
+    let raw = "{\"model\":\"m\",\"input\":[{\"type\":\"message\",\"role\":\"user\",\"content\":[],\"internal_chat_message_metadata_passthrough\":{\"executed_tool_calls\":[{\"name\":\"t\",\"arguments\":\"{}\"}]}}]}"
+    let tool_val = std.json.Value.parse("{\"ok\":true}") ?? std.json.Value.Null
+    let body = codex_protocol.ToolResultBody.from_mcp_result(codex_protocol.CallToolResult {
+        content: [],
+        is_error: .Some(false),
+        structured_content: .Some(move tool_val),
+        meta: .None,
+    })
+    assert body is .Some(_)
+    if body is .Some(b) {
+        let enriched = with_tool_results(raw, [(0u64, 0u64, b)])
+        assert enriched is .Some(s) && s.contains("\"tool_result\":") && s.starts_with("{\"model\":\"m\",\"input\":")
+    }
+}
+
+test "usage decoding and ties to even" {
+    let body = "{\"reached\":false,\"usage_periods\":[{\"period\":\"month\",\"period_start\":1700000000,\"period_end\":1702592000,\"current_usage_amount\":{\"amount\":\"0.50\",\"unit\":\"usd\"},\"effective_usage_limit\":{\"amount\":\"200.00\",\"unit\":\"usd\"}}]}"
+    let spend = decode_usage(body)
+    assert spend is .Some(s) && s.used_percent == .Some(0) && s.used_usd == "0.50" && s.limit_usd == .Some("200.00")
+
+    let body2 = "{\"reached\":false,\"usage_periods\":[{\"period\":\"month\",\"period_start\":100,\"period_end\":200,\"current_usage_amount\":{\"amount\":\"2.50\",\"unit\":\"usd\"},\"effective_usage_limit\":{\"amount\":\"100.00\",\"unit\":\"usd\"}}]}"
+    assert decode_usage(body2) is .Some(s2) && s2.used_percent == .Some(2)
+
+    let body3 = "{\"reached\":false,\"usage_periods\":[{\"period\":\"month\",\"period_start\":100,\"period_end\":200,\"current_usage_amount\":{\"amount\":\"3.50\",\"unit\":\"usd\"},\"effective_usage_limit\":{\"amount\":\"100.00\",\"unit\":\"usd\"}}]}"
+    assert decode_usage(body3) is .Some(s3) && s3.used_percent == .Some(4)
+
+    let uncapped = "{\"reached\":false,\"usage_periods\":[{\"period\":\"month\",\"period_start\":100,\"period_end\":200,\"current_usage_amount\":{\"amount\":\"12.34\",\"unit\":\"usd\"},\"effective_usage_limit\":null}]}"
+    assert decode_usage(uncapped) is .Some(s4) && s4.limit_usd is .None && s4.used_percent is .None
+}
+
+test "models client urls" {
+    let p = test_provider()
+    p.query_params.push(("api-version", "2025-04-01"))
+    assert ModelsClient.request_url(p, "1.2.3") == "https://api.openai.com/v1/models?api-version=2025-04-01&client_version=1.2.3"
+    let cat = ModelsClient.catalog_request_url(p, "https://catalog.example/models?foo=bar", "1.2.3")?
+    assert cat == "https://catalog.example/models?foo=bar&api-version=2025-04-01&client_version=1.2.3"
+    assert (try ModelsClient.catalog_request_url(p, "not-a-url", "1.2.3")) is .Err(.InvalidRequest { .. })
+}
+
+test "images serialization and metadata bounds" {
+    let req = ImageGenerationRequest {
+        prompt: "a neon cat",
+        output: .Some(.Gif(GifOptions { frame_count: .Some(6), frame_duration_ms: .Some(100) })),
+        background: .Some(.Transparent),
+        model: "gpt-image-1",
+        quality: .Some(.High),
+    }
+    let json = std.json.encode(req)
+    assert json.contains("\"output_format\":\"gif\"")
+    assert json.contains("\"frame_count\":6")
+    assert json.contains("\"background\":\"transparent\"")
+
+    let resp = decode_image_response("{\"created\":1700000000,\"background\":\"opaque\",\"size\":\"1024x1024\",\"data\":[{\"b64_json\":\"AAAA\",\"generation_id\":\"gen-1\",\"image_metadata\":{\"seed\":42}}]}")?
+    assert resp.created == 1700000000
+    assert resp.data.len() == 1
+    assert resp.data[0].generation_id == .Some("gen-1")
+    assert resp.data[0].image_metadata.get_view("seed") is .Some(_)
+}
+
+test "search uri and request serialization" {
+    assert search_mcp_resource_action("/connector_openai_search_service/web/search/") == .Some("search")
+    assert search_mcp_resource_action("connector_openai_search_service/docs/open") == .Some("open")
+    assert search_mcp_resource_action("other_connector/web/search") is .None
+    assert search_mcp_resource_action("connector_openai_search_service/web") is .None
+    assert search_mcp_resource_action("connector_openai_search_service/web/search/extra") is .None
+
+    let req = SearchRequest {
+        id: "srch-1",
+        model: "gpt-5.4",
+        input: .Some(.Text("blood language")),
+        settings: .Some(SearchSettings {
+            external_web_access: .Some(.Mode(.Live)),
+            allowed_callers: .Some([.Direct, .Shell]),
+        }),
+    }
+    let encoded = std.json.encode(req)
+    assert encoded.contains("\"external_web_access\":\"live\"")
+    assert encoded.contains("\"allowed_callers\":[\"direct\",\"shell\"]")
+}
+
+test "realtime urls parsers and call ids" {
+    let u_v1 = websocket_url_from_api_url("https://api.openai.com/v1", .None, .Some("gpt-realtime"), .V1, .Conversational)?
+    assert u_v1.text == "wss://api.openai.com/v1/realtime?intent=quicksilver&model=gpt-realtime"
+
+    let u_v3 = websocket_url_from_api_url_for_call("https://api.openai.com/v1/realtime", .None, .FramelessBidi, .Conversational, "rtc_123")?
+    assert u_v3.text == "wss://api.openai.com/v1/live/rtc_123"
+
+    assert (try websocket_url_from_api_url_for_call("https://api.openai.com/v1", .None, .FramelessBidi, .Conversational, "..")) is .Err(.InvalidRequest { .. })
+
+    let ev_v2 = parse_realtime_event(
+        "{\"type\":\"conversation.item.done\",\"item\":{\"type\":\"function_call\",\"name\":\"background_agent\",\"call_id\":\"c1\",\"arguments\":\"{\\\"prompt\\\":\\\"run tests\\\"}\"}}",
+        .RealtimeV2,
+    )
+    assert ev_v2 is .Some(.HandoffRequested(h)) && h.handoff_id == "c1" && h.input_transcript == "run tests"
+
+    let ev_v3 = parse_realtime_event(
+        "{\"type\":\"turn.done\",\"turn\":{\"role\":\"user\",\"transcript\":\"hello there\"}}",
+        .FramelessBidi,
+    )
+    assert ev_v3 is .Some(.InputTranscriptDone(d)) && d.text == "hello there"
+
+    let loc_headers = make_codex_headers([("location", "https://api.openai.com/v1/realtime/calls/rtc_abc123?foo=1")])
+    assert decode_call_id_from_location(loc_headers)? == "rtc_abc123"
+    assert is_realtime_call_id_segment("550e8400-e29b-41d4-a716-446655440000")
+    assert !is_realtime_call_id_segment("not-a-call-id")
+}
+
+test "realtime transcript and chunks" {
+    let ts = RealtimeTranscriptState.new()
+    defer RealtimeTranscriptState.close(move ts)
+
+    let ev1: codex_protocol.RealtimeEvent = .InputTranscriptDelta(codex_protocol.RealtimeTranscriptDelta { delta: "hel" })
+    ts.update_for_event(mut ev1, .FramelessBidi)
+    let ev2: codex_protocol.RealtimeEvent = .InputTranscriptDelta(codex_protocol.RealtimeTranscriptDelta { delta: "lo" })
+    ts.update_for_event(mut ev2, .FramelessBidi)
+    let ev3: codex_protocol.RealtimeEvent = .HandoffRequested(codex_protocol.RealtimeHandoffRequested {
+        handoff_id: "h1",
+        item_id: "i1",
+        input_transcript: "hello",
+        active_transcript: [],
+    })
+    ts.update_for_event(mut ev3, .FramelessBidi)
+    assert ev3 is .HandoffRequested(h) && h.active_transcript.len() == 1 && h.active_transcript[0].text == "hello"
+
+    let long_text = ""
+    for _ in 0..600 { long_text.push("a") }
+    let chunks = context_append_chunks(long_text)
+    assert chunks.len() == 2 && chunks[0].len() == 500 && chunks[1].len() == 100
+}
+
+test "wrapped websocket error and engine timing" {
+    provide { std.sys.Clock.Test } {
+        let payload = "{\"type\":\"error\",\"status\":429,\"error\":{\"code\":\"previous_response_not_found\",\"message\":\"gone\"},\"headers\":{\"retry-after\":\"5\"}}"
+        let wrapped = parse_wrapped_websocket_error_event(payload)
+        assert wrapped is .Some(_)
+        if wrapped is .Some(w) {
+            let mapped = map_wrapped_websocket_error_event(w, payload)
+            assert mapped is .Some(.Retryable { message, retry_after: .Some(_) }) && message == "gone"
+        }
+
+        let timing_json = "{\"response_id\":\"resp_9\",\"critical_path\":{\"scope\":\"response\",\"num_engine_calls\":1,\"engine_iapi_total_ms\":1500.0,\"sampling_and_stream_total_ms\":500.0}}"
+        let timing_val = std.json.Value.parse(timing_json) ?? std.json.Value.Null
+        let timing = parse_engine_timing(timing_val)
+        assert timing is .Some(t) && t.completed is .Some(d) && d.ttft_ns == 1000000000u64 && d.generation_ns == 500000000u64
+
+        let tracker = ResponseEngineTimingTracker.new()
+        tracker.record_response()
+        if timing is .Some(t) { tracker.record_timing(move t) }
+        let taken = tracker.take_for_response("resp_9")
+        assert taken is .Some(t2) && t2.completed is .Some(_)
+    }
+}
+
+test "guardian assessment and safety buffering" {
+    let meta = std.json.Value.parse("{\"guardian\":{\"item_id\":\"item_1\",\"requires_review\":false}}") ?? std.json.Value.Null
+    let g = parse_guardian_assessment(.Some("resp_1"), .Some(meta.clone()))
+    assert g is .Some(a) && a.response_id == "resp_1" && a.item_id == "item_1" && !a.requires_review
+    assert parse_guardian_assessment(.Some(""), .Some(move meta)) is .None
+
+    let sb_headers = make_codex_headers([
+        (X_CODEX_SAFETY_BUFFERING_ENABLED_HEADER, "false"),
+        (X_CODEX_SAFETY_BUFFERING_FASTER_MODEL_HEADER, "fast-model"),
+    ])
+    let tr = treatment_from_headers(sb_headers)
+    assert tr == .Some(SafetyBufferingTreatment { faster_model: .Some("fast-model") })
+}
+
+test "cyber refusal advisory holding and resolution" {
+    let r = CyberRefusal.new()
+    let created = ResponsesStreamEvent.parse("{\"type\":\"response.created\",\"response\":{\"id\":\"resp_c1\",\"output\":[],\"access_programs\":{\"cyber\":\"standard\"}}}")?
+    r.observe(.Some(created), 1000u64)?
+    let advisory_err = ApiError.CyberPolicy {
+        message: "blocked",
+        context: codex_protocol.CyberPolicyContext {
+            fallback: .Some(.DaybreakBlueV1),
+            response_id: .None,
+            resolved_program: .None,
+            token_usage: .None,
+        },
+    }
+    // Advisory with fallback is held instead of failing immediately
+    r.handle_error(move advisory_err, true, 1000u64)?
+    assert r.poll_timeout_ns(10000000000u64, 1500000000u64) == 1500001000u64
+    let final_err = ApiError.CyberPolicy {
+        message: "blocked",
+        context: codex_protocol.CyberPolicyContext {
+            fallback: .Some(.DaybreakBlueV1),
+            response_id: .Some("resp_c1"),
+            resolved_program: .Some(.Standard),
+            token_usage: .None,
+        },
+    }
+    let out = try r.handle_error(move final_err, false, 1500000000u64)
+    assert out is .Err(.CyberPolicy { context, .. }) && context.fallback == .Some(.DaybreakBlueV1)
+}
+
+test "local voice answer validation and file uri" {
+    let ok_json = "{\"call_id\":\"live_abc-123\",\"transport\":{\"type\":\"webrtc\",\"sdp\":\"v=0\\r\\n\"}}"
+    let ans = decode_local_voice_answer(std.bytes.of_str(ok_json))?
+    assert ans.call_id == "live_abc-123" && ans.sdp == "v=0\r\n"
+
+    assert (try decode_local_voice_answer(std.bytes.of_str("{\"call_id\":\"bad_id\",\"transport\":{\"type\":\"webrtc\",\"sdp\":\"v=0\"}}"))) is .Err(.Stream(_))
+    assert (try decode_local_voice_answer(std.bytes.of_str("{\"call_id\":\"live_1\",\"transport\":{\"type\":\"ws\",\"sdp\":\"v=0\"}}"))) is .Err(.Stream(_))
+    assert openai_file_uri("file_123") == "sediment://file_123"
+}

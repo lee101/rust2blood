@@ -1,0 +1,205 @@
+
+// Rollout image SQLite store (`rollout-images/images_1.sqlite`).
+
+priv const IMAGE_DIRECTORY: str = "rollout-images"
+
+/// Returns the path to the rollout image database in this Codex home.
+pub fn image_db_path(codex_home: str) -> str {
+    std.path.join(std.path.join(codex_home, IMAGE_DIRECTORY), ROLLOUT_IMAGES_FILENAME)
+}
+
+@derive(Copy, std.Eq, std.Hash)
+pub struct RolloutImageOwner {
+    pub session_id: @codex-protocol@.SessionId
+    pub thread_id: @codex-protocol@.ThreadId
+}
+
+pub fn RolloutImageOwner.new(session_id: @codex-protocol@.SessionId, thread_id: @codex-protocol@.ThreadId) -> RolloutImageOwner {
+    RolloutImageOwner { session_id, thread_id }
+}
+
+pub fn standalone_config(home: str) -> SqliteConfig needs { std.sys.Fs, std.sys.Env } fails { StateError } {
+    let abs = @codex-utils-absolute-path@.AbsolutePathBuf.from_absolute_path(home) catch {
+        _ => fail state_err_kind(.Io, "invalid standalone home path: $home")
+    }
+    SqliteConfig.from_sqlite_home_with_nfs_enforcement(abs, true)
+}
+
+pub struct RolloutImageDb {
+    priv pool: SqlitePool
+}
+
+pub fn RolloutImageDb.create(home: str, sqlite: SqliteConfig) -> RolloutImageDb needs { std.sys.Fs, std.sys.Process, std.sys.Clock } fails { StateError } {
+    let path = image_db_path(home)
+    let pool = sqlite.open_and_migrate(path, rollout_images_migrations(), .RolloutImages, false)?
+    RolloutImageDb { pool }
+}
+
+pub fn RolloutImageDb.open_read_only(home: str) -> RolloutImageDb needs { std.sys.Fs, std.sys.Env, std.sys.Process } fails { StateError } {
+    let sqlite = standalone_config(home)?
+    let path = image_db_path(home)
+    let pool = sqlite.open_read_only_pool(path, .None)?
+    let sv_rows = pool.query_rows("PRAGMA schema_version;")?
+    if !sv_rows.is_empty() {
+        let sv = row_i64(sv_rows[0], "schema_version") catch { _ => 1i64 }
+        if sv == 0i64 {
+            fail state_err_kind(.NotFound, "image database is empty")
+        }
+    }
+    RolloutImageDb { pool }
+}
+
+pub fn RolloutImageDb.close(db: RolloutImageDb) {
+    db.pool.close()
+}
+
+pub struct ImageWrite {
+    priv pool: SqlitePool
+    priv owner: RolloutImageOwner
+    priv stmts: Vec<str>
+}
+
+pub fn RolloutImageDb.start_write(db: RolloutImageDb, owner: RolloutImageOwner) -> ImageWrite {
+    ImageWrite { pool: db.pool.clone(), owner, stmts: Vec.new<str>() }
+}
+
+pub fn ImageWrite.store(mut w: ImageWrite, digest: str, bytes: [u8]) {
+    let tid = std.text.show(w.owner.thread_id)
+    let sid = std.text.show(w.owner.session_id)
+    w.stmts.push(
+        "INSERT INTO images (digest, bytes) VALUES (${sql_str(digest)}, ${sql_blob(bytes)}) ON CONFLICT(digest) DO UPDATE SET bytes = excluded.bytes WHERE images.bytes <> excluded.bytes;"
+    )
+    w.stmts.push(
+        "INSERT INTO image_owners (thread_id, session_id, digest) VALUES (${sql_str(tid)}, ${sql_str(sid)}, ${sql_str(digest)}) ON CONFLICT DO NOTHING;"
+    )
+}
+
+pub fn ImageWrite.commit(w: ImageWrite) needs { std.sys.Process } fails { StateError } {
+    if w.stmts.is_empty() { return }
+    let script = "PRAGMA synchronous = EXTRA;\nBEGIN IMMEDIATE;\n"
+    for s in w.stmts {
+        script.push(s)
+        script.push("\n")
+    }
+    script.push("COMMIT;\n")
+    w.pool.exec(script)?
+}
+
+pub fn RolloutImageDb.load(db: RolloutImageDb, owner: RolloutImageOwner, digest: str, limit: u64) -> Vec<u8> needs { std.sys.Process } fails { StateError } {
+    let tid = std.text.show(owner.thread_id)
+    let sid = std.text.show(owner.session_id)
+    let limit_i64: i64 = if limit > 9223372036854775807u64 { 9223372036854775807i64 } else { limit.to_i64() }
+    let sql =
+        "SELECT CASE WHEN length(bytes) <= $limit_i64 THEN hex(bytes) END AS hex_bytes FROM image_owners JOIN images USING (digest) WHERE thread_id = ${sql_str(tid)} AND session_id = ${sql_str(sid)} AND digest = ${sql_str(digest)};"
+    let .Some(row) = db.pool.query_optional(sql)? else {
+        fail state_err_kind(.NotFound, "rollout does not own this image")
+    }
+    let .Some(hex_str) = row_opt_str(row, "hex_bytes")? else {
+        fail state_err_kind(.InvalidInput, "stored image exceeds the materialization limit")
+    }
+    let bytes = std.enc.hex_decode_vec(hex_str) catch {
+        _ => fail state_err_kind(.InvalidInput, "invalid stored image hex")
+    }
+    let hash_hex = bytes_to_hex_lower(std.hash.blake3(bytes.view_of()))
+    if hash_hex != digest {
+        fail state_err_kind(.InvalidInput, "image digest mismatch")
+    }
+    move bytes
+}
+
+pub fn has_thread_images(home: str, threads: [@codex-protocol@.ThreadId]) -> bool needs { std.sys.Fs, std.sys.Env, std.sys.Process } fails { StateError } {
+    if threads.is_empty() { return false }
+    let open_res = try RolloutImageDb.open_read_only(home)
+    let db = match open_res {
+        .Ok(d) => d,
+        .Err(e) => {
+            if e.kind == .NotFound { return false }
+            fail move e
+        },
+    }
+    let in_list = ""
+    let i: u64 = 0
+    while i < threads.len() {
+        if i > 0 { in_list.push(", ") }
+        in_list.push(sql_str(std.text.show(threads[i])))
+        i += 1
+    }
+    let row = db.pool.query_one("SELECT EXISTS(SELECT 1 FROM image_owners WHERE thread_id IN ($in_list)) AS has_any;")?
+    row_bool(row, "has_any")?
+}
+
+pub fn RolloutImageDb.open_for_deletion(
+    home: str,
+    sqlite: SqliteConfig,
+    threads: [@codex-protocol@.ThreadId],
+) -> Option<RolloutImageDb> needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Clock } fails { StateError } {
+    if !has_thread_images(home, threads)? { return .None }
+    .Some(RolloutImageDb.create(home, sqlite)?)
+}
+
+pub fn RolloutImageDb.delete_thread_images(db: RolloutImageDb, threads: [@codex-protocol@.ThreadId]) -> bool needs { std.sys.Process } fails { StateError } {
+    if threads.is_empty() { return false }
+    let in_list = ""
+    let i: u64 = 0
+    while i < threads.len() {
+        if i > 0 { in_list.push(", ") }
+        in_list.push(sql_str(std.text.show(threads[i])))
+        i += 1
+    }
+    let deleted = db.pool.exec_write_changes("DELETE FROM image_owners WHERE thread_id IN ($in_list)")?
+    deleted != 0u64
+}
+
+pub struct FeedbackImages {
+    priv bytes: Map<str, Vec<u8>>
+    priv owners: Vec<(RolloutImageOwner, str)>
+}
+
+pub fn FeedbackImages.new() -> FeedbackImages {
+    FeedbackImages { bytes: Map.new<str, Vec<u8>>(), owners: Vec.new<(RolloutImageOwner, str)>() }
+}
+
+pub fn FeedbackImages.include(
+    mut f: FeedbackImages,
+    source: RolloutImageDb,
+    owner: RolloutImageOwner,
+    digest: str,
+    mut remaining: u64,
+) needs { std.sys.Process } fails { StateError } {
+    let limit = match f.bytes.get_view(digest) {
+        .Some(existing) => existing.len(),
+        .None => remaining,
+    }
+    let loaded = source.load(owner, digest, limit)?
+    if !f.bytes.contains(digest) {
+        remaining -= loaded.len()
+        f.bytes.insert(digest.clone(), move loaded)
+    }
+    f.owners.push((owner, digest.clone()))
+}
+
+pub fn FeedbackImages.into_database(
+    f: FeedbackImages,
+    staging_home: str,
+    max_bytes: u64,
+) -> Option<Vec<u8>> needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Clock } fails { StateError } {
+    if f.bytes.is_empty() { return .None }
+    let sqlite = standalone_config(staging_home)?
+    let db = RolloutImageDb.create(staging_home, sqlite)?
+    for pair in f.owners {
+        if f.bytes.get_view(pair.1) is .Some(b) {
+            let w = db.start_write(pair.0)
+            w.store(pair.1, b.view_of())
+            w.commit()?
+        }
+    }
+    db.close()
+    let path = image_db_path(staging_home)
+    let raw = std.sys.Fs.read(path) catch {
+        _ => fail state_err_kind(.Io, "failed to read exported image database")
+    }
+    if raw.len() > max_bytes {
+        fail state_err_kind(.InvalidInput, "image database exceeds the feedback size limit")
+    }
+    .Some(move raw)
+}

@@ -81,6 +81,8 @@ pub fn order<'a>(
                 || super::user_input::bound(p, d)
                 || super::provider_services::bound(p, d)
                 || super::http_package::bound(p, d)
+                || super::native_ports::network_proxy::bound(p, d)
+                || super::native_ports::codex_api::bound(p, d)
                 || super::headers_helper::group_dep(p, d)
             {
                 continue;

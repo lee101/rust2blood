@@ -1,0 +1,65 @@
+/// Kills a spawned Git process group by leader PID using codex-utils-pty.
+pub fn kill_git_process_group(pid: u32) needs { @codex-utils-pty@.Linux } fails { std.os.Errno } {
+    @codex-utils-pty@.kill_process_group(pid)?
+}
+
+priv fn build_scrubbed_env(env_set: [(str, str)], env_unset: [str]) -> Vec<str> needs { std.sys.Env } {
+    let snap = @codex-protocol@.scrub_non_inheritable_env_vars(std.sys.Env.snapshot())
+    for key in env_unset {
+        snap = std.sys.EnvMap.unset(move snap, key)
+    }
+    for pair in env_set {
+        let backup = snap.clone()
+        snap = std.sys.EnvMap.set(move snap, pair.0, pair.1) catch { _ => backup }
+    }
+    let out = Vec.new<str>()
+    for entry in snap.entries_bytes() {
+        let k = entry.key.to_str() catch { _ => { continue } }
+        let v = entry.value.to_str() catch { _ => { continue } }
+        out.push("$k=$v")
+    }
+    move out
+}
+
+priv fn build_git_command(
+    program: str,
+    args: [str],
+    cwd: str,
+    env_set: [(str, str)],
+    env_unset: [str],
+    timeout_ns: u64,
+) -> std.sys.Command needs { std.sys.Env } {
+    // Use background_command from codex-utils-process for canonical program initialization.
+    let raw = @codex-utils-process@.background_command(program)
+    let prog = if !raw.argv.is_empty() {
+        raw.argv[0].to_str() catch { _ => program.clone() }
+    } else {
+        program.clone()
+    }
+    let cmd = std.sys.command(prog)
+    for a in args {
+        std.sys.arg(mut cmd, a.clone())
+    }
+    std.sys.in_dir(mut cmd, cwd.clone())
+    cmd.env = .Some(build_scrubbed_env(env_set, env_unset))
+    cmd.stdout = .Capture
+    cmd.stderr = .Capture
+    cmd.timeout_ns = timeout_ns
+    move cmd
+}
+
+priv fn run_git_command_with_timeout_output(
+    program: str,
+    args: [str],
+    cwd: str,
+    env_set: [(str, str)],
+    env_unset: [str],
+    timeout_ns: u64,
+) -> Option<std.sys.BytesOutput> needs { std.sys.Env, std.sys.Process } {
+    let cmd = build_git_command(program, args, cwd, env_set, env_unset, timeout_ns)
+    let output = std.sys.run_bytes(cmd, GIT_OUTPUT_LIMIT) catch { _ => { return .None } }
+    if output.timed_out || output.spawn is .Some(_) {
+        return .None
+    }
+    .Some(move output)
+}

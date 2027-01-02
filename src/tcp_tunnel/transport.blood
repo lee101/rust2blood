@@ -1,0 +1,130 @@
+
+pub struct TransportConfig {
+    priv roots: std.sync.Shared<tls.TrustStore>
+    pub connect_timeout_ns: u64 = PROXY_CONNECT_TIMEOUT_NS
+}
+
+pub fn TransportConfig.system() -> TransportConfig needs { std.sys.TlsRoots } fails { TunnelError } {
+    let store = tls.TrustStore.system() catch { _ => fail .Transport("no native TLS roots") }
+    if store.len() == 0 { fail .Transport("no native TLS roots") }
+    TransportConfig { roots: std.sync.Shared.new(move store), connect_timeout_ns: PROXY_CONNECT_TIMEOUT_NS }
+}
+
+pub fn TransportConfig.with_roots(move roots: tls.TrustStore) -> TransportConfig {
+    TransportConfig { roots: std.sync.Shared.new(move roots), connect_timeout_ns: PROXY_CONNECT_TIMEOUT_NS }
+}
+
+pub fn TransportConfig.close(move cfg: TransportConfig) {
+    std.sync.Shared.release(move cfg.roots)
+}
+
+pub enum Tunnel {
+    Http2 { h2: H2Tunnel, stream_id: u32 },
+    WebSocket(WsTunnel),
+}
+
+pub fn Tunnel.close(move t: Tunnel) needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
+    match move t {
+        .Http2 { h2, .. } => H2Tunnel.close(move h2),
+        .WebSocket(ws) => WsTunnel.close(move ws),
+    }
+}
+
+pub fn Tunnel.relay(
+    move t: Tunnel,
+    read_local: (mut std.bytes.Bytes, u64) -> Result<Option<u64>, TunnelError>,
+    write_local: ([u8]) -> Result<(), TunnelError>,
+    shutdown_local: () -> Result<(), TunnelError>,
+    io_timeout_ns: u64 = 300_000_000_000,
+) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random } fails { TunnelError } {
+    match move t {
+        .Http2 { h2, stream_id } => {
+            defer H2Tunnel.close(move h2)
+            h2.bridge(stream_id, read_local, write_local, shutdown_local, io_timeout_ns)?
+        },
+        .WebSocket(ws) => {
+            defer WsTunnel.close(move ws)
+            ws.relay(read_local, write_local, shutdown_local, io_timeout_ns)?
+        },
+    }
+}
+
+priv enum ReadyConn {
+    Http2(H2Tunnel),
+    WebSocket(Wire),
+}
+
+priv fn dial_ready(
+    cfg: TransportConfig,
+    target: ProxyTarget,
+    proxy: Option<ProxyEndpoint>,
+    mode: Mode,
+    until: u64,
+) -> ReadyConn needs { http.HostLookup, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random } fails { TunnelError } {
+    let wire = match proxy {
+        .Some(p) => dial_through_proxy(target, cfg.roots, p, mode, until)?,
+        .None => dial_direct(target, cfg.roots, mode, until)?,
+    }
+    let alpn = wire.alpn()
+    if alpn == .Some("h2") {
+        let h2 = H2Tunnel.handshake(move wire, until)?
+        return .Http2(move h2)
+    }
+    let is_http1 = alpn == .Some("http/1.1") || alpn is .None
+    if is_http1 && !(mode is .Connect) {
+        return .WebSocket(move wire)
+    }
+    Wire.close(move wire)
+    fail .Transport("unsupported gateway ALPN")
+}
+
+priv fn admit_ready(move conn: ReadyConn, req: ConnectRequest, until: u64) -> Tunnel
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random } fails { TunnelError } {
+    match move conn {
+        .WebSocket(wire) => .WebSocket(WsTunnel.admit(move wire, req, until)?),
+        .Http2(h2) => {
+            let sid = h2.admit(req, until) catch { e => { H2Tunnel.close(move h2); fail move e } }
+            .Http2 { h2: move h2, stream_id: sid }
+        },
+    }
+}
+
+/// Open an admitted tunnel. `make_request` is ONLY invoked after TLS verification and ALPN readiness succeed.
+pub fn TransportConfig.open(
+    cfg: TransportConfig,
+    target: ProxyTarget,
+    make_request: () -> Result<ConnectRequest, TunnelError>,
+    mode: Mode,
+) -> Tunnel needs { http.HostLookup, std.sys.Env, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random } fails { TunnelError } {
+    let until = std.u64.saturating_add(std.sys.Clock.now(), cfg.connect_timeout_ns)
+    let proxy = system_proxy(target)?
+    if mode is .Websocket {
+        let conn = dial_ready(cfg, target, proxy, .Websocket, until)?
+        let req = match make_request() {
+            .Ok(r) => move r,
+            .Err(e) => {
+                match move conn { .Http2(h2) => H2Tunnel.close(move h2), .WebSocket(w) => Wire.close(move w) }
+                fail move e
+            },
+        }
+        return admit_ready(move conn, req, until)?
+    }
+    let conn = dial_ready(cfg, target, proxy, mode, until)?
+    let can_retry_ws = (mode is .Auto) && (conn is .Http2(_))
+    let req = match make_request() {
+        .Ok(r) => move r,
+        .Err(e) => {
+            match move conn { .Http2(h2) => H2Tunnel.close(move h2), .WebSocket(w) => Wire.close(move w) }
+            fail move e
+        },
+    }
+    let req_copy = req.clone()
+    let tunnel = admit_ready(move conn, req, until) catch { err => {
+        if can_retry_ws && err is .Setup(.ConnectBlocked(_)) {
+            let ws_conn = dial_ready(cfg, target, proxy, .Websocket, until)?
+            return admit_ready(move ws_conn, req_copy, until)?
+        }
+        fail err.clone()
+    } }
+    move tunnel
+}

@@ -1,0 +1,1090 @@
+
+// --- EndpointSession ---
+
+pub struct EndpointSession {
+    pub provider: @codex-client@.Provider
+}
+
+pub fn EndpointSession.new(provider: @codex-client@.Provider) -> EndpointSession {
+    EndpointSession { provider: provider.clone() }
+}
+
+pub fn EndpointSession.provider(s: EndpointSession) -> view @codex-client@.Provider {
+    s.provider
+}
+
+priv fn EndpointSession.make_request(
+    s: EndpointSession,
+    method: str,
+    path: str,
+    extra_headers: Vec<@codex-http-client@.request_body.Header>,
+    move body: Option<@codex-http-client@.request_body.Body>,
+) -> @codex-http-client@.transport.Request {
+    let req = s.provider.build_request(method, path)
+    extend_headers(mut req.headers, extra_headers)
+    if move body is .Some(b) { req.body = move b }
+    move req
+}
+
+priv fn pause_retry_ns(delay_ns: u64) -> bool needs { std.tasks.Tasks } {
+    let remaining = delay_ns
+    while remaining > 0 {
+        let part = if remaining > 3600000000000u64 { 3600000000000u64 } else { remaining }
+        std.tasks.sleep(std.time.nanos(part)) catch { _ => return false }
+        remaining -= part
+    }
+    !std.tasks.scope_cancelled()
+}
+
+priv fn wait_retry_attempt(
+    policy: @codex-client@.RetryPolicy,
+    attempt: u64,
+    retry_after: Option<@codex-http-client@.retry_after.RetryAfter>,
+) -> bool needs { std.tasks.Tasks, std.sys.Clock, std.sys.Random } {
+    if retry_after is .Some(advice) {
+        loop {
+            let left = @codex-http-client@.retry_after.remaining_delay(advice)
+            if left.seconds == 0 && left.nanos == 0 { return !std.tasks.scope_cancelled() }
+            let part = if left.seconds >= 3600 { 3600000000000u64 } else { left.seconds * 1000000000u64 + left.nanos }
+            if !pause_retry_ns(part) { return false }
+        }
+    }
+    let delay_ms = @codex-client@.jittered_backoff(policy.base_delay_ms, attempt)
+    let delay_ns = if delay_ms > std.u64.MAX / 1000000u64 { std.u64.MAX } else { delay_ms * 1000000u64 }
+    pause_retry_ns(delay_ns)
+}
+
+pub fn EndpointSession.execute(
+    s: EndpointSession,
+    method: str,
+    path: str,
+    extra_headers: Vec<@codex-http-client@.request_body.Header>,
+    body: Option<std.json.Value>,
+) -> @codex-http-client@.transport.Response
+    needs { @codex-http-client@.transport.HttpTransport, AuthProvider, std.tasks.Tasks, std.sys.Clock, std.sys.Random }
+    fails { ApiError }
+{
+    s.execute_with(method, path, extra_headers, body, { mut _req => })?
+}
+
+pub fn EndpointSession.execute_with(
+    s: EndpointSession,
+    method: str,
+    path: str,
+    extra_headers: Vec<@codex-http-client@.request_body.Header>,
+    body: Option<std.json.Value>,
+    configure: |mut @codex-http-client@.transport.Request| -> () from {},
+) -> @codex-http-client@.transport.Response
+    needs { @codex-http-client@.transport.HttpTransport, AuthProvider, std.tasks.Tasks, std.sys.Clock, std.sys.Random }
+    fails { ApiError }
+{
+    let policy = s.provider.retry.to_policy()
+    let attempt: u64 = 0
+    loop {
+        let encoded_body: Option<@codex-http-client@.request_body.Body> = match body {
+            .Some(v) => .Some(@codex-http-client@.request_body.encode(v)),
+            .None => .None,
+        }
+        let req = s.make_request(method, path, extra_headers, move encoded_body)
+        configure(mut req)
+        let authed = AuthProvider.apply_auth(move req) catch {
+            auth_err => {
+                let terr = AuthError.into_transport_error(move auth_err)
+                if !policy.retry_on.should_retry(terr, attempt, policy.max_attempts) {
+                    fail .Transport(move terr)
+                }
+                attempt += 1
+                let ra = terr.retry_after()
+                if !wait_retry_attempt(policy, attempt, ra) { fail .Transport(move terr) }
+                continue
+            }
+        }
+        let res = try @codex-http-client@.transport.HttpTransport.execute(move authed)
+        match move res {
+            .Ok(resp) => return move resp,
+            .Err(terr) => {
+                if !policy.retry_on.should_retry(terr, attempt, policy.max_attempts) {
+                    fail .Transport(move terr)
+                }
+                attempt += 1
+                let ra = terr.retry_after()
+                if !wait_retry_attempt(policy, attempt, ra) { fail .Transport(move terr) }
+            },
+        }
+    }
+}
+
+pub fn EndpointSession.stream_encoded_json_with(
+    s: EndpointSession,
+    method: str,
+    path: str,
+    extra_headers: Vec<@codex-http-client@.request_body.Header>,
+    move body: Option<@codex-http-client@.request_body.Body>,
+    configure: |mut @codex-http-client@.transport.Request| -> () from {},
+) -> @codex-http-client@.transport.LiveStream
+    needs { @codex-http-client@.transport.HttpTransport, AuthProvider, std.tasks.Tasks, std.sys.Clock, std.sys.Random }
+    fails { ApiError }
+{
+    let req = s.make_request(method, path, extra_headers, move body)
+    configure(mut req)
+    let prepared = match move @codex-http-client@.transport.Request.into_prepared(move req) {
+        .Ok(p) => move p,
+        .Err(msg) => fail .Transport(.Build(move msg)),
+    }
+    let policy = s.provider.retry.to_policy()
+    let attempt: u64 = 0
+    loop {
+        let authed = AuthProvider.apply_auth(prepared.clone()) catch {
+            auth_err => {
+                let terr = AuthError.into_transport_error(move auth_err)
+                if !policy.retry_on.should_retry(terr, attempt, policy.max_attempts) {
+                    fail .Transport(move terr)
+                }
+                attempt += 1
+                let ra = terr.retry_after()
+                if !wait_retry_attempt(policy, attempt, ra) { fail .Transport(move terr) }
+                continue
+            }
+        }
+        let idle_ns = if s.provider.stream_idle_timeout_ms > std.u64.MAX / 1000000u64 {
+            std.u64.MAX
+        } else {
+            s.provider.stream_idle_timeout_ms * 1000000u64
+        }
+        let now = std.sys.Clock.now()
+        let deadline: Option<u64> = if idle_ns <= std.u64.MAX - now { .Some(now + idle_ns) } else { .None }
+        let res = try @codex-http-client@.transport.HttpTransport.stream_with_deadline(move authed, deadline)
+        match move res {
+            .Ok(stream) => return move stream,
+            .Err(terr) => {
+                if !policy.retry_on.should_retry(terr, attempt, policy.max_attempts) {
+                    fail .Transport(move terr)
+                }
+                attempt += 1
+                let ra = terr.retry_after()
+                if !wait_retry_attempt(policy, attempt, ra) { fail .Transport(move terr) }
+            },
+        }
+    }
+}
+
+// --- ResponsesClient ---
+
+pub struct ResponsesOptions {
+    pub session_id: Option<str> = .None
+    pub thread_id: Option<str> = .None
+    pub session_source: Option<@codex-protocol@.SessionSource> = .None
+    pub extra_headers: Vec<@codex-http-client@.request_body.Header> = []
+    pub compression: Compression = .None
+    pub tool_results: Vec<(u64, u64, @codex-protocol@.ToolResultBody)> = []
+    pub turn_state: Option<std.sync.Shared<std.sync.Mutex<Option<str>>>> = .None
+}
+
+pub fn ResponsesOptions.default() -> ResponsesOptions { ResponsesOptions {} }
+
+pub fn ResponsesOptions.close(move opts: ResponsesOptions) {
+    if move opts.turn_state is .Some(ts) {
+        std.sync.Shared.release_mutex(move ts)
+    }
+}
+
+pub struct ResponsesClient {
+    priv session: EndpointSession
+}
+
+pub fn ResponsesClient.new(provider: @codex-client@.Provider) -> ResponsesClient {
+    ResponsesClient { session: EndpointSession.new(provider) }
+}
+
+priv fn ResponsesClient.stream_encoded(
+    c: ResponsesClient,
+    move body: @codex-http-client@.request_body.Body,
+    extra_headers: Vec<@codex-http-client@.request_body.Header>,
+    compression: Compression,
+    turn_state: Option<std.sync.Shared<std.sync.Mutex<Option<str>>>>,
+) -> ResponseStream
+    needs { @codex-http-client@.transport.HttpTransport, @codex-http-client@.transport.Driver, AuthProvider, std.tasks.Tasks, std.sys.Clock, std.sys.Random }
+    fails { ApiError }
+{
+    let req_comp: @codex-http-client@.request_body.Compression = match compression {
+        .None => .None,
+        .Zstd => .Zstd,
+    }
+    let stream_response = c.session.stream_encoded_json_with(
+        "POST",
+        RESPONSES_PATH,
+        extra_headers,
+        .Some(move body),
+        { mut req =>
+            insert_header(mut req.headers, "accept", "text/event-stream")
+            req.compression = req_comp
+        },
+    )?
+    spawn_response_stream(move stream_response, c.session.provider.stream_idle_timeout_ms, turn_state)
+}
+
+pub fn ResponsesClient.stream_request_with_observer(
+    c: ResponsesClient,
+    request: ResponsesApiRequest,
+    options: ResponsesOptions,
+    on_encoded: |[u8]| -> () from {},
+) -> ResponseStream
+    needs { @codex-http-client@.transport.HttpTransport, @codex-http-client@.transport.Driver, AuthProvider, std.tasks.Tasks, std.sys.Clock, std.sys.Random }
+    fails { ApiError }
+{
+    let body = @codex-http-client@.request_body.encode(request)
+    on_encoded(body.as_bytes())
+    let headers = options.extra_headers.clone()
+    if options.thread_id is .Some(tid) {
+        insert_header(mut headers, "x-client-request-id", tid)
+    }
+    extend_headers(mut headers, build_session_headers(options.session_id, options.thread_id))
+    if subagent_header(options.session_source) is .Some(subagent) {
+        insert_header(mut headers, "x-openai-subagent", subagent)
+    }
+    if !options.tool_results.is_empty() {
+        if (try std.text.from_utf8_slice(body.as_bytes())) is .Ok(json) {
+            if with_tool_results(json, options.tool_results) is .Some(enriched) {
+                let priv_body = @codex-http-client@.request_body.with_private_json(body.clone(), move enriched)
+                let attempt = try c.stream_encoded(move priv_body, headers.clone(), options.compression, options.turn_state)
+                match move attempt {
+                    .Ok(stream) => return move stream,
+                    .Err(err) => {
+                        let retry_without_private = match err {
+                            .Transport(.Http { status, headers: .Some(h), .. }) =>
+                                (status == 307 || status == 308)
+                                    && match codex_headers_get_str(h, "location") {
+                                        .Some(loc) => !loc.is_empty(),
+                                        .None => false,
+                                    },
+                            _ => false,
+                        }
+                        if !retry_without_private { fail move err }
+                    },
+                }
+            }
+        }
+    }
+    c.stream_encoded(move body, headers, options.compression, options.turn_state)?
+}
+
+pub fn ResponsesClient.stream_request(
+    c: ResponsesClient,
+    request: ResponsesApiRequest,
+    options: ResponsesOptions,
+) -> ResponseStream
+    needs { @codex-http-client@.transport.HttpTransport, @codex-http-client@.transport.Driver, AuthProvider, std.tasks.Tasks, std.sys.Clock, std.sys.Random }
+    fails { ApiError }
+{
+    c.stream_request_with_observer(request, options, { _bytes => })?
+}
+
+pub fn ResponsesClient.stream(
+    c: ResponsesClient,
+    body: std.json.Value,
+    extra_headers: Vec<@codex-http-client@.request_body.Header>,
+    compression: Compression,
+    turn_state: Option<std.sync.Shared<std.sync.Mutex<Option<str>>>>,
+) -> ResponseStream
+    needs { @codex-http-client@.transport.HttpTransport, @codex-http-client@.transport.Driver, AuthProvider, std.tasks.Tasks, std.sys.Clock, std.sys.Random }
+    fails { ApiError }
+{
+    let encoded = @codex-http-client@.request_body.encode(body)
+    c.stream_encoded(move encoded, extra_headers, compression, turn_state)?
+}
+
+// --- ChatClient ---
+
+pub struct ChatClient {
+    priv session: EndpointSession
+}
+
+pub fn ChatClient.new(provider: @codex-client@.Provider) -> ChatClient {
+    ChatClient { session: EndpointSession.new(provider) }
+}
+
+pub fn ChatClient.stream_request(
+    c: ChatClient,
+    move request: ChatRequest,
+) -> ResponseStream
+    needs { @codex-http-client@.transport.HttpTransport, @codex-http-client@.transport.Driver, AuthProvider, std.tasks.Tasks, std.sys.Clock, std.sys.Random }
+    fails { ApiError }
+{
+    let body = @codex-http-client@.request_body.encode(request.body)
+    let stream_response = c.session.stream_encoded_json_with(
+        "POST",
+        "chat/completions",
+        request.headers,
+        .Some(move body),
+        { mut req =>
+            insert_header(mut req.headers, "accept", "text/event-stream")
+            req.compression = .None
+        },
+    )?
+    spawn_chat_stream(move stream_response, c.session.provider.stream_idle_timeout_ms, request.tool_mapping)
+}
+
+// --- ImagesClient ---
+
+pub struct ImagesClient {
+    priv session: EndpointSession
+}
+
+pub fn ImagesClient.new(provider: @codex-client@.Provider) -> ImagesClient {
+    ImagesClient { session: EndpointSession.new(provider) }
+}
+
+priv fn ImagesClient.post_image_json(
+    c: ImagesClient,
+    path: str,
+    body_json: str,
+    extra_headers: Vec<@codex-http-client@.request_body.Header>,
+    operation: str,
+) -> (ImageResponse, Option<str>)
+    needs { @codex-http-client@.transport.HttpTransport, AuthProvider, std.tasks.Tasks, std.sys.Clock, std.sys.Random }
+    fails { ImageRequestError }
+{
+    let body_val = std.json.Value.parse(body_json) catch {
+        e => fail ImageRequestError { error: .Stream("failed to encode ${operation} request: ${std.text.show(e)}"), imagegen_request_id: .None }
+    }
+    let resp = c.session.execute("POST", path, extra_headers, .Some(move body_val)) catch {
+        err => fail ImageRequestError.from_api_error(move err)
+    }
+    let imagegen_request_id = resp.headers.imagegen_request_id()
+    let text = std.text.from_utf8_slice(resp.body.view_of()) catch {
+        e => fail ImageRequestError { error: .Stream("failed to decode ${operation} response: ${std.text.show(e)}"), imagegen_request_id: imagegen_request_id.clone() }
+    }
+    let decoded = decode_image_response(text) catch {
+        e => fail ImageRequestError { error: .Stream("failed to decode ${operation} response: ${std.text.show(e)}"), imagegen_request_id: imagegen_request_id.clone() }
+    }
+    (move decoded, move imagegen_request_id)
+}
+
+pub fn ImagesClient.generate(
+    c: ImagesClient,
+    request: ImageGenerationRequest,
+    extra_headers: Vec<@codex-http-client@.request_body.Header>,
+) -> (ImageResponse, Option<str>)
+    needs { @codex-http-client@.transport.HttpTransport, AuthProvider, std.tasks.Tasks, std.sys.Clock, std.sys.Random }
+    fails { ImageRequestError }
+{
+    c.post_image_json("images/generations", std.json.encode(request), extra_headers, "image generation")?
+}
+
+pub fn ImagesClient.edit(
+    c: ImagesClient,
+    request: ImageEditRequest,
+    extra_headers: Vec<@codex-http-client@.request_body.Header>,
+) -> (ImageResponse, Option<str>)
+    needs { @codex-http-client@.transport.HttpTransport, AuthProvider, std.tasks.Tasks, std.sys.Clock, std.sys.Random }
+    fails { ImageRequestError }
+{
+    c.post_image_json("images/edits", std.json.encode(request), extra_headers, "image edit")?
+}
+
+// --- MemoriesClient ---
+
+@derive(std.Json)
+priv struct SummarizeResponse {
+    output: Vec<MemorySummarizeOutput>
+}
+
+pub struct MemoriesClient {
+    priv session: EndpointSession
+}
+
+pub fn MemoriesClient.new(provider: @codex-client@.Provider) -> MemoriesClient {
+    MemoriesClient { session: EndpointSession.new(provider) }
+}
+
+pub fn MemoriesClient.summarize(
+    c: MemoriesClient,
+    body: std.json.Value,
+    extra_headers: Vec<@codex-http-client@.request_body.Header>,
+) -> Vec<MemorySummarizeOutput>
+    needs { @codex-http-client@.transport.HttpTransport, AuthProvider, std.tasks.Tasks, std.sys.Clock, std.sys.Random }
+    fails { ApiError }
+{
+    let resp = c.session.execute("POST", "memories/trace_summarize", extra_headers, .Some(body.clone()))?
+    let text = std.text.from_utf8_slice(resp.body.view_of()) catch {
+        e => fail .Stream(std.text.show(e))
+    }
+    let parsed = std.json.decode<SummarizeResponse>(text) catch {
+        e => fail .Stream(std.text.show(e))
+    }
+    move parsed.output
+}
+
+pub fn MemoriesClient.summarize_input(
+    c: MemoriesClient,
+    input: MemorySummarizeInput,
+    extra_headers: Vec<@codex-http-client@.request_body.Header>,
+) -> Vec<MemorySummarizeOutput>
+    needs { @codex-http-client@.transport.HttpTransport, AuthProvider, std.tasks.Tasks, std.sys.Clock, std.sys.Random }
+    fails { ApiError }
+{
+    let encoded = std.json.encode(input)
+    let val = std.json.Value.parse(encoded) catch {
+        e => fail .Stream("failed to encode memory summarize input: ${std.text.show(e)}")
+    }
+    c.summarize(val, extra_headers)?
+}
+
+// --- ModelsClient ---
+
+priv fn form_urlencode_component(s: str) -> str {
+    let hex = "0123456789ABCDEF"
+    let out = std.bytes.Bytes.with_capacity(s.len())
+    for i in 0..s.len() {
+        let b = s.byte(i)
+        if (b >= 48 && b <= 57) || (b >= 65 && b <= 90) || (b >= 97 && b <= 122)
+            || b == 42 || b == 45 || b == 46 || b == 95
+        {
+            out.push_byte(b)
+        } else if b == 32 {
+            out.push_byte(43)
+        } else {
+            out.push_byte(37)
+            out.push_byte(hex.byte((b / 16).to_u64()))
+            out.push_byte(hex.byte((b % 16).to_u64()))
+        }
+    }
+    std.bytes.Bytes.into_str(move out) ?? s.clone()
+}
+
+pub struct ModelsClient {
+    priv session: EndpointSession
+}
+
+pub fn ModelsClient.new(provider: @codex-client@.Provider) -> ModelsClient {
+    ModelsClient { session: EndpointSession.new(provider) }
+}
+
+pub fn ModelsClient.request_url(provider: @codex-client@.Provider, client_version: str) -> str {
+    let req = provider.build_request("GET", "models")
+    let sep = if req.url.contains("?") { "&" } else { "?" }
+    "${req.url}${sep}client_version=${client_version}"
+}
+
+/// Builds a full catalog URL, preserving provider routing parameters and client version.
+pub fn ModelsClient.catalog_request_url(
+    provider: @codex-client@.Provider,
+    catalog_url: str,
+    client_version: str,
+) -> str fails { ApiError } {
+    let parsed = std.url.parse(catalog_url) catch {
+        _ => fail .InvalidRequest { message: "model_catalog_url must be an absolute URL" }
+    }
+    // Preserve fragment separately when appending query params, matching `url::Url::query_pairs_mut`.
+    let base_no_frag = parsed.text.clone()
+    let frag_suffix = ""
+    if parsed.fragment is .Some(frag) {
+        let hash_pos = parsed.text.find("#") ?? parsed.text.len()
+        base_no_frag = parsed.text[0..hash_pos].clone()
+        frag_suffix = "#${frag}"
+    }
+    let out = base_no_frag
+    let has_q = out.contains("?")
+    for pair in provider.query_params {
+        let (k, v) = pair
+        out.push(if has_q { "&" } else { "?" })
+        has_q = true
+        out.push(form_urlencode_component(k))
+        out.push("=")
+        out.push(form_urlencode_component(v))
+    }
+    out.push(if has_q { "&" } else { "?" })
+    out.push("client_version=")
+    out.push(form_urlencode_component(client_version))
+    out.push(frag_suffix)
+    move out
+}
+
+pub fn ModelsClient.list_models_raw(
+    c: ModelsClient,
+    request_url: str,
+    extra_headers: Vec<@codex-http-client@.request_body.Header>,
+    response_body_limit_bytes: Option<u64>,
+) -> (std.bytes.Bytes, Option<str>)
+    needs { @codex-http-client@.transport.HttpTransport, AuthProvider, std.tasks.Tasks, std.sys.Clock, std.sys.Random }
+    fails { ApiError }
+{
+    let resp = c.session.execute_with(
+        "GET",
+        "models",
+        extra_headers,
+        .None,
+        { mut req =>
+            req.url = request_url.clone()
+            req.response_body_limit_bytes = response_body_limit_bytes
+        },
+    )?
+    let etag = codex_headers_get_str(resp.headers, "etag")
+    (move resp.body, move etag)
+}
+
+pub fn ModelsClient.list_models(
+    c: ModelsClient,
+    request_url: str,
+    extra_headers: Vec<@codex-http-client@.request_body.Header>,
+    response_body_limit_bytes: Option<u64>,
+) -> (Vec<@codex-protocol@.ModelInfo>, Option<str>)
+    needs { @codex-http-client@.transport.HttpTransport, AuthProvider, std.tasks.Tasks, std.sys.Clock, std.sys.Random }
+    fails { ApiError }
+{
+    let (body, etag) = c.list_models_raw(request_url, extra_headers, response_body_limit_bytes)?
+    let text = std.text.from_utf8_slice(body.view_of()) catch {
+        _ => fail .Stream("failed to decode models response: utf-8 error (body: ${body.len()} bytes)")
+    }
+    let decoded = std.json.decode<@codex-protocol@.ModelsResponse>(text) catch {
+        e => fail .Stream("failed to decode models response: ${std.text.show(e)} (body: ${body.len()} bytes)")
+    }
+    (move decoded.models, move etag)
+}
+
+// --- SearchClient ---
+
+pub struct SearchClient {
+    priv session: EndpointSession
+}
+
+pub fn SearchClient.new(provider: @codex-client@.Provider) -> SearchClient {
+    SearchClient { session: EndpointSession.new(provider) }
+}
+
+pub fn SearchClient.search(
+    c: SearchClient,
+    request: SearchRequest,
+    extra_headers: Vec<@codex-http-client@.request_body.Header>,
+) -> SearchResponse
+    needs { @codex-http-client@.transport.HttpTransport, AuthProvider, std.tasks.Tasks, std.sys.Clock, std.sys.Random }
+    fails { ApiError }
+{
+    let encoded = std.json.encode(request)
+    let val = std.json.Value.parse(encoded) catch {
+        e => fail .Stream("failed to encode search request: ${std.text.show(e)}")
+    }
+    let resp = c.session.execute("POST", "alpha/search", extra_headers, .Some(move val))?
+    let text = std.text.from_utf8_slice(resp.body.view_of()) catch {
+        e => fail .Stream("failed to decode search response: ${std.text.show(e)}")
+    }
+    std.json.decode<SearchResponse>(text) catch {
+        e => fail .Stream("failed to decode search response: ${std.text.show(e)}")
+    }
+}
+
+// --- Usage endpoint (exact 128-bit USD nanos arithmetic) ---
+
+priv const USAGE_RESPONSE_LIMIT: u64 = 65536
+priv const NANOS_PER_USD: u64 = 1000000000
+
+@derive(std.Eq, Copy)
+pub struct U128 {
+    pub hi: u64
+    pub lo: u64
+}
+
+priv fn u128_from_u64(v: u64) -> U128 { U128 { hi: 0, lo: v } }
+
+priv fn u128_ge(a: U128, b: U128) -> bool {
+    a.hi > b.hi || (a.hi == b.hi && a.lo >= b.lo)
+}
+
+priv fn u128_gt(a: U128, b: U128) -> bool {
+    a.hi > b.hi || (a.hi == b.hi && a.lo > b.lo)
+}
+
+priv fn u128_add(a: U128, b: U128) -> U128 {
+    let lo = a.lo.wrapping_add(b.lo)
+    let carry: u64 = if lo < a.lo { 1 } else { 0 }
+    U128 { hi: a.hi.wrapping_add(b.hi).wrapping_add(carry), lo }
+}
+
+priv fn u128_sub(a: U128, b: U128) -> U128 {
+    let borrow: u64 = if a.lo < b.lo { 1 } else { 0 }
+    U128 { hi: a.hi.wrapping_sub(b.hi).wrapping_sub(borrow), lo: a.lo.wrapping_sub(b.lo) }
+}
+
+priv fn u128_mul_u64(a: U128, m: u64) -> U128 {
+    // 32-bit limbs so every partial product fits in u64 with zero overflow.
+    let a0 = a.lo & 4294967295u64
+    let a1 = a.lo >> 32
+    let a2 = a.hi & 4294967295u64
+    let a3 = a.hi >> 32
+    let m0 = m & 4294967295u64
+    let m1 = m >> 32
+
+    let p00 = a0 * m0
+    let p01 = a0 * m1
+    let p10 = a1 * m0
+    let p11 = a1 * m1
+
+    let mid = (p00 >> 32) + (p01 & 4294967295u64) + (p10 & 4294967295u64)
+    let lo = (p00 & 4294967295u64) | ((mid & 4294967295u64) << 32)
+    let carry_lo = (mid >> 32) + (p01 >> 32) + (p10 >> 32) + p11
+
+    let hi = carry_lo.wrapping_add(a2.wrapping_mul(m)).wrapping_add((a3.wrapping_mul(m0)) << 32)
+    U128 { hi, lo }
+}
+
+priv fn u128_shl1(a: U128) -> U128 {
+    U128 { hi: (a.hi << 1) | (a.lo >> 63), lo: a.lo << 1 }
+}
+
+priv fn u128_div_rem(n: U128, d: U128) -> (U128, U128) {
+    let q = U128 { hi: 0, lo: 0 }
+    let r = U128 { hi: 0, lo: 0 }
+    let bit: u64 = 128
+    while bit > 0 {
+        bit -= 1
+        r = u128_shl1(r)
+        let b: u64 = if bit >= 64 { (n.hi >> (bit - 64)) & 1 } else { (n.lo >> bit) & 1 }
+        r.lo = r.lo | b
+        if u128_ge(r, d) {
+            r = u128_sub(r, d)
+            if bit >= 64 {
+                q.hi = q.hi | (1u64 << (bit - 64))
+            } else {
+                q.lo = q.lo | (1u64 << bit)
+            }
+        }
+    }
+    (q, r)
+}
+
+pub fn parse_usd_nanos(value: str) -> Option<U128> {
+    let pair = std.text.split_once(value, ".") catch { _ => return .None }
+    let whole_s = pair.before
+    let frac_s = pair.after
+    if whole_s.is_empty() || frac_s.len() < 2 || frac_s.len() > 9 { return .None }
+    for i in 0..whole_s.len() {
+        let b = whole_s.byte(i)
+        if b < 48 || b > 57 { return .None }
+    }
+    for i in 0..frac_s.len() {
+        let b = frac_s.byte(i)
+        if b < 48 || b > 57 { return .None }
+    }
+    let whole = std.num.parse_u64(whole_s) catch { _ => return .None }
+    let frac = std.num.parse_u64(frac_s) catch { _ => return .None }
+    let scale: u64 = 1
+    for _ in 0..(9 - frac_s.len()) { scale *= 10 }
+    let total = u128_add(u128_mul_u64(u128_from_u64(whole), NANOS_PER_USD), u128_from_u64(frac * scale))
+    .Some(total)
+}
+
+@derive(std.Eq)
+pub struct CurrentUserSpend {
+    pub used_usd: str
+    pub limit_usd: Option<str> = .None
+    pub used_percent: Option<i32> = .None
+    pub reached: bool
+    pub period_start: i64
+    pub resets_at: i64
+}
+
+pub fn decode_usage(body_text: str) -> Option<CurrentUserSpend> {
+    let root = std.json.Value.parse(body_text) catch { _ => return .None }
+    let reached = json_bool_field(root, "reached")?
+    let periods_val = json_field(root, "usage_periods")?
+    let .List { items: periods } = periods_val else { return .None }
+    let pview = std.buf.view_of(periods)
+    if pview.len() != 1 { return .None }
+    let period = pview[0]
+    if json_str_field(period, "period") != .Some("month") { return .None }
+    let period_start = json_i64_field(period, "period_start")?
+    let period_end = json_i64_field(period, "period_end")?
+    if period_end <= period_start { return .None }
+    // Checked sub overflow guard: period_end - period_start must fit in i64
+    if period_start < 0 && period_end > 9223372036854775807i64 + period_start { return .None }
+
+    let curr_obj = json_field(period, "current_usage_amount")?
+    if json_str_field(curr_obj, "unit") != .Some("usd") { return .None }
+    let used_usd = json_str_field(curr_obj, "amount")?
+    let used = parse_usd_nanos(used_usd)?
+
+    // Only an explicit null means uncapped; missing field is invalid.
+    let limit_field = json_field(period, "effective_usage_limit")?
+    let limit_usd: Option<str> = match limit_field {
+        .Null => .None,
+        obj => {
+            if json_str_field(obj, "unit") != .Some("usd") { return .None }
+            .Some(json_str_field(obj, "amount")?)
+        },
+    }
+    let used_percent: Option<i32> = match limit_usd {
+        .Some(amount) => {
+            let limit = parse_usd_nanos(amount)?
+            if u128_ge(used, limit) {
+                .Some(100i32)
+            } else {
+                // Exact ties-to-even rounding at exact half percents using 128-bit math.
+                let scaled = u128_mul_u64(used, 100)
+                let (percent, rem) = u128_div_rem(scaled, limit)
+                let twice_rem = u128_shl1(rem)
+                let round_up = u128_gt(twice_rem, limit)
+                    || (twice_rem == limit && (percent.lo % 2) != 0)
+                let pct = percent.lo + (if round_up { 1u64 } else { 0u64 })
+                .Some(pct.to_i32())
+            }
+        },
+        .None => .None,
+    }
+    .Some(CurrentUserSpend {
+        used_usd: move used_usd,
+        limit_usd: move limit_usd,
+        used_percent,
+        reached,
+        period_start,
+        resets_at: period_end,
+    })
+}
+
+pub fn get_current_user_usage(
+    provider: @codex-client@.Provider,
+    request_url: str,
+) -> CurrentUserSpend
+    needs { @codex-http-client@.transport.HttpTransport, AuthProvider, std.tasks.Tasks, std.sys.Clock, std.sys.Random }
+    fails { ApiError }
+{
+    let session = EndpointSession.new(provider)
+    let resp = session.execute_with(
+        "GET",
+        "usage/me",
+        [],
+        .None,
+        { mut req =>
+            req.url = request_url.clone()
+            req.response_body_limit_bytes = .Some(USAGE_RESPONSE_LIMIT)
+        },
+    )?
+    let text = std.text.from_utf8_slice(resp.body.view_of()) catch {
+        _ => fail .InvalidRequest { message: "Invalid monthly usage response from the gateway" }
+    }
+    decode_usage(text) ?? {
+        fail .InvalidRequest { message: "Invalid monthly usage response from the gateway" }
+    }
+}
+
+// --- Files upload ---
+
+pub const OPENAI_FILE_URI_PREFIX: str = "sediment://"
+pub const OPENAI_FILE_UPLOAD_LIMIT_BYTES: u64 = 536870912
+
+priv const OPENAI_FILE_REQUEST_TIMEOUT_NS: u64 = 60000000000
+priv const OPENAI_FILE_BLOB_UPLOAD_TIMEOUT_NS: u64 = 300000000000
+priv const MAX_BLOB_UPLOAD_ATTEMPTS: u64 = 5
+priv const OPENAI_FILE_FINALIZE_TIMEOUT_NS: u64 = 30000000000
+priv const OPENAI_FILE_FINALIZE_RETRY_DELAY_NS: u64 = 250000000
+priv const OPENAI_FILE_USE_CASE: str = "codex"
+
+pub struct HostedFileUploadContext {
+    pub thread_id: Option<str> = .None
+    pub connector_id: str
+    pub action_name: str
+    pub model: str
+}
+
+@derive(std.Eq)
+pub struct UploadedOpenAiFile {
+    pub file_id: str
+    pub uri: str
+    pub download_url: str
+    pub file_name: str
+    pub file_size_bytes: u64
+    pub mime_type: Option<str> = .None
+}
+
+pub enum OpenAiFileError {
+    ReadContents(std.sys.IoError),
+    Auth(AuthError),
+    FileTooLarge { file_name: str, size_bytes: u64, limit_bytes: u64 },
+    Request { url: str, message: str },
+    BlobUploadRequest { host: str, elapsed_ms: u64, error_kind: str, azure_client_request_id: str, message: str },
+    BlobUploadStatus { host: str, status: u16, azure_client_request_id: str, azure_request_id: str, azure_error_code: str },
+    UnexpectedStatus { url: str, status: u16, body: str },
+    Decode { url: str, message: str },
+    UploadNotReady { file_id: str },
+    UploadFailed { file_id: str, message: str },
+}
+
+impl std.Show for OpenAiFileError {
+    fn show(err: Self, mut out: str) {
+        match err {
+            .ReadContents(io) => out.push("failed to open OpenAI file upload contents: ${std.text.show(io)}"),
+            .Auth(a) => out.push(std.text.show(a)),
+            .FileTooLarge { file_name, size_bytes, limit_bytes } => out.push(
+                "file `${file_name}` is too large: ${size_bytes} bytes exceeds the limit of ${limit_bytes} bytes",
+            ),
+            .Request { url, message } => out.push("failed to send OpenAI file request to ${url}: ${message}"),
+            .BlobUploadRequest { host, elapsed_ms, error_kind, azure_client_request_id, message } => out.push(
+                "OpenAI file blob upload to ${host} failed after ${elapsed_ms} ms (${error_kind}, azure_client_request_id=${azure_client_request_id}): ${message}",
+            ),
+            .BlobUploadStatus { host, status, azure_client_request_id, azure_request_id, azure_error_code } => out.push(
+                "OpenAI file blob upload to ${host} failed with status ${format_status_code(status)} (azure_client_request_id=${azure_client_request_id}, azure_request_id=${azure_request_id}, azure_error_code=${azure_error_code})",
+            ),
+            .UnexpectedStatus { url, status, body } => out.push(
+                "OpenAI file request to ${url} failed with status ${format_status_code(status)}: ${body}",
+            ),
+            .Decode { url, message } => out.push("failed to parse OpenAI file response from ${url}: ${message}"),
+            .UploadNotReady { file_id } => out.push("OpenAI file upload for `${file_id}` is not ready yet"),
+            .UploadFailed { file_id, message } => out.push("OpenAI file upload for `${file_id}` failed: ${message}"),
+        }
+    }
+}
+
+pub fn openai_file_uri(file_id: str) -> str {
+    "${OPENAI_FILE_URI_PREFIX}${file_id}"
+}
+
+pub fn blob_retry_after_ms(
+    headers: @codex-http-client@.request_ids.CodexHeaderMap,
+) -> Option<u64> needs { std.sys.Clock } {
+    if codex_headers_get_str(headers, "x-ms-retry-after-ms") is .Some(raw) {
+        let parsed: Option<u64> = try std.num.parse_u64(raw)
+        if parsed is .Some(delay) {
+            return .Some(delay)
+        }
+    }
+    let val = headers.retry_after_value()?
+    let parsed_secs: Option<u64> = try std.num.parse_u64(val)
+    if parsed_secs is .Some(secs) {
+        return .Some(secs * 1000u64)
+    }
+    let advice = @codex-http-client@.retry_after.from_header(val)?
+    let rem = @codex-http-client@.retry_after.remaining_delay(advice)
+    .Some(rem.seconds * 1000u64 + rem.nanos / 1000000u64)
+}
+
+@derive(std.Json)
+priv struct CreateFileResponse {
+    file_id: str
+    upload_url: str
+    upload_headers: Option<Map<str, str>> = .None
+    @std.Json(default) pdf_c2pa_reservation: bool
+}
+
+@derive(std.Json)
+priv struct DownloadLinkResponse {
+    status: str
+    download_url: Option<str> = .None
+    file_name: Option<str> = .None
+    mime_type: Option<str> = .None
+    error_message: Option<str> = .None
+    file_size_bytes: Option<u64> = .None
+}
+
+priv fn trim_end_slashes(s: str) -> str {
+    let end = s.len()
+    while end > 0 && s.byte(end - 1) == 47 { end -= 1 }
+    s[0..end].clone()
+}
+
+pub fn upload_openai_file(
+    base_url: str,
+    file_name: str,
+    file_size_bytes: u64,
+    read_contents: || -> Result<Vec<u8>, std.sys.IoError> from {},
+    hosted_upload: Option<HostedFileUploadContext>,
+) -> UploadedOpenAiFile
+    needs { @codex-http-client@.transport.HttpTransport, AuthProvider, std.tasks.Tasks, std.sys.Clock, std.sys.Random }
+    fails { OpenAiFileError }
+{
+    if file_size_bytes > OPENAI_FILE_UPLOAD_LIMIT_BYTES {
+        fail .FileTooLarge {
+            file_name: file_name.clone(),
+            size_bytes: file_size_bytes,
+            limit_bytes: OPENAI_FILE_UPLOAD_LIMIT_BYTES,
+        }
+    }
+
+    let root = trim_end_slashes(base_url)
+    let create_url = "${root}/files"
+    let create_obj = std.json.object()
+    create_obj.push("file_name", .Str { value: file_name.clone() })
+    create_obj.push("file_size", std.json.Value.from_u64(file_size_bytes))
+    create_obj.push("use_case", .Str { value: OPENAI_FILE_USE_CASE })
+    if hosted_upload is .Some(ctx) {
+        create_obj.push("codex_connector_id", .Str { value: ctx.connector_id.clone() })
+        create_obj.push("codex_action_name", .Str { value: ctx.action_name.clone() })
+        create_obj.push("codex_model", .Str { value: ctx.model.clone() })
+        if ctx.thread_id is .Some(tid) {
+            create_obj.push("codex_thread_id", .Str { value: tid.clone() })
+        }
+    }
+    let create_val = std.json.ObjectBuilder.finish(move create_obj)
+
+    let auth_hdrs = AuthProvider.apply_auth_headers([]) catch { e => fail .Auth(move e) }
+    let create_req = @codex-http-client@.transport.Request.new("POST", create_url)
+    create_req.headers = move auth_hdrs
+    create_req.timeout_ns = .Some(OPENAI_FILE_REQUEST_TIMEOUT_NS)
+    create_req.body = @codex-http-client@.request_body.encode(create_val)
+    let create_resp = @codex-http-client@.transport.HttpTransport.execute(move create_req) catch {
+        err => match move err {
+            .Http { status, body, .. } => fail .UnexpectedStatus {
+                url: create_url.clone(),
+                status: status.to_u16(),
+                body: body ?? "",
+            },
+            other => fail .Request { url: create_url.clone(), message: other.summary() },
+        }
+    }
+    let create_body = std.text.from_utf8_slice(create_resp.body.view_of()) catch {
+        e => fail .Decode { url: create_url.clone(), message: std.text.show(e) }
+    }
+    let create_payload = std.json.decode<CreateFileResponse>(create_body) catch {
+        e => fail .Decode { url: create_url.clone(), message: std.text.show(e) }
+    }
+
+    let upload_host: str = match try std.url.parse(create_payload.upload_url) {
+        .Ok(u) => if !u.host.is_empty() { move u.host } else { "unknown-host" },
+        .Err(_) => "unknown-host",
+    }
+    let upload_started = std.sys.Clock.now()
+    let deadline = std.u64.saturating_add(upload_started, OPENAI_FILE_BLOB_UPLOAD_TIMEOUT_NS)
+
+    for attempt in 1..(MAX_BLOB_UPLOAD_ATTEMPTS + 1) {
+        let client_req_id: str = match try std.Uuid.v4() {
+            .Ok(id) => std.text.show(id),
+            .Err(_) => "attempt-${attempt}",
+        }
+        let now = std.sys.Clock.now()
+        if now >= deadline {
+            fail .BlobUploadRequest {
+                host: upload_host.clone(),
+                elapsed_ms: (now - upload_started) / 1000000u64,
+                error_kind: "timeout",
+                azure_client_request_id: move client_req_id,
+                message: "timeout",
+            }
+        }
+        let contents = match read_contents() {
+            .Ok(bytes) => move bytes,
+            .Err(io) => fail .ReadContents(move io),
+        }
+        let rem_ns = deadline - std.sys.Clock.now()
+        let put_req = @codex-http-client@.transport.Request.new("PUT", create_payload.upload_url)
+        put_req.timeout_ns = .Some(rem_ns)
+        insert_header(mut put_req.headers, "x-ms-blob-type", "BlockBlob")
+        insert_header(mut put_req.headers, "x-ms-client-request-id", client_req_id)
+        insert_header(mut put_req.headers, "content-length", std.text.show(file_size_bytes))
+        if create_payload.upload_headers is .Some(extra) {
+            for k in extra.keys_view() {
+                if extra.get_view(k) is .Some(v) {
+                    insert_header(mut put_req.headers, k, v)
+                }
+            }
+        }
+        put_req.body = @codex-http-client@.request_body.raw(move contents)
+        let put_res = try @codex-http-client@.transport.HttpTransport.execute(move put_req)
+        match move put_res {
+            .Ok(_) => break,
+            .Err(terr) => {
+                let server_delay_ms: Option<u64> = .None
+                let retryable = false
+                let err_to_return: OpenAiFileError = match move terr {
+                    .Http { status, headers, .. } => {
+                        let st = status.to_u16()
+                        let az_req_id = match headers {
+                            .Some(h) => h.ms_request_id() ?? "missing",
+                            .None => "missing",
+                        }
+                        let az_err_code = match headers {
+                            .Some(h) => codex_headers_get_str(h, "x-ms-error-code") ?? "missing",
+                            .None => "missing",
+                        }
+                        if headers is .Some(h) { server_delay_ms = blob_retry_after_ms(h) }
+                        retryable = st == 502 || st == 503 || st == 504
+                        .BlobUploadStatus {
+                            host: upload_host.clone(),
+                            status: st,
+                            azure_client_request_id: client_req_id.clone(),
+                            azure_request_id: move az_req_id,
+                            azure_error_code: move az_err_code,
+                        }
+                    },
+                    other => {
+                        let kind: str = match other {
+                            .Timeout => "timeout",
+                            .Connection(_) => "connect",
+                            .Network(_) => "request",
+                            _ => "other",
+                        }
+                        retryable = other is .Timeout || other is .Connection(_) || other is .Network(_)
+                        .BlobUploadRequest {
+                            host: upload_host.clone(),
+                            elapsed_ms: (std.sys.Clock.now() - upload_started) / 1000000u64,
+                            error_kind: kind,
+                            azure_client_request_id: client_req_id.clone(),
+                            message: other.summary(),
+                        }
+                    },
+                }
+                let delay_ms = server_delay_ms ?? @codex-client@.jittered_backoff(125, attempt)
+                let delay_ns = delay_ms * 1000000u64
+                let left_ns = if deadline > std.sys.Clock.now() { deadline - std.sys.Clock.now() } else { 0u64 }
+                if !retryable || attempt >= MAX_BLOB_UPLOAD_ATTEMPTS || delay_ns >= left_ns {
+                    fail move err_to_return
+                }
+                let _ = pause_retry_ns(delay_ns)
+            },
+        }
+    }
+
+    let finalize_url = "${root}/files/${create_payload.file_id}/uploaded"
+    let finalize_obj = std.json.object()
+    if create_payload.pdf_c2pa_reservation {
+        finalize_obj.push("pdf_c2pa_create_request", create_val)
+    }
+    let finalize_val = std.json.ObjectBuilder.finish(move finalize_obj)
+    let finalize_started = std.sys.Clock.now()
+
+    loop {
+        let f_hdrs = AuthProvider.apply_auth_headers([]) catch { e => fail .Auth(move e) }
+        let f_req = @codex-http-client@.transport.Request.new("POST", finalize_url)
+        f_req.headers = move f_hdrs
+        f_req.timeout_ns = .Some(OPENAI_FILE_REQUEST_TIMEOUT_NS)
+        f_req.body = @codex-http-client@.request_body.encode(finalize_val)
+        let f_resp = @codex-http-client@.transport.HttpTransport.execute(move f_req) catch {
+            err => match move err {
+                .Http { status, body, .. } => fail .UnexpectedStatus {
+                    url: finalize_url.clone(),
+                    status: status.to_u16(),
+                    body: body ?? "",
+                },
+                other => fail .Request { url: finalize_url.clone(), message: other.summary() },
+            }
+        }
+        let f_body = std.text.from_utf8_slice(f_resp.body.view_of()) catch {
+            e => fail .Decode { url: finalize_url.clone(), message: std.text.show(e) }
+        }
+        let f_payload = std.json.decode<DownloadLinkResponse>(f_body) catch {
+            e => fail .Decode { url: finalize_url.clone(), message: std.text.show(e) }
+        }
+        match f_payload.status {
+            "success" => {
+                let .Some(dl_url) = move f_payload.download_url else {
+                    fail .UploadFailed { file_id: create_payload.file_id.clone(), message: "missing download_url" }
+                }
+                return UploadedOpenAiFile {
+                    file_id: create_payload.file_id.clone(),
+                    uri: openai_file_uri(create_payload.file_id),
+                    download_url: move dl_url,
+                    file_name: f_payload.file_name ?? file_name.clone(),
+                    file_size_bytes: f_payload.file_size_bytes ?? file_size_bytes,
+                    mime_type: f_payload.mime_type.clone(),
+                }
+            },
+            "retry" => {
+                if std.sys.Clock.now() - finalize_started >= OPENAI_FILE_FINALIZE_TIMEOUT_NS {
+                    fail .UploadNotReady { file_id: create_payload.file_id.clone() }
+                }
+                let _ = pause_retry_ns(OPENAI_FILE_FINALIZE_RETRY_DELAY_NS)
+            },
+            _ => fail .UploadFailed {
+                file_id: create_payload.file_id.clone(),
+                message: f_payload.error_message ?? "upload finalization returned an error",
+            },
+        }
+    }
+}

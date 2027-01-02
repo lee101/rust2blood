@@ -1,0 +1,72 @@
+
+// Native call evidence stays intact for backend decryption.
+// Delivery and budgeting include the same evidence-only paired output.
+
+pub fn ComposedContext.pending_tool_call(ctx: ComposedContext) -> Option<@codex-protocol@.ResponseItem> {
+    if ctx.planned_call() is .Some(pair) {
+        return .Some(pair.1)
+    }
+    .None
+}
+
+priv fn ComposedContext.planned_call(ctx: ComposedContext) -> Option<(u64, @codex-protocol@.ResponseItem)> {
+    for i in 0..ctx.sections.len() {
+        if ctx.sections[i].id == "planned_action" {
+            if ctx.sections[i].delivery is .Message(msg) {
+                if msg.content.item is .FunctionCall { .. } {
+                    return .Some((i, msg.content.item.clone()))
+                }
+            }
+        }
+    }
+    .None
+}
+
+pub fn ComposedContext.frame_native_agent_action(mut ctx: ComposedContext) {
+    let .Some(pair) = ctx.planned_call() else { return }
+    let index = pair.0
+    let .FunctionCall { name, .. } = pair.1 else { return }
+    let description = if name == "send_message" {
+        "The following send_message call would send a message to another agent in this task."
+    } else {
+        "The following native agent call is awaiting approval."
+    }
+    let header_idx = ctx.planned_action_content_index()
+    let .Some(h_idx) = header_idx else { return }
+    ctx.sections[h_idx].delivery = .UserContent([
+        Budgeted.protected(SectionContent.from_str(
+            "${APPROVAL_REQUEST_START}${description} ${NATIVE_AGENT_EVIDENCE}"
+        )),
+    ])
+    let _ = try ctx.sections.insert(index + 1, SectionOutput {
+        id: "planned_action",
+        delivery: .UserContent([
+            Budgeted.protected(SectionContent.from_str(
+                ">>> APPROVAL REQUEST END\nJudge only the call in this last request. Apply the user's restrictions to this call."
+            )),
+        ]),
+    })
+}
+
+priv fn evidence_output(item: @codex-protocol@.ResponseItem) -> Option<@codex-protocol@.ResponseItem> {
+    let .FunctionCall { call_id, .. } = item else { return .None }
+    .Some(@codex-protocol@.ResponseItem.FunctionCallOutput {
+        id: .None,
+        call_id: .Some(call_id.clone()),
+        name: .None,
+        ns: .None,
+        output: @codex-protocol@.FunctionCallOutputPayload.from_text(
+            "This call is review evidence, not a request to execute it. This is not its execution result."
+        ),
+        internal_chat_message_metadata_passthrough: .None,
+    })
+}
+
+priv fn native_call_estimate_tokens(item: @codex-protocol@.ResponseItem) -> u64 {
+    let base = estimate_input_tokens(item)
+    let extra = match evidence_output(item) {
+        .Some(out) => estimate_input_tokens(out),
+        .None => 0u64,
+    }
+    std.u64.saturating_add(base, extra)
+}

@@ -1,0 +1,632 @@
+// Command safety classification for POSIX and Windows (PowerShell / CMD / GUI).
+
+@derive(std.Eq, Copy)
+pub enum DangerousCommandPlatform {
+    Posix,
+    Windows,
+}
+
+pub fn DangerousCommandPlatform.host() -> DangerousCommandPlatform {
+    .Posix
+}
+
+@derive(std.Eq, Copy)
+pub enum DangerousCommandMatch {
+    ForcedRm,
+    Other,
+}
+
+priv const MAX_DANGEROUS_COMMAND_WRAPPER_DEPTH: u64 = 8
+
+pub fn dangerous_command_match(command: [str]) -> Option<DangerousCommandMatch> {
+    dangerous_command_match_for_platform(command, DangerousCommandPlatform.host())
+}
+
+pub fn dangerous_command_match_for_platform(
+    command: [str],
+    platform: DangerousCommandPlatform,
+) -> Option<DangerousCommandMatch> {
+    dangerous_command_match_with_depth(command, 0, platform)
+}
+
+priv fn dangerous_command_match_with_depth(
+    command: [str],
+    wrapper_depth: u64,
+    platform: DangerousCommandPlatform,
+) -> Option<DangerousCommandMatch> {
+    if wrapper_depth > MAX_DANGEROUS_COMMAND_WRAPPER_DEPTH {
+        return .Some(.Other)
+    }
+
+    if dangerous_command_match_for_exec(command, wrapper_depth, platform) is .Some(m) {
+        return .Some(m)
+    }
+
+    if parse_shell_lc_literal_commands(command) is .Some(commands) {
+        for i in 0..commands.len() {
+            if dangerous_command_match_with_depth(commands[i].view_of(), wrapper_depth + 1, platform) is .Some(m) {
+                return .Some(m)
+            }
+        }
+    }
+
+    if platform == .Windows && is_dangerous_command_windows(command) {
+        return .Some(.Other)
+    }
+
+    .None
+}
+
+pub fn dangerous_powershell_words_match(
+    command: [str],
+    platform: DangerousCommandPlatform,
+) -> Option<DangerousCommandMatch> {
+    if platform == .Windows && is_dangerous_powershell(command) {
+        .Some(.Other)
+    } else {
+        .None
+    }
+}
+
+pub fn dangerous_powershell_literal_words_match(command: [str]) -> Option<DangerousCommandMatch> {
+    if is_dangerous_powershell_literal_words(command) {
+        .Some(.Other)
+    } else {
+        .None
+    }
+}
+
+priv fn rsplit_last_slash(raw: str, include_backslash: bool) -> Option<str> {
+    let i = raw.len()
+    while i > 0 {
+        let b = raw.byte(i - 1)
+        if b == 47 || (include_backslash && b == 92) {
+            break
+        }
+        i -= 1
+    }
+    let tail = raw[i..raw.len()]
+    if tail.is_empty() { .None } else { .Some(tail.clone()) }
+}
+
+priv fn executable_name_lookup_key(raw: str, platform: DangerousCommandPlatform) -> Option<str> {
+    match platform {
+        .Posix => rsplit_last_slash(raw, false),
+        .Windows => {
+            let .Some(raw_name) = rsplit_last_slash(raw, true) else { return .None }
+            let name = raw_name
+            if name.len() >= 2 && is_ascii_alpha(name.byte(0)) && name.byte(1) == 58 {
+                name = name[2..name.len()].clone()
+            }
+            let lc = to_ascii_lowercase(name)
+            let suffixes: [str; 4] = [".exe", ".cmd", ".bat", ".com"]
+            for s in suffixes {
+                if lc.ends_with(s) {
+                    return .Some(lc[0..(lc.len() - s.len())].clone())
+                }
+            }
+            if lc.is_empty() { .None } else { .Some(move lc) }
+        },
+    }
+}
+
+priv fn dangerous_command_match_for_exec(
+    command: [str],
+    wrapper_depth: u64,
+    platform: DangerousCommandPlatform,
+) -> Option<DangerousCommandMatch> {
+    if command.len == 0 { return .None }
+    let .Some(cmd0) = executable_name_lookup_key(command[0], platform) else { return .None }
+    let rest = command[1..command.len]
+    match cmd0 {
+        "rm" => if rm_args_include_force_option(rest) { .Some(.ForcedRm) } else { .None },
+        "sudo" => dangerous_command_match_with_depth(rest, wrapper_depth + 1, platform),
+        "env" => dangerous_command_match_for_env(command, wrapper_depth, platform),
+        "trap" => dangerous_command_match_for_trap(command, wrapper_depth, platform),
+        _ => .None,
+    }
+}
+
+priv fn dangerous_command_match_for_env(
+    command: [str],
+    wrapper_depth: u64,
+    platform: DangerousCommandPlatform,
+) -> Option<DangerousCommandMatch> {
+    let idx: u64 = 1
+    while idx < command.len {
+        let arg = command[idx]
+        if arg == "--" {
+            idx += 1
+            break
+        }
+        if arg == "-i" || arg == "--ignore-environment" {
+            idx += 1
+            continue
+        }
+        let is_assign = match try arg.find("=") {
+            .Ok(eq) => eq > 0 && arg.byte(0) != 45,
+            .Err(_) => false,
+        }
+        if is_assign {
+            idx += 1
+            continue
+        }
+        break
+    }
+    dangerous_command_match_with_depth(command[idx..command.len], wrapper_depth + 1, platform)
+}
+
+priv fn dangerous_command_match_for_trap(
+    command: [str],
+    wrapper_depth: u64,
+    platform: DangerousCommandPlatform,
+) -> Option<DangerousCommandMatch> {
+    let action_idx: u64 = 1
+    if action_idx < command.len && command[action_idx] == "--" {
+        action_idx += 1
+    }
+    if action_idx >= command.len { return .None }
+    let action = command[action_idx]
+    if action.starts_with("-") { return .None }
+    let shell_cmd: [str; 3] = ["sh", "-c", action.clone()]
+    dangerous_command_match_with_depth(shell_cmd, wrapper_depth + 1, platform)
+}
+
+priv fn rm_args_include_force_option(args: [str]) -> bool {
+    for arg in args {
+        if arg == "--" { break }
+        if arg == "--force" { return true }
+        if arg.len() >= 2 && arg.byte(0) == 45 && arg.byte(1) != 45 {
+            let flags = arg[1..arg.len()]
+            if flags.contains("f") { return true }
+        }
+    }
+    false
+}
+
+// --- Windows dangerous commands (windows_dangerous_commands.rs) ---
+
+pub fn is_dangerous_command_windows(command: [str]) -> bool {
+    if is_dangerous_powershell(command) { return true }
+    if is_dangerous_cmd(command) { return true }
+    is_direct_gui_launch(command)
+}
+
+priv fn is_dangerous_powershell(command: [str]) -> bool {
+    if command.len == 0 { return false }
+    let exe = command[0]
+    let rest = command[1..command.len]
+    if !win_is_powershell_executable(exe) { return false }
+    let .Some(parsed) = parse_powershell_invocation(rest) else { return false }
+
+    if parsed.script is .Some(script) {
+        if try_parse_powershell_commands(script) is .Some(commands) {
+            if powershell_commands_are_independent(script, commands.view_of()) {
+                for i in 0..commands.len() {
+                    if is_dangerous_powershell_literal_words(commands[i].view_of()) {
+                        return true
+                    }
+                }
+                return false
+            }
+        }
+    }
+    is_dangerous_powershell_words(parsed.tokens.view_of())
+}
+
+pub fn powershell_commands_are_independent(script: str, commands: [Vec<str>]) -> bool {
+    if script.contains("|") { return false }
+    for cmd in commands {
+        if cmd.len() > 0 {
+            if win_executable_basename(cmd[0]) is .Some(base) {
+                match base {
+                    "set-alias" | "sal" | "new-alias" | "nal"
+                    | "set-item" | "si" | "new-item" | "ni" => return false,
+                    _ => {},
+                }
+            }
+        }
+        for i in 1..cmd.len() {
+            let w = to_ascii_lowercase(cmd[i])
+            if w.contains("start-process")
+                || w.contains("invoke-item")
+                || w.contains("shellexecute")
+                || w.contains("shell.application")
+            {
+                return false
+            }
+        }
+    }
+    true
+}
+
+@derive(std.Eq, Copy)
+priv enum PowerShellCommandKind {
+    Opaque,
+    IndependentLiteral,
+}
+
+priv fn is_dangerous_powershell_words(words: [str]) -> bool {
+    classify_powershell_words(words, .Opaque)
+}
+
+priv fn is_dangerous_powershell_literal_words(words: [str]) -> bool {
+    let is_wrapper = if words.len > 0 {
+        let w0 = words[0]
+        if win_is_powershell_executable(w0) {
+            true
+        } else {
+            match win_executable_basename(w0) {
+                .Some("cmd") | .Some("cmd.exe") | .Some("wt") | .Some("wt.exe") => true,
+                _ => false,
+            }
+        }
+    } else { false }
+    let kind = if is_wrapper { PowerShellCommandKind.Opaque } else { PowerShellCommandKind.IndependentLiteral }
+    classify_powershell_words(words, kind)
+}
+
+priv fn trim_quotes_and_lower(s: str) -> str {
+    let start: u64 = 0
+    let end = s.len()
+    while start < end && s.byte(start) == 39 { start += 1 }
+    while end > start && s.byte(end - 1) == 39 { end -= 1 }
+    while start < end && s.byte(start) == 34 { start += 1 }
+    while end > start && s.byte(end - 1) == 34 { end -= 1 }
+    to_ascii_lowercase(s[start..end].clone())
+}
+
+priv fn classify_powershell_words(words: [str], kind: PowerShellCommandKind) -> bool {
+    let tokens_lc = Vec.with_capacity<str>(words.len)
+    for w in words {
+        tokens_lc.push(trim_quotes_and_lower(w))
+    }
+    let has_url = args_have_url(words)
+
+    if has_url {
+        for i in 0..tokens_lc.len() {
+            let t = tokens_lc[i]
+            let is_start_alias = t == "start-process" || t == "start" || t == "saps"
+                || t == "invoke-item" || t == "ii"
+            if ((i == 0 || kind == .Opaque) && is_start_alias)
+                || t.contains("start-process")
+                || t.contains("invoke-item")
+            {
+                return true
+            }
+            if t.contains("shellexecute") || t.contains("shell.application") {
+                return true
+            }
+        }
+    }
+
+    if !tokens_lc.is_empty() && has_url {
+        let first = tokens_lc[0]
+        if first == "rundll32" {
+            for t in tokens_lc.view_of() {
+                if t.contains("url.dll,fileprotocolhandler") { return true }
+            }
+        }
+        if first == "mshta" { return true }
+        if win_is_browser_executable(first) { return true }
+        if first == "explorer" || first == "explorer.exe" { return true }
+    }
+
+    has_force_delete_cmdlet(tokens_lc.view_of())
+}
+
+priv fn is_dangerous_cmd(command: [str]) -> bool {
+    if command.len == 0 { return false }
+    let .Some(base) = win_executable_basename(command[0]) else { return false }
+    if base != "cmd" && base != "cmd.exe" { return false }
+    let rest = command[1..command.len]
+    let idx: u64 = 0
+    while idx < rest.len {
+        let lower = to_ascii_lowercase(rest[idx])
+        if lower == "/c" || lower == "/r" || lower == "-c" {
+            idx += 1
+            break
+        }
+        if lower.starts_with("/") {
+            idx += 1
+            continue
+        }
+        return false
+    }
+    if idx >= rest.len { return false }
+    let remaining = rest[idx..rest.len]
+    let cmd_tokens: Vec<str> = if remaining.len == 1 {
+        shlex_split(remaining[0]) ?? [remaining[0].clone()]
+    } else {
+        let v = Vec.with_capacity<str>(remaining.len)
+        for r in remaining { v.push(r.clone()) }
+        move v
+    }
+
+    let tokens = Vec.new<str>()
+    for tok in cmd_tokens.view_of() {
+        let parts = split_embedded_cmd_operators(tok)
+        for p in move parts {
+            tokens.push(move p)
+        }
+    }
+
+    // Split on &, &&, |, ||
+    let seg_start: u64 = 0
+    let pos: u64 = 0
+    while pos <= tokens.len() {
+        let is_sep = pos == tokens.len()
+            || tokens[pos] == "&" || tokens[pos] == "&&"
+            || tokens[pos] == "|" || tokens[pos] == "||"
+        if is_sep {
+            if pos > seg_start {
+                let seg = tokens.view_of()[seg_start..pos]
+                if is_dangerous_cmd_segment(seg) { return true }
+            }
+            seg_start = pos + 1
+        }
+        pos += 1
+    }
+    false
+}
+
+priv fn is_dangerous_cmd_segment(seg: [str]) -> bool {
+    if seg.len == 0 { return false }
+    let cmd = seg[0]
+    if eq_ignore_ascii_case(cmd, "start") && args_have_url(seg) {
+        return true
+    }
+    if (eq_ignore_ascii_case(cmd, "del") || eq_ignore_ascii_case(cmd, "erase"))
+        && has_flag_ci(seg, "/f")
+    {
+        return true
+    }
+    if (eq_ignore_ascii_case(cmd, "rd") || eq_ignore_ascii_case(cmd, "rmdir"))
+        && has_flag_ci(seg, "/s") && has_flag_ci(seg, "/q")
+    {
+        return true
+    }
+    false
+}
+
+priv fn has_flag_ci(args: [str], flag: str) -> bool {
+    for a in args {
+        if eq_ignore_ascii_case(a, flag) { return true }
+    }
+    false
+}
+
+priv fn is_direct_gui_launch(command: [str]) -> bool {
+    if command.len == 0 { return false }
+    let .Some(base) = win_executable_basename(command[0]) else { return false }
+    let rest = command[1..command.len]
+    if (base == "explorer" || base == "explorer.exe") && args_have_url(rest) { return true }
+    if (base == "mshta" || base == "mshta.exe") && args_have_url(rest) { return true }
+    if (base == "rundll32" || base == "rundll32.exe") && args_have_url(rest) {
+        for t in rest {
+            if to_ascii_lowercase(t).contains("url.dll,fileprotocolhandler") { return true }
+        }
+    }
+    if win_is_browser_executable(base) && args_have_url(rest) { return true }
+    false
+}
+
+priv fn split_embedded_cmd_operators(token: str) -> Vec<str> {
+    let parts = Vec.new<str>()
+    let start: u64 = 0
+    let i: u64 = 0
+    let len = token.len()
+    while i < len {
+        let b = token.byte(i)
+        if b == 38 || b == 124 {
+            if i > start {
+                let piece = token[start..i]
+                if !piece.trim().is_empty() { parts.push(piece.clone()) }
+            }
+            let op_len: u64 = if i + 1 < len && token.byte(i + 1) == b { 2 } else { 1 }
+            parts.push(token[i..(i + op_len)].clone())
+            i += op_len
+            start = i
+        } else {
+            i += 1
+        }
+    }
+    if start < len {
+        let tail = token[start..len]
+        if !tail.trim().is_empty() { parts.push(tail.clone()) }
+    }
+    move parts
+}
+
+priv fn is_seg_sep(b: u8) -> bool {
+    b == 59 || b == 124 || b == 38 || b == 10 || b == 13 || b == 9
+}
+
+priv fn is_soft_sep(b: u8) -> bool {
+    b == 123 || b == 125 || b == 40 || b == 41 || b == 91 || b == 93 || b == 44 || b == 59
+}
+
+priv fn is_delete_cmdlet(s: str) -> bool {
+    eq_ignore_ascii_case(s, "remove-item")
+        || eq_ignore_ascii_case(s, "ri")
+        || eq_ignore_ascii_case(s, "rm")
+        || eq_ignore_ascii_case(s, "del")
+        || eq_ignore_ascii_case(s, "erase")
+        || eq_ignore_ascii_case(s, "rd")
+        || eq_ignore_ascii_case(s, "rmdir")
+}
+
+priv fn has_force_delete_cmdlet(tokens: [str]) -> bool {
+    let segments = Vec.new<Vec<str>>()
+    segments.push(Vec.new())
+    for tok in tokens {
+        let start: u64 = 0
+        for i in 0..tok.len() {
+            if is_seg_sep(tok.byte(i)) {
+                let piece = tok[start..i].trim()
+                if !piece.is_empty() {
+                    segments[segments.len() - 1].push(piece.clone())
+                }
+                if !segments[segments.len() - 1].is_empty() {
+                    segments.push(Vec.new())
+                }
+                start = i + 1
+            }
+        }
+        let tail = tok[start..tok.len()].trim()
+        if !tail.is_empty() {
+            segments[segments.len() - 1].push(tail.clone())
+        }
+    }
+
+    for seg in segments.view_of() {
+        let has_delete = false
+        let has_force = false
+        for tok in seg.view_of() {
+            let start: u64 = 0
+            for i in 0..=tok.len() {
+                let at_end = i == tok.len()
+                if at_end || is_soft_sep(tok.byte(i)) {
+                    let atom = tok[start..i].trim()
+                    if !atom.is_empty() {
+                        if is_delete_cmdlet(atom) { has_delete = true }
+                        if eq_ignore_ascii_case(atom, "-force")
+                            || (atom.len() >= 7 && eq_ignore_ascii_case(atom[0..7], "-force:"))
+                        {
+                            has_force = true
+                        }
+                    }
+                    start = i + 1
+                }
+            }
+        }
+        if has_delete && has_force { return true }
+    }
+    false
+}
+
+priv fn args_have_url(args: [str]) -> bool {
+    for arg in args {
+        if looks_like_url(arg) { return true }
+    }
+    false
+}
+
+priv fn looks_like_url(token: str) -> bool {
+    let lc = to_ascii_lowercase(token)
+    let start_idx: u64 = match try lc.find("https://") {
+        .Ok(i) => i,
+        .Err(_) => match try lc.find("http://") {
+            .Ok(i) => i,
+            .Err(_) => 0,
+        },
+    }
+    let urlish = token[start_idx..token.len()]
+    // Match `^[ "'\(\s]*([^\s"'\);]+)[\s;\)]*$`
+    let s: u64 = 0
+    while s < urlish.len() {
+        let (ws, clen) = is_unicode_ws_at(urlish, s)
+        if ws { s += clen; continue }
+        let b = urlish.byte(s)
+        if b == 34 || b == 39 || b == 40 { s += 1; continue }
+        break
+    }
+    let e = urlish.len()
+    while e > s {
+        let b = urlish.byte(e - 1)
+        if b == 32 || b == 9 || b == 10 || b == 13 || b == 59 || b == 41 || b == 39 || b == 34 {
+            e -= 1
+            continue
+        }
+        break
+    }
+    // Re-check strict regex: middle group has no ws, ", ', ), ;
+    let mid_end = s
+    while mid_end < urlish.len() {
+        let (ws, _) = is_unicode_ws_at(urlish, mid_end)
+        if ws { break }
+        let b = urlish.byte(mid_end)
+        if b == 34 || b == 39 || b == 41 || b == 59 { break }
+        mid_end += 1
+    }
+    // Verify remainder after mid_end is only ws, ;, )
+    let tail_ok = true
+    let k = mid_end
+    while k < urlish.len() {
+        let (ws, clen) = is_unicode_ws_at(urlish, k)
+        if ws { k += clen; continue }
+        let b = urlish.byte(k)
+        if b == 59 || b == 41 { k += 1; continue }
+        tail_ok = false
+        break
+    }
+    let candidate = if tail_ok && mid_end > s {
+        urlish[s..mid_end]
+    } else {
+        urlish
+    }
+    let _ = e
+    let parsed = std.url.parse(candidate) catch { _ => return false }
+    parsed.scheme == "http" || parsed.scheme == "https"
+}
+
+priv fn win_executable_basename(exe: str) -> Option<str> {
+    let .Some(raw_name) = rsplit_last_slash(exe, true) else { return .None }
+    let name = raw_name
+    if name.len() >= 2 && is_ascii_alpha(name.byte(0)) && name.byte(1) == 58 {
+        name = name[2..name.len()].clone()
+    }
+    if name.is_empty() { .None } else { .Some(to_ascii_lowercase(name)) }
+}
+
+priv fn win_is_powershell_executable(exe: str) -> bool {
+    match win_executable_basename(exe) {
+        .Some("powershell") | .Some("powershell.exe") | .Some("pwsh") | .Some("pwsh.exe") => true,
+        _ => false,
+    }
+}
+
+priv fn win_is_browser_executable(name: str) -> bool {
+    match name {
+        "chrome" | "chrome.exe" | "msedge" | "msedge.exe"
+        | "firefox" | "firefox.exe" | "iexplore" | "iexplore.exe" => true,
+        _ => false,
+    }
+}
+
+priv struct ParsedPowershell {
+    tokens: Vec<str>
+    script: Option<str>
+}
+
+priv fn parse_powershell_invocation(args: [str]) -> Option<ParsedPowershell> {
+    if args.len == 0 { return .None }
+    let idx: u64 = 0
+    while idx < args.len {
+        let arg = args[idx]
+        let lower = to_ascii_lowercase(arg)
+        if lower == "-command" || lower == "/command" || lower == "-c" {
+            if idx + 1 >= args.len || idx + 2 != args.len { return .None }
+            let script = args[idx + 1]
+            let .Some(tokens) = shlex_split(script) else { return .None }
+            return .Some(ParsedPowershell { tokens: move tokens, script: .Some(script.clone()) })
+        }
+        if lower.starts_with("-command:") || lower.starts_with("/command:") {
+            if idx + 1 != args.len { return .None }
+            let colon = arg.find(":") catch { _ => return .None }
+            let script = arg[(colon + 1)..arg.len()]
+            let .Some(tokens) = shlex_split(script) else { return .None }
+            return .Some(ParsedPowershell { tokens: move tokens, script: .Some(script.clone()) })
+        }
+        if lower == "-nologo" || lower == "-noprofile" || lower == "-noninteractive"
+            || lower == "-mta" || lower == "-sta" || lower.starts_with("-")
+        {
+            idx += 1
+            continue
+        }
+        let rest = Vec.with_capacity<str>(args.len - idx)
+        for j in idx..args.len { rest.push(args[j].clone()) }
+        return .Some(ParsedPowershell { tokens: move rest, script: .None })
+    }
+    .None
+}

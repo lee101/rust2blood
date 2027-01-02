@@ -1,0 +1,183 @@
+namespace codex_tcp_tunnel
+
+priv layer TestEnv(vars: Map<str, str>): std.sys.Env {
+    fn var(name: str) -> Option<str> {
+        if vars.get_view(name) is .Some(v) { .Some(v.to_owned()) } else { .None }
+    }
+    fn var_bytes(name: str) -> Option<std.bytes.Bytes> {
+        let .Some(v) = vars.get_view(name) else { return .None }
+        let b = std.bytes.Bytes.new()
+        b.push_str(v.to_owned())
+        .Some(move b)
+    }
+    fn vars_bytes() -> Vec<std.sys.EnvEntryBytes> { [] }
+    fn arg(_i: u64) -> Option<str> { .None }
+    fn arg_bytes(_i: u64) -> Option<std.bytes.Bytes> { .None }
+    fn hostname() -> str fails { std.sys.IoError } { "test" }
+}
+
+test "cli parses oauth and legacy args and enforces clap constraints" {
+    let oauth = Args.parse(["tcp-tunnel", "--environment-id", "ccarenv_test", "--port", "2222"])?
+    assert oauth.proxy_url == PUBLIC_GATEWAY
+    assert oauth.environment_id == .Some("ccarenv_test")
+    assert oauth.port == .Some(2222u16)
+    assert oauth.transport == .Auto
+
+    let (target, headers) = oauth.ssh_destination()?
+    let req = target.build_request(headers, oauth_bearer("fixture==")?)
+    assert req.method == "CONNECT"
+    assert req.authority == "codex-portals.api.openai.com:443"
+    assert req.header("x-portals-auth-mode") == .Some("oauth")
+    assert req.header("x-portals-environment-id") == .Some("ccarenv_test")
+    assert req.header("x-portals-port") == .Some("2222")
+    assert req.header("authorization") == .Some("Bearer fixture==")
+    assert req.is_header_sensitive("authorization")
+
+    let legacy = Args.parse(["tcp-tunnel", "--token-file", "/private/token", "--target", "10.0.0.1:22"])?
+    let (ltarget, lheaders) = legacy.ssh_destination()?
+    assert ltarget.authority == "10.0.0.1:22"
+    assert lheaders.is_empty()
+
+    // Inline flag=value syntax
+    let inline = Args.parse(["tcp-tunnel", "--environment-id=env_inline", "--transport=websocket"])?
+    assert inline.environment_id == .Some("env_inline")
+    assert inline.transport == .Websocket
+
+    // Constraint rejections
+    assert (try Args.parse(["tcp-tunnel"])).is_err()
+    assert (try Args.parse(["tcp-tunnel", "--target", "10.0.0.1:22"])).is_err()
+    assert (try Args.parse(["tcp-tunnel", "--environment-id", "env", "--target", "10.0.0.1:22", "--token-file", "/t"])).is_err()
+    assert (try Args.parse(["tcp-tunnel", "--port", "22"])).is_err()
+    assert (try Args.parse(["tcp-tunnel", "--environment-id", "env", "--port", "0"])).is_err()
+    assert (try Args.parse(["tcp-tunnel", "--environment-id", "env", "--transport", "bogus"])).is_err()
+}
+
+test "proxy target enforces trusted https origin and valid connect authority" {
+    let trusted: [str; 2] = [PUBLIC_GATEWAY, "https://[::1]:8443"]
+    let t1 = ProxyTarget.parse(PUBLIC_GATEWAY, trusted, "codex-portals.api.openai.com:443")?
+    assert t1.host == "codex-portals.api.openai.com"
+    assert t1.port == 443
+    assert t1.gateway_uri() == "https://codex-portals.api.openai.com:443/"
+
+    let t2 = ProxyTarget.parse("https://[::1]:8443/", trusted, "[::1]:22")?
+    assert t2.host == "::1"
+    assert t2.port == 8443
+    assert t2.gateway_uri() == "https://[::1]:8443/"
+
+    assert (try ProxyTarget.parse("http://codex-portals.api.openai.com", trusted, "10.0.0.1:22")).is_err()
+    assert (try ProxyTarget.parse("https://user@codex-portals.api.openai.com", trusted, "10.0.0.1:22")).is_err()
+    assert (try ProxyTarget.parse("https://codex-portals.api.openai.com/extra", trusted, "10.0.0.1:22")).is_err()
+    assert (try ProxyTarget.parse("https://codex-portals.api.openai.com?a=1", trusted, "10.0.0.1:22")).is_err()
+    assert (try ProxyTarget.parse("https://codex-portals.api.openai.com.attacker.net", trusted, "10.0.0.1:22")).is_err()
+    assert (try ProxyTarget.parse("https://codex-portals.api.openai.com:4443", trusted, "10.0.0.1:22")).is_err()
+    assert (try ProxyTarget.parse(PUBLIC_GATEWAY, trusted, "user@10.0.0.1:22")).is_err()
+    assert (try ProxyTarget.parse(PUBLIC_GATEWAY, trusted, "10.0.0.1:0")).is_err()
+    assert (try ProxyTarget.parse(PUBLIC_GATEWAY, trusted, "10.0.0.1")).is_err()
+}
+
+test "oauth bearer rejects invalid tokens and safe_tunnel_error sanitizes diagnostics" {
+    assert oauth_bearer("abc-123._~+/==")? == "Bearer abc-123._~+/=="
+    for bad in ["", "=", "==", "private=secret", "private\r\nvalue", "private secret", "bad\u{0}tok"] {
+        assert (try oauth_bearer(bad)).is_err()
+    }
+    let sanitized = safe_tunnel_error(.Transport("peer supplied secret"))
+    assert !sanitized.message().contains("secret")
+    assert sanitized.message() == "SSH tunnel stream failed"
+
+    let s403 = safe_tunnel_error(.Setup(.Rejected(403)))
+    assert s403.message() == "CONNECT rejected with status 403"
+    let blocked = safe_tunnel_error(.Setup(.ConnectBlocked(405)))
+    assert blocked == .Setup(.Rejected(405))
+    assert blocked.message() == "CONNECT rejected with status 405"
+    assert safe_tunnel_error(.Setup(.Timeout)).message() == "SSH tunnel setup timed out"
+    assert safe_tunnel_error(.Setup(.UpgradeRejected(302))).message() == "WebSocket upgrade rejected with status 302"
+}
+
+test "connect_rejection classifies intermediary blocks vs admission denials" {
+    assert SetupError.connect_rejection(405, .None) == .ConnectBlocked(405)
+    assert SetupError.connect_rejection(501, .None) == .ConnectBlocked(501)
+    assert SetupError.connect_rejection(403, .Some("Zscaler/6.2")) == .ConnectBlocked(403)
+    assert SetupError.connect_rejection(403, .Some("envoy")) == .Rejected(403)
+    assert SetupError.connect_rejection(403, .None) == .Rejected(403)
+    assert SetupError.connect_rejection(401, .Some("Zscaler/6.2")) == .Rejected(401)
+}
+
+test "transport mode selection and native oauth detection" {
+    let legacy_ws = Args.parse(["tcp-tunnel", "--target", "10.0.0.1:22", "--token-file", "/tmp/t", "--transport", "websocket"])?
+    assert (try select_transport_mode(legacy_ws)).is_err()
+
+    let legacy_auto = Args.parse(["tcp-tunnel", "--target", "10.0.0.1:22", "--token-file", "/tmp/t"])?
+    assert select_transport_mode(legacy_auto)? == .Connect
+
+    let oauth_ws = Args.parse(["tcp-tunnel", "--environment-id", "env_1", "--transport", "websocket"])?
+    assert select_transport_mode(oauth_ws)? == .Websocket
+
+    let (t, h) = oauth_ws.ssh_destination()?
+    assert is_native_oauth(t.build_request(h, "Bearer tok"))
+    assert !is_native_oauth(t.build_request([], "Bearer tok"))
+}
+
+test "system proxy resolution respects HTTPS_PROXY and NO_PROXY" {
+    let target = ProxyTarget { host: "codex-portals.api.openai.com", port: 443, authority: "codex-portals.api.openai.com:443" }
+    let env = Map.new<str, str>()
+    env.insert("HTTPS_PROXY", "http://user:pass@127.0.0.1:8080")
+    provide { TestEnv(env) } {
+        let .Some(proxy) = system_proxy(target)? else { assert false; return }
+        assert proxy.host == "127.0.0.1" && proxy.port == 8080 && !proxy.secure
+        let .Some(auth) = proxy.auth else { assert false; return }
+        assert auth.user == "user" && auth.password == "pass"
+    }
+    env.insert("NO_PROXY", ".openai.com")
+    provide { TestEnv(env) } {
+        assert system_proxy(target)? is .None
+    }
+    assert (try parse_proxy_endpoint("socks5://127.0.0.1:1080")).is_err()
+}
+
+test "bad origin and environment id fail before credential lookup" {
+    let token_called = false
+    provide { std.sys.Host, http.DnsLookup } {
+        for pair in [
+            (PUBLIC_GATEWAY, "bad\r\nvalue"),
+            ("https://codex-portals.api.openai.com.attacker.net", "valid"),
+            ("https://codex-portals.api.openai.com:4443", "valid"),
+        ] {
+            let args = Args.parse(["tcp-tunnel", "--environment-id", pair.1.clone(), "--proxy-url", pair.0.clone()])?
+            let res = try run_ssh_proxy(
+                args,
+                || -> Result<str, TunnelError> { token_called = true; .Ok("never") },
+                |mut _b: std.bytes.Bytes, _n: u64| -> Result<Option<u64>, TunnelError> { .Ok(.Some(0)) },
+                |_data: [u8]| -> Result<(), TunnelError> { .Ok(()) },
+                || -> Result<(), TunnelError> { .Ok(()) },
+            )
+            assert res.is_err()
+        }
+    }
+    assert !token_called
+}
+
+test "private token file enforces mode 0600 and deletes one-use file" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs } {
+        let dir = std.testing.TempDir.new()?
+        defer std.testing.TempDir.close(move dir) catch { _ => {} }
+
+        let good = std.path.join(dir.path(), "good.tok")
+        {
+            let fd = std.sys.Fs.open_mode_os(std.path.OsPath.from_str(good), .CreateNew, 384u32)?
+            defer std.sys.Fs.close_quiet(move fd)
+            std.sys.Fs.write_all(fd, b"secret_tok_123")?
+        }
+
+        let tok = read_private_token_file(good)?
+        assert tok == "secret_tok_123"
+        assert !std.sys.Fs.exists(good)?
+
+        let bad = std.path.join(dir.path(), "world.tok")
+        {
+            let fd2 = std.sys.Fs.open_mode_os(std.path.OsPath.from_str(bad), .CreateNew, 420u32)?
+            defer std.sys.Fs.close_quiet(move fd2)
+            std.sys.Fs.write_all(fd2, b"leaked")?
+        }
+        assert (try read_private_token_file(bad)).is_err()
+    }
+}

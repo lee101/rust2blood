@@ -1,0 +1,223 @@
+priv const MAX_CONCURRENT_REMOTE_LOOKUPS: u64 = 8
+
+/// Collect fetch remotes in a multi-root-friendly format: `{"origin": "https://..."}`.
+pub fn get_git_remote_urls(cwd: str) -> Option<Map<str, @codex-protocol@.SanitizedGitUrl>> needs { std.sys.Env, std.sys.Process } {
+    let .Some(probe) = run_git_command_with_timeout(["rev-parse", "--git-dir"], cwd) else {
+        return .None
+    }
+    if !exit_success(probe.status) {
+        return .None
+    }
+    get_git_remote_urls_assume_git_repo(cwd)
+}
+
+/// Collect fetch remotes without checking whether `cwd` is in a git repo.
+pub fn get_git_remote_urls_assume_git_repo(cwd: str) -> Option<Map<str, @codex-protocol@.SanitizedGitUrl>> needs { std.sys.Env, std.sys.Process } {
+    get_git_remote_urls_with_progress(cwd, |_| {})
+}
+
+/// Publishes verified fetch URLs as they become available, keeping previously resolved names.
+pub fn observe_git_remote_urls(
+    cwd: str,
+    on_update: Map<str, @codex-protocol@.SanitizedGitUrl> -> (),
+) needs { std.sys.Env, std.sys.Process } {
+    let _ = get_git_remote_urls_with_progress(cwd, on_update)
+}
+
+priv struct PendingRemote {
+    name: str
+    last_empty: bool
+}
+
+priv fn get_git_remote_urls_with_progress(
+    cwd: str,
+    publish_verified: Map<str, @codex-protocol@.SanitizedGitUrl> -> (),
+) -> Option<Map<str, @codex-protocol@.SanitizedGitUrl>> needs { std.sys.Env, std.sys.Process } {
+    let cmd = local_git_command(
+        "git",
+        ["config", "--null", "--get-regexp", "^(remote\\.|url\\.)"],
+        cwd,
+        .Disabled,
+        [],
+        ["GIT_CONFIG"],
+    )
+    let config = std.sys.run_bytes(cmd, GIT_OUTPUT_LIMIT) catch { _ => { return .None } }
+    if config.timed_out || config.spawn is .Some(_) || !exit_success(config.status) {
+        return .None
+    }
+
+    let remote_prefix = str_to_bytes_vec("remote.")
+    let url_suffix = str_to_bytes_vec(".url")
+    let url_prefix = str_to_bytes_vec("url.")
+    let insteadof_suffix = str_to_bytes_vec(".insteadof")
+
+    let configured_names = Vec.new<str>()
+    let configured_vals = Map.new<str, Vec<Vec<u8>>>()
+    let rewrite_prefixes = Vec.new<Vec<u8>>()
+
+    let start: u64 = 0
+    for i in 0..config.stdout.len() + 1 {
+        if i == config.stdout.len() || config.stdout[i] == 0u8 {
+            if i > start {
+                let entry = config.stdout[start..i]
+                let sep = bytes_find(entry, 10u8) ?? entry.len
+                let key = entry[0..sep]
+                let has_val = sep < entry.len
+                if bytes_starts_with(key, remote_prefix) && bytes_ends_with(key, url_suffix) && key.len >= remote_prefix.len() + url_suffix.len() {
+                    let name_bytes = key[remote_prefix.len()..key.len - url_suffix.len()]
+                    if (try std.text.from_utf8_slice(name_bytes)) is .Ok(raw_name) {
+                        if !has_val { return .None }
+                        let name = if raw_name.is_empty() { ".url" } else { raw_name }
+                        let val_bytes = clone_bytes_slice(entry[sep + 1..entry.len])
+                        let existing_opt: Option<Vec<Vec<u8>>> = try configured_vals.get(name)
+                        if existing_opt is .Some(existing) {
+                            let updated = existing.clone()
+                            updated.push(move val_bytes)
+                            configured_vals.insert(name, move updated)
+                        } else {
+                            configured_names.push(name.clone())
+                            let list = Vec.new<Vec<u8>>()
+                            list.push(move val_bytes)
+                            configured_vals.insert(name, move list)
+                        }
+                    }
+                } else if bytes_starts_with(key, url_prefix) && bytes_ends_with(key, insteadof_suffix) && key.len >= url_prefix.len() + insteadof_suffix.len() {
+                    if !has_val { return .None }
+                    rewrite_prefixes.push(clone_bytes_slice(entry[sep + 1..entry.len]))
+                }
+            }
+            start = i + 1
+        }
+    }
+
+    std.slice.sort_unstable(mut configured_names)
+
+    let remotes = Map.new<str, @codex-protocol@.SanitizedGitUrl>()
+    let pending_origin: Option<PendingRemote> = .None
+    let pending_known = Vec.new<PendingRemote>()
+    let pending_ambiguous = Vec.new<PendingRemote>()
+
+    for name in configured_names {
+        let vals_opt: Option<Vec<Vec<u8>>> = try configured_vals.get(name)
+        let .Some(values) = vals_opt else { continue }
+        if values.is_empty() { continue }
+        let first = values[0]
+        let has_empty = false
+        for v in values {
+            if v.is_empty() { has_empty = true; break }
+        }
+        let rewritten = false
+        for prefix in rewrite_prefixes {
+            if bytes_starts_with(first, prefix) { rewritten = true; break }
+        }
+        if has_empty || rewritten {
+            let last_empty = values[values.len() - 1].is_empty()
+            let item = PendingRemote { name: name.clone(), last_empty }
+            if name == "origin" {
+                pending_origin = .Some(move item)
+            } else if !last_empty {
+                pending_known.push(move item)
+            } else {
+                pending_ambiguous.push(move item)
+            }
+            continue
+        }
+        if (try std.text.from_utf8_slice(first)) is .Ok(raw) {
+            if !raw.contains("\n") && !raw.contains("\r") && !raw.trim().is_empty() {
+                if (try @codex-protocol@.SanitizedGitUrl.parse(raw.trim_start())) is .Ok(url) {
+                    remotes.insert(name.clone(), move url)
+                }
+            }
+        }
+    }
+
+    if !remotes.is_empty() {
+        publish_verified(remotes.clone())
+    }
+
+    let ordered_pending = Vec.new<PendingRemote>()
+    if pending_origin is .Some(o) { ordered_pending.push(move o) }
+    for p in pending_known { ordered_pending.push(p.clone()) }
+    for p in pending_ambiguous { ordered_pending.push(p.clone()) }
+
+    if !ordered_pending.is_empty() {
+        let has_any_last_empty = false
+        for p in ordered_pending {
+            if p.last_empty { has_any_last_empty = true; break }
+        }
+        let resets_empty: Option<bool> = if has_any_last_empty {
+            git_resets_empty_fetch_url(cwd)
+        } else {
+            .Some(false)
+        }
+
+        let to_resolve = Vec.new<str>()
+        let cmds = Vec.new<std.sys.Command>()
+        for p in ordered_pending {
+            if p.last_empty {
+                let .Some(resets) = resets_empty else { continue }
+                if resets { continue }
+            }
+            to_resolve.push(p.name.clone())
+            cmds.push(local_git_command("git", ["ls-remote", "--get-url", "--", p.name.clone()], cwd, .Disabled, [], []))
+        }
+
+        if !cmds.is_empty() {
+            let results = std.sys.run_capture_batch(cmds, MAX_CONCURRENT_REMOTE_LOOKUPS) catch { _ => Vec.new<std.sys.BytesOutput>() }
+            for i in 0..results.len() {
+                if i >= to_resolve.len() { break }
+                let out = results[i]
+                if out.timed_out || out.spawn is .Some(_) || !exit_success(out.status) { continue }
+                let stdout = std.text.from_utf8_slice(out.stdout) catch { _ => { continue } }
+                let lines = std.text.lines(stdout)
+                if lines.len() != 1 { continue }
+                let url_line = lines[0]
+                if url_line.contains("\r") || url_line.trim().is_empty() { continue }
+                let parsed = @codex-protocol@.SanitizedGitUrl.parse(url_line.trim_start()) catch { _ => { continue } }
+                let update = Map.new<str, @codex-protocol@.SanitizedGitUrl>()
+                update.insert(to_resolve[i].clone(), parsed.clone())
+                publish_verified(update)
+                remotes.insert(to_resolve[i].clone(), move parsed)
+            }
+        }
+    }
+
+    if remotes.is_empty() { .None } else { .Some(move remotes) }
+}
+
+priv fn git_resets_empty_fetch_url(cwd: str) -> Option<bool> needs { std.sys.Env, std.sys.Process } {
+    let null_dev = disabled_hooks_path()
+    let cmd = local_git_command(
+        "git",
+        [
+            "--git-dir",
+            null_dev.clone(),
+            "-c",
+            "remote.codex-reset-probe.url=before-reset",
+            "-c",
+            "remote.codex-reset-probe.url=",
+            "ls-remote",
+            "--get-url",
+            "--",
+            "codex-reset-probe",
+        ],
+        cwd,
+        .Disabled,
+        [
+            ("GIT_CONFIG_GLOBAL", null_dev),
+            ("GIT_CONFIG_NOSYSTEM", "1"),
+            ("GIT_CONFIG_COUNT", "0"),
+        ],
+        ["GIT_CONFIG_PARAMETERS", "GIT_COMMON_DIR", "GIT_WORK_TREE"],
+    )
+    let output = std.sys.run_bytes(cmd, GIT_OUTPUT_LIMIT) catch { _ => { return .None } }
+    if output.timed_out || output.spawn is .Some(_) || !exit_success(output.status) {
+        return .None
+    }
+    let text = std.text.from_utf8_slice(output.stdout) catch { _ => { return .None } }
+    match text.trim_end() {
+        "before-reset" => .Some(false),
+        "codex-reset-probe" => .Some(true),
+        _ => .None,
+    }
+}

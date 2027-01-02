@@ -1,0 +1,322 @@
+
+pub struct RateLimitError {
+    pub message: str
+}
+
+impl std.Show for RateLimitError {
+    fn show(err: Self, mut out: str) {
+        out.push(err.message)
+    }
+}
+
+priv fn replace_ascii_char(s: str, from: u8, to: u8) -> str {
+    let out = std.bytes.Bytes.with_capacity(s.len())
+    for i in 0..s.len() {
+        let b = s.byte(i)
+        if b == from { out.push_byte(to) } else { out.push_byte(b) }
+    }
+    std.bytes.Bytes.into_str(move out) ?? s.clone()
+}
+
+priv fn normalize_limit_id(name: str) -> str {
+    replace_ascii_char(ascii_lower(trim_str(name)), 45, 95)
+}
+
+priv fn header_name_to_limit_id(header_name: str) -> Option<str> {
+    let suffix = "-primary-used-percent"
+    if !header_name.ends_with(suffix) { return .None }
+    let prefix = header_name[0..header_name.len() - suffix.len()]
+    if !prefix.starts_with("x-") { return .None }
+    let limit = prefix[2..prefix.len()]
+    .Some(normalize_limit_id(limit.clone()))
+}
+
+priv fn parse_header_f64(
+    headers: @codex-http-client@.request_ids.CodexHeaderMap,
+    name: str,
+) -> Option<f64> {
+    let raw = codex_headers_get_str(headers, name)?
+    let v = std.num.parse_f64(raw) catch { _ => return .None }
+    if !is_finite_f64(v) { return .None }
+    .Some(v)
+}
+
+priv fn parse_header_i64(
+    headers: @codex-http-client@.request_ids.CodexHeaderMap,
+    name: str,
+) -> Option<i64> {
+    let raw = codex_headers_get_str(headers, name)?
+    let v = std.num.parse_i64(raw) catch { _ => return .None }
+    .Some(v)
+}
+
+priv fn parse_header_bool(
+    headers: @codex-http-client@.request_ids.CodexHeaderMap,
+    name: str,
+) -> Option<bool> {
+    let raw = codex_headers_get_str(headers, name)?
+    if std.text.eq_ignore_ascii_case(raw, "true") || raw == "1" { return .Some(true) }
+    if std.text.eq_ignore_ascii_case(raw, "false") || raw == "0" { return .Some(false) }
+    .None
+}
+
+priv fn parse_rate_limit_window(
+    headers: @codex-http-client@.request_ids.CodexHeaderMap,
+    used_percent_header: str,
+    window_minutes_header: str,
+    resets_at_header: str,
+) -> Option<@codex-protocol@.RateLimitWindow> {
+    let used_percent = parse_header_f64(headers, used_percent_header)?
+    let window_minutes = parse_header_i64(headers, window_minutes_header)
+    let resets_at = parse_header_i64(headers, resets_at_header)
+    let nonzero_minutes = window_minutes is .Some(m) && m != 0
+    let has_data = used_percent != 0.0 || nonzero_minutes || resets_at is .Some(_)
+    if !has_data { return .None }
+    .Some(@codex-protocol@.RateLimitWindow {
+        used_percent,
+        window_minutes,
+        resets_at,
+    })
+}
+
+priv fn parse_credits_snapshot(
+    headers: @codex-http-client@.request_ids.CodexHeaderMap,
+) -> Option<@codex-protocol@.CreditsSnapshot> {
+    let has_credits = parse_header_bool(headers, "x-codex-credits-has-credits")?
+    let unlimited = parse_header_bool(headers, "x-codex-credits-unlimited")?
+    let balance: Option<str> = match codex_headers_get_str(headers, "x-codex-credits-balance") {
+        .Some(raw) => {
+            let t = trim_str(raw)
+            if t.is_empty() { .None } else { .Some(move t) }
+        },
+        .None => .None,
+    }
+    .Some(@codex-protocol@.CreditsSnapshot {
+        has_credits,
+        unlimited,
+        balance: move balance,
+    })
+}
+
+pub fn has_rate_limit_data(snapshot: @codex-protocol@.RateLimitSnapshot) -> bool {
+    snapshot.primary is .Some(_) || snapshot.secondary is .Some(_) || snapshot.credits is .Some(_)
+}
+
+/// Parses the default Codex rate-limit header family into a `RateLimitSnapshot`.
+pub fn parse_default_rate_limit(
+    headers: @codex-http-client@.request_ids.CodexHeaderMap,
+) -> Option<@codex-protocol@.RateLimitSnapshot> {
+    parse_rate_limit_for_limit(headers, .None)
+}
+
+/// Parses rate-limit headers for the provided limit id.
+pub fn parse_rate_limit_for_limit(
+    headers: @codex-http-client@.request_ids.CodexHeaderMap,
+    limit_id: Option<str>,
+) -> Option<@codex-protocol@.RateLimitSnapshot> {
+    let base: str = match limit_id {
+        .Some(raw) => {
+            let t = trim_str(raw)
+            if t.is_empty() { "codex" } else { move t }
+        },
+        .None => "codex",
+    }
+    let normalized_limit = replace_ascii_char(ascii_lower(base), 95, 45)
+    let prefix = "x-${normalized_limit}"
+    let primary = parse_rate_limit_window(
+        headers,
+        "${prefix}-primary-used-percent",
+        "${prefix}-primary-window-minutes",
+        "${prefix}-primary-reset-at",
+    )
+    let secondary = parse_rate_limit_window(
+        headers,
+        "${prefix}-secondary-used-percent",
+        "${prefix}-secondary-window-minutes",
+        "${prefix}-secondary-reset-at",
+    )
+    let normalized_limit_id = normalize_limit_id(normalized_limit)
+    let credits = parse_credits_snapshot(headers)
+    let parsed_limit_name: Option<str> = match codex_headers_get_str(headers, "${prefix}-limit-name") {
+        .Some(raw) => {
+            let t = trim_str(raw)
+            if t.is_empty() { .None } else { .Some(move t) }
+        },
+        .None => .None,
+    }
+    .Some(@codex-protocol@.RateLimitSnapshot {
+        limit_id: .Some(move normalized_limit_id),
+        limit_name: move parsed_limit_name,
+        normal_model_slug: .None,
+        primary: move primary,
+        secondary: move secondary,
+        credits: move credits,
+        individual_limit: .None,
+        spend_control_reached: .None,
+        plan_type: .None,
+        rate_limit_reached_type: .None,
+    })
+}
+
+/// Merge sort for strings in O(n log n) so limit ids match Rust's BTreeSet ordering.
+priv fn sort_strings(move items: Vec<str>) -> Vec<str> {
+    let n = items.len()
+    if n <= 1 { return move items }
+    let width: u64 = 1
+    let buf = Vec.with_capacity<str>(n)
+    for _ in 0..n { buf.push("") }
+    while width < n {
+        let left: u64 = 0
+        while left < n {
+            let mid = if left + width < n { left + width } else { n }
+            let right = if left + width * 2 < n { left + width * 2 } else { n }
+            let i = left
+            let j = mid
+            let k = left
+            while i < mid && j < right {
+                if items[i] <= items[j] {
+                    buf[k] = items[i].clone()
+                    i += 1
+                } else {
+                    buf[k] = items[j].clone()
+                    j += 1
+                }
+                k += 1
+            }
+            while i < mid { buf[k] = items[i].clone(); i += 1; k += 1 }
+            while j < right { buf[k] = items[j].clone(); j += 1; k += 1 }
+            left = right
+        }
+        for idx in 0..n { items[idx] = buf[idx].clone() }
+        width *= 2
+    }
+    move items
+}
+
+/// Parses all known rate-limit header families into update records keyed by limit id.
+pub fn parse_all_rate_limits(
+    headers: @codex-http-client@.request_ids.CodexHeaderMap,
+) -> Vec<@codex-protocol@.RateLimitSnapshot> {
+    let snapshots = Vec.new<@codex-protocol@.RateLimitSnapshot>()
+    if parse_default_rate_limit(headers) is .Some(snapshot) {
+        snapshots.push(move snapshot)
+    }
+    let seen = Map.new<str, bool>()
+    let ids = Vec.new<str>()
+    let raw = headers.clone().into_http()
+    for h in raw {
+        let header_name = ascii_lower(h.name)
+        if header_name_to_limit_id(header_name) is .Some(limit_id) {
+            if limit_id != "codex" && seen.get_view(limit_id) is .None {
+                seen.insert(limit_id.clone(), true)
+                ids.push(move limit_id)
+            }
+        }
+    }
+    let sorted = sort_strings(move ids)
+    for limit_id in sorted {
+        if parse_rate_limit_for_limit(headers, .Some(limit_id.clone())) is .Some(snapshot) {
+            if has_rate_limit_data(snapshot) {
+                snapshots.push(move snapshot)
+            }
+        }
+    }
+    move snapshots
+}
+
+@derive(std.Json)
+priv struct RateLimitEventWindow {
+    used_percent: f64
+    window_minutes: Option<i64> = .None
+    reset_at: Option<i64> = .None
+}
+
+@derive(std.Json)
+priv struct RateLimitEventDetails {
+    primary: Option<RateLimitEventWindow> = .None
+    secondary: Option<RateLimitEventWindow> = .None
+}
+
+@derive(std.Json)
+priv struct RateLimitEventCredits {
+    has_credits: bool
+    unlimited: bool
+    balance: Option<str> = .None
+}
+
+@derive(std.Json)
+priv struct RateLimitEvent {
+    @std.Json(rename: "type") kind: str
+    plan_type: Option<@codex-protocol@.PlanType> = .None
+    rate_limits: Option<RateLimitEventDetails> = .None
+    credits: Option<RateLimitEventCredits> = .None
+    metered_limit_name: Option<str> = .None
+    limit_name: Option<str> = .None
+}
+
+priv fn map_event_window(window: Option<RateLimitEventWindow>) -> Option<@codex-protocol@.RateLimitWindow> {
+    let .Some(w) = window else { return .None }
+    .Some(@codex-protocol@.RateLimitWindow {
+        used_percent: w.used_percent,
+        window_minutes: w.window_minutes,
+        resets_at: w.reset_at,
+    })
+}
+
+pub fn parse_rate_limit_event(payload: str) -> Option<@codex-protocol@.RateLimitSnapshot> {
+    let event = std.json.decode<RateLimitEvent>(payload) catch { _ => return .None }
+    if event.kind != "codex.rate_limits" { return .None }
+    let primary: Option<@codex-protocol@.RateLimitWindow> = .None
+    let secondary: Option<@codex-protocol@.RateLimitWindow> = .None
+    if event.rate_limits is .Some(details) {
+        primary = map_event_window(details.primary)
+        secondary = map_event_window(details.secondary)
+    }
+    let credits: Option<@codex-protocol@.CreditsSnapshot> = match event.credits {
+        .Some(c) => .Some(@codex-protocol@.CreditsSnapshot {
+            has_credits: c.has_credits,
+            unlimited: c.unlimited,
+            balance: move c.balance,
+        }),
+        .None => .None,
+    }
+    let raw_limit_id: Option<str> = match move event.metered_limit_name {
+        .Some(name) => .Some(move name),
+        .None => move event.limit_name,
+    }
+    let limit_id = match move raw_limit_id {
+        .Some(name) => normalize_limit_id(name),
+        .None => "codex",
+    }
+    .Some(@codex-protocol@.RateLimitSnapshot {
+        limit_id: .Some(move limit_id),
+        limit_name: .None,
+        normal_model_slug: .None,
+        primary: move primary,
+        secondary: move secondary,
+        credits: move credits,
+        individual_limit: .None,
+        spend_control_reached: .None,
+        plan_type: event.plan_type,
+        rate_limit_reached_type: .None,
+    })
+}
+
+pub fn parse_promo_message(
+    headers: @codex-http-client@.request_ids.CodexHeaderMap,
+) -> Option<str> {
+    let raw = codex_headers_get_str(headers, "x-codex-promo-message")?
+    let t = trim_str(raw)
+    if t.is_empty() { return .None }
+    .Some(move t)
+}
+
+pub fn parse_rate_limit_reached_type(
+    headers: @codex-http-client@.request_ids.CodexHeaderMap,
+) -> Option<@codex-protocol@.RateLimitReachedType> {
+    let raw = codex_headers_get_str(headers, "x-codex-rate-limit-reached-type")?
+    match @codex-protocol@.RateLimitReachedType.parse(trim_str(raw)) {
+        .Ok(v) => .Some(v),
+        .Err(_) => .None,
+    }
+}

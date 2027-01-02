@@ -1,0 +1,440 @@
+
+/// Path of the Responses endpoint, relative to a provider's base URL.
+pub const RESPONSES_PATH: str = "/responses"
+
+/// Header name for turn metadata JSON.
+pub const X_CODEX_TURN_METADATA_HEADER: str = "x-codex-turn-metadata"
+pub const X_CODEX_SAFETY_BUFFERING_ENABLED_HEADER: str = "x-codex-safety-buffering-enabled"
+pub const X_CODEX_SAFETY_BUFFERING_FASTER_MODEL_HEADER: str = "x-codex-safety-buffering-faster-model"
+
+priv fn is_valid_header_name_byte(b: u8) -> bool {
+    // RFC 9110 tchar (http crate HeaderName::from_bytes allows lowercase/uppercase token chars)
+    (b >= 48 && b <= 57)
+        || (b >= 65 && b <= 90)
+        || (b >= 97 && b <= 122)
+        || b == 33 || b == 35 || b == 36 || b == 37 || b == 38 || b == 39 || b == 42
+        || b == 43 || b == 45 || b == 46 || b == 94 || b == 95 || b == 96 || b == 124 || b == 126
+}
+
+priv fn is_valid_header_name(name: str) -> bool {
+    if name.is_empty() { return false }
+    for i in 0..name.len() {
+        if !is_valid_header_name_byte(name.byte(i)) { return false }
+    }
+    true
+}
+
+priv fn is_valid_header_value_str(value: str) -> bool {
+    for i in 0..value.len() {
+        let b = value.byte(i)
+        if b != 9 && (b < 32 || b == 127) { return false }
+    }
+    true
+}
+
+priv fn is_valid_header_value_bytes(bytes: [u8]) -> bool {
+    for b in bytes {
+        if b != 9 && (b < 32 || b == 127) { return false }
+    }
+    true
+}
+
+priv fn ascii_lower(s: str) -> str {
+    let out = std.bytes.Bytes.with_capacity(s.len())
+    for i in 0..s.len() {
+        let b = s.byte(i)
+        if b >= 65 && b <= 90 { out.push_byte(b + 32) }
+        else { out.push_byte(b) }
+    }
+    std.bytes.Bytes.into_str(move out) ?? s.clone()
+}
+
+pub fn make_header(name: str, value: str, sensitive: bool = false) -> @codex-http-client@.request_body.Header {
+    @codex-http-client@.request_body.Header {
+        name: ascii_lower(name),
+        value: std.bytes.of_str(value),
+        sensitive,
+    }
+}
+
+priv fn json_bad(at: u64, expected: str) -> std.json.Bad {
+    std.json.Bad { at, expected: expected.clone(), found: .Other }
+}
+
+pub fn insert_header(mut headers: Vec<@codex-http-client@.request_body.Header>, name: str, value: str) {
+    if !is_valid_header_name(name) || !is_valid_header_value_str(value) { return }
+    let lower = ascii_lower(name)
+    let raw = std.bytes.of_str(value)
+    // Match HeaderMap::insert semantics: replace all existing entries for this key.
+    let kept = Vec.new<@codex-http-client@.request_body.Header>()
+    let replaced = false
+    for h in move std.mem.take(mut headers) {
+        if std.text.eq_ignore_ascii_case(h.name, lower) {
+            if !replaced {
+                kept.push(@codex-http-client@.request_body.Header {
+                    name: lower.clone(),
+                    value: raw.clone(),
+                    sensitive: false,
+                })
+                replaced = true
+            }
+        } else {
+            kept.push(move h)
+        }
+    }
+    if !replaced {
+        kept.push(@codex-http-client@.request_body.Header {
+            name: move lower,
+            value: move raw,
+            sensitive: false,
+        })
+    }
+    headers = move kept
+}
+
+pub fn insert_header_checked(
+    mut headers: Vec<@codex-http-client@.request_body.Header>,
+    name: str,
+    value: str,
+    sensitive: bool,
+) -> bool {
+    if !is_valid_header_name(name) || !is_valid_header_value_str(value) { return false }
+    let lower = ascii_lower(name)
+    let raw = std.bytes.of_str(value)
+    let kept = Vec.new<@codex-http-client@.request_body.Header>()
+    let replaced = false
+    for h in move std.mem.take(mut headers) {
+        if std.text.eq_ignore_ascii_case(h.name, lower) {
+            if !replaced {
+                kept.push(@codex-http-client@.request_body.Header {
+                    name: lower.clone(),
+                    value: raw.clone(),
+                    sensitive,
+                })
+                replaced = true
+            }
+        } else {
+            kept.push(move h)
+        }
+    }
+    if !replaced {
+        kept.push(@codex-http-client@.request_body.Header {
+            name: move lower,
+            value: move raw,
+            sensitive,
+        })
+    }
+    headers = move kept
+    true
+}
+
+pub fn extend_headers(
+    mut dst: Vec<@codex-http-client@.request_body.Header>,
+    src: Vec<@codex-http-client@.request_body.Header>,
+) {
+    // Match HeaderMap::extend: each key in src replaces prior values in dst (supporting multi-values in src).
+    let seen = Map.new<str, bool>()
+    let src_names = Vec.new<str>()
+    for h in src {
+        let lower = ascii_lower(h.name)
+        if seen.get_view(lower) is .None {
+            seen.insert(lower.clone(), true)
+            src_names.push(move lower)
+        }
+    }
+    if !src_names.is_empty() {
+        let kept = Vec.new<@codex-http-client@.request_body.Header>()
+        for h in move std.mem.take(mut dst) {
+            let lower = ascii_lower(h.name)
+            if seen.get_view(lower) is .None {
+                kept.push(move h)
+            }
+        }
+        dst = move kept
+    }
+    for h in src {
+        dst.push(@codex-http-client@.request_body.Header {
+            name: ascii_lower(h.name),
+            value: h.value.clone(),
+            sensitive: h.sensitive,
+        })
+    }
+}
+
+pub fn headers_contains_key(headers: Vec<@codex-http-client@.request_body.Header>, name: str) -> bool {
+    for h in headers {
+        if std.text.eq_ignore_ascii_case(h.name, name) { return true }
+    }
+    false
+}
+
+pub fn headers_get_str(headers: Vec<@codex-http-client@.request_body.Header>, name: str) -> Option<str> {
+    for h in headers {
+        if std.text.eq_ignore_ascii_case(h.name, name) {
+            for b in h.value {
+                if b != 9 && (b < 32 || b > 126) { return .None }
+            }
+            let text = std.text.from_utf8_slice(h.value) catch { _ => return .None }
+            return .Some(text.clone())
+        }
+    }
+    .None
+}
+
+pub fn codex_headers_contains_key(headers: @codex-http-client@.request_ids.CodexHeaderMap, name: str) -> bool {
+    let raw = headers.clone().into_http()
+    for h in raw {
+        if std.text.eq_ignore_ascii_case(h.name, name) { return true }
+    }
+    false
+}
+
+pub fn codex_headers_get_str(headers: @codex-http-client@.request_ids.CodexHeaderMap, name: str) -> Option<str> {
+    let raw = headers.clone().into_http()
+    for h in raw {
+        if std.text.eq_ignore_ascii_case(h.name, name) {
+            for b in h.bytes {
+                if b != 9 && (b < 32 || b > 126) { return .None }
+            }
+            let text = std.text.from_utf8_slice(h.bytes) catch { _ => return .None }
+            return .Some(text.clone())
+        }
+    }
+    .None
+}
+
+pub fn codex_headers_from_request_headers(
+    headers: Vec<@codex-http-client@.request_body.Header>,
+) -> @codex-http-client@.request_ids.CodexHeaderMap {
+    let out = Vec.new<@codex-http-client@.request_ids.Header>()
+    for h in headers {
+        out.push(@codex-http-client@.request_ids.Header {
+            name: ascii_lower(h.name),
+            bytes: h.value.clone(),
+            sensitive: h.sensitive,
+        })
+    }
+    @codex-http-client@.request_ids.CodexHeaderMap.from_http(move out)
+}
+
+pub fn request_headers_from_codex_headers(
+    headers: @codex-http-client@.request_ids.CodexHeaderMap,
+) -> Vec<@codex-http-client@.request_body.Header> {
+    let raw = headers.clone().into_http()
+    let out = Vec.new<@codex-http-client@.request_body.Header>()
+    for h in move raw {
+        out.push(@codex-http-client@.request_body.Header {
+            name: ascii_lower(h.name),
+            value: move h.bytes,
+            sensitive: h.sensitive,
+        })
+    }
+    move out
+}
+
+pub fn merge_request_headers(
+    provider_headers: Vec<@codex-http-client@.request_body.Header>,
+    extra_headers: Vec<@codex-http-client@.request_body.Header>,
+    default_headers: Vec<@codex-http-client@.request_body.Header>,
+) -> Vec<@codex-http-client@.request_body.Header> {
+    let headers = Vec.new<@codex-http-client@.request_body.Header>()
+    for h in provider_headers {
+        headers.push(@codex-http-client@.request_body.Header {
+            name: ascii_lower(h.name),
+            value: h.value.clone(),
+            sensitive: h.sensitive,
+        })
+    }
+    extend_headers(mut headers, extra_headers)
+    for h in default_headers {
+        if !headers_contains_key(headers, h.name) {
+            headers.push(@codex-http-client@.request_body.Header {
+                name: ascii_lower(h.name),
+                value: h.value.clone(),
+                sensitive: h.sensitive,
+            })
+        }
+    }
+    move headers
+}
+
+pub fn build_session_headers(
+    session_id: Option<str>,
+    thread_id: Option<str>,
+) -> Vec<@codex-http-client@.request_body.Header> {
+    let headers = Vec.new<@codex-http-client@.request_body.Header>()
+    if session_id is .Some(id) {
+        insert_header(mut headers, "session-id", id)
+    }
+    if thread_id is .Some(id) {
+        insert_header(mut headers, "thread-id", id)
+    }
+    move headers
+}
+
+/// Correlate both the media call and its observer with the same thread and session tree.
+pub fn build_realtime_thread_headers(
+    session_id: str,
+    thread_id: str,
+    thread_source: Option<@codex-protocol@.ThreadSource>,
+) -> Vec<@codex-http-client@.request_body.Header> {
+    let headers = build_session_headers(.Some(session_id.clone()), .Some(thread_id.clone()))
+    if thread_source is .Some(source) {
+        let source_str = source.as_str()
+        if source_str.len() <= 256 {
+            let obj = std.json.object()
+            obj.push("thread_source", .Str { value: source_str.clone() })
+            let metadata = @codex-utils-string@.to_ascii_json_string(std.json.ObjectBuilder.finish(move obj))
+            insert_header(mut headers, X_CODEX_TURN_METADATA_HEADER, metadata)
+        }
+    }
+    move headers
+}
+
+pub fn subagent_header(source: Option<@codex-protocol@.SessionSource>) -> Option<str> {
+    let .Some(.SubAgent(sub)) = source else { return .None }
+    match sub {
+        .Review => .Some("review"),
+        .Compact => .Some("compact"),
+        .MemoryConsolidation => .Some("memory_consolidation"),
+        .ThreadSpawn { .. } => .Some("collab_spawn"),
+        .Other(label) => .Some(label.clone()),
+    }
+}
+
+priv fn json_header_value(value: std.json.Value) -> Option<str> {
+    let text: str = match value {
+        .Str { value: s } => s.clone(),
+        .Number { .. } => value.encode(),
+        .Bool { value: b } => if b { "true" } else { "false" },
+        _ => return .None,
+    }
+    if !is_valid_header_value_str(text) { return .None }
+    .Some(move text)
+}
+
+pub fn json_headers_to_http_headers(
+    headers: std.json.Value,
+) -> @codex-http-client@.request_ids.CodexHeaderMap {
+    let out = Vec.new<@codex-http-client@.request_body.Header>()
+    if headers is .Object { keys, values } {
+        let ks = std.buf.view_of(keys)
+        let vs = std.buf.view_of(values)
+        for i in 0..ks.len() {
+            let name = ks[i]
+            if !is_valid_header_name(name) { continue }
+            let .Some(val) = json_header_value(vs[i]) else { continue }
+            insert_header(mut out, name, val)
+        }
+    }
+    codex_headers_from_request_headers(out)
+}
+
+pub fn retry_after_from_codex_headers(
+    headers: @codex-http-client@.request_ids.CodexHeaderMap,
+) -> Option<@codex-http-client@.retry_after.RetryAfter> needs { std.sys.Clock } {
+    let .Some(value) = headers.retry_after_value() else { return .None }
+    @codex-http-client@.retry_after.from_header(value)
+}
+
+/// Prefer the existing full catalog hint if a server sends both scopes.
+pub fn model_refresh_hint(
+    headers: @codex-http-client@.request_ids.CodexHeaderMap,
+) -> Option<ResponseEvent> {
+    if codex_headers_get_str(headers, "x-models-etag") is .Some(v) && !v.is_empty() {
+        return .Some(.ModelsEtag(move v))
+    }
+    if codex_headers_get_str(headers, "x-model-etag") is .Some(v) && !v.is_empty() {
+        return .Some(.ModelEtag(move v))
+    }
+    .None
+}
+
+@derive(std.Eq)
+pub struct SafetyBufferingTreatment {
+    pub faster_model: Option<str> = .None
+}
+
+pub fn SafetyBufferingTreatment.default() -> SafetyBufferingTreatment {
+    SafetyBufferingTreatment { faster_model: .None }
+}
+
+pub fn treatment_from_headers(
+    headers: @codex-http-client@.request_ids.CodexHeaderMap,
+) -> Option<SafetyBufferingTreatment> {
+    if !codex_headers_contains_key(headers, X_CODEX_SAFETY_BUFFERING_ENABLED_HEADER)
+        && !codex_headers_contains_key(headers, X_CODEX_SAFETY_BUFFERING_FASTER_MODEL_HEADER)
+    {
+        return .None
+    }
+    let faster_model = codex_headers_get_str(headers, X_CODEX_SAFETY_BUFFERING_FASTER_MODEL_HEADER)
+    .Some(SafetyBufferingTreatment { faster_model: move faster_model })
+}
+
+priv fn json_field(val: std.json.Value, key: str) -> Option<std.json.Value> {
+    if val is .Object { keys, values } {
+        let ks = std.buf.view_of(keys)
+        let vs = std.buf.view_of(values)
+        for i in 0..ks.len() {
+            if ks[i] == key { return .Some(vs[i].clone()) }
+        }
+    }
+    .None
+}
+
+priv fn json_has_key(val: std.json.Value, key: str) -> bool {
+    if val is .Object { keys, .. } {
+        let ks = std.buf.view_of(keys)
+        for i in 0..ks.len() {
+            if ks[i] == key { return true }
+        }
+    }
+    false
+}
+
+priv fn json_str_field(val: std.json.Value, key: str) -> Option<str> {
+    let field = json_field(val, key)?
+    if field is .Str { value } { return .Some(value.clone()) }
+    .None
+}
+
+priv fn json_bool_field(val: std.json.Value, key: str) -> Option<bool> {
+    let field = json_field(val, key)?
+    if field is .Bool { value } { return .Some(value) }
+    .None
+}
+
+priv fn json_u64_field(val: std.json.Value, key: str) -> Option<u64> {
+    let field = json_field(val, key)?
+    field.as_u64()
+}
+
+priv fn json_i64_field(val: std.json.Value, key: str) -> Option<i64> {
+    let field = json_field(val, key)?
+    field.as_i64()
+}
+
+priv fn json_f64_field(val: std.json.Value, key: str) -> Option<f64> {
+    let field = json_field(val, key)?
+    field.as_f64()
+}
+
+priv fn trim_str(s: str) -> str {
+    let start: u64 = 0
+    let end = s.len()
+    while start < end {
+        let ch = std.text.decode_char(s, start)
+        if !std.text.is_whitespace(ch.c) { break }
+        start += ch.len
+    }
+    while end > start {
+        let at = s.floor_char_boundary(end - 1)
+        if !std.text.is_whitespace(std.text.decode_char(s, at).c) { break }
+        end = at
+    }
+    s[start..end].clone()
+}
+
+priv fn is_finite_f64(v: f64) -> bool {
+    !v.is_nan() && !v.is_infinite()
+}

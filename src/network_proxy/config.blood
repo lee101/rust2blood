@@ -1,0 +1,945 @@
+// Network proxy configuration, runtime address resolution, environment policy composition,
+// managed constraint validation, and standalone StaticNetworkProxyConfig parsing.
+
+pub const DEFAULT_PROXY_URL: str = "http://127.0.0.1:3128"
+pub const DEFAULT_SOCKS_URL: str = "http://127.0.0.1:8081"
+
+@derive(Copy, std.Eq, std.Json)
+pub enum NetworkMode {
+    @std.Json(rename: "limited") Limited,
+    @std.Json(rename: "full") Full,
+}
+
+pub fn NetworkMode.default() -> NetworkMode { .Full }
+
+pub fn NetworkMode.allows_method(mode: NetworkMode, method: str) -> bool {
+    match mode {
+        .Full => true,
+        .Limited => method == "GET" || method == "HEAD" || method == "OPTIONS",
+    }
+}
+
+priv fn network_mode_rank(mode: NetworkMode) -> u8 {
+    match mode {
+        .Limited => 0,
+        .Full => 1,
+    }
+}
+
+priv fn network_mode_debug(mode: NetworkMode) -> str {
+    match mode {
+        .Limited => "Limited",
+        .Full => "Full",
+    }
+}
+
+@derive(std.Eq, std.Json)
+@std.Json(deny_unknown_fields)
+pub struct NetworkMitmCaConfig {
+    pub certificate_file: str
+    pub private_key_file: str
+}
+
+/// Local destination hints retained by the broker, not added to child environments.
+@derive(std.Eq)
+pub struct CredentialBrokerContext {
+    pub entries: Map<str, str>
+}
+
+pub fn CredentialBrokerContext.default() -> CredentialBrokerContext {
+    CredentialBrokerContext { entries: Map.new<str, str>() }
+}
+
+pub fn CredentialBrokerContext.from_map(entries: Map<str, str>) -> CredentialBrokerContext {
+    CredentialBrokerContext { entries: entries.clone() }
+}
+
+pub fn CredentialBrokerContext.with_fallbacks(ctx: CredentialBrokerContext, env: Map<str, str>) -> Map<str, str> {
+    let out = env.clone()
+    for k in ctx.entries.keys() {
+        if !out.contains(k) {
+            if ctx.entries.lookup(k) is .Some(v) {
+                out.insert(k.clone(), v.clone())
+            }
+        }
+    }
+    move out
+}
+
+@derive(std.Eq)
+pub struct NetworkProxyConfig {
+    pub enabled: bool = false
+    pub proxy_url: str = DEFAULT_PROXY_URL
+    pub enable_socks5: bool = true
+    pub transparent_tcp: bool = false
+    pub socks_url: str = DEFAULT_SOCKS_URL
+    pub enable_socks5_udp: bool = true
+    pub allow_upstream_proxy: bool = true
+    pub dangerously_allow_non_loopback_proxy: bool = false
+    pub dangerously_allow_all_unix_sockets: Option<bool> = .None
+    pub mode: NetworkMode = .Full
+    pub domains: Option<@codex-network-policy-types@.NetworkDomainPermissions> = .None
+    pub review_domains: Vec<str> = []
+    pub unix_sockets: Option<@codex-network-policy-types@.NetworkUnixSocketPermissions> = .None
+    pub allow_local_binding: Option<bool> = .None
+    pub mitm: bool = false
+    pub mitm_ca: Option<NetworkMitmCaConfig> = .None
+    pub credential_broker: bool = false
+    pub credential_broker_enabled_mitm: bool = false
+    pub credential_providers: Map<str, @codex-network-policy-types@.CredentialProviderConfig> = Map.new<str, @codex-network-policy-types@.CredentialProviderConfig>()
+    pub credential_broker_openai_host: Option<str> = .None
+    pub credential_broker_context: CredentialBrokerContext = CredentialBrokerContext.default()
+    pub dangerously_allow_plaintext_credential_injection: bool = false
+    pub mitm_hooks: Vec<MitmHookConfig> = []
+}
+
+pub fn NetworkProxyConfig.default() -> NetworkProxyConfig {
+    NetworkProxyConfig {}
+}
+
+@derive(std.Json)
+@std.Json(deny_unknown_fields)
+priv struct Read_NetworkProxyConfig {
+    pub enabled: bool = false
+    pub proxy_url: str = DEFAULT_PROXY_URL
+    pub enable_socks5: bool = true
+    pub transparent_tcp: bool = false
+    pub socks_url: str = DEFAULT_SOCKS_URL
+    pub enable_socks5_udp: bool = true
+    pub allow_upstream_proxy: bool = true
+    pub dangerously_allow_non_loopback_proxy: bool = false
+    pub dangerously_allow_all_unix_sockets: Option<bool> = .None
+    pub mode: NetworkMode = .Full
+    pub domains: Option<@codex-network-policy-types@.NetworkDomainPermissions> = .None
+    pub unix_sockets: Option<@codex-network-policy-types@.NetworkUnixSocketPermissions> = .None
+    pub allow_local_binding: Option<bool> = .None
+    pub mitm: bool = false
+    pub mitm_ca: Option<NetworkMitmCaConfig> = .None
+    pub credential_broker: bool = false
+    pub credential_providers: Map<str, @codex-network-policy-types@.CredentialProviderConfig> = Map.new<str, @codex-network-policy-types@.CredentialProviderConfig>()
+    pub dangerously_allow_plaintext_credential_injection: bool = false
+    pub mitm_hooks: Vec<MitmHookConfig> = []
+}
+
+@derive(std.Json)
+priv struct Write_NetworkProxyConfig {
+    pub enabled: bool
+    pub proxy_url: str
+    pub enable_socks5: bool
+    @std.Json(omit_empty: true) pub transparent_tcp: Option<bool>
+    pub socks_url: str
+    pub enable_socks5_udp: bool
+    pub allow_upstream_proxy: bool
+    pub dangerously_allow_non_loopback_proxy: bool
+    @std.Json(omit_empty: true) pub dangerously_allow_all_unix_sockets: Option<bool>
+    pub mode: NetworkMode
+    pub domains: Option<@codex-network-policy-types@.NetworkDomainPermissions>
+    pub unix_sockets: Option<@codex-network-policy-types@.NetworkUnixSocketPermissions>
+    @std.Json(omit_empty: true) pub allow_local_binding: Option<bool>
+    pub mitm: bool
+    @std.Json(omit_empty: true) pub mitm_ca: Option<NetworkMitmCaConfig>
+    pub credential_broker: bool
+    @std.Json(omit_empty: true) pub credential_providers: Map<str, @codex-network-policy-types@.CredentialProviderConfig>
+    pub dangerously_allow_plaintext_credential_injection: bool
+    pub mitm_hooks: Vec<MitmHookConfig>
+}
+
+priv fn sorted_credential_providers(
+    src: Map<str, @codex-network-policy-types@.CredentialProviderConfig>,
+) -> Map<str, @codex-network-policy-types@.CredentialProviderConfig> {
+    let keys = src.keys()
+    keys.sort()
+    let out = Map.new<str, @codex-network-policy-types@.CredentialProviderConfig>()
+    for k in keys {
+        if src.lookup(k) is .Some(v) { out.insert(k.clone(), v.clone()) }
+    }
+    move out
+}
+
+impl std.Json for NetworkProxyConfig {
+    fn to_json(x: Self, mut out: [u8], mut at: u64) {
+        let wire = Write_NetworkProxyConfig {
+            enabled: x.enabled,
+            proxy_url: x.proxy_url.clone(),
+            enable_socks5: x.enable_socks5,
+            transparent_tcp: if x.transparent_tcp { .Some(true) } else { .None },
+            socks_url: x.socks_url.clone(),
+            enable_socks5_udp: x.enable_socks5_udp,
+            allow_upstream_proxy: x.allow_upstream_proxy,
+            dangerously_allow_non_loopback_proxy: x.dangerously_allow_non_loopback_proxy,
+            dangerously_allow_all_unix_sockets: x.dangerously_allow_all_unix_sockets,
+            mode: x.mode,
+            domains: x.domains.clone(),
+            unix_sockets: x.unix_sockets.clone(),
+            allow_local_binding: x.allow_local_binding,
+            mitm: x.mitm,
+            mitm_ca: x.mitm_ca.clone(),
+            credential_broker: x.credential_broker,
+            credential_providers: sorted_credential_providers(x.credential_providers),
+            dangerously_allow_plaintext_credential_injection: x.dangerously_allow_plaintext_credential_injection,
+            mitm_hooks: x.mitm_hooks.clone(),
+        }
+        wire.to_json(mut out, mut at)
+    }
+    fn from_json(bytes: [u8], mut at: u64) -> Self fails { std.json.Bad } {
+        NetworkProxyConfig.from_json_at(bytes, mut at, 0)?
+    }
+    fn from_json_at(bytes: [u8], mut at: u64, depth: u64) -> Self fails { std.json.Bad } {
+        let w = Read_NetworkProxyConfig.from_json_at(bytes, mut at, depth)?
+        NetworkProxyConfig {
+            enabled: w.enabled,
+            proxy_url: move w.proxy_url,
+            enable_socks5: w.enable_socks5,
+            transparent_tcp: w.transparent_tcp,
+            socks_url: move w.socks_url,
+            enable_socks5_udp: w.enable_socks5_udp,
+            allow_upstream_proxy: w.allow_upstream_proxy,
+            dangerously_allow_non_loopback_proxy: w.dangerously_allow_non_loopback_proxy,
+            dangerously_allow_all_unix_sockets: w.dangerously_allow_all_unix_sockets,
+            mode: w.mode,
+            domains: move w.domains,
+            review_domains: [],
+            unix_sockets: move w.unix_sockets,
+            allow_local_binding: w.allow_local_binding,
+            mitm: w.mitm,
+            mitm_ca: move w.mitm_ca,
+            credential_broker: w.credential_broker,
+            credential_broker_enabled_mitm: false,
+            credential_providers: sorted_credential_providers(w.credential_providers),
+            credential_broker_openai_host: .None,
+            credential_broker_context: CredentialBrokerContext.default(),
+            dangerously_allow_plaintext_credential_injection: w.dangerously_allow_plaintext_credential_injection,
+            mitm_hooks: move w.mitm_hooks,
+        }
+    }
+    fn absent() -> Self fails { std.json.Bad } {
+        fail std.json.Bad { at: 0, expected: "object", found: .Missing }
+    }
+}
+
+pub fn trusted_credential_broker_host(base_url: str) -> Option<str> {
+    let parsed = std.url.parse(base_url) catch { _ => return .None }
+    if parsed.scheme != "https" || !parsed.userinfo.is_empty() || parsed.host.is_empty() {
+        return .None
+    }
+    .Some(normalize_host(parsed.host))
+}
+
+pub fn NetworkProxyConfig.allow_local_binding_effective(cfg: NetworkProxyConfig) -> bool {
+    cfg.allow_local_binding ?? false
+}
+
+pub fn NetworkProxyConfig.set_credential_broker_enabled(mut cfg: NetworkProxyConfig, enabled: bool) {
+    cfg.credential_broker = enabled
+    if enabled {
+        cfg.credential_broker_enabled_mitm = cfg.credential_broker_enabled_mitm || !cfg.mitm
+        cfg.mitm = true
+    } else if cfg.credential_broker_enabled_mitm {
+        cfg.mitm = !cfg.mitm_hooks.is_empty() || (cfg.mitm_ca is .Some(_))
+        cfg.credential_broker_enabled_mitm = false
+    }
+}
+
+pub fn NetworkProxyConfig.set_credential_broker_openai_base_url(mut cfg: NetworkProxyConfig, base_url: Option<str>) {
+    cfg.credential_broker_openai_host = match base_url {
+        .Some(u) => trusted_credential_broker_host(u),
+        .None => .None,
+    }
+}
+
+priv fn domain_entries_for(
+    cfg: NetworkProxyConfig,
+    perm: @codex-network-policy-types@.NetworkDomainPermission,
+) -> Option<Vec<str>> {
+    let .Some(domains) = cfg.domains else { return .None }
+    let out = Vec.new<str>()
+    for entry in domains.effective_entries() {
+        if entry.permission == perm {
+            out.push(entry.pattern.clone())
+        }
+    }
+    if out.is_empty() { .None } else { .Some(move out) }
+}
+
+pub fn NetworkProxyConfig.allowed_domains(cfg: NetworkProxyConfig) -> Option<Vec<str>> {
+    domain_entries_for(cfg, .VAllow)
+}
+
+pub fn NetworkProxyConfig.denied_domains(cfg: NetworkProxyConfig) -> Option<Vec<str>> {
+    domain_entries_for(cfg, .VDeny)
+}
+
+pub fn NetworkProxyConfig.allow_unix_sockets(cfg: NetworkProxyConfig) -> Vec<str> {
+    let .Some(socks) = cfg.unix_sockets else { return [] }
+    let keys = socks.entries.keys()
+    keys.sort()
+    let out = Vec.new<str>()
+    for k in keys {
+        if socks.entries.lookup(k) is .Some(.VAllow) {
+            out.push(k.clone())
+        }
+    }
+    move out
+}
+
+priv fn set_domain_entries(
+    mut cfg: NetworkProxyConfig,
+    entries: [str],
+    perm: @codex-network-policy-types@.NetworkDomainPermission,
+) {
+    let kept = Vec.new<@codex-network-policy-types@.NetworkDomainPermissionEntry>()
+    if cfg.domains is .Some(d) {
+        for e in d.entries {
+            if e.permission != perm {
+                kept.push(e.clone())
+            }
+        }
+    }
+    for pat in entries {
+        let dup = false
+        for e in kept {
+            if e.pattern == pat && e.permission == perm { dup = true; break }
+        }
+        if !dup {
+            kept.push(@codex-network-policy-types@.NetworkDomainPermissionEntry {
+                pattern: pat.clone(),
+                permission: perm,
+            })
+        }
+    }
+    cfg.domains = if kept.is_empty() {
+        .None
+    } else {
+        .Some(@codex-network-policy-types@.NetworkDomainPermissions { entries: move kept })
+    }
+}
+
+pub fn NetworkProxyConfig.set_allowed_domains(mut cfg: NetworkProxyConfig, allowed: [str]) {
+    set_domain_entries(mut cfg, allowed, .VAllow)
+}
+
+pub fn NetworkProxyConfig.set_denied_domains(mut cfg: NetworkProxyConfig, denied: [str]) {
+    set_domain_entries(mut cfg, denied, .VDeny)
+}
+
+pub fn NetworkProxyConfig.upsert_domain_permission_norm(
+    mut cfg: NetworkProxyConfig,
+    host: str,
+    perm: @codex-network-policy-types@.NetworkDomainPermission,
+    use_host_norm: bool,
+) {
+    let norm_host = if use_host_norm { normalize_host(host) } else { std.text.ascii_lower_str(host) }
+    let kept = Vec.new<@codex-network-policy-types@.NetworkDomainPermissionEntry>()
+    if cfg.domains is .Some(d) {
+        for e in d.entries {
+            let norm_e = if use_host_norm { normalize_host(e.pattern) } else { std.text.ascii_lower_str(e.pattern) }
+            if norm_e != norm_host {
+                kept.push(e.clone())
+            }
+        }
+    }
+    kept.push(@codex-network-policy-types@.NetworkDomainPermissionEntry {
+        pattern: host.clone(),
+        permission: perm,
+    })
+    cfg.domains = .Some(@codex-network-policy-types@.NetworkDomainPermissions { entries: move kept })
+}
+
+pub fn NetworkProxyConfig.apply_saved_domain_rules(
+    mut cfg: NetworkProxyConfig,
+    allowed: [str],
+    denied: [str],
+) {
+    let valid_denials = (try compile_denylist(denied)) is .Ok(_)
+    if valid_denials && ((try compile_allowlist(allowed)) is .Ok(_)) {
+        for host in allowed {
+            cfg.upsert_domain_permission_norm(host, .VAllow, true)
+        }
+    }
+    for host in denied {
+        if !valid_denials && ((try compile_denylist([host.clone()])) is .Err(_)) {
+            continue
+        }
+        cfg.upsert_domain_permission_norm(host, .VDeny, false)
+    }
+}
+
+pub fn NetworkProxyConfig.set_allow_unix_sockets(mut cfg: NetworkProxyConfig, allow_sockets: [str]) {
+    let entries = Map.new<str, @codex-network-policy-types@.NetworkUnixSocketPermission>()
+    if cfg.unix_sockets is .Some(socks) {
+        for k in socks.entries.keys() {
+            if socks.entries.lookup(k) is .Some(p) {
+                if p != .VAllow {
+                    entries.insert(k.clone(), p)
+                }
+            }
+        }
+    }
+    for s in allow_sockets {
+        entries.insert(s.clone(), .VAllow)
+    }
+    cfg.unix_sockets = .Some(@codex-network-policy-types@.NetworkUnixSocketPermissions { entries: move entries })
+}
+
+// ============ Runtime Addr Parsing, Clamping & Managed Ports ============
+
+@derive(std.Eq)
+pub struct SocketAddressParts {
+    pub host: str
+    pub port: u16
+}
+
+@derive(Copy, std.Eq)
+pub struct EndpointAddr {
+    pub ip: IpAddr
+    pub port: u16
+}
+
+pub fn EndpointAddr.to_string(a: EndpointAddr) -> str {
+    match a.ip {
+        .V4(_) => "${a.ip.to_string()}:${a.port}",
+        .V6 { .. } => "[${a.ip.to_string()}]:${a.port}",
+    }
+}
+
+pub fn EndpointAddr.to_std(a: EndpointAddr) -> std.sys.SocketAddr {
+    std.sys.SocketAddr.from_ip(a.ip.to_std(), a.port)
+}
+
+@derive(Copy, std.Eq)
+pub struct RuntimeConfig {
+    pub http_addr: EndpointAddr
+    pub socks_addr: EndpointAddr
+}
+
+priv fn format_host_and_port(host: str, port: u16) -> str {
+    if str_contains_byte(host, 58) {
+        "[$host]:$port"
+    } else {
+        "$host:$port"
+    }
+}
+
+priv fn parse_host_port_fallback(input: str, default_port: u16) -> SocketAddressParts fails { NetworkProxyError } {
+    let without_scheme = if (try std.text.split_once(input, "://")) is .Ok(p) { p.after } else { input }
+    let host_port = if (try std.text.split_once(without_scheme, "/")) is .Ok(p) { p.before } else { without_scheme }
+    let at_pos: Option<u64> = .None
+    for i in 0u64..host_port.len() {
+        if host_port.byte(i) == 64 { at_pos = .Some(i) }
+    }
+    let hp = match at_pos {
+        .Some(pos) => host_port[pos + 1..host_port.len()].clone(),
+        .None => host_port.clone(),
+    }
+    if hp.starts_with("[") {
+        if (try std.text.find(hp, "]")) is .Ok(end) {
+            let host = hp[1..end].clone()
+            let rest = hp[end + 1..hp.len()].clone()
+            let port = if rest.starts_with(":") {
+                parse_u16_decimal(rest[1..rest.len()].clone()) ?? default_port
+            } else {
+                default_port
+            }
+            if host.is_empty() {
+                fail .InvalidConfig("missing host in network proxy address: $input")
+            }
+            return SocketAddressParts { host: move host, port }
+        }
+    }
+    let colons: u64 = 0
+    for i in 0u64..hp.len() {
+        if hp.byte(i) == 58 { colons += 1 }
+    }
+    if colons == 1 {
+        let p = std.text.split_once(hp, ":") catch { _ => fail .InvalidConfig("invalid address: $input") }
+        if p.before.is_empty() {
+            fail .InvalidConfig("missing host in network proxy address: $input")
+        }
+        let port = parse_u16_decimal(p.after.clone()) ?? default_port
+        return SocketAddressParts { host: p.before.clone(), port }
+    }
+    if hp.is_empty() {
+        fail .InvalidConfig("missing host in network proxy address: $input")
+    }
+    SocketAddressParts { host: move hp, port: default_port }
+}
+
+pub fn parse_host_port(url: str, default_port: u16) -> SocketAddressParts fails { NetworkProxyError } {
+    let trimmed = url.trim()
+    if trimmed.is_empty() {
+        fail .InvalidConfig("missing host in network proxy address: $url")
+    }
+    if !trimmed.starts_with("[") {
+        if (try std.sys.Ipv6Addr.parse(trimmed)) is .Ok(_) {
+            return SocketAddressParts { host: trimmed.clone(), port: default_port }
+        }
+    }
+    let candidate = if trimmed.contains("://") { trimmed.clone() } else { "http://$trimmed" }
+    if (try std.url.parse(candidate)) is .Ok(parsed) {
+        if !parsed.host.is_empty() {
+            let h = parsed.host
+            let start: u64 = 0
+            let end = h.len()
+            while start < end && (h.byte(start) == 91 || h.byte(start) == 93) { start += 1 }
+            while end > start && (h.byte(end - 1) == 91 || h.byte(end - 1) == 93) { end -= 1 }
+            let clean = h[start..end].clone()
+            if clean.is_empty() {
+                fail .InvalidConfig("missing host in network proxy address: $url")
+            }
+            return SocketAddressParts {
+                host: move clean,
+                port: parsed.port ?? default_port,
+            }
+        }
+    }
+    parse_host_port_fallback(trimmed.clone(), default_port)?
+}
+
+pub fn host_and_port_from_network_addr(value: str, default_port: u16) -> str {
+    let trimmed = value.trim()
+    if trimmed.is_empty() { return "<missing>" }
+    let parts = parse_host_port(trimmed.clone(), default_port) catch {
+        _ => return format_host_and_port(trimmed.clone(), default_port)
+    }
+    format_host_and_port(parts.host, parts.port)
+}
+
+pub fn resolve_addr(url: str, default_port: u16) -> EndpointAddr fails { NetworkProxyError } {
+    let parts = parse_host_port(url, default_port)?
+    let host = if str_eq_ignore_ascii_case(parts.host, "localhost") { "127.0.0.1" } else { parts.host }
+    let ip = IpAddr.parse(host) ?? IpAddr.v4(127, 0, 0, 1)
+    EndpointAddr { ip, port: parts.port }
+}
+
+priv fn clamp_non_loopback(addr: EndpointAddr, allow_non_loopback: bool) -> EndpointAddr {
+    if addr.ip.is_loopback() || allow_non_loopback { return addr }
+    EndpointAddr { ip: IpAddr.v4(127, 0, 0, 1), port: addr.port }
+}
+
+pub fn clamp_bind_addrs(
+    http_addr: EndpointAddr,
+    socks_addr: EndpointAddr,
+    cfg: NetworkProxyConfig,
+) -> (EndpointAddr, EndpointAddr) {
+    let h = clamp_non_loopback(http_addr, cfg.dangerously_allow_non_loopback_proxy)
+    let s = clamp_non_loopback(socks_addr, cfg.dangerously_allow_non_loopback_proxy)
+    if cfg.allow_unix_sockets().is_empty() && !(cfg.dangerously_allow_all_unix_sockets ?? false) {
+        return (h, s)
+    }
+    if cfg.dangerously_allow_non_loopback_proxy && !h.ip.is_loopback() {
+        h = EndpointAddr { ip: IpAddr.v4(127, 0, 0, 1), port: h.port }
+    }
+    if cfg.dangerously_allow_non_loopback_proxy && !s.ip.is_loopback() {
+        s = EndpointAddr { ip: IpAddr.v4(127, 0, 0, 1), port: s.port }
+    }
+    (h, s)
+}
+
+pub fn validate_unix_socket_allowlist_paths(
+    cfg: NetworkProxyConfig,
+    executor_os: @codex-utils-path-uri@.Platform,
+) fails { NetworkProxyError } {
+    let sockets = cfg.allow_unix_sockets()
+    for i in 0u64..sockets.len() {
+        let p = sockets[i]
+        if !socket_path_is_absolute(executor_os, p) || str_contains_byte(p, 0) {
+            fail .InvalidConfig("invalid network.allow_unix_sockets[$i]: expected a NUL-free absolute path")
+        }
+    }
+}
+
+pub fn resolve_runtime(
+    cfg: NetworkProxyConfig,
+    executor_os: @codex-utils-path-uri@.Platform,
+) -> RuntimeConfig fails { NetworkProxyError } {
+    validate_unix_socket_allowlist_paths(cfg, executor_os)?
+    let http_addr = resolve_addr(cfg.proxy_url, 3128)?
+    let socks_addr = resolve_addr(cfg.socks_url, 8081)?
+    let clamped = clamp_bind_addrs(http_addr, socks_addr, cfg)
+    RuntimeConfig { http_addr: clamped.0, socks_addr: clamped.1 }
+}
+
+/// Returns the sorted deduplicated loopback ports used by configured managed proxy listeners.
+pub fn managed_proxy_ports(cfg: NetworkProxyConfig) -> Vec<u16> fails { NetworkProxyError } {
+    let rt = resolve_runtime(cfg, @codex-utils-path-uri@.Platform.native())?
+    if rt.http_addr.port == 0 {
+        fail .InvalidConfig("network.proxy_url must use a fixed non-zero port for managed proxy provisioning")
+    }
+    let ports: Vec<u16> = [rt.http_addr.port]
+    if cfg.enable_socks5 {
+        if rt.socks_addr.port == 0 {
+            fail .InvalidConfig("network.socks_url must use a fixed non-zero port for managed proxy provisioning")
+        }
+        if rt.socks_addr.port != rt.http_addr.port {
+            ports.push(rt.socks_addr.port)
+        }
+    }
+    ports.sort()
+    move ports
+}
+
+// ============ EnvironmentNetworkPolicy Projection & Composition ============
+
+pub fn environment_policy_from_config(
+    config: NetworkProxyConfig,
+    managed_allowed_domains_only: bool,
+) -> @codex-network-policy-types@.EnvironmentNetworkPolicy {
+    @codex-network-policy-types@.EnvironmentNetworkPolicy {
+        f_requires_proxy: config.enabled,
+        f_transparent_tcp: config.transparent_tcp,
+        f_domains: config.domains.clone(),
+        f_review_domains: config.review_domains.clone(),
+        f_unix_sockets: config.unix_sockets.clone(),
+        f_allow_upstream_proxy: config.allow_upstream_proxy,
+        f_dangerously_allow_all_unix_sockets: config.dangerously_allow_all_unix_sockets ?? false,
+        f_allow_local_binding: config.allow_local_binding,
+        f_managed_allowed_domains_only: managed_allowed_domains_only,
+    }
+}
+
+pub fn apply_environment_policy(
+    policy: @codex-network-policy-types@.EnvironmentNetworkPolicy,
+    mut config: NetworkProxyConfig,
+) {
+    config.transparent_tcp = config.transparent_tcp || policy.f_transparent_tcp
+    for pat in policy.f_review_domains {
+        let found = false
+        for existing in config.review_domains {
+            if str_eq_ignore_ascii_case(existing, pat) { found = true; break }
+        }
+        if !found { config.review_domains.push(pat.clone()) }
+    }
+    let inherited_denials = config.denied_domains() ?? []
+    config.domains = policy.f_domains.clone()
+    for domain in inherited_denials {
+        config.upsert_domain_permission_norm(domain, .VDeny, true)
+    }
+    let inherited_allow_all = config.dangerously_allow_all_unix_sockets ?? (config.unix_sockets is .None)
+    let inherited_entries = match config.unix_sockets {
+        .Some(s) => s.entries.clone(),
+        .None => Map.new<str, @codex-network-policy-types@.NetworkUnixSocketPermission>(),
+    }
+    let owner_entries = match policy.f_unix_sockets {
+        .Some(s) => s.entries.clone(),
+        .None => Map.new<str, @codex-network-policy-types@.NetworkUnixSocketPermission>(),
+    }
+    let inherited_has_deny = false
+    for k in inherited_entries.keys() {
+        if inherited_entries.lookup(k) is .Some(.VDeny) { inherited_has_deny = true; break }
+    }
+    let owner_has_deny = false
+    for k in owner_entries.keys() {
+        if owner_entries.lookup(k) is .Some(.VDeny) { owner_has_deny = true; break }
+    }
+    let inherited_permits_all = inherited_allow_all && !inherited_has_deny
+    let owner_permits_all = policy.f_dangerously_allow_all_unix_sockets && !owner_has_deny
+    let effective = Map.new<str, @codex-network-policy-types@.NetworkUnixSocketPermission>()
+    for k in owner_entries.keys() {
+        if owner_entries.lookup(k) is .Some(perm) {
+            let keep = (perm == .VDeny)
+                || inherited_permits_all
+                || (inherited_entries.lookup(k) is .Some(.VAllow))
+            if keep { effective.insert(k.clone(), perm) }
+        }
+    }
+    for k in inherited_entries.keys() {
+        if inherited_entries.lookup(k) is .Some(perm) {
+            if owner_permits_all || perm == .VDeny {
+                effective.insert(k.clone(), perm)
+            }
+        }
+    }
+    config.unix_sockets = if effective.is_empty() {
+        .None
+    } else {
+        .Some(@codex-network-policy-types@.NetworkUnixSocketPermissions { entries: move effective })
+    }
+    config.dangerously_allow_all_unix_sockets = .Some(inherited_permits_all && owner_permits_all)
+    config.allow_upstream_proxy = config.allow_upstream_proxy && policy.f_allow_upstream_proxy
+    config.allow_local_binding = match (config.allow_local_binding, policy.f_allow_local_binding) {
+        (.Some(c), .Some(o)) => .Some(c && o),
+        (.Some(c), .None) => .Some(c),
+        (.None, .Some(o)) => .Some(o),
+        (.None, .None) => .None,
+    }
+}
+
+// ============ Constraints & Validation ============
+
+@derive(std.Eq, std.Json)
+@std.Json(deny_unknown_fields)
+pub struct NetworkProxyConstraints {
+    pub enabled: Option<bool> = .None
+    pub mode: Option<NetworkMode> = .None
+    pub allow_upstream_proxy: Option<bool> = .None
+    pub dangerously_allow_non_loopback_proxy: Option<bool> = .None
+    pub dangerously_allow_all_unix_sockets: Option<bool> = .None
+    pub allowed_domains: Option<Vec<str>> = .None
+    pub allowlist_expansion_enabled: Option<bool> = .None
+    pub denied_domains: Option<Vec<str>> = .None
+    pub denylist_expansion_enabled: Option<bool> = .None
+    pub allow_unix_sockets: Option<Vec<str>> = .None
+    pub allow_local_binding: Option<bool> = .None
+}
+
+pub fn NetworkProxyConstraints.default() -> NetworkProxyConstraints {
+    NetworkProxyConstraints {}
+}
+
+@derive(std.Eq, std.Json)
+pub struct PartialNetworkProxyConfig {
+    pub enabled: Option<bool> = .None
+    pub mode: Option<NetworkMode> = .None
+    pub allow_upstream_proxy: Option<bool> = .None
+    pub dangerously_allow_non_loopback_proxy: Option<bool> = .None
+    pub dangerously_allow_all_unix_sockets: Option<bool> = .None
+    pub domains: Option<@codex-network-policy-types@.NetworkDomainPermissions> = .None
+    pub unix_sockets: Option<@codex-network-policy-types@.NetworkUnixSocketPermissions> = .None
+    pub allow_local_binding: Option<bool> = .None
+    pub mitm: Option<bool> = .None
+    pub credential_broker: Option<bool> = .None
+    pub dangerously_allow_plaintext_credential_injection: Option<bool> = .None
+    pub mitm_hooks: Option<Vec<MitmHookConfig>> = .None
+}
+
+@derive(std.Eq)
+pub struct NetworkProxyConstraintError {
+    pub field_name: str
+    pub candidate: str
+    pub allowed: str
+}
+
+impl std.Show for NetworkProxyConstraintError {
+    fn show(e: Self, mut out: str) {
+        out.push("invalid value for ${e.field_name}: ${e.candidate} (allowed ${e.allowed})")
+    }
+}
+
+priv fn constraint_err(field_name: str, candidate: str, allowed: str) -> NetworkProxyConstraintError {
+    NetworkProxyConstraintError {
+        field_name: field_name.clone(),
+        candidate: candidate.clone(),
+        allowed: allowed.clone(),
+    }
+}
+
+priv fn validate_non_global_wildcard_domain_patterns(
+    field_name: str,
+    patterns: [str],
+) fails { NetworkProxyConstraintError } {
+    for pat in patterns {
+        if is_global_wildcard_domain_pattern(pat) {
+            fail constraint_err(
+                field_name,
+                pat.trim().clone(),
+                "exact hosts or scoped wildcards like *.example.com or **.example.com",
+            )
+        }
+    }
+}
+
+priv fn lower_set(items: [str]) -> Map<str, bool> {
+    let m = Map.new<str, bool>()
+    for item in items {
+        m.insert(std.text.ascii_lower_str(item), true)
+    }
+    move m
+}
+
+priv fn map_sets_equal(a: Map<str, bool>, b: Map<str, bool>) -> bool {
+    if a.len() != b.len() { return false }
+    for k in a.keys() {
+        if !b.contains(k) { return false }
+    }
+    true
+}
+
+pub fn validate_policy_against_constraints(
+    config: NetworkProxyConfig,
+    constraints: NetworkProxyConstraints,
+) fails { NetworkProxyConstraintError } {
+    let config_allowed = config.allowed_domains() ?? []
+    let config_denied = config.denied_domains() ?? []
+    let denied_overrides = lower_set(config_denied)
+    let config_sockets = config.allow_unix_sockets()
+    validate_mitm_hook_configs(config.mitm, config.mitm_hooks) catch { err =>
+        fail constraint_err("network.mitm_hooks", err.message(), "valid MITM hook configuration")
+    }
+    validate_non_global_wildcard_domain_patterns("network.denied_domains", config_denied)?
+    if constraints.enabled is .Some(max_enabled) {
+        if config.enabled && !max_enabled {
+            fail constraint_err("network.enabled", "true", "false (disabled by managed config)")
+        }
+    }
+    if constraints.mode is .Some(max_mode) {
+        if network_mode_rank(config.mode) > network_mode_rank(max_mode) {
+            fail constraint_err(
+                "network.mode",
+                network_mode_debug(config.mode),
+                "${network_mode_debug(max_mode)} or more restrictive",
+            )
+        }
+    }
+    if constraints.allow_upstream_proxy is .Some(false) && config.allow_upstream_proxy {
+        fail constraint_err("network.allow_upstream_proxy", "true", "false (disabled by managed config)")
+    }
+    if constraints.dangerously_allow_non_loopback_proxy is .Some(false) && config.dangerously_allow_non_loopback_proxy {
+        fail constraint_err("network.dangerously_allow_non_loopback_proxy", "true", "false (disabled by managed config)")
+    }
+    let allow_all_sockets = constraints.dangerously_allow_all_unix_sockets ?? (constraints.allow_unix_sockets is .None)
+    if (config.dangerously_allow_all_unix_sockets ?? false) && !allow_all_sockets {
+        fail constraint_err("network.dangerously_allow_all_unix_sockets", "true", "false (disabled by managed config)")
+    }
+    if constraints.allow_local_binding is .Some(false) && config.allow_local_binding_effective() {
+        fail constraint_err("network.allow_local_binding", "true", "false (disabled by managed config)")
+    }
+    if constraints.allowed_domains is .Some(managed_allowed) {
+        validate_non_global_wildcard_domain_patterns("network.allowed_domains", managed_allowed)?
+        match constraints.allowlist_expansion_enabled {
+            .Some(true) => {
+                let req_set = lower_set(managed_allowed)
+                let cand_set = lower_set(config_allowed)
+                let missing = Vec.new<str>()
+                for k in req_set.keys() {
+                    if !cand_set.contains(k) && !denied_overrides.contains(k) {
+                        missing.push(k.clone())
+                    }
+                }
+                if !missing.is_empty() {
+                    fail constraint_err("network.allowed_domains", "missing managed allowed_domains entries", std.json.encode(missing))
+                }
+            },
+            .Some(false) => {
+                let req_set = lower_set(managed_allowed)
+                let cand_set = lower_set(config_allowed)
+                let expected = Map.new<str, bool>()
+                for k in req_set.keys() {
+                    if !denied_overrides.contains(k) { expected.insert(k.clone(), true) }
+                }
+                if !map_sets_equal(cand_set, expected) {
+                    fail constraint_err("network.allowed_domains", std.json.encode(config_allowed), "must match managed allowed_domains")
+                }
+            },
+            .None => {
+                let managed_pats = Vec.with_capacity<DomainPattern>(managed_allowed.len())
+                for entry in managed_allowed {
+                    managed_pats.push(DomainPattern.parse_for_constraints(entry))
+                }
+                let invalid = Vec.new<str>()
+                for entry in config_allowed {
+                    let cand_pat = DomainPattern.parse_for_constraints(entry)
+                    let ok = false
+                    for mp in managed_pats {
+                        if mp.allows(cand_pat) { ok = true; break }
+                    }
+                    if !ok { invalid.push(entry.clone()) }
+                }
+                if !invalid.is_empty() {
+                    fail constraint_err("network.allowed_domains", std.json.encode(invalid), "subset of managed allowed_domains")
+                }
+            },
+        }
+    }
+    if constraints.denied_domains is .Some(managed_denied) {
+        validate_non_global_wildcard_domain_patterns("network.denied_domains", managed_denied)?
+        let req_set = lower_set(managed_denied)
+        let cand_set = lower_set(config_denied)
+        match constraints.denylist_expansion_enabled {
+            .Some(false) => {
+                if !map_sets_equal(cand_set, req_set) {
+                    fail constraint_err("network.denied_domains", std.json.encode(config_denied), "must match managed denied_domains")
+                }
+            },
+            _ => {
+                let missing = Vec.new<str>()
+                for k in req_set.keys() {
+                    if !cand_set.contains(k) { missing.push(k.clone()) }
+                }
+                if !missing.is_empty() {
+                    fail constraint_err("network.denied_domains", "missing managed denied_domains entries", std.json.encode(missing))
+                }
+            },
+        }
+    }
+    if constraints.allow_unix_sockets is .Some(managed_sockets) {
+        let allowed_set = Map.new<str, bool>()
+        for s in managed_sockets { allowed_set.insert(s.clone(), true) }
+        let invalid = Vec.new<str>()
+        for s in config_sockets {
+            if !allowed_set.contains(s) { invalid.push(s.clone()) }
+        }
+        if !invalid.is_empty() {
+            fail constraint_err("network.allow_unix_sockets", std.json.encode(invalid), "subset of managed allow_unix_sockets")
+        }
+    }
+}
+
+// ============ StaticNetworkProxyConfig ============
+
+@derive(std.Eq, std.Json)
+pub struct StaticNetworkProxyConfig {
+    pub network: NetworkProxyConfig
+    pub constraints: NetworkProxyConstraints
+}
+
+@derive(std.Json)
+@std.Json(deny_unknown_fields)
+priv struct StrictStaticDocument {
+    pub network: NetworkProxyConfig
+    pub constraints: NetworkProxyConstraints
+}
+
+@derive(std.Json)
+@std.Json(deny_unknown_fields)
+priv struct RelaxedStaticDocument {
+    pub network: NetworkProxyConfig
+    pub constraints: NetworkProxyConstraints = NetworkProxyConstraints.default()
+    pub metadata: Option<std.json.Value> = .None
+}
+
+pub fn StaticNetworkProxyConfig.normalize(cfg: StaticNetworkProxyConfig) -> StaticNetworkProxyConfig {
+    let out = cfg.clone()
+    out.network.mitm = out.network.mitm
+        || out.network.mode == .Limited
+        || !out.network.mitm_hooks.is_empty()
+    move out
+}
+
+priv fn ensure_no_trailing_json(bytes: [u8], at: u64) fails { NetworkProxyError } {
+    let i = at
+    while i < bytes.len {
+        let b = bytes[i]
+        if b != 32 && b != 9 && b != 10 && b != 13 {
+            fail .InvalidConfig("trailing characters after JSON document")
+        }
+        i += 1
+    }
+}
+
+/// Parse standalone policy, allowing optional constraints and top-level metadata.
+pub fn StaticNetworkProxyConfig.from_slice(bytes: [u8]) -> StaticNetworkProxyConfig fails { NetworkProxyError } {
+    let at: u64 = 0
+    let doc = RelaxedStaticDocument.from_json(bytes, mut at) catch {
+        err => fail .InvalidConfig("invalid standalone network proxy config at ${err.at}: expected ${err.expected}")
+    }
+    ensure_no_trailing_json(bytes, at)?
+    let out = StaticNetworkProxyConfig {
+        network: move doc.network,
+        constraints: move doc.constraints,
+    }
+    out.normalize()
+}
+
+/// Require explicit constraints and reject unknown fields at every typed level.
+pub fn StaticNetworkProxyConfig.from_slice_strict(bytes: [u8]) -> StaticNetworkProxyConfig fails { NetworkProxyError } {
+    let at: u64 = 0
+    let doc = StrictStaticDocument.from_json(bytes, mut at) catch {
+        err => fail .InvalidConfig("invalid strict network proxy config at ${err.at}: expected ${err.expected}")
+    }
+    ensure_no_trailing_json(bytes, at)?
+    let out = StaticNetworkProxyConfig {
+        network: move doc.network,
+        constraints: move doc.constraints,
+    }
+    out.normalize()
+}

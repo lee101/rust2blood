@@ -1,0 +1,819 @@
+/// Parameters for invoking `apply_git_patch`.
+@derive(std.Eq)
+pub struct ApplyGitRequest {
+    pub cwd: str
+    pub diff: str
+    pub revert: bool
+    pub preflight: bool
+}
+
+/// Result of running `apply_git_patch`, including paths gleaned from stdout/stderr.
+@derive(std.Eq, std.Json)
+pub struct ApplyGitResult {
+    pub exit_code: i32
+    pub applied_paths: Vec<str>
+    pub skipped_paths: Vec<str>
+    pub conflicted_paths: Vec<str>
+    pub stdout: str
+    pub stderr: str
+    pub cmd_for_log: str
+}
+
+/// Apply a unified diff to the target repository by shelling out to `git apply`.
+pub fn apply_git_patch(req: ApplyGitRequest) -> ApplyGitResult needs { std.sys.Env, std.sys.Fs, std.sys.Process } fails { std.sys.IoError } {
+    let git_root = resolve_apply_git_root(req.cwd)?
+    let tmp_dir = create_apply_temp_dir()?
+    defer {
+        let _ = try std.sys.Fs.remove_tree(tmp_dir)
+    }
+    let patch_path = std.path.join(tmp_dir, "patch.diff")
+    std.sys.Fs.write(patch_path, str_to_bytes_vec(req.diff))?
+
+    if req.revert && !req.preflight {
+        stage_paths(git_root, req.diff)?
+    }
+
+    let cfg_parts = Vec.new<str>()
+    if std.sys.Env.var("CODEX_APPLY_GIT_CFG") is .Some(cfg) {
+        for pair in cfg.split(",") {
+            let p = pair.trim()
+            if p.is_empty() || !p.contains("=") { continue }
+            cfg_parts.push("-c")
+            cfg_parts.push(move p)
+        }
+    }
+
+    if req.preflight {
+        let check_args = Vec.new<str>()
+        check_args.push("apply")
+        check_args.push("--check")
+        if req.revert { check_args.push("-R") }
+        check_args.push(patch_path.clone())
+        let rendered = render_command_for_log(git_root, cfg_parts, check_args)
+        let (c_code, c_out, c_err) = run_apply_git(git_root, cfg_parts, check_args)?
+        let (applied_paths, skipped_paths, conflicted_paths) = parse_git_apply_output(c_out, c_err)
+        return ApplyGitResult {
+            exit_code: c_code,
+            applied_paths,
+            skipped_paths,
+            conflicted_paths,
+            stdout: c_out,
+            stderr: c_err,
+            cmd_for_log: rendered,
+        }
+    }
+
+    let args = Vec.new<str>()
+    args.push("apply")
+    args.push("--3way")
+    if req.revert { args.push("-R") }
+    args.push(patch_path.clone())
+
+    let cmd_for_log = render_command_for_log(git_root, cfg_parts, args)
+    let (code, stdout, stderr) = run_apply_git(git_root, cfg_parts, args)?
+    let (applied_paths, skipped_paths, conflicted_paths) = parse_git_apply_output(stdout, stderr)
+    ApplyGitResult {
+        exit_code: code,
+        applied_paths,
+        skipped_paths,
+        conflicted_paths,
+        stdout,
+        stderr,
+        cmd_for_log,
+    }
+}
+
+priv fn create_apply_temp_dir() -> str needs { std.sys.Env, std.sys.Fs } fails { std.sys.IoError } {
+    let base = std.sys.Env.var("TMPDIR") ?? "/tmp"
+    let (pid, seed) = std.sys.Fs.temp_seed("codex-apply")
+    let attempt: u64 = 0
+    while attempt < 64 {
+        let dir = std.path.join(base, "codex-apply-$pid-$seed-$attempt")
+        match try std.sys.Fs.create_dir(dir) {
+            .Ok(_) => { return move dir },
+            .Err(err) => {
+                if err.kind is .Exists { attempt += 1; continue }
+                fail err
+            },
+        }
+    }
+    fail std.sys.io(.Exists, base)
+}
+
+priv fn resolve_apply_git_root(cwd: str) -> str needs { std.sys.Env, std.sys.Process } fails { std.sys.IoError } {
+    let cmd = build_git_command(
+        "git",
+        ["-c", SAFE_BARE_REPOSITORY_CONFIG, "rev-parse", "--show-toplevel"],
+        cwd,
+        [],
+        [],
+        0,
+    )
+    let out = std.sys.run_bytes(cmd, GIT_OUTPUT_LIMIT)?
+    if out.spawn is .Some(err) { fail err }
+    let code = exit_code_i32(out.status) ?? -1
+    if code != 0 {
+        let err_text = std.text.from_utf8_lossy(out.stderr)
+        fail std.sys.io(.Other { code }, "not a git repository (exit $code): $err_text")
+    }
+    std.text.from_utf8_lossy(out.stdout).trim()
+}
+
+priv fn run_apply_git(cwd: str, git_cfg: [str], args: [str]) -> (i32, str, str) needs { std.sys.Env, std.sys.Process } fails { std.sys.IoError } {
+    let full = Vec.with_capacity<str>(git_cfg.len + args.len + 2)
+    for c in git_cfg { full.push(c.clone()) }
+    full.push("-c")
+    full.push(SAFE_BARE_REPOSITORY_CONFIG.clone())
+    for a in args { full.push(a.clone()) }
+    let cmd = build_git_command("git", full, cwd, [], [], 0)
+    let out = std.sys.run_bytes(cmd, GIT_OUTPUT_LIMIT)?
+    if out.spawn is .Some(err) { fail err }
+    let code = exit_code_i32(out.status) ?? -1
+    let stdout = std.text.from_utf8_lossy(out.stdout)
+    let stderr = std.text.from_utf8_lossy(out.stderr)
+    (code, move stdout, move stderr)
+}
+
+priv fn is_simple_shell_byte(b: u8) -> bool {
+    (b >= 48 && b <= 57)
+        || (b >= 65 && b <= 90)
+        || (b >= 97 && b <= 122)
+        || b == 45 || b == 95 || b == 46 || b == 58 || b == 47 || b == 64 || b == 37 || b == 43
+}
+
+priv fn quote_shell(s: str) -> str {
+    let simple = true
+    for i in 0..s.len() {
+        if !is_simple_shell_byte(s.byte(i)) { simple = false; break }
+    }
+    if simple {
+        return s.clone()
+    }
+    let escaped = std.text.replace(s, "'", "'\\''")
+    "'$escaped'"
+}
+
+priv fn render_command_for_log(cwd: str, git_cfg: [str], args: [str]) -> str {
+    let parts = "git"
+    for a in git_cfg {
+        parts.push(" ")
+        parts.push(quote_shell(a))
+    }
+    for a in args {
+        parts.push(" ")
+        parts.push(quote_shell(a))
+    }
+    let qcwd = quote_shell(cwd)
+    "(cd $qcwd && $parts)"
+}
+
+/// Collect every path referenced by the diff headers inside `diff --git` sections.
+pub fn extract_paths_from_patch(diff_text: str) -> Vec<str> {
+    let seen = Set.new<str>()
+    let out = Vec.new<str>()
+    for raw_line in std.text.lines(diff_text) {
+        let line = raw_line.trim()
+        let rest = std.text.strip_prefix(line, "diff --git ") catch { _ => { continue } }
+        let .Some(pair) = parse_diff_git_paths(rest) else { continue }
+        if normalize_diff_path(pair.0, "a/") is .Some(a) {
+            if seen.insert(a.clone()) { out.push(move a) }
+        }
+        if normalize_diff_path(pair.1, "b/") is .Some(b) {
+            if seen.insert(b.clone()) { out.push(move b) }
+        }
+    }
+    std.slice.sort_unstable(mut out)
+    move out
+}
+
+priv fn parse_diff_git_paths(line: str) -> Option<(str, str)> {
+    let pos: u64 = 0
+    let first = read_diff_git_token(line, mut pos)?
+    let second = read_diff_git_token(line, mut pos)?
+    .Some((move first, move second))
+}
+
+priv fn read_diff_git_token(line: str, mut pos: u64) -> Option<str> {
+    while pos < line.len() && is_ascii_ws(line.byte(pos)) { pos += 1 }
+    if pos >= line.len() { return .None }
+    let first_b = line.byte(pos)
+    let quote: u8 = if first_b == 34 || first_b == 39 {
+        pos += 1
+        first_b
+    } else {
+        0u8
+    }
+    let out = ""
+    while pos < line.len() {
+        let b = line.byte(pos)
+        pos += 1
+        if quote != 0u8 {
+            if b == quote { break }
+            if b == 92 {
+                out.push("\\")
+                if pos < line.len() {
+                    let ch = std.text.decode_char(line, pos)
+                    out.push(line[pos..pos + ch.len])
+                    pos += ch.len
+                }
+                continue
+            }
+        } else if is_ascii_ws(b) {
+            break
+        }
+        let step = std.text.decode_char(line, pos - 1)
+        out.push(line[pos - 1..pos - 1 + step.len])
+        pos = pos - 1 + step.len
+    }
+    if out.is_empty() && quote == 0u8 {
+        return .None
+    }
+    if quote != 0u8 {
+        .Some(unescape_c_string(out))
+    } else {
+        .Some(move out)
+    }
+}
+
+priv fn normalize_diff_path(raw: str, prefix: str) -> Option<str> {
+    let trimmed = raw.trim()
+    if trimmed.is_empty() { return .None }
+    if trimmed == "/dev/null" || trimmed == "${prefix}dev/null" { return .None }
+    let stripped = std.text.strip_prefix(trimmed, prefix) catch { _ => trimmed.clone() }
+    if stripped.is_empty() { return .None }
+    .Some(move stripped)
+}
+
+priv fn unescape_c_string(input: str) -> str {
+    let out = ""
+    let i: u64 = 0
+    while i < input.len() {
+        let b = input.byte(i)
+        if b != 92 {
+            let ch = std.text.decode_char(input, i)
+            out.push(input[i..i + ch.len])
+            i += ch.len
+            continue
+        }
+        i += 1
+        if i >= input.len() {
+            out.push("\\")
+            break
+        }
+        let next = input.byte(i)
+        i += 1
+        match next {
+            110 => out.push("\n"),
+            114 => out.push("\r"),
+            116 => out.push("\t"),
+            98 => std.text.push_scalar(mut out, 8u32),
+            102 => std.text.push_scalar(mut out, 12u32),
+            97 => std.text.push_scalar(mut out, 7u32),
+            118 => std.text.push_scalar(mut out, 11u32),
+            92 => out.push("\\"),
+            34 => out.push("\""),
+            39 => out.push("'"),
+            _ => {
+                if next >= 48 && next <= 55 {
+                    let val: u32 = (next - 48).to_u32()
+                    let digits: u64 = 0
+                    while digits < 2 && i < input.len() {
+                        let d = input.byte(i)
+                        if d >= 48 && d <= 55 {
+                            val = val * 8 + (d - 48).to_u32()
+                            i += 1
+                            digits += 1
+                        } else {
+                            break
+                        }
+                    }
+                    std.text.push_scalar(mut out, val)
+                } else {
+                    let ch = std.text.decode_char(input, i - 1)
+                    out.push(input[i - 1..i - 1 + ch.len])
+                    i = i - 1 + ch.len
+                }
+            },
+        }
+    }
+    move out
+}
+
+/// Stage only the files that actually exist on disk for the given diff.
+pub fn stage_paths(git_root: str, diff: str) needs { std.sys.Env, std.sys.Fs, std.sys.Process } fails { std.sys.IoError } {
+    let paths = extract_paths_from_patch(diff)
+    let existing = Vec.new<str>()
+    for p in paths {
+        let joined = std.path.join(git_root, p)
+        if (try std.sys.Fs.lstat(joined)) is .Ok(_) {
+            existing.push(p.clone())
+        }
+    }
+    if existing.is_empty() { return }
+    let args = Vec.with_capacity<str>(existing.len() + 4)
+    args.push("-c")
+    args.push(SAFE_BARE_REPOSITORY_CONFIG.clone())
+    args.push("add")
+    args.push("--")
+    for p in existing { args.push(p.clone()) }
+    let cmd = build_git_command("git", args, git_root, [], [], 0)
+    let out = std.sys.run_bytes(cmd, GIT_OUTPUT_LIMIT)?
+    if out.spawn is .Some(err) { fail err }
+}
+
+// ============ Fast zero-regex parser for `git apply` output ============
+
+priv fn is_word_byte(b: u8) -> bool {
+    (b >= 48 && b <= 57) || (b >= 65 && b <= 90) || (b >= 97 && b <= 122) || b == 95
+}
+
+priv fn ci_starts_with(s: str, prefix_lower: str) -> bool {
+    if s.len() < prefix_lower.len() { return false }
+    std.text.eq_ignore_ascii_case(s[0..prefix_lower.len()], prefix_lower)
+}
+
+priv fn ci_ends_with(s: str, suffix_lower: str) -> bool {
+    if s.len() < suffix_lower.len() { return false }
+    std.text.eq_ignore_ascii_case(s[s.len() - suffix_lower.len()..s.len()], suffix_lower)
+}
+
+priv fn ci_find_from(s: str, needle_lower: str, from: u64) -> Option<u64> {
+    if needle_lower.is_empty() { return .Some(from) }
+    if s.len() < needle_lower.len() || from > s.len() - needle_lower.len() { return .None }
+    let limit = s.len() - needle_lower.len()
+    let i = from
+    while i <= limit {
+        if std.text.eq_ignore_ascii_case(s[i..i + needle_lower.len()], needle_lower) {
+            return .Some(i)
+        }
+        i += 1
+    }
+    .None
+}
+
+priv fn skip_ws_from(s: str, start: u64) -> u64 {
+    let pos = start
+    while pos < s.len() && is_ascii_ws(s.byte(pos)) { pos += 1 }
+    pos
+}
+
+priv fn strip_ci_prefix_ws(s: str, prefix_lower: str) -> Option<str> {
+    if !ci_starts_with(s, prefix_lower) { return .None }
+    let pos = prefix_lower.len()
+    if pos >= s.len() || !is_ascii_ws(s.byte(pos)) { return .None }
+    let next = skip_ws_from(s, pos)
+    .Some(s[next..s.len()].clone())
+}
+
+priv fn strip_optional_quotes(s: str) -> str {
+    if s.len() >= 2 {
+        let a = s.byte(0)
+        let b = s.byte(s.len() - 1)
+        if (a == 34 || a == 39) && b == a {
+            return s[1..s.len() - 1].clone()
+        }
+    }
+    s.clone()
+}
+
+priv fn strip_edge_quotes_relaxed(s: str) -> str {
+    let start: u64 = if !s.is_empty() && (s.byte(0) == 34 || s.byte(0) == 39) { 1 } else { 0 }
+    let end = if s.len() > start && (s.byte(s.len() - 1) == 34 || s.byte(s.len() - 1) == 39) { s.len() - 1 } else { s.len() }
+    s[start..end].clone()
+}
+
+priv fn unquote_apply_path(raw: str) -> Option<str> {
+    let trimmed = raw.trim()
+    if trimmed.is_empty() { return .None }
+    let unquoted = if trimmed.len() >= 2 && (trimmed.byte(0) == 34 || trimmed.byte(0) == 39) && trimmed.byte(trimmed.len() - 1) == trimmed.byte(0) {
+        unescape_c_string(trimmed[1..trimmed.len() - 1])
+    } else {
+        move trimmed
+    }
+    if unquoted.is_empty() { .None } else { .Some(move unquoted) }
+}
+
+priv fn set_max_str(s: Set<str>) -> Option<str> {
+    let best: Option<str> = .None
+    for item in s.items_view() {
+        match best {
+            .None => { best = .Some(item.clone()) },
+            .Some(cur) => {
+                if item.cmp(cur) is .Greater { best = .Some(item.clone()) }
+            },
+        }
+    }
+    move best
+}
+
+priv fn match_checking_patch(line: str) -> Option<str> {
+    let rest = strip_ci_prefix_ws(line, "checking patch")?
+    if !rest.ends_with("...") || rest.len() <= 3 { return .None }
+    .Some(rest[0..rest.len() - 3].clone())
+}
+
+priv fn match_applied_suffix(line: str, suffix_lower: str) -> Option<str> {
+    if !ci_starts_with(line, "applied patch") { return .None }
+    let pos: u64 = 13
+    if ci_starts_with(line[pos..line.len()], " to") && pos + 3 < line.len() && is_ascii_ws(line.byte(pos + 3)) {
+        pos += 3
+    }
+    if pos >= line.len() || !is_ascii_ws(line.byte(pos)) { return .None }
+    pos = skip_ws_from(line, pos)
+    let end = line.len()
+    if end > pos && line.byte(end - 1) == 46 { end -= 1 } // optional trailing '.'
+    let body = line[pos..end]
+    if !ci_ends_with(body, suffix_lower) { return .None }
+    let before_suffix = body.len() - suffix_lower.len()
+    if before_suffix == 0 || !is_ascii_ws(body.byte(before_suffix - 1)) { return .None }
+    let path_end = before_suffix
+    while path_end > 0 && is_ascii_ws(body.byte(path_end - 1)) { path_end -= 1 }
+    if path_end == 0 { return .None }
+    .Some(body[0..path_end].clone())
+}
+
+priv fn match_applying_with_rejects(line: str) -> Option<str> {
+    let rest = strip_ci_prefix_ws(line, "applying patch")?
+    // Strip 0..=3 trailing dots
+    let end = rest.len()
+    let dots: u64 = 0
+    while dots < 3 && end > 0 && rest.byte(end - 1) == 46 { end -= 1; dots += 1 }
+    let body = rest[0..end]
+    // Must end with "reject" or "rejects"
+    let before_reject = if ci_ends_with(body, "rejects") {
+        body.len() - 7
+    } else if ci_ends_with(body, "reject") {
+        body.len() - 6
+    } else {
+        return .None
+    }
+    if before_reject == 0 || !is_ascii_ws(body.byte(before_reject - 1)) { return .None }
+    let p = before_reject
+    while p > 0 && is_ascii_ws(body.byte(p - 1)) { p -= 1 }
+    // Digits before whitespace
+    let digits_end = p
+    while p > 0 && body.byte(p - 1) >= 48 && body.byte(p - 1) <= 57 { p -= 1 }
+    if p == digits_end || p == 0 || !is_ascii_ws(body.byte(p - 1)) { return .None }
+    while p > 0 && is_ascii_ws(body.byte(p - 1)) { p -= 1 }
+    if p < 4 || !ci_ends_with(body[0..p], "with") { return .None }
+    let before_with = p - 4
+    if before_with == 0 || !is_ascii_ws(body.byte(before_with - 1)) { return .None }
+    let path_end = before_with
+    while path_end > 0 && is_ascii_ws(body.byte(path_end - 1)) { path_end -= 1 }
+    if path_end == 0 { return .None }
+    .Some(body[0..path_end].clone())
+}
+
+priv fn match_unmerged_line(line: str) -> Option<str> {
+    if line.len() < 3 { return .None }
+    let c = line.byte(0)
+    if c != 85 && c != 117 { return .None } // 'U' or 'u'
+    if !is_ascii_ws(line.byte(1)) { return .None }
+    let pos = skip_ws_from(line, 1)
+    if pos >= line.len() { return .None }
+    .Some(line[pos..line.len()].clone())
+}
+
+priv fn match_patch_failed(line: str) -> Option<str> {
+    let after_err = strip_ci_prefix_ws(line, "error:")?
+    let rest = strip_ci_prefix_ws(after_err, "patch failed:")?
+    if rest.is_empty() { return .None }
+    // Match `(?P<path>.+?)(?::\d+)?(?:\s|$)`
+    let ws_pos = rest.len()
+    for i in 0..rest.len() {
+        if is_ascii_ws(rest.byte(i)) { ws_pos = i; break }
+    }
+    let token = rest[0..ws_pos]
+    if token.is_empty() { return .None }
+    // Strip optional trailing `:\d+` if at least 1 char precedes `:`
+    let d_start = token.len()
+    while d_start > 0 && token.byte(d_start - 1) >= 48 && token.byte(d_start - 1) <= 57 { d_start -= 1 }
+    if d_start < token.len() && d_start >= 2 && token.byte(d_start - 1) == 58 {
+        return .Some(token[0..d_start - 1].clone())
+    }
+    .Some(token.clone())
+}
+
+priv fn match_does_not_apply(line: str) -> Option<str> {
+    let after_err = strip_ci_prefix_ws(line, "error:")?
+    if !ci_ends_with(after_err, "patch does not apply") { return .None }
+    let before = after_err.len() - 20
+    if before < 2 || !is_ascii_ws(after_err.byte(before - 1)) { return .None }
+    let p = before
+    while p > 0 && is_ascii_ws(after_err.byte(p - 1)) { p -= 1 }
+    if p < 2 || after_err.byte(p - 1) != 58 { return .None }
+    .Some(after_err[0..p - 1].clone())
+}
+
+priv fn match_error_colon_suffix_wb(line: str, phrase_lower: str) -> Option<str> {
+    let after_err = strip_ci_prefix_ws(line, "error:")?
+    let search_from: u64 = 1
+    while search_from < after_err.len() {
+        let colon = std.text.find_from(after_err, ":", search_from) catch { _ => { return .None } }
+        let p = colon + 1
+        if p < after_err.len() && is_ascii_ws(after_err.byte(p)) {
+            let ws_end = skip_ws_from(after_err, p)
+            if ci_starts_with(after_err[ws_end..after_err.len()], phrase_lower) {
+                let after_phrase = ws_end + phrase_lower.len()
+                if after_phrase == after_err.len() || !is_word_byte(after_err.byte(after_phrase)) {
+                    return .Some(after_err[0..colon].clone())
+                }
+            }
+        }
+        search_from = colon + 1
+    }
+    .None
+}
+
+priv fn match_already_exists_wt(line: str) -> Option<str> {
+    let after_err = strip_ci_prefix_ws(line, "error:")?
+    let search_from: u64 = 1
+    while search_from < after_err.len() {
+        let .Some(idx) = ci_find_from(after_err, "already exists in ", search_from) else { return .None }
+        if idx > 0 && is_ascii_ws(after_err.byte(idx - 1)) {
+            let tail = after_err[idx + 18..after_err.len()]
+            let after_opt_the = if ci_starts_with(tail, "the ") { tail[4..tail.len()] } else { tail }
+            if ci_starts_with(after_opt_the, "working directory") {
+                let end = 17u64
+                if end == after_opt_the.len() || !is_word_byte(after_opt_the.byte(end)) {
+                    let p = idx
+                    while p > 0 && is_ascii_ws(after_err.byte(p - 1)) { p -= 1 }
+                    if p > 0 { return .Some(after_err[0..p].clone()) }
+                }
+            }
+        }
+        search_from = idx + 1
+    }
+    .None
+}
+
+priv fn match_file_exists(line: str) -> Option<str> {
+    let after_err = strip_ci_prefix_ws(line, "error:")?
+    let rest = strip_ci_prefix_ws(after_err, "patch failed:")?
+    let idx = ci_find_from(rest, "file exists", 1)?
+    if !is_ascii_ws(rest.byte(idx - 1)) { return .None }
+    let p = idx
+    while p > 0 && is_ascii_ws(rest.byte(p - 1)) { p -= 1 }
+    if p == 0 { return .None }
+    .Some(rest[0..p].clone())
+}
+
+priv fn match_renamed_deleted(line: str) -> Option<str> {
+    let after_err = strip_ci_prefix_ws(line, "error:")?
+    let rest = strip_ci_prefix_ws(after_err, "path")?
+    let idx = ci_find_from(rest, "has been renamed/deleted", 1)?
+    if !is_ascii_ws(rest.byte(idx - 1)) { return .None }
+    let p = idx
+    while p > 0 && is_ascii_ws(rest.byte(p - 1)) { p -= 1 }
+    if p == 0 { return .None }
+    .Some(rest[0..p].clone())
+}
+
+priv fn match_cannot_apply_binary(line: str) -> Option<str> {
+    let after_err = strip_ci_prefix_ws(line, "error:")?
+    let rest = strip_ci_prefix_ws(after_err, "cannot apply binary patch to")?
+    if !ci_ends_with(rest, "without full index line") { return .None }
+    let before = rest.len() - 23
+    if before == 0 || !is_ascii_ws(rest.byte(before - 1)) { return .None }
+    let p = before
+    while p > 0 && is_ascii_ws(rest.byte(p - 1)) { p -= 1 }
+    let candidate = strip_edge_quotes_relaxed(rest[0..p])
+    if candidate.is_empty() { return .None }
+    .Some(move candidate)
+}
+
+priv fn match_binary_does_not_apply(line: str) -> Option<str> {
+    let after_err = strip_ci_prefix_ws(line, "error:")?
+    let rest = strip_ci_prefix_ws(after_err, "binary patch does not apply to")?
+    let candidate = strip_edge_quotes_relaxed(rest)
+    if candidate.is_empty() { return .None }
+    .Some(move candidate)
+}
+
+priv fn match_binary_incorrect_result(line: str) -> Option<str> {
+    let after_err = strip_ci_prefix_ws(line, "error:")?
+    let rest = strip_ci_prefix_ws(after_err, "binary patch to")?
+    let idx = ci_find_from(rest, "creates incorrect result", 1)?
+    let after_p = idx + 24
+    if after_p < rest.len() && is_word_byte(rest.byte(after_p)) { return .None }
+    if !is_ascii_ws(rest.byte(idx - 1)) { return .None }
+    let p = idx
+    while p > 0 && is_ascii_ws(rest.byte(p - 1)) { p -= 1 }
+    let candidate = strip_edge_quotes_relaxed(rest[0..p])
+    if candidate.is_empty() { return .None }
+    .Some(move candidate)
+}
+
+priv fn match_cannot_read_current(line: str) -> Option<str> {
+    let after_err = strip_ci_prefix_ws(line, "error:")?
+    let rest = strip_ci_prefix_ws(after_err, "cannot read the current contents of")?
+    let candidate = strip_edge_quotes_relaxed(rest)
+    if candidate.is_empty() { return .None }
+    .Some(move candidate)
+}
+
+priv fn match_skipped_patch(line: str) -> Option<str> {
+    let rest = strip_ci_prefix_ws(line, "skipped patch")?
+    if rest.len() < 3 || rest.byte(rest.len() - 1) != 46 { return .None }
+    let q = rest.byte(rest.len() - 2)
+    if q != 34 && q != 39 { return .None }
+    let start: u64 = if rest.byte(0) == 34 || rest.byte(0) == 39 { 1 } else { 0 }
+    let end = rest.len() - 2
+    if end <= start { return .None }
+    .Some(rest[start..end].clone())
+}
+
+priv fn match_cannot_merge_binary_warn(line: str) -> Option<str> {
+    if !ci_starts_with(line, "warning:") { return .None }
+    let pos = skip_ws_from(line, 8)
+    let rest = strip_ci_prefix_ws(line[pos..line.len()], "cannot merge binary files:")?
+    // Find `\s+\(ours\s+vs\.\s+theirs\)`
+    let search_from: u64 = 1
+    while search_from < rest.len() {
+        let .Some(lp) = ci_find_from(rest, "(ours", search_from) else { return .None }
+        if lp > 0 && is_ascii_ws(rest.byte(lp - 1)) {
+            let p = lp + 5
+            if p < rest.len() && is_ascii_ws(rest.byte(p)) {
+                p = skip_ws_from(rest, p)
+                if ci_starts_with(rest[p..rest.len()], "vs.") {
+                    p += 3
+                    if p < rest.len() && is_ascii_ws(rest.byte(p)) {
+                        p = skip_ws_from(rest, p)
+                        if ci_starts_with(rest[p..rest.len()], "theirs)") {
+                            let path_end = lp
+                            while path_end > 0 && is_ascii_ws(rest.byte(path_end - 1)) { path_end -= 1 }
+                            if path_end > 0 { return .Some(rest[0..path_end].clone()) }
+                        }
+                    }
+                }
+            }
+        }
+        search_from = lp + 1
+    }
+    .None
+}
+
+priv fn is_three_way_start(line: str) -> bool {
+    std.text.eq_ignore_ascii_case(line, "performing three-way merge...")
+        || std.text.eq_ignore_ascii_case(line, "falling back to three-way merge...")
+}
+
+priv fn is_fallback_direct(line: str) -> bool {
+    std.text.eq_ignore_ascii_case(line, "falling back to direct application...")
+}
+
+priv fn is_three_way_failed(line: str) -> bool {
+    std.text.eq_ignore_ascii_case(line, "failed to perform three-way merge...")
+}
+
+priv fn is_lacks_blob(line: str) -> bool {
+    let s = if ci_starts_with(line, "error: ") { line[7..line.len()] } else { line }
+    let end = if !s.is_empty() && s.byte(s.len() - 1) == 46 { s.len() - 1 } else { s.len() }
+    let body = s[0..end]
+    std.text.eq_ignore_ascii_case(body, "repository lacks the necessary blob to perform 3way merge")
+        || std.text.eq_ignore_ascii_case(body, "repository lacks the necessary blob to perform 3-way merge")
+        || std.text.eq_ignore_ascii_case(body, "repository lacks the necessary blob to fall back on 3way merge")
+        || std.text.eq_ignore_ascii_case(body, "repository lacks the necessary blob to fall back on 3-way merge")
+}
+
+/// Parse `git apply` output into `(applied_paths, skipped_paths, conflicted_paths)`.
+pub fn parse_git_apply_output(stdout: str, stderr: str) -> (Vec<str>, Vec<str>, Vec<str>) {
+    let combined = if stdout.is_empty() {
+        stderr.clone()
+    } else if stderr.is_empty() {
+        stdout.clone()
+    } else {
+        "$stdout\n$stderr"
+    }
+
+    let applied = Set.new<str>()
+    let skipped = Set.new<str>()
+    let conflicted = Set.new<str>()
+    let last_seen_path: Option<str> = .None
+
+    for raw_line in std.text.lines(combined) {
+        let line = raw_line.trim()
+        if line.is_empty() { continue }
+
+        if match_checking_patch(line) is .Some(m) {
+            last_seen_path = .Some(move m)
+            continue
+        }
+
+        if match_applied_suffix(line, "cleanly") is .Some(m) {
+            if unquote_apply_path(m) is .Some(u) { let _ = applied.insert(move u) }
+            if set_max_str(applied) is .Some(p) {
+                let _ = conflicted.remove(p)
+                let _ = skipped.remove(p)
+                last_seen_path = .Some(move p)
+            }
+            continue
+        }
+
+        if match_applied_suffix(line, "with conflicts") is .Some(m) {
+            if unquote_apply_path(m) is .Some(u) { let _ = conflicted.insert(move u) }
+            if set_max_str(conflicted) is .Some(p) {
+                let _ = applied.remove(p)
+                let _ = skipped.remove(p)
+                last_seen_path = .Some(move p)
+            }
+            continue
+        }
+
+        if match_applying_with_rejects(line) is .Some(m) {
+            if unquote_apply_path(m) is .Some(u) { let _ = conflicted.insert(move u) }
+            if set_max_str(conflicted) is .Some(p) {
+                let _ = applied.remove(p)
+                let _ = skipped.remove(p)
+                last_seen_path = .Some(move p)
+            }
+            continue
+        }
+
+        if match_unmerged_line(line) is .Some(m) {
+            if unquote_apply_path(m) is .Some(u) { let _ = conflicted.insert(move u) }
+            if set_max_str(conflicted) is .Some(p) {
+                let _ = applied.remove(p)
+                let _ = skipped.remove(p)
+                last_seen_path = .Some(move p)
+            }
+            continue
+        }
+
+        let early = match match_patch_failed(line) {
+            .Some(v) => Option.Some(move v),
+            .None => match_does_not_apply(line),
+        }
+        if early is .Some(m) {
+            if unquote_apply_path(m) is .Some(u) { let _ = skipped.insert(move u) }
+            last_seen_path = .Some(move m)
+            continue
+        }
+
+        if is_three_way_start(line) || is_fallback_direct(line) {
+            continue
+        }
+
+        if is_three_way_failed(line) || is_lacks_blob(line) {
+            if last_seen_path is .Some(p) {
+                if unquote_apply_path(p) is .Some(u) { let _ = skipped.insert(move u) }
+                let _ = applied.remove(p)
+                let _ = conflicted.remove(p)
+            }
+            continue
+        }
+
+        let skip_match = match_error_colon_suffix_wb(line, "does not match index")
+        if skip_match is .None { skip_match = match_error_colon_suffix_wb(line, "does not exist in index") }
+        if skip_match is .None { skip_match = match_already_exists_wt(line) }
+        if skip_match is .None { skip_match = match_file_exists(line) }
+        if skip_match is .None { skip_match = match_renamed_deleted(line) }
+        if skip_match is .None { skip_match = match_cannot_apply_binary(line) }
+        if skip_match is .None { skip_match = match_binary_does_not_apply(line) }
+        if skip_match is .None { skip_match = match_binary_incorrect_result(line) }
+        if skip_match is .None { skip_match = match_cannot_read_current(line) }
+        if skip_match is .None { skip_match = match_skipped_patch(line) }
+        if skip_match is .Some(m) {
+            if unquote_apply_path(m) is .Some(u) { let _ = skipped.insert(move u) }
+            if set_max_str(skipped) is .Some(p) {
+                let _ = applied.remove(p)
+                let _ = conflicted.remove(p)
+                last_seen_path = .Some(move p)
+            }
+            continue
+        }
+
+        if match_cannot_merge_binary_warn(line) is .Some(m) {
+            if unquote_apply_path(m) is .Some(u) { let _ = conflicted.insert(move u) }
+            if set_max_str(conflicted) is .Some(p) {
+                let _ = applied.remove(p)
+                let _ = skipped.remove(p)
+                last_seen_path = .Some(move p)
+            }
+            continue
+        }
+    }
+
+    // Final precedence: conflicts > applied > skipped
+    for p in conflicted.items_view() {
+        let _ = applied.remove(p)
+        let _ = skipped.remove(p)
+    }
+    for p in applied.items_view() {
+        let _ = skipped.remove(p)
+    }
+
+    let applied_vec = Vec.new<str>()
+    for p in applied.items_view() { applied_vec.push(p.clone()) }
+    std.slice.sort_unstable(mut applied_vec)
+
+    let skipped_vec = Vec.new<str>()
+    for p in skipped.items_view() { skipped_vec.push(p.clone()) }
+    std.slice.sort_unstable(mut skipped_vec)
+
+    let conflicted_vec = Vec.new<str>()
+    for p in conflicted.items_view() { conflicted_vec.push(p.clone()) }
+    std.slice.sort_unstable(mut conflicted_vec)
+
+    (move applied_vec, move skipped_vec, move conflicted_vec)
+}

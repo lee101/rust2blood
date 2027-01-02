@@ -100,6 +100,15 @@ pub enum RetainedContextOrder {
     Local(u64),
 }
 
+pub fn RetainedContextOrder.cmp(a:RetainedContextOrder, b:RetainedContextOrder) -> std.Ordering {
+    match (a, b) {
+        (.Inherited(x), .Inherited(y)) => x.cmp(y),
+        (.Inherited(_), .Local(_)) => .Less,
+        (.Local(_), .Inherited(_)) => .Greater,
+        (.Local(x), .Local(y)) => x.cmp(y),
+    }
+}
+
 pub fn RetainedContextOrder.cmp_order(a:RetainedContextOrder, b:RetainedContextOrder) -> i32 {
     match (a, b) {
         (.Inherited(x), .Inherited(y)) => if x < y { -1 } else if x > y { 1 } else { 0 },
@@ -368,22 +377,87 @@ impl<T:std.Json> std.Json for Ordered<T> {
 }
 
 priv fn sort_ordered<T>(mut items:Vec<Ordered<T>>) {
-    // Stable insertion sort preserving original tie order (matches Rust slice::sort_by_key).
-    for i in 1..items.len() {
-        let j = i
-        while j > 0 && RetainedContextOrder.gt(ordered_key(items[j - 1]), ordered_key(items[j])) {
-            items.swap(j - 1, j)
-            j -= 1
+    // O(n log n) stable sort preserving original tie order (matches Rust slice::sort_by_key).
+    let n = items.len()
+    if n <= 1 { return }
+    let indexed = Vec.with_capacity<(RetainedContextOrder, u64)>(n)
+    for i in 0..n {
+        indexed.push((ordered_key(items[i]), i))
+    }
+    indexed.sort_by(|a:(RetainedContextOrder, u64), b:(RetainedContextOrder, u64)| -> std.Ordering {
+        let ord = RetainedContextOrder.cmp(a.0, b.0)
+        if ord != .Equal { ord } else { a.1.cmp(b.1) }
+    })
+    let perm = Vec.with_capacity<u64>(n)
+    let visited = Vec.with_capacity<bool>(n)
+    for i in 0..n {
+        perm.push(indexed[i].1)
+        visited.push(false)
+    }
+    for start in 0..n {
+        if visited[start] || perm[start] == start {
+            visited[start] = true
+            continue
+        }
+        let cur = start
+        while !visited[cur] {
+            visited[cur] = true
+            let next = perm[cur]
+            if !visited[next] {
+                items.swap(cur, next)
+            }
+            cur = next
+        }
+    }
+}
+
+priv fn sort_ordered_entries(mut entries:Vec<(RetainedContextOrder, RetainedContextEntry)>) {
+    // O(n log n) stable sort preserving original tie order (matches Rust slice::sort_by_key).
+    let n = entries.len()
+    if n <= 1 { return }
+    let indexed = Vec.with_capacity<(RetainedContextOrder, u64)>(n)
+    for i in 0..n {
+        indexed.push((entries[i].0, i))
+    }
+    indexed.sort_by(|a:(RetainedContextOrder, u64), b:(RetainedContextOrder, u64)| -> std.Ordering {
+        let ord = RetainedContextOrder.cmp(a.0, b.0)
+        if ord != .Equal { ord } else { a.1.cmp(b.1) }
+    })
+    let perm = Vec.with_capacity<u64>(n)
+    let visited = Vec.with_capacity<bool>(n)
+    for i in 0..n {
+        perm.push(indexed[i].1)
+        visited.push(false)
+    }
+    for start in 0..n {
+        if visited[start] || perm[start] == start {
+            visited[start] = true
+            continue
+        }
+        let cur = start
+        while !visited[cur] {
+            visited[cur] = true
+            let next = perm[cur]
+            if !visited[next] {
+                entries.swap(cur, next)
+            }
+            cur = next
         }
     }
 }
 
 priv fn drain_prefix<T>(mut items:Vec<Ordered<T>>, count:u64) {
-    let n = count
-    if n >= items.len() { items.clear(); return }
-    while n > 0 {
-        let _ = try items.remove(0)
-        n -= 1
+    if count == 0 { return }
+    let len = items.len()
+    if count >= len { items.clear(); return }
+    let keep = len - count
+    for i in 0..keep {
+        items.swap(i, i + count)
+    }
+    let rem = count
+    while rem > 0 {
+        let _ = try items.pop()
+        rem -= 1
     }
 }
 
@@ -634,13 +708,7 @@ pub fn RetainedContext.ordered_entries(rc:RetainedContext) -> Vec<(RetainedConte
     for entry in rc.assistant_messages {
         entries.push((ordered_key(entry), .AssistantMessage(entry.value.clone())))
     }
-    for i in 1..entries.len() {
-        let j = i
-        while j > 0 && RetainedContextOrder.gt(entries[j - 1].0, entries[j].0) {
-            entries.swap(j - 1, j)
-            j -= 1
-        }
-    }
+    sort_ordered_entries(mut entries)
     entries
 }
 pub fn RetainedContext.restore_source_revision(mut rc:RetainedContext, source:RetainedSource) -> bool {

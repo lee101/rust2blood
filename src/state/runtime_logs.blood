@@ -1,0 +1,358 @@
+
+// Log persistence, per-partition pruning, feedback log queries, and log_db layer.
+
+priv const LOG_PARTITION_SIZE_LIMIT_BYTES: i64 = 10485760i64
+priv const LOG_PARTITION_ROW_LIMIT: i64 = 1000i64
+priv const LOG_QUEUE_CAPACITY: u64 = 2048
+priv const LOG_BATCH_SIZE: u64 = 512
+priv const LOG_FLUSH_INTERVAL_MS: i64 = 10000i64
+
+pub fn StateRuntime.insert_log(rt: StateRuntime, entry: LogEntry) needs { std.sys.Process } fails { StateError } {
+    let batch = [entry.clone()]
+    rt.insert_logs(batch)?
+}
+
+pub fn StateRuntime.insert_logs(rt: StateRuntime, entries: [LogEntry]) needs { std.sys.Process } fails { StateError } {
+    if entries.is_empty() { return }
+    let pool = rt.diagnostic_logs_pool()?
+    let script = "BEGIN IMMEDIATE;\n"
+    let thread_ids = Set.new<str>()
+    let process_uuids = Set.new<str>()
+    let has_null_proc = false
+
+    for entry in entries {
+        let body: Option<str> = match entry.feedback_log_body {
+            .Some(b) => .Some(b.clone()),
+            .None => entry.message.clone(),
+        }
+        let est = entry.estimated_bytes()
+        script.push(
+            "INSERT INTO logs (ts, ts_nanos, level, target, feedback_log_body, thread_id, process_uuid, module_path, file, line, estimated_bytes) VALUES (${entry.ts}, ${entry.ts_nanos}, ${sql_str(entry.level)}, ${sql_str(entry.target)}, ${sql_opt_str(body)}, ${sql_opt_str(entry.thread_id)}, ${sql_opt_str(entry.process_uuid)}, ${sql_opt_str(entry.module_path)}, ${sql_opt_str(entry.file)}, ${sql_opt_i64(entry.line)}, $est);\n"
+        )
+        if entry.thread_id is .Some(tid) {
+            thread_ids.insert(tid.clone())
+        } else if entry.process_uuid is .Some(pu) {
+            process_uuids.insert(pu.clone())
+        } else {
+            has_null_proc = true
+        }
+    }
+
+    // Prune thread partitions inside the same transaction.
+    let tid_list = Vec.new<str>()
+    std.Set.for_each(thread_ids) { s => tid_list.push(s.clone()) }
+    if !tid_list.is_empty() {
+        let in_tids = ""
+        let i: u64 = 0
+        while i < tid_list.len() {
+            if i > 0 { in_tids.push(", ") }
+            in_tids.push(sql_str(tid_list[i]))
+            i += 1
+        }
+        script.push(
+            "DELETE FROM logs WHERE id IN (SELECT id FROM (SELECT id, SUM(estimated_bytes) OVER (PARTITION BY thread_id ORDER BY ts DESC, ts_nanos DESC, id DESC ROWS UNBOUNDED PRECEDING) AS cumulative_bytes, ROW_NUMBER() OVER (PARTITION BY thread_id ORDER BY ts DESC, ts_nanos DESC, id DESC) AS row_number FROM logs WHERE thread_id IN ($in_tids)) WHERE cumulative_bytes > $LOG_PARTITION_SIZE_LIMIT_BYTES OR row_number > $LOG_PARTITION_ROW_LIMIT);\n"
+        )
+    }
+
+    // Prune threadless per-process partitions.
+    let pu_list = Vec.new<str>()
+    std.Set.for_each(process_uuids) { s => pu_list.push(s.clone()) }
+    if !pu_list.is_empty() {
+        let in_pus = ""
+        let i: u64 = 0
+        while i < pu_list.len() {
+            if i > 0 { in_pus.push(", ") }
+            in_pus.push(sql_str(pu_list[i]))
+            i += 1
+        }
+        script.push(
+            "DELETE FROM logs WHERE id IN (SELECT id FROM (SELECT id, SUM(estimated_bytes) OVER (PARTITION BY process_uuid ORDER BY ts DESC, ts_nanos DESC, id DESC ROWS UNBOUNDED PRECEDING) AS cumulative_bytes, ROW_NUMBER() OVER (PARTITION BY process_uuid ORDER BY ts DESC, ts_nanos DESC, id DESC) AS row_number FROM logs WHERE thread_id IS NULL AND process_uuid IN ($in_pus)) WHERE cumulative_bytes > $LOG_PARTITION_SIZE_LIMIT_BYTES OR row_number > $LOG_PARTITION_ROW_LIMIT);\n"
+        )
+    }
+
+    if has_null_proc {
+        script.push(
+            "DELETE FROM logs WHERE id IN (SELECT id FROM (SELECT id, SUM(estimated_bytes) OVER (PARTITION BY process_uuid ORDER BY ts DESC, ts_nanos DESC, id DESC ROWS UNBOUNDED PRECEDING) AS cumulative_bytes, ROW_NUMBER() OVER (PARTITION BY process_uuid ORDER BY ts DESC, ts_nanos DESC, id DESC) AS row_number FROM logs WHERE thread_id IS NULL AND process_uuid IS NULL) WHERE cumulative_bytes > $LOG_PARTITION_SIZE_LIMIT_BYTES OR row_number > $LOG_PARTITION_ROW_LIMIT);\n"
+        )
+    }
+
+    script.push("COMMIT;\n")
+    pool.exec(script)?
+}
+
+priv fn push_log_like_filters(mut sql: str, column: str, filters: [str]) {
+    if filters.is_empty() { return }
+    sql.push(" AND (")
+    let i: u64 = 0
+    while i < filters.len() {
+        if i > 0 { sql.push(" OR ") }
+        sql.push("$column LIKE '%' || ${sql_str(filters[i])} || '%'")
+        i += 1
+    }
+    sql.push(")")
+}
+
+priv fn push_log_filters_sql(mut sql: str, query: LogQuery) {
+    if !query.levels_upper.is_empty() {
+        sql.push(" AND UPPER(level) IN (")
+        let i: u64 = 0
+        while i < query.levels_upper.len() {
+            if i > 0 { sql.push(", ") }
+            sql.push(sql_str(query.levels_upper[i]))
+            i += 1
+        }
+        sql.push(")")
+    }
+    if query.from_ts is .Some(v) { sql.push(" AND ts >= $v") }
+    if query.to_ts is .Some(v) { sql.push(" AND ts <= $v") }
+    push_log_like_filters(mut sql, "module_path", query.module_like.view_of())
+    push_log_like_filters(mut sql, "file", query.file_like.view_of())
+    if !query.thread_ids.is_empty() || query.include_threadless {
+        sql.push(" AND (")
+        let needs_or = false
+        for tid in query.thread_ids {
+            if needs_or { sql.push(" OR ") }
+            sql.push("thread_id = ${sql_str(tid)}")
+            needs_or = true
+        }
+        if query.include_threadless {
+            if needs_or { sql.push(" OR ") }
+            sql.push("thread_id IS NULL")
+        }
+        sql.push(")")
+    }
+    if query.after_id is .Some(aid) { sql.push(" AND id > $aid") }
+    if query.search is .Some(s) {
+        sql.push(" AND INSTR(COALESCE(feedback_log_body, ''), ${sql_str(s)}) > 0")
+    }
+}
+
+pub fn StateRuntime.query_logs(rt: StateRuntime, query: LogQuery) -> Vec<LogRow> needs { std.sys.Process } fails { StateError } {
+    let pool = rt.diagnostic_logs_pool()?
+    let sql = "SELECT id, ts, ts_nanos, level, target, feedback_log_body AS message, thread_id, process_uuid, file, line FROM logs WHERE 1 = 1"
+    push_log_filters_sql(mut sql, query)
+    if query.descending { sql.push(" ORDER BY id DESC") } else { sql.push(" ORDER BY id ASC") }
+    if query.limit is .Some(lim) { sql.push(" LIMIT $lim") }
+    sql.push(";")
+    let rows = pool.query_rows(sql)?
+    let out = Vec.with_capacity<LogRow>(rows.len())
+    for r in rows { out.push(LogRow.from_json_row(r)?) }
+    move out
+}
+
+pub fn StateRuntime.max_log_id(rt: StateRuntime, query: LogQuery) -> i64 needs { std.sys.Process } fails { StateError } {
+    let pool = rt.diagnostic_logs_pool()?
+    let sql = "SELECT MAX(id) AS max_id FROM logs WHERE 1 = 1"
+    push_log_filters_sql(mut sql, query)
+    sql.push(";")
+    let row = pool.query_one(sql)?
+    row_opt_i64(row, "max_id")? ?? 0i64
+}
+
+priv fn format_feedback_log_line(ts: i64, ts_nanos: i64, level: str, body: str) -> str {
+    let timestamp = format_rfc3339_micros(ts, ts_nanos)
+    let padded_level = ""
+    let i: u64 = level.len()
+    while i < 5 { padded_level.push(" "); i += 1 }
+    padded_level.push(level)
+    let line = "$timestamp $padded_level $body"
+    if !line.ends_with("\n") { line.push("\n") }
+    move line
+}
+
+priv fn query_feedback_logs_from_pool(pool: SqlitePool, thread_ids: [str]) -> Vec<u8> needs { std.sys.Process } fails { StateError } {
+    if thread_ids.is_empty() { return Vec.new<u8>() }
+    let reported_thread = thread_ids[0]
+    let values_sql = ""
+    let i: u64 = 0
+    while i < thread_ids.len() {
+        if i > 0 { values_sql.push(", ") }
+        values_sql.push("(${sql_str(thread_ids[i])})")
+        i += 1
+    }
+    let hook_target = sql_str(@codex-protocol@.HOOK_TIMING_TARGET)
+    let sql =
+        "WITH requested_threads(thread_id) AS (VALUES $values_sql), latest_processes AS (SELECT (SELECT process_uuid FROM logs WHERE logs.thread_id = requested_threads.thread_id AND process_uuid IS NOT NULL ORDER BY ts DESC, ts_nanos DESC, id DESC LIMIT 1) AS process_uuid FROM requested_threads), feedback_logs AS (SELECT ts, ts_nanos, level, feedback_log_body, estimated_bytes, id FROM logs WHERE feedback_log_body IS NOT NULL AND (target != $hook_target OR (thread_id = ${sql_str(reported_thread)} AND ts >= unixepoch('now', '-1 day'))) AND (thread_id IN (SELECT thread_id FROM requested_threads) OR (thread_id IS NULL AND process_uuid IN (SELECT process_uuid FROM latest_processes WHERE process_uuid IS NOT NULL)))), bounded_feedback_logs AS (SELECT ts, ts_nanos, level, feedback_log_body, id, SUM(estimated_bytes) OVER (ORDER BY ts DESC, ts_nanos DESC, id DESC) AS cumulative_estimated_bytes FROM feedback_logs) SELECT ts, ts_nanos, level, feedback_log_body FROM bounded_feedback_logs WHERE cumulative_estimated_bytes <= $LOG_PARTITION_SIZE_LIMIT_BYTES ORDER BY ts DESC, ts_nanos DESC, id DESC;"
+    let rows = pool.query_rows(sql)?
+    let lines = Vec.new<str>()
+    let total_bytes: u64 = 0
+    let max_bytes: u64 = LOG_PARTITION_SIZE_LIMIT_BYTES.to_u64()
+    for r in rows {
+        let line = format_feedback_log_line(row_i64(r, "ts")?, row_i64(r, "ts_nanos")?, row_str(r, "level")?, row_str(r, "feedback_log_body")?)
+        if total_bytes + line.len() > max_bytes { break }
+        total_bytes += line.len()
+        lines.push(move line)
+    }
+    let out = Vec.with_capacity<u8>(total_bytes)
+    let idx = lines.len()
+    while idx > 0 {
+        idx -= 1
+        for b in std.bytes.of_str(lines[idx]) { out.push(b) }
+    }
+    move out
+}
+
+pub fn StateRuntime.query_feedback_logs_for_threads(rt: StateRuntime, thread_ids: [str]) -> Vec<u8> needs { std.sys.Process } fails { StateError } {
+    query_feedback_logs_from_pool(rt.diagnostic_logs_pool()?, thread_ids)?
+}
+
+pub fn StateRuntime.query_feedback_logs(rt: StateRuntime, thread_id: str) -> Vec<u8> needs { std.sys.Process } fails { StateError } {
+    let ids = [thread_id.clone()]
+    rt.query_feedback_logs_for_threads(ids)?
+}
+
+pub fn StateRuntime.query_legacy_feedback_logs_for_threads(rt: StateRuntime, thread_ids: [str]) -> Vec<u8> needs { std.sys.Fs, std.sys.Process } fails { StateError } {
+    let .Some(path) = rt.sqlite.legacy_logs_db_path() else { return Vec.new<u8>() }
+    if thread_ids.is_empty() || !path_exists(path) { return Vec.new<u8>() }
+    let pool = rt.sqlite.open_read_only_pool(path, .None)?
+    query_feedback_logs_from_pool(pool, thread_ids)?
+}
+
+// =========================================================================
+// log_db Sink & Layer
+// =========================================================================
+
+pub trait LogWriteFailureReporter {
+    fn report_failure(r: Self, diagnostic: str)
+}
+
+@derive(Copy, std.Eq)
+pub struct LogSinkQueueConfig {
+    pub queue_capacity: u64 = 2048
+    pub batch_size: u64 = 512
+    pub flush_interval_ms: i64 = 10000
+}
+
+impl std.Default for LogSinkQueueConfig {
+    fn default() -> Self { LogSinkQueueConfig {} }
+}
+
+pub fn LogSinkQueueConfig.normalized(c: LogSinkQueueConfig) -> LogSinkQueueConfig {
+    LogSinkQueueConfig {
+        queue_capacity: if c.queue_capacity == 0 { 1 } else { c.queue_capacity },
+        batch_size: if c.batch_size == 0 { 1 } else { c.batch_size },
+        flush_interval_ms: if c.flush_interval_ms <= 0i64 { LOG_FLUSH_INTERVAL_MS } else { c.flush_interval_ms },
+    }
+}
+
+pub fn default_log_filter_rules() -> Vec<(str, str)> {
+    let rules = Vec.new<(str, str)>()
+    rules.push(("h2", "WARN"))
+    rules.push(("hyper_util", "WARN"))
+    rules.push(("log", "OFF"))
+    rules.push(("sqlx::", "OFF"))
+    rules.push(("sqlx_core::", "OFF"))
+    rules.push(("sqlx_sqlite::", "OFF"))
+    rules.push(("codex_rmcp_client", "INFO"))
+    rules.push(("opentelemetry-otlp", "OFF"))
+    rules.push(("opentelemetry-http", "OFF"))
+    rules.push(("tonic::transport", "WARN"))
+    rules.push(("tower::buffer", "WARN"))
+    rules.push(("codex_otel.log_only", "OFF"))
+    rules.push(("codex_otel.trace_safe", "OFF"))
+    rules.push(("rmcp", "INFO"))
+    rules.push(("tokio::", "INFO"))
+    rules.push(("runtime::", "INFO"))
+    rules.push(("tokio_graceful::guard", "DEBUG"))
+    rules.push(("tokio_graceful::trigger", "DEBUG"))
+    rules.push(("codex_api::responses_websocket_timing", "OFF"))
+    rules.push(("codex_core::post_sampling_token_estimate", "OFF"))
+    rules.push(("codex_http_client::transport", "DEBUG"))
+    rules.push(("codex_api::sse", "DEBUG"))
+    rules.push(("codex_tui::streaming::controller", "DEBUG"))
+    rules.push(("codex_tui::streaming::table_holdback", "DEBUG"))
+    move rules
+}
+
+priv struct LogDbLayerState {
+    pending: Vec<LogEntry>
+    has_write_failure: bool
+    last_failure_diagnostic: Option<str>
+}
+
+pub struct LogDbLayer {
+    priv runtime: StateRuntime
+    priv config: LogSinkQueueConfig
+    priv process_uuid: str
+    priv state: std.sync.Shared<std.sync.Mutex<LogDbLayerState>>
+}
+
+pub fn LogDbLayer.start(move runtime: StateRuntime) -> LogDbLayer needs { std.sys.Random } fails { StateError } {
+    LogDbLayer.start_with_config(move runtime, LogSinkQueueConfig.default())?
+}
+
+pub fn LogDbLayer.start_with_config(move runtime: StateRuntime, config: LogSinkQueueConfig) -> LogDbLayer needs { std.sys.Random } fails { StateError } {
+    errdefer StateRuntime.close(move runtime)
+    let norm = config.normalized()
+    let uuid = new_uuid_v4()?
+    LogDbLayer {
+        runtime: move runtime,
+        config: norm,
+        process_uuid: move uuid,
+        state: std.sync.Shared.new_mutex(LogDbLayerState {
+            pending: Vec.new<LogEntry>(),
+            has_write_failure: false,
+            last_failure_diagnostic: .None,
+        }),
+    }
+}
+
+pub fn LogDbLayer.has_write_failure(layer: LogDbLayer) -> bool {
+    let failed = false
+    layer.state.with_mutex { s => failed = s.has_write_failure }
+    failed
+}
+
+pub fn LogDbLayer.process_uuid(layer: LogDbLayer) -> view str from { layer } {
+    layer.process_uuid
+}
+
+pub fn LogDbLayer.close(move layer: LogDbLayer) {
+    layer.runtime.close()
+    std.sync.Shared.release_mutex(move layer.state)
+}
+
+pub fn LogDbLayer.enqueue(layer: LogDbLayer, move entry: LogEntry) -> bool {
+    let target_root = match try entry.target.find("::") {
+        .Ok(idx) => entry.target[0..idx].clone(),
+        .Err(_) => entry.target.clone(),
+    }
+    if target_root == "sqlx" || target_root == "sqlx_core" || target_root == "sqlx_sqlite" {
+        return false
+    }
+    if entry.process_uuid is .None {
+        entry.process_uuid = .Some(layer.process_uuid.clone())
+    }
+    let accepted = false
+    layer.state.with_mutex { mut s =>
+        if s.pending.len() < layer.config.queue_capacity {
+            s.pending.push(move entry)
+            accepted = true
+        }
+    }
+    accepted
+}
+
+pub fn LogDbLayer.flush(layer: LogDbLayer) needs { std.sys.Process } {
+    let batch = Vec.new<LogEntry>()
+    layer.state.with_mutex { mut s =>
+        for item in s.pending { batch.push(item.clone()) }
+        s.pending = Vec.new<LogEntry>()
+    }
+    if batch.is_empty() { return }
+    let offset: u64 = 0
+    while offset < batch.len() {
+        let end = if offset + layer.config.batch_size < batch.len() { offset + layer.config.batch_size } else { batch.len() }
+        let chunk = Vec.with_capacity<LogEntry>(end - offset)
+        let i = offset
+        while i < end { chunk.push(batch[i].clone()); i += 1 }
+        let res = try layer.runtime.insert_logs(chunk.view_of())
+        if res is .Err(err) {
+            layer.state.with_mutex { mut s =>
+                s.has_write_failure = true
+                s.last_failure_diagnostic = .Some(err.message.clone())
+            }
+        }
+        offset = end
+    }
+}

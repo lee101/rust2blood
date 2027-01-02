@@ -1,0 +1,549 @@
+
+priv const AGENT_TASK_REGISTRATION_TIMEOUT_NS: u64 = 30000000000
+priv const AGENT_IDENTITY_JWKS_TIMEOUT_NS: u64 = 10000000000
+priv const AGENT_REGISTRATION_TIMEOUT_NS: u64 = 15000000000
+priv const PROD_AGENT_IDENTITY_AUTHAPI_BASE_URL: str = "https://auth.openai.com/api/accounts"
+priv const STAGING_AGENT_IDENTITY_AUTHAPI_BASE_URL: str = "https://auth.api.openai.org/api/accounts"
+priv const AGENT_IDENTITY_KEY_SEED_BYTES: u64 = 64
+priv const AGENT_IDENTITY_KEY_DERIVATION_CONTEXT: str = "codex-agent-identity-ed25519-v1"
+priv const AGENT_IDENTITY_PKG_VERSION: str = "0.180.0-infinity.1"
+
+/// Production or staging ChatGPT environment for Agent Identity endpoints.
+@derive(Copy, std.Eq, std.Show)
+pub enum ChatGptEnvironment {
+    Production,
+    Staging,
+}
+
+pub fn ChatGptEnvironment.default() -> ChatGptEnvironment {
+    .Production
+}
+
+priv fn trim_trailing_slashes(s: str) -> view str from { s } {
+    let end = s.len()
+    while end > 0 && s.byte(end - 1) == 47u8 {
+        end -= 1
+    }
+    s[0..end]
+}
+
+pub fn ChatGptEnvironment.from_chatgpt_base_url(chatgpt_base_url: str) -> ChatGptEnvironment fails { AgentIdentityError } {
+    let .Ok(url) = @codex-http-client@.validate_endpoint_url(chatgpt_base_url, "chatgpt_base_url") else {
+        fail .Message("invalid chatgpt_base_url")
+    }
+    let host = url.host
+    let port_is_443 = url.scheme == "https" && (url.port is .None || url.port == .Some(443u16))
+    let trimmed_path = trim_trailing_slashes(url.path)
+    let path_ok = trimmed_path == ""
+        || trimmed_path == "/backend-api"
+        || trimmed_path == "/codex"
+        || trimmed_path == "/backend-api/codex"
+    if !@codex-http-client@.is_allowed_chatgpt_host(host)
+        || !port_is_443
+        || url.query is .Some(_)
+        || !path_ok
+    {
+        fail .Message("Agent Identity only supports production and staging ChatGPT environments")
+    }
+    if host == "chatgpt-staging.com" || host.ends_with(".chatgpt-staging.com") {
+        .Staging
+    } else {
+        .Production
+    }
+}
+
+pub fn ChatGptEnvironment.chatgpt_base_url(env: ChatGptEnvironment) -> str {
+    match env {
+        .Production => "https://chatgpt.com/backend-api",
+        .Staging => "https://chatgpt-staging.com/backend-api",
+    }
+}
+
+pub fn ChatGptEnvironment.agent_identity_authapi_base_url(env: ChatGptEnvironment) -> str {
+    match env {
+        .Production => PROD_AGENT_IDENTITY_AUTHAPI_BASE_URL,
+        .Staging => STAGING_AGENT_IDENTITY_AUTHAPI_BASE_URL,
+    }
+}
+
+/// Durable signing material for a registered agent identity.
+@derive(std.Eq)
+pub struct AgentIdentityKey {
+    pub agent_runtime_id: str
+    pub private_key_pkcs8_base64: str
+}
+
+/// Agent Bill of Materials sent during agent registration.
+@derive(std.Eq, std.Json)
+pub struct AgentBillOfMaterials {
+    pub agent_version: str
+    pub agent_harness_id: str
+    pub running_location: str
+}
+
+/// Generated Ed25519 PKCS#8 private key and OpenSSH public key material.
+@derive(std.Eq)
+pub struct GeneratedAgentKeyMaterial {
+    pub private_key_pkcs8_base64: str
+    pub public_key_ssh: str
+}
+
+@derive(std.Eq, std.Json)
+priv struct AgentAssertionEnvelope {
+    agent_runtime_id: str
+    signature: str
+    task_id: str
+    timestamp: str
+}
+
+@derive(std.Json)
+priv struct RegisterTaskRequest {
+    timestamp: str
+    signature: str
+}
+
+@derive(std.Json)
+priv struct RegisterTaskResponse {
+    @std.Json(omit_empty)
+    task_id: Option<str> = .None
+    @std.Json(rename: "taskId", omit_empty)
+    task_id_camel: Option<str> = .None
+    @std.Json(omit_empty)
+    encrypted_task_id: Option<str> = .None
+    @std.Json(rename: "encryptedTaskId", omit_empty)
+    encrypted_task_id_camel: Option<str> = .None
+}
+
+@derive(std.Json)
+priv struct RegisterAgentRequest {
+    abom: AgentBillOfMaterials
+    agent_public_key: str
+    capabilities: Vec<str>
+    ttl: Option<u64>
+}
+
+@derive(std.Json)
+priv struct RegisterAgentResponse {
+    agent_runtime_id: str
+}
+
+/// HTTP status failure returned by Agent Identity registration endpoints.
+@derive(std.Eq)
+pub struct AgentIdentityRegistrationHttpError {
+    pub operation: str
+    pub status: u64
+    pub body: str
+}
+
+pub fn AgentIdentityRegistrationHttpError.new(
+    operation: str,
+    status: u64,
+    body: str,
+) -> AgentIdentityRegistrationHttpError {
+    AgentIdentityRegistrationHttpError {
+        operation: operation.clone(),
+        status,
+        body: body.clone(),
+    }
+}
+
+pub fn AgentIdentityRegistrationHttpError.status(err: AgentIdentityRegistrationHttpError) -> u64 {
+    err.status
+}
+
+impl std.Show for AgentIdentityRegistrationHttpError {
+    fn show(e: Self, mut out: str) {
+        if e.body.is_empty() {
+            out.push("${e.operation} failed with status ${e.status}")
+        } else {
+            out.push("${e.operation} failed with status ${e.status}: ${e.body}")
+        }
+    }
+}
+
+/// Error returned by Agent Identity operations.
+pub enum AgentIdentityError {
+    RegistrationHttp(AgentIdentityRegistrationHttpError),
+    Transport(@codex-http-client@.http_errors.TransportError),
+    Message(str),
+}
+
+impl std.Show for AgentIdentityError {
+    fn show(e: Self, mut out: str) {
+        match e {
+            .RegistrationHttp(err) => out.push(std.text.show(err)),
+            .Transport(err) => out.push(err.summary()),
+            .Message(msg) => out.push(msg),
+        }
+    }
+}
+
+/// Returns whether an HTTP status code from registration is safe to retry (429 or 5xx).
+pub fn is_retryable_registration_status(status: u64) -> bool {
+    status == 429 || (status >= 500 && status < 600)
+}
+
+/// Returns whether an Agent Identity registration error is safe to retry.
+pub fn is_retryable_registration_error(error: AgentIdentityError) -> bool {
+    match error {
+        .RegistrationHttp(err) => is_retryable_registration_status(err.status),
+        .Transport(err) => match err {
+            .Http { status, .. } => is_retryable_registration_status(status),
+            .Timeout | .Connection(_) | .Network(_) => true,
+            _ => false,
+        },
+        .Message(_) => false,
+    }
+}
+
+/// Builds an `AgentAssertion <base64url(json)>` Authorization header at a caller-supplied RFC 3339 timestamp.
+pub fn authorization_header_for_agent_task_at(
+    key: AgentIdentityKey,
+    task_id: str,
+    timestamp: str,
+) -> str fails { AgentIdentityError } {
+    let signature = sign_agent_assertion_payload(key, task_id, timestamp)?
+    // Field order matches Rust BTreeMap alphabetical order:
+    // agent_runtime_id, signature, task_id, timestamp.
+    let envelope = AgentAssertionEnvelope {
+        agent_runtime_id: key.agent_runtime_id.clone(),
+        signature: move signature,
+        task_id: task_id.clone(),
+        timestamp: timestamp.clone(),
+    }
+    let serialized = serialize_agent_assertion(envelope)
+    "AgentAssertion $serialized"
+}
+
+/// Builds an `AgentAssertion <base64url(json)>` Authorization header using the current UTC clock.
+pub fn authorization_header_for_agent_task(
+    key: AgentIdentityKey,
+    task_id: str,
+) -> str needs { std.sys.Clock } fails { AgentIdentityError } {
+    let timestamp = utc_rfc3339_secs_now()
+    authorization_header_for_agent_task_at(key, task_id, timestamp)?
+}
+
+/// Fetches the Agent Identity JWKS document over the active `HttpTransport`.
+pub fn fetch_agent_identity_jwks(
+    agent_identity_jwt_base_url: str,
+) -> JwkSet needs { @codex-http-client@.transport.HttpTransport } fails { AgentIdentityError } {
+    let req = @codex-http-client@.transport.Request.new(
+        "GET",
+        agent_identity_jwks_url(agent_identity_jwt_base_url),
+    )
+    req.timeout_ns = .Some(AGENT_IDENTITY_JWKS_TIMEOUT_NS)
+    let resp = @codex-http-client@.transport.HttpTransport.execute(move req) catch {
+        err => fail .Transport(move err)
+    }
+    let text = std.bytes.Bytes.into_str(move resp.body) catch {
+        _ => fail .Message("failed to decode agent identity JWKS")
+    }
+    std.json.decode<JwkSet>(text) catch {
+        _ => fail .Message("failed to decode agent identity JWKS")
+    }
+}
+
+/// Signs the `<agent_runtime_id>:<timestamp>` task registration payload with Ed25519 (standard base64).
+pub fn sign_task_registration_payload(
+    key: AgentIdentityKey,
+    timestamp: str,
+) -> str fails { AgentIdentityError } {
+    let seed = signing_seed_from_pkcs8_base64(key.private_key_pkcs8_base64)?
+    let payload = "${key.agent_runtime_id}:${timestamp}"
+    let sig = std.crypto.ed25519_sign_bytes(seed, std.bytes.of_str(payload))
+    std.enc.base64_str(sig, .Standard)
+}
+
+priv fn truncate_chars(s: str, max_chars: u64) -> str {
+    let count: u64 = 0
+    let pos: u64 = 0
+    while pos < s.len() && count < max_chars {
+        let dec = std.text.decode_char(s, pos)
+        pos += dec.len
+        count += 1
+    }
+    s[0..pos].clone()
+}
+
+/// Registers a single-run task for the given agent identity and returns the plaintext task id.
+pub fn register_agent_task(
+    agent_identity_authapi_base_url: str,
+    key: AgentIdentityKey,
+) -> str needs { std.sys.Clock, @codex-http-client@.transport.HttpTransport } fails { AgentIdentityError } {
+    let timestamp = utc_rfc3339_secs_now()
+    let signature = sign_task_registration_payload(key, timestamp)?
+    let payload = RegisterTaskRequest {
+        timestamp: move timestamp,
+        signature: move signature,
+    }
+    let url = agent_task_registration_url(agent_identity_authapi_base_url, key.agent_runtime_id)
+    let req = @codex-http-client@.transport.Request.new("POST", url)
+    req.timeout_ns = .Some(AGENT_TASK_REGISTRATION_TIMEOUT_NS)
+    req.headers.push(@codex-http-client@.request_body.Header {
+        name: "content-type",
+        value: std.bytes.of_str("application/json"),
+    })
+    req.body = @codex-http-client@.request_body.raw(std.bytes.of_str(std.json.encode(payload)))
+    let resp = @codex-http-client@.transport.HttpTransport.execute(move req) catch {
+        err => match move err {
+            .Http { status, body, .. } => {
+                let raw_body = body ?? ""
+                let clipped = if raw_body.len() > 512 {
+                    "${truncate_chars(raw_body, 512)}..."
+                } else {
+                    raw_body.clone()
+                }
+                fail .RegistrationHttp(AgentIdentityRegistrationHttpError.new(
+                    "agent task registration",
+                    status,
+                    clipped,
+                ))
+            },
+            other => fail .Transport(move other),
+        }
+    }
+    let text = std.bytes.Bytes.into_str(move resp.body) catch {
+        _ => fail .Message("failed to decode agent task registration response")
+    }
+    let decoded = std.json.decode<RegisterTaskResponse>(text) catch {
+        _ => fail .Message("failed to decode agent task registration response")
+    }
+    task_id_from_register_task_response(key, move decoded)?
+}
+
+/// Registers a new agent identity with AuthAPI and returns its `agent_runtime_id`.
+pub fn register_agent_identity(
+    agent_identity_authapi_base_url: str,
+    access_token: str,
+    is_fedramp_account: bool,
+    key_material: GeneratedAgentKeyMaterial,
+    abom: AgentBillOfMaterials,
+    capabilities: Vec<str>,
+) -> str needs { @codex-http-client@.transport.HttpTransport } fails { AgentIdentityError } {
+    let url = agent_registration_url(agent_identity_authapi_base_url)
+    let payload = RegisterAgentRequest {
+        abom: abom.clone(),
+        agent_public_key: key_material.public_key_ssh.clone(),
+        capabilities: capabilities.clone(),
+        ttl: .None,
+    }
+    let req = @codex-http-client@.transport.Request.new("POST", url.clone())
+    req.timeout_ns = .Some(AGENT_REGISTRATION_TIMEOUT_NS)
+    req.headers.push(@codex-http-client@.request_body.Header {
+        name: "authorization",
+        value: std.bytes.of_str("Bearer $access_token"),
+        sensitive: true,
+    })
+    req.headers.push(@codex-http-client@.request_body.Header {
+        name: "content-type",
+        value: std.bytes.of_str("application/json"),
+    })
+    if is_fedramp_account {
+        req.headers.push(@codex-http-client@.request_body.Header {
+            name: "x-openai-fedramp",
+            value: std.bytes.of_str("true"),
+        })
+    }
+    req.body = @codex-http-client@.request_body.raw(std.bytes.of_str(std.json.encode(payload)))
+    let resp = @codex-http-client@.transport.HttpTransport.execute(move req) catch {
+        err => fail .Transport(move err)
+    }
+    let text = std.bytes.Bytes.into_str(move resp.body) catch {
+        _ => fail .Message("failed to parse agent identity response from $url")
+    }
+    let decoded = std.json.decode<RegisterAgentResponse>(text) catch {
+        _ => fail .Message("failed to parse agent identity response from $url")
+    }
+    move decoded.agent_runtime_id
+}
+
+priv fn task_id_from_register_task_response(
+    key: AgentIdentityKey,
+    move response: RegisterTaskResponse,
+) -> str fails { AgentIdentityError } {
+    if move response.task_id is .Some(id) { return move id }
+    if move response.task_id_camel is .Some(id) { return move id }
+    let encrypted = match move response.encrypted_task_id {
+        .Some(v) => move v,
+        .None => match move response.encrypted_task_id_camel {
+            .Some(v) => move v,
+            .None => fail .Message("agent task registration response omitted task id"),
+        },
+    }
+    decrypt_task_id_response(key, encrypted)?
+}
+
+/// Decrypts a base64-encoded NaCl sealed-box encrypted task id using the agent's Ed25519 private key.
+pub fn decrypt_task_id_response(
+    key: AgentIdentityKey,
+    encrypted_task_id: str,
+) -> str fails { AgentIdentityError } {
+    let seed = signing_seed_from_pkcs8_base64(key.private_key_pkcs8_base64)?
+    let ciphertext = std.enc.base64_decode_vec(std.bytes.of_str(encrypted_task_id), .Standard) catch {
+        _ => fail .Message("encrypted task id is not valid base64")
+    }
+    let sk = curve25519_secret_key_from_seed(seed)
+    let plaintext = sk.unseal(ciphertext)?
+    std.text.from_utf8(plaintext) catch {
+        _ => fail .Message("decrypted task id is not valid UTF-8")
+    }
+}
+
+/// Derives key material deterministically from a 64-byte seed sample via SHA-512 domain separation.
+pub fn generate_agent_key_material_from_seed(seed_material: [u8]) -> GeneratedAgentKeyMaterial {
+    let buf = std.bytes.Bytes.with_capacity(AGENT_IDENTITY_KEY_DERIVATION_CONTEXT.len() + seed_material.len)
+    buf.push_str(AGENT_IDENTITY_KEY_DERIVATION_CONTEXT)
+    buf.push_bytes(seed_material)
+    let digest = std.crypto.sha512(buf.view_of())
+    let secret_key_bytes: [u8; 32] = [0u8; 32]
+    for i in 0..32u64 {
+        secret_key_bytes[i] = digest[i]
+    }
+    let pkcs8 = ed25519_seed_to_pkcs8_der(secret_key_bytes)
+    let verifying_key = Ed25519VerifyingKey { bytes: std.crypto.ed25519_public(secret_key_bytes) }
+    GeneratedAgentKeyMaterial {
+        private_key_pkcs8_base64: std.enc.base64_str(pkcs8, .Standard),
+        public_key_ssh: encode_ssh_ed25519_public_key(verifying_key),
+    }
+}
+
+/// Generates a fresh Ed25519 agent keypair from OS entropy.
+pub fn generate_agent_key_material() -> GeneratedAgentKeyMaterial needs { std.sys.Random } fails { AgentIdentityError } {
+    let seed_material = std.sys.Random.bytes(AGENT_IDENTITY_KEY_SEED_BYTES) catch {
+        _ => fail .Message("failed to generate agent identity private key seed material")
+    }
+    generate_agent_key_material_from_seed(seed_material)
+}
+
+pub fn public_key_ssh_from_private_key_pkcs8_base64(
+    private_key_pkcs8_base64: str,
+) -> str fails { AgentIdentityError } {
+    let vk = verifying_key_from_private_key_pkcs8_base64(private_key_pkcs8_base64)?
+    encode_ssh_ed25519_public_key(vk)
+}
+
+pub fn verifying_key_from_private_key_pkcs8_base64(
+    private_key_pkcs8_base64: str,
+) -> Ed25519VerifyingKey fails { AgentIdentityError } {
+    let seed = signing_seed_from_pkcs8_base64(private_key_pkcs8_base64)?
+    Ed25519VerifyingKey { bytes: std.crypto.ed25519_public(seed) }
+}
+
+pub fn curve25519_secret_key_from_private_key_pkcs8_base64(
+    private_key_pkcs8_base64: str,
+) -> Curve25519SecretKey fails { AgentIdentityError } {
+    let seed = signing_seed_from_pkcs8_base64(private_key_pkcs8_base64)?
+    curve25519_secret_key_from_seed(seed)
+}
+
+pub fn agent_registration_url(agent_identity_authapi_base_url: str) -> str {
+    agent_identity_authapi_url(agent_identity_authapi_base_url, "/v1/agent/register")
+}
+
+pub fn agent_task_registration_url(
+    agent_identity_authapi_base_url: str,
+    agent_runtime_id: str,
+) -> str {
+    agent_identity_authapi_url(
+        agent_identity_authapi_base_url,
+        "/v1/agent/${agent_runtime_id}/task/register",
+    )
+}
+
+pub fn agent_identity_jwks_url(agent_identity_jwt_base_url: str) -> str {
+    let trimmed = trim_trailing_slashes(agent_identity_jwt_base_url)
+    if trimmed.contains("/backend-api") {
+        "${trimmed}/wham/agent-identities/jwks"
+    } else {
+        "${trimmed}/agent-identities/jwks"
+    }
+}
+
+priv fn agent_identity_authapi_url(agent_identity_authapi_base_url: str, api_path: str) -> str {
+    let base_url = trim_trailing_slashes(agent_identity_authapi_base_url)
+    "${base_url}${api_path}"
+}
+
+priv fn os_name() -> str {
+    match std.os.target() {
+        .Linux => "linux",
+        .MacOs => "macos",
+        .Windows => "windows",
+        .Wasm => "wasm",
+    }
+}
+
+priv fn format_subagent_source(sub: @codex-protocol@.SubAgentSource) -> str {
+    match sub {
+        .Review => "review",
+        .Compact => "compact",
+        .MemoryConsolidation => "memory_consolidation",
+        .ThreadSpawn { parent_thread_id, depth, .. } => "thread_spawn_${parent_thread_id}_d${depth}",
+        .Other(other) => other.clone(),
+    }
+}
+
+priv fn format_internal_source(src: @codex-protocol@.InternalSessionSource) -> str {
+    match src {
+        .MemoryConsolidation => "memory_consolidation",
+        .Guardian => "guardian",
+    }
+}
+
+priv fn format_session_source(session_source: @codex-protocol@.SessionSource) -> str {
+    match session_source {
+        .Cli => "cli",
+        .VSCode => "vscode",
+        .Exec => "exec",
+        .Mcp => "mcp",
+        .Custom(s) => s.clone(),
+        .Internal(src) => "internal_${format_internal_source(src)}",
+        .SubAgent(sub) => "subagent_${format_subagent_source(sub)}",
+        .Unknown => "unknown",
+    }
+}
+
+/// Constructs an `AgentBillOfMaterials` from the active `SessionSource`.
+pub fn build_abom(session_source: @codex-protocol@.SessionSource) -> AgentBillOfMaterials {
+    let harness = match session_source {
+        .VSCode => "codex-app",
+        _ => "codex-cli",
+    }
+    let source_str = format_session_source(session_source)
+    AgentBillOfMaterials {
+        agent_version: AGENT_IDENTITY_PKG_VERSION,
+        agent_harness_id: harness,
+        running_location: "${source_str}-${os_name()}",
+    }
+}
+
+priv fn append_ssh_string(mut buf: std.bytes.Bytes, value: [u8]) {
+    buf.push_u32_be(value.len.to_u32())
+    buf.push_bytes(value)
+}
+
+/// Encodes an Ed25519 verifying key in OpenSSH `ssh-ed25519 <base64>` format.
+pub fn encode_ssh_ed25519_public_key(verifying_key: Ed25519VerifyingKey) -> str {
+    let blob = std.bytes.Bytes.with_capacity(51)
+    append_ssh_string(mut blob, b"ssh-ed25519")
+    append_ssh_string(mut blob, verifying_key.bytes)
+    let encoded = std.enc.base64_str(blob.view_of(), .Standard)
+    "ssh-ed25519 $encoded"
+}
+
+priv fn sign_agent_assertion_payload(
+    key: AgentIdentityKey,
+    task_id: str,
+    timestamp: str,
+) -> str fails { AgentIdentityError } {
+    let seed = signing_seed_from_pkcs8_base64(key.private_key_pkcs8_base64)?
+    let payload = "${key.agent_runtime_id}:${task_id}:${timestamp}"
+    let sig = std.crypto.ed25519_sign_bytes(seed, std.bytes.of_str(payload))
+    std.enc.base64_str(sig, .Standard)
+}
+
+priv fn serialize_agent_assertion(envelope: AgentAssertionEnvelope) -> str {
+    let json = std.json.encode(envelope)
+    std.enc.base64_str(std.bytes.of_str(json), .UrlNoPad)
+}

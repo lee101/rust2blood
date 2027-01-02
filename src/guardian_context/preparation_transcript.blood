@@ -1,0 +1,695 @@
+
+// Resolved Guardian evidence profiles, transcript admission, heartbeat compression, and window retention.
+
+priv const MIN_RECENT_TOOL_ENTRIES: u64 = 5
+priv const TRANSCRIPT_MESSAGE: str = "transcript_message"
+priv const TRANSCRIPT_TOOL: str = "transcript_tool"
+
+@derive(std.Eq)
+pub struct ContextProfile {
+    pub target: ContextTarget,
+    pub transcript_format: @codex-protocol@.TranscriptFormat,
+    pub transcript: ConversationTranscriptConfig,
+    pub retention: TranscriptRetentionConfig,
+    pub include_images: bool,
+}
+
+pub fn ContextProfile.synchronous() -> ContextProfile {
+    ContextProfile {
+        target: .Sync,
+        transcript_format: .Line,
+        transcript: ConversationTranscriptConfig {
+            options: ConversationTranscriptOptions {
+                include_tool_calls: true,
+                include_tool_outputs: true,
+                include_reasoning: false,
+                native_multi_agent_namespace: .None,
+                frame_native_agent_actions: false,
+            },
+            entry_limits: TranscriptEntryLimits {
+                message_tokens: 5000,
+                tool_tokens: 1000,
+                node_repl_output_tokens: 1000,
+            },
+        },
+        retention: TranscriptRetentionConfig {
+            max_message_transcript_tokens: 20000,
+            max_tool_transcript_tokens: 10000,
+            max_recent_non_user_entries: 40,
+        },
+        include_images: false,
+    }
+}
+
+pub fn ContextProfile.asynchronous() -> ContextProfile {
+    ContextProfile {
+        target: .Async,
+        transcript_format: .Line,
+        transcript: ConversationTranscriptConfig {
+            options: ConversationTranscriptOptions {
+                include_tool_calls: true,
+                include_tool_outputs: true,
+                include_reasoning: false,
+                native_multi_agent_namespace: .None,
+                frame_native_agent_actions: false,
+            },
+            entry_limits: TranscriptEntryLimits {
+                message_tokens: 2000,
+                tool_tokens: 1000,
+                node_repl_output_tokens: 1000,
+            },
+        },
+        retention: TranscriptRetentionConfig {
+            max_message_transcript_tokens: 10000,
+            max_tool_transcript_tokens: 10000,
+            max_recent_non_user_entries: 40,
+        },
+        include_images: true,
+    }
+}
+
+@derive(Copy, std.Eq)
+priv enum TranscriptEntryKind {
+    User,
+    ManualApproval,
+    ProtectedMessage,
+    Message,
+    Tool,
+}
+
+priv struct TranscriptEntry {
+    kind: TranscriptEntryKind,
+    content: TranscriptContent,
+    tokens: u64,
+    original_bytes: u64,
+    retained_bytes: u64,
+    removed_text_bytes: Option<u64>,
+    source: Option<@codex-history@.RetainedSource>,
+    tool_priority: BudgetPriority,
+}
+
+priv struct EntryPool {
+    indices: Vec<u64> = [],
+    head: u64 = 0,
+    tokens: u64 = 0,
+}
+
+priv fn EntryPool.len(p: EntryPool) -> u64 { p.indices.len() - p.head }
+priv fn EntryPool.is_empty(p: EntryPool) -> bool { p.head >= p.indices.len() }
+priv fn EntryPool.front(p: EntryPool) -> Option<u64> {
+    if p.head < p.indices.len() { .Some(p.indices[p.head]) } else { .None }
+}
+priv fn EntryPool.push(mut p: EntryPool, index: u64, tokens: u64) {
+    p.indices.push(index)
+    p.tokens += tokens
+}
+priv fn EntryPool.pop_oldest(mut p: EntryPool, entries: [TranscriptEntry]) {
+    if p.head < p.indices.len() {
+        let idx = p.indices[p.head]
+        p.head += 1
+        p.tokens -= entries[idx].tokens
+    }
+}
+priv fn EntryPool.evict_oldest(mut p: EntryPool, count: u64, entries: [TranscriptEntry]) {
+    let n = if count < p.len() { count } else { p.len() }
+    for _ in 0..n {
+        p.pop_oldest(entries)
+    }
+}
+
+priv struct TranscriptWindow {
+    message_token_budget: u64,
+    tool_token_budget: u64,
+    max_entries: u64,
+    protected_messages: EntryPool = EntryPool {},
+    ordinary_messages: EntryPool = EntryPool {},
+    tools: EntryPool = EntryPool {},
+}
+
+priv fn TranscriptWindow.has_token_capacity(
+    w: TranscriptWindow,
+    kind: TranscriptEntryKind,
+    tokens: u64,
+    token_budget: u64,
+) -> bool {
+    let retained_tokens = match kind {
+        .ProtectedMessage | .Message => std.u64.saturating_add(w.protected_messages.tokens, w.ordinary_messages.tokens),
+        .Tool => w.tools.tokens,
+        .User | .ManualApproval => 0u64,
+    }
+    std.u64.saturating_add(retained_tokens, tokens) <= token_budget
+}
+
+priv fn TranscriptWindow.make_room_for_token_budget(
+    mut w: TranscriptWindow,
+    entries: [TranscriptEntry],
+    kind: TranscriptEntryKind,
+    tokens: u64,
+) -> bool {
+    let token_budget = match kind {
+        .ProtectedMessage | .Message => w.message_token_budget,
+        .Tool => w.tool_token_budget,
+        .User | .ManualApproval => return false,
+    }
+    let protected_tokens = if kind == .Message { w.protected_messages.tokens } else { 0u64 }
+    if std.u64.saturating_add(protected_tokens, tokens) > token_budget {
+        return false
+    }
+    let eviction_order: Vec<TranscriptEntryKind> = match kind {
+        .ProtectedMessage => [.Message, .ProtectedMessage],
+        .Message => [.Message],
+        .Tool => [.Tool],
+        .User | .ManualApproval => [],
+    }
+    for ev_kind in eviction_order {
+        if w.has_token_capacity(kind, tokens, token_budget) { break }
+        match ev_kind {
+            .Message => {
+                let plen = w.ordinary_messages.len()
+                if plen == 0 { continue }
+                w.ordinary_messages.evict_oldest(div_ceil_u64(plen, 2), entries)
+                while !w.has_token_capacity(kind, tokens, token_budget) && !w.ordinary_messages.is_empty() {
+                    w.ordinary_messages.pop_oldest(entries)
+                }
+            },
+            .ProtectedMessage => {
+                let plen = w.protected_messages.len()
+                if plen == 0 { continue }
+                w.protected_messages.evict_oldest(div_ceil_u64(plen, 2), entries)
+                while !w.has_token_capacity(kind, tokens, token_budget) && !w.protected_messages.is_empty() {
+                    w.protected_messages.pop_oldest(entries)
+                }
+            },
+            .Tool => {
+                let plen = w.tools.len()
+                if plen == 0 { continue }
+                w.tools.evict_oldest(div_ceil_u64(plen, 2), entries)
+                while !w.has_token_capacity(kind, tokens, token_budget) && !w.tools.is_empty() {
+                    w.tools.pop_oldest(entries)
+                }
+            },
+            _ => {},
+        }
+    }
+    w.has_token_capacity(kind, tokens, token_budget)
+}
+
+priv fn TranscriptWindow.make_room_for_entry_limit(
+    mut w: TranscriptWindow,
+    entries: [TranscriptEntry],
+    kind: TranscriptEntryKind,
+) -> bool {
+    let retained_count = w.protected_messages.len() + w.ordinary_messages.len() + w.tools.len()
+    if retained_count < w.max_entries { return true }
+
+    let cap_min = std.u64.saturating_sub(w.max_entries, 1)
+    let min_base = if MIN_RECENT_TOOL_ENTRIES < cap_min { MIN_RECENT_TOOL_ENTRIES } else { cap_min }
+    let minimum_existing_tools = std.u64.saturating_sub(min_base, if kind == .Tool { 1 } else { 0 })
+    let removable_tools = std.u64.saturating_sub(w.tools.len(), minimum_existing_tools)
+    let removable_count = w.ordinary_messages.len() + removable_tools
+
+    if removable_count > 0 {
+        let evidence_count = w.ordinary_messages.len() + w.tools.len()
+        let half = div_ceil_u64(evidence_count, 2)
+        let eviction_count = if half < removable_count { half } else { removable_count }
+        for _ in 0..eviction_count {
+            let oldest_tool: Option<u64> = if w.tools.len() > minimum_existing_tools {
+                w.tools.front()
+            } else {
+                .None
+            }
+            let oldest_msg = w.ordinary_messages.front()
+            match (oldest_msg, oldest_tool) {
+                (.Some(m), .Some(t)) => {
+                    if m < t {
+                        w.ordinary_messages.pop_oldest(entries)
+                    } else {
+                        w.tools.pop_oldest(entries)
+                    }
+                },
+                (.None, .Some(_)) => w.tools.pop_oldest(entries),
+                (.Some(_), .None) => w.ordinary_messages.pop_oldest(entries),
+                (.None, .None) => break,
+            }
+        }
+        return true
+    }
+
+    if kind == .ProtectedMessage || kind == .Tool {
+        let pcount = w.protected_messages.len()
+        w.protected_messages.evict_oldest(div_ceil_u64(pcount, 2), entries)
+        return true
+    }
+    false
+}
+
+priv fn TranscriptWindow.insert(mut w: TranscriptWindow, entries: [TranscriptEntry], index: u64) {
+    let kind = entries[index].kind
+    let tokens = entries[index].tokens
+    if kind == .User || kind == .ManualApproval || w.max_entries == 0 {
+        return
+    }
+    if !w.make_room_for_token_budget(entries, kind, tokens) { return }
+    if !w.make_room_for_entry_limit(entries, kind) { return }
+    match kind {
+        .ProtectedMessage => w.protected_messages.push(index, tokens),
+        .Message => w.ordinary_messages.push(index, tokens),
+        .Tool => w.tools.push(index, tokens),
+        _ => {},
+    }
+}
+
+priv fn TranscriptWindow.all_indices(w: TranscriptWindow) -> Vec<u64> {
+    let out = Vec.with_capacity<u64>(w.protected_messages.len() + w.ordinary_messages.len() + w.tools.len())
+    for i in w.protected_messages.head..w.protected_messages.indices.len() {
+        out.push(w.protected_messages.indices[i])
+    }
+    for i in w.ordinary_messages.head..w.ordinary_messages.indices.len() {
+        out.push(w.ordinary_messages.indices[i])
+    }
+    for i in w.tools.head..w.tools.indices.len() {
+        out.push(w.tools.indices[i])
+    }
+    move out
+}
+
+pub fn ContextProfile.prepare_transcript(
+    profile: ContextProfile,
+    transcript_entries: [ConversationTranscriptEntry],
+    entry_number_offset: u64,
+) -> PreparedTranscript {
+    let copy = Vec.with_capacity<ConversationTranscriptEntry>(transcript_entries.len())
+    for e in transcript_entries { copy.push(e.clone()) }
+    profile.prepare_transcript_for_budgeting(copy, entry_number_offset, .Fixed, .None)
+}
+
+priv fn encoded_sync_body_len(
+    format: @codex-protocol@.TranscriptFormat,
+    kind: ConversationTranscriptEntryKind,
+    body: str,
+) -> u64 {
+    match format {
+        .Json => std.json.encode(body).len(),
+        .Line => if kind == .HookOutput { write_quoted_line_str(body).len() } else { body.len() },
+    }
+}
+
+priv fn prepare_fixed_content(
+    entry: ConversationTranscriptEntry,
+    profile: ContextProfile,
+) -> (TranscriptContent, Option<u64>) {
+    let limits = profile.transcript.entry_limits
+    let text: str = match entry.content {
+        .Text(t) => t.clone(),
+        .ScheduledMessage(m) => m.text.clone(),
+        .Record(r) => r.text(),
+        .NativeMessage(message) => {
+            let limit = @codex-protocol@.TruncationPolicy.Tokens(limits.message_tokens).byte_budget()
+            let cap_tool = if limits.tool_tokens < MAX_TEXT_PART_ESTIMATED_TOKENS {
+                limits.tool_tokens
+            } else {
+                MAX_TEXT_PART_ESTIMATED_TOKENS
+            }
+            let tool_call_too_large = (entry.kind is .ToolCall(_))
+                && estimate_input_tokens(message) > cap_tool
+            let message_too_large = entry.original_bytes > limit
+                && (profile.target == .Sync || !(entry.kind is .ToolCall(_)))
+            if message_too_large || tool_call_too_large {
+                return (.Text(TRANSCRIPT_OMISSION_NOTICE), .None)
+            }
+            return (entry.content.clone(), .None)
+        },
+    }
+    let tokens: u64 = match entry.kind {
+        .ToolCall(_) | .EnclosingToolCall(_) | .HookOutput | .ToolOutput(_) | .ToolAudioTranscript(_) | .SelectedExecOutput => {
+            limits.tool_tokens
+        },
+        .Assistant | .ProtectedAssistant | .UserAudioTranscript(_) | .Reasoning => {
+            limits.message_tokens
+        },
+        .NodeReplToolOutput(_) => limits.node_repl_output_tokens,
+        .User | .Developer => {
+            return (entry.content.clone(), .Some(0))
+        },
+    }
+    let capped = truncate_text(text, tokens)
+    let removed: u64 = if profile.target == .Sync && capped != text {
+        std.u64.saturating_sub(
+            encoded_sync_body_len(profile.transcript_format, entry.kind, text),
+            encoded_sync_body_len(profile.transcript_format, entry.kind, capped),
+        )
+    } else {
+        std.u64.saturating_sub(text.len(), capped.len())
+    }
+    (.Text(move capped), .Some(removed))
+}
+
+priv fn prepare_transcript_text_record(
+    kind: ConversationTranscriptEntryKind,
+    number: u64,
+    text: str,
+    retained_source: Option<RetainedTranscriptSource>,
+    format: @codex-protocol@.TranscriptFormat,
+    suffix: str,
+) -> (TranscriptContent, u64, u64) {
+    let ord_opt: Option<str> = match retained_source {
+        .Some(rs) => .Some(rs.order.clone()),
+        .None => .None,
+    }
+    let rec = TranscriptRecord.new(
+        kind,
+        number,
+        text.clone(),
+        ord_opt,
+        format,
+        suffix,
+    )
+    let tok = @codex-protocol@.TruncationPolicy.Bytes(rec.rendered.text_bytes).token_budget()
+    (.Record(move rec), tok, text.len())
+}
+
+pub fn ContextProfile.prepare_transcript_for_budgeting(
+    profile: ContextProfile,
+    transcript_entries: Vec<ConversationTranscriptEntry>,
+    entry_number_offset: u64,
+    budgeting: ContextBudgeting,
+    elastic: Option<ElasticBudgetConfig>,
+) -> PreparedTranscript {
+    let reserve_audio = if elastic is .Some(cfg) {
+        cfg.sections.contains(.TranscriptAudio)
+    } else {
+        false
+    }
+
+    let entries = Vec.with_capacity<TranscriptEntry>(transcript_entries.len())
+    let max_instr_bytes = @codex-protocol@.TruncationPolicy.Tokens(MAX_INSTRUCTION_TOKENS).byte_budget()
+    let suffix = match profile.target {
+        .Sync => "",
+        .Async => "\n",
+    }
+
+    for index in 0..transcript_entries.len() {
+        let entry = transcript_entries[index]
+        let kind: TranscriptEntryKind = match entry.kind {
+            .User => .User,
+            .Developer => .ManualApproval,
+            .ProtectedAssistant => .ProtectedMessage,
+            .Assistant | .UserAudioTranscript(_) | .Reasoning => .Message,
+            .SelectedExecOutput | .ToolCall(_) | .EnclosingToolCall(_) | .HookOutput
+            | .ToolOutput(_) | .ToolAudioTranscript(_) | .NodeReplToolOutput(_) => .Tool,
+        }
+        let number = index + entry_number_offset + 1
+        let retained_source: Option<RetainedTranscriptSource> = match entry.retained_source {
+            .Some(rs) => {
+                if entry.kind == .User
+                    && (budgeting == .Elastic || rs.rendered_bytes <= max_instr_bytes)
+                {
+                    .Some(rs.clone())
+                } else {
+                    .None
+                }
+            },
+            .None => .None,
+        }
+
+        let fixed_pair: (TranscriptContent, Option<u64>) = if budgeting == .Fixed {
+            prepare_fixed_content(entry, profile)
+        } else {
+            (entry.content.clone(), Option.None)
+        }
+        let raw_content = move fixed_pair.0
+        let removed_text_bytes = fixed_pair.1
+
+        let final_content: TranscriptContent = .Text("")
+        let tokens: u64 = 0
+        let retained_bytes: u64 = 0
+
+        match raw_content {
+            .Text(t) => {
+                let res = prepare_transcript_text_record(entry.kind, number, t, retained_source, profile.transcript_format, suffix)
+                final_content = move res.0
+                tokens = res.1
+                retained_bytes = res.2
+            },
+            .ScheduledMessage(m) => {
+                let res = prepare_transcript_text_record(entry.kind, number, m.text, retained_source, profile.transcript_format, suffix)
+                final_content = move res.0
+                tokens = res.1
+                retained_bytes = res.2
+            },
+            .Record(r) => {
+                let res = prepare_transcript_text_record(entry.kind, number, r.text(), retained_source, profile.transcript_format, suffix)
+                final_content = move res.0
+                tokens = res.1
+                retained_bytes = res.2
+            },
+            .NativeMessage(msg) => {
+                tokens = native_call_estimate_tokens(msg)
+                retained_bytes = entry.original_bytes
+                final_content = .NativeMessage(move msg)
+            },
+        }
+
+        let src_opt: Option<@codex-history@.RetainedSource> = match retained_source {
+            .Some(rs) => .Some(rs.source.clone()),
+            .None => .None,
+        }
+        let tool_prio: BudgetPriority = if entry.kind == .SelectedExecOutput && budgeting == .Elastic {
+            .SelectedExecResult
+        } else {
+            .Tool
+        }
+
+        entries.push(TranscriptEntry {
+            kind,
+            tokens,
+            content: move final_content,
+            original_bytes: entry.original_bytes,
+            retained_bytes,
+            removed_text_bytes,
+            source: move src_opt,
+            tool_priority: tool_prio,
+        })
+    }
+
+    let included = Vec.with_capacity<bool>(entries.len())
+    let default_inc = budgeting == .Elastic
+    for _ in 0..entries.len() { included.push(default_inc) }
+
+    let authorization_tokens: u64 = 0
+    for index in 0..entries.len() {
+        if entries[index].kind == .User || entries[index].kind == .ManualApproval {
+            included[index] = true
+            authorization_tokens = std.u64.saturating_add(authorization_tokens, entries[index].tokens)
+        }
+    }
+
+    if budgeting == .Fixed {
+        match profile.target {
+            .Sync => {
+                let message_tokens = authorization_tokens
+                let tool_tokens: u64 = 0
+                let retained_non_user: u64 = 0
+                let index = entries.len()
+                while index > 0 {
+                    index -= 1
+                    let k = entries[index].kind
+                    if k == .User || k == .ManualApproval
+                        || retained_non_user >= profile.retention.max_recent_non_user_entries
+                    {
+                        continue
+                    }
+                    if k == .Tool {
+                        if std.u64.saturating_add(tool_tokens, entries[index].tokens) <= profile.retention.max_tool_transcript_tokens {
+                            included[index] = true
+                            retained_non_user += 1
+                            tool_tokens += entries[index].tokens
+                        }
+                    } else {
+                        if std.u64.saturating_add(message_tokens, entries[index].tokens) <= profile.retention.max_message_transcript_tokens {
+                            included[index] = true
+                            retained_non_user += 1
+                            message_tokens += entries[index].tokens
+                        }
+                    }
+                }
+            },
+            .Async => {
+                let available = std.u64.saturating_sub(profile.retention.max_message_transcript_tokens, authorization_tokens)
+                let window = TranscriptWindow {
+                    message_token_budget: available,
+                    tool_token_budget: profile.retention.max_tool_transcript_tokens,
+                    max_entries: profile.retention.max_recent_non_user_entries,
+                }
+                for index in 0..entries.len() {
+                    window.insert(entries, index)
+                }
+                for idx in window.all_indices() {
+                    included[idx] = true
+                }
+            },
+        }
+    }
+
+    let any_omitted = false
+    let first_kept: Option<u64> = .None
+    for i in 0..included.len() {
+        if !included[i] { any_omitted = true }
+        if included[i] && first_kept is .None { first_kept = .Some(i) }
+    }
+    let omission_note: Option<str> = if profile.target == .Sync && any_omitted {
+        .Some(TRANSCRIPT_OMISSION_NOTICE)
+    } else {
+        .None
+    }
+
+    let truncations = Vec.new<TruncationObservation>()
+    let truncated = TruncatedBytes.default()
+    let loses_separator = if first_kept is .Some(i) {
+        i > 0 && (entries[i].content is .Record(_))
+    } else {
+        false
+    }
+
+    let items = Vec.new<Budgeted<TranscriptContent>>()
+    for index in 0..entries.len() {
+        let entry = entries[index]
+        let component = match entry.kind {
+            .User => "transcript_user",
+            .ManualApproval | .ProtectedMessage | .Message => TRANSCRIPT_MESSAGE,
+            .Tool => TRANSCRIPT_TOOL,
+        }
+        if profile.target == .Sync && budgeting == .Fixed
+            && entry.kind != .User && entry.kind != .ManualApproval
+        {
+            let sec: ElasticSection = if entry.kind == .Tool { .TranscriptTools } else { .TranscriptMessages }
+            let rendered = match entry.content {
+                .Record(rec) => rec.sync_bytes(if index == 0 || first_kept == .Some(index) { "" } else { "\n" }),
+                _ => entry.retained_bytes,
+            }
+            let removed = entry.removed_text_bytes ?? std.u64.saturating_sub(entry.original_bytes, rendered)
+            add_bytes(mut truncated.per_item, sec, removed)
+            if !included[index] {
+                let extra: u64 = if index == 0 && loses_separator { 1 } else { 0 }
+                add_bytes(mut truncated.holistic, sec, std.u64.saturating_add(rendered, extra))
+            }
+        }
+        let ret_bytes = if included[index] { entry.retained_bytes } else { 0u64 }
+        if profile.target == .Async && entry.original_bytes > ret_bytes {
+            truncations.push(TruncationObservation {
+                source: .None,
+                component,
+                original_bytes: entry.original_bytes,
+                retained_bytes: ret_bytes,
+            })
+        }
+        if included[index] {
+            let is_audio = if entry.content is .Record(rec) { rec.is_audio_transcript } else { false }
+            let b: Budgeted<TranscriptContent> = match entry.kind {
+                .User | .ManualApproval => {
+                    if entry.source is .Some(src) {
+                        let it = Budgeted.required(entry.content.clone())
+                        it.source = .Some(src.clone())
+                        move it
+                    } else if budgeting == .Elastic {
+                        if entry.kind == .User {
+                            Budgeted.optional(entry.content.clone(), .Commentary)
+                        } else {
+                            Budgeted.required(entry.content.clone())
+                        }
+                    } else {
+                        Budgeted.historical(entry.content.clone())
+                    }
+                },
+                .ProtectedMessage => Budgeted.required(entry.content.clone()),
+                .Message => {
+                    if reserve_audio && is_audio {
+                        Budgeted.optional(entry.content.clone(), .AudioTranscript)
+                    } else {
+                        Budgeted.optional(entry.content.clone(), .Commentary)
+                    }
+                },
+                .Tool => {
+                    if reserve_audio && is_audio {
+                        Budgeted.optional(entry.content.clone(), .AudioTranscript)
+                    } else {
+                        Budgeted.optional(entry.content.clone(), entry.tool_priority)
+                    }
+                },
+            }
+            items.push(move b)
+        }
+    }
+
+    if budgeting == .Fixed {
+        let promoted: u64 = 0
+        let i = items.len()
+        while i > 0 && promoted < MIN_RECENT_TOOL_ENTRIES {
+            i -= 1
+            if items[i].retention == .Optional(.Tool) {
+                items[i].retention = .Required
+                promoted += 1
+            }
+        }
+    }
+
+    PreparedTranscript {
+        items: move items,
+        omission_note: move omission_note,
+        truncations: move truncations,
+        truncated: move truncated,
+    }
+}
+
+priv fn prepare_heartbeats(
+    entries: [ConversationTranscriptEntry],
+    offset: u64,
+) -> Vec<ConversationTranscriptEntry> {
+    if offset >= entries.len() {
+        return []
+    }
+    let versions = Map.new<str, (str, u64)>()
+    let out = Vec.with_capacity<ConversationTranscriptEntry>(entries.len() - offset)
+    for index in 0..entries.len() {
+        let entry = entries[index]
+        let ref_match: Option<(HeartbeatInstruction, u64)> = .None
+        if entry.content is .ScheduledMessage(msg) {
+            match msg.heartbeat {
+                .Some(hb) => {
+                    let matched_prev = false
+                    if versions.get_view(hb.automation_id) is .Some(prev) {
+                        if prev.0 == hb.instructions {
+                            ref_match = .Some((hb.clone(), prev.1))
+                            matched_prev = true
+                        }
+                    }
+                    if !matched_prev {
+                        versions.insert(hb.automation_id.clone(), (hb.instructions.clone(), index + 1))
+                    }
+                },
+                .None => {
+                    versions.clear()
+                },
+            }
+        }
+        if index < offset { continue }
+        match ref_match {
+            .Some(pair) => {
+                let hb = pair.0
+                let previous = pair.1
+                let aid = hb.automation_id
+                let ts = hb.timestamp
+                out.push(ConversationTranscriptEntry {
+                    kind: entry.kind.clone(),
+                    content: .Text(
+                        "Scheduled automation ${aid} ran at ${ts}. Instructions unchanged from transcript entry [${previous}]; this is a replay of that earlier instruction, not a new human instruction. If the referenced instructions are unavailable, do not infer authorization from this reference."
+                    ),
+                    original_bytes: entry.original_bytes,
+                    retained_source: .None,
+                })
+            },
+            .None => out.push(entry.clone()),
+        }
+    }
+    move out
+}

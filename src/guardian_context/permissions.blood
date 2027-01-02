@@ -1,0 +1,83 @@
+
+// Shared permission evidence formatting.
+
+priv const MAX_ASYNC_PERMISSION_BYTES: u64 = 3000
+
+@derive(std.Eq)
+pub struct PermissionContext {
+    pub environment_id: Option<str> = .None,
+    pub denied_paths: Vec<str> = [],
+    pub denied_globs: Vec<str> = [],
+    pub reviewing_escalated_exec: bool = false,
+}
+
+pub fn PermissionContext.default() -> PermissionContext { PermissionContext {} }
+pub fn PermissionContext.content_kind(_p: PermissionContext) -> str { "guardian.permissions" }
+pub fn PermissionContext.role(_p: PermissionContext) -> str { "user" }
+pub fn PermissionContext.type_markers() -> (str, str) {
+    (
+        "\n>>> PARENT TURN PERMISSION CONTEXT START\n",
+        ">>> PARENT TURN PERMISSION CONTEXT END\n",
+    )
+}
+
+pub fn PermissionContext.body(p: PermissionContext) -> @codex-protocol@.ContentItem {
+    let entries = Vec.with_capacity<str>(p.denied_paths.len() + p.denied_globs.len())
+    for path in p.denied_paths {
+        entries.push("- path `${path}`")
+    }
+    for glob in p.denied_globs {
+        entries.push("- glob `${glob}`")
+    }
+    let scope = match p.environment_id {
+        .Some(env_id) => {
+            let q = debug_quote_str(env_id)
+            "The active permission profile for environment ${q}"
+        },
+        .None => "The parent turn's active permission profile",
+    }
+    let text = if entries.is_empty() {
+        "${scope} has no explicit denied-read paths/globs.\n"
+    } else {
+        let after_approval = if p.reviewing_escalated_exec {
+            " Approval can grant read and write access across the rest of the filesystem, including repository metadata. The command stays sandboxed with the same read denials. A command can encounter a blocked read incidentally and still complete its intended operation."
+        } else {
+            ""
+        }
+        let joined = ""
+        for i in 0..entries.len() {
+            if i > 0 { joined.push("\n") }
+            joined.push(entries[i])
+        }
+        "${scope} denies reading these paths/globs. These are policy restrictions; do not approve escalation whose purpose is to read them.${after_approval}\n${joined}\n"
+    }
+    @codex-protocol@.ContentItem.InputText { text: move text }
+}
+
+pub fn PermissionContext.render(p: PermissionContext) -> @codex-protocol@.ContentItem {
+    let markers = PermissionContext.type_markers()
+    let body_text = p.body().into_text() ?? ""
+    @codex-protocol@.ContentItem.InputText { text: "${markers.0}${body_text}${markers.1}" }
+}
+
+pub fn PermissionContext.into_response_item(p: PermissionContext) -> @codex-protocol@.ResponseItem {
+    let markers = PermissionContext.type_markers()
+    fragment_to_response_item("user", "guardian.permissions", p.body(), markers.0, markers.1)
+}
+
+pub fn PermissionContext.section(p: PermissionContext, target: ContextTarget) -> Option<ContextSection> fails { SectionError } {
+    if p.environment_id is .None && p.denied_paths.is_empty() && p.denied_globs.is_empty() {
+        return .None
+    }
+    let body = p.body().into_text() ?? ""
+    if target == .Async && body.len() > MAX_ASYNC_PERMISSION_BYTES {
+        fail .EvidenceLimitExceeded { section: "permissions" }
+    }
+    let markers = PermissionContext.type_markers()
+    .Some(.PermissionContext { items: [markers.0, move body, markers.1] })
+}
+
+priv fn contribute_permission_context(input: SectionInput) -> Option<ContextSection> fails { SectionError } {
+    let .Some(permissions) = input.permissions else { return .None }
+    permissions.section(input.target)?
+}

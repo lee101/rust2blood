@@ -1197,6 +1197,7 @@ impl Package<'_> {
             };
             match kind.as_str().ok_or("target kind")? {
                 "test" | "example" | "bench" => (),
+                "custom-build" if native_ports::find(string(pkg, "name")?).is_some() => (),
                 "lib" | "proc-macro" if library.is_none() => library = Some(unit),
                 "bin" => bins.push(unit),
                 other => return Err(format!("unsupported target {other}")),
@@ -1550,9 +1551,10 @@ fn run_inner(
                 link = Link::Bubblewrap;
             }
             pkg
-        } else if let Some(script) = array(pkg, "targets")?
-            .iter()
-            .find(|t| t["kind"][0] == "custom-build")
+        } else if native_ports::find(name).is_none()
+            && let Some(script) = array(pkg, "targets")?
+                .iter()
+                .find(|t| t["kind"][0] == "custom-build")
         {
             let mut check = || -> Result<(), String> {
                 let manifest = inside(&root, string(pkg, "manifest_path")?)?;
@@ -1652,6 +1654,8 @@ fn run_inner(
                             || user_input::bound(pkg, dep)
                             || provider_services::bound(pkg, dep)
                             || http_package::bound(pkg, dep)
+                            || native_ports::network_proxy::bound(pkg, dep)
+                            || native_ports::codex_api::bound(pkg, dep)
                             || context_ids::inline_protocol(pkg, dep)
                             || headers_helper::group_dep(pkg, dep)
                         {

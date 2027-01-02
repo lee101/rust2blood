@@ -1,10 +1,89 @@
 
+/// Stream of immutable chunks (each <= `FILE_READ_CHUNK_SIZE`) read from an `ExecutorFileSystem`.
+pub struct FileSystemReadStream {
+    priv chunks:Vec<Result<Vec<u8>, std.sys.IoError>>
+    priv cursor:u64 = 0
+}
+
+pub fn FileSystemReadStream.from_chunks(move chunks:Vec<Result<Vec<u8>, std.sys.IoError>>) -> FileSystemReadStream {
+    FileSystemReadStream { chunks:move chunks, cursor:0 }
+}
+
+pub fn FileSystemReadStream.from_bytes(bytes:[u8]) -> FileSystemReadStream {
+    FileSystemReadStream.from_bytes_chunked(bytes, FILE_READ_CHUNK_SIZE)
+}
+
+pub fn FileSystemReadStream.from_bytes_chunked(bytes:[u8], max_chunk:u64) -> FileSystemReadStream {
+    let step = if max_chunk == 0 || max_chunk > FILE_READ_CHUNK_SIZE { FILE_READ_CHUNK_SIZE } else { max_chunk }
+    let chunks = Vec.new<Result<Vec<u8>, std.sys.IoError>>()
+    let pos:u64 = 0
+    while pos < bytes.len() {
+        let end = if pos + step < bytes.len() { pos + step } else { bytes.len() }
+        let chunk = Vec.with_capacity<u8>(end - pos)
+        for i in pos..end { chunk.push(bytes[i]) }
+        chunks.push(.Ok(move chunk))
+        pos = end
+    }
+    FileSystemReadStream { chunks:move chunks, cursor:0 }
+}
+
+pub fn FileSystemReadStream.next(mut s:FileSystemReadStream) -> Option<Result<Vec<u8>, std.sys.IoError>> {
+    if s.cursor >= s.chunks.len() { return .None }
+    let item = s.chunks[s.cursor].clone()
+    s.cursor += 1
+    .Some(move item)
+}
+
+pub fn FileSystemReadStream.is_exhausted(s:FileSystemReadStream) -> bool {
+    s.cursor >= s.chunks.len()
+}
+
+pub fn FileSystemReadStream.collect_all(mut s:FileSystemReadStream) -> Vec<u8> fails { std.sys.IoError } {
+    let out = Vec.new<u8>()
+    while s.next() is .Some(item) {
+        match item {
+            .Ok(chunk) => {
+                for b in chunk { out.push(b) }
+            },
+            .Err(err) => fail err.clone(),
+        }
+    }
+    out
+}
+
+/// Validates bounded streaming write chunks: each chunk must be nonempty and <= `FILE_WRITE_CHUNK_SIZE`.
+pub fn validate_write_stream_chunks(chunks:[Result<Vec<u8>, std.sys.IoError>]) -> Vec<u8> fails { std.sys.IoError } {
+    let out = Vec.new<u8>()
+    for item in chunks {
+        match item {
+            .Ok(chunk) => {
+                if chunk.is_empty() {
+                    fail std.sys.io(.Invalid, "write_file_stream chunk must not be empty")
+                }
+                if chunk.len() > FILE_WRITE_CHUNK_SIZE {
+                    fail std.sys.io(.Invalid, "write_file_stream chunk exceeds FILE_WRITE_CHUNK_SIZE")
+                }
+                for b in chunk { out.push(b) }
+            },
+            .Err(err) => fail err.clone(),
+        }
+    }
+    out
+}
+
 /// Abstract filesystem access used by components that may operate locally or via
 /// a remote environment.
 pub shareable service ExecutorFileSystem {
     fn watch_missing(missing:Vec<@codex-utils-path-uri@.PathUri>, present:Option<@codex-utils-path-uri@.PathUri>) -> bool fails { std.sys.IoError } { false }
     fn canonicalize(path:@codex-utils-path-uri@.PathUri, sandbox:Option<FileSystemSandboxContext>) -> @codex-utils-path-uri@.PathUri fails { std.sys.IoError };
     fn read_file(path:@codex-utils-path-uri@.PathUri, options:ReadFileOptions, sandbox:Option<FileSystemSandboxContext>) -> Vec<u8> fails { std.sys.IoError };
+    fn read_file_stream(path:@codex-utils-path-uri@.PathUri, sandbox:Option<FileSystemSandboxContext>) -> FileSystemReadStream fails { std.sys.IoError } {
+        let bytes = ExecutorFileSystem.read_file(path, ReadFileOptions.default(), sandbox)?
+        FileSystemReadStream.from_bytes(bytes)
+    }
+    fn write_file_stream(_path:@codex-utils-path-uri@.PathUri, _contents:[Result<Vec<u8>, std.sys.IoError>], _sandbox:Option<FileSystemSandboxContext>) -> u64 fails { std.sys.IoError } {
+        fail std.sys.io(.Other { code: 95 }, "filesystem does not support streaming writes")
+    }
     fn read_file_text(path:@codex-utils-path-uri@.PathUri, options:ReadFileOptions, sandbox:Option<FileSystemSandboxContext>) -> str fails { std.sys.IoError } {
         let bytes = ExecutorFileSystem.read_file(path, options, sandbox)?
         std.text.from_utf8_slice(bytes) catch { _ => fail std.sys.io(.Invalid, "invalid utf-8") }
@@ -66,6 +145,14 @@ pub fn FileSystemEnvironmentAccessor.canonicalize(a:FileSystemEnvironmentAccesso
 
 pub fn FileSystemEnvironmentAccessor.read_file(a:FileSystemEnvironmentAccessor, path:@codex-utils-path-uri@.PathUri, options:ReadFileOptions) -> Vec<u8> needs { ExecutorFileSystem } fails { std.sys.IoError } {
     ExecutorFileSystem.read_file(path, options, a.key.sandbox.clone())?
+}
+
+pub fn FileSystemEnvironmentAccessor.read_file_stream(a:FileSystemEnvironmentAccessor, path:@codex-utils-path-uri@.PathUri) -> FileSystemReadStream needs { ExecutorFileSystem } fails { std.sys.IoError } {
+    ExecutorFileSystem.read_file_stream(path, a.key.sandbox.clone())?
+}
+
+pub fn FileSystemEnvironmentAccessor.write_file_stream(a:FileSystemEnvironmentAccessor, path:@codex-utils-path-uri@.PathUri, contents:[Result<Vec<u8>, std.sys.IoError>]) -> u64 needs { ExecutorFileSystem } fails { std.sys.IoError } {
+    ExecutorFileSystem.write_file_stream(path, contents, a.key.sandbox.clone())?
 }
 
 pub fn FileSystemEnvironmentAccessor.read_file_text(a:FileSystemEnvironmentAccessor, path:@codex-utils-path-uri@.PathUri, options:ReadFileOptions) -> str needs { ExecutorFileSystem } fails { std.sys.IoError } {

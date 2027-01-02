@@ -1,0 +1,1703 @@
+
+priv const REALTIME_AUDIO_SAMPLE_RATE: u32 = 24000
+priv const REALTIME_AUDIO_CHANNELS: u16 = 1
+priv const CONTEXT_APPEND_MAX_BYTES: u64 = 500
+priv const AGENT_FINAL_MESSAGE_PREFIX: str = "\"Agent Final Message\":\n\n"
+priv const OPENAI_REALTIME_API_BASE_URL: str = "https://api.openai.com/v1"
+priv const REALTIME_MULTIPART_BOUNDARY: str = "codex-realtime-call-boundary"
+priv const REALTIME_MULTIPART_CONTENT_TYPE: str = "multipart/form-data; boundary=codex-realtime-call-boundary"
+priv const LOCAL_VOICE_TIMEOUT_NS: u64 = 20000000000
+priv const REALTIME_V2_BACKGROUND_AGENT_TOOL_NAME: str = "background_agent"
+priv const REALTIME_V2_BACKGROUND_AGENT_TOOL_DESCRIPTION: str = "Send a user request to the background agent. Use this as the default action. Do not rephrase the user's ask or rewrite it in your own words; pass along the user's own words. If the background agent is idle, this starts a new task and returns the final result to the user. If the background agent is already working on a task, this sends the request as guidance to steer that previous task. If the user asks to do something next, later, after this, or once current work finishes, call this tool so the work is actually queued instead of merely promising to do it later."
+priv const REALTIME_V2_SILENCE_TOOL_NAME: str = "remain_silent"
+priv const REALTIME_V2_SILENCE_TOOL_DESCRIPTION: str = "Call this when the best response is to say nothing. Use it instead of speaking after hidden system/control messages, after background agent updates in silent modes, or whenever acknowledging aloud would be distracting. This tool has no user-visible effect."
+priv const REALTIME_V2_INPUT_TRANSCRIPTION_MODEL: str = "gpt-4o-mini-transcribe"
+
+@derive(std.Eq, Copy)
+pub enum RealtimeEventParser {
+    V1,
+    FramelessBidi,
+    RealtimeV2,
+}
+
+@derive(std.Eq, Copy)
+pub enum RealtimeSessionMode {
+    Conversational,
+    Transcription,
+}
+
+@derive(std.Eq, Copy)
+pub enum RealtimeContextAppendChannel {
+    Speakable,
+    Commentary,
+}
+
+impl std.Json for RealtimeContextAppendChannel {
+    fn to_json(x: Self, mut out: [u8], mut at: u64) {
+        let s: str = match x { .Speakable => "speakable", .Commentary => "commentary" }
+        s.to_json(mut out, mut at)
+    }
+    fn from_json(bytes: [u8], mut at: u64) -> Self fails { std.json.Bad } {
+        RealtimeContextAppendChannel.from_json_at(bytes, mut at, 0)?
+    }
+    fn from_json_at(bytes: [u8], mut at: u64, depth: u64) -> Self fails { std.json.Bad } {
+        let s = std.Json.from_json_at<str>(bytes, mut at, depth)?
+        match s {
+            "speakable" => .Speakable,
+            "commentary" => .Commentary,
+            _ => fail json_bad(at, "RealtimeContextAppendChannel"),
+        }
+    }
+    fn absent() -> Self fails { std.json.Bad } { fail json_bad(0, "RealtimeContextAppendChannel") }
+}
+
+@derive(std.Eq)
+pub struct RealtimeSessionConfig {
+    pub instructions: str
+    pub initial_items: Vec<@codex-protocol@.ConversationTextParams> = []
+    pub delegation_ack_filler: Option<bool> = .None
+    pub model: Option<str> = .None
+    pub session_id: Option<str> = .None
+    pub event_parser: RealtimeEventParser = .V1
+    pub session_mode: RealtimeSessionMode = .Conversational
+    pub output_modality: @codex-protocol@.RealtimeOutputModality = .Audio
+}
+
+priv fn normalized_realtime_session_mode(
+    parser: RealtimeEventParser,
+    mode: RealtimeSessionMode,
+) -> RealtimeSessionMode {
+    match parser {
+        .V1 | .FramelessBidi => .Conversational,
+        .RealtimeV2 => mode,
+    }
+}
+
+priv fn realtime_websocket_intent(parser: RealtimeEventParser) -> Option<str> {
+    match parser {
+        .V1 => .Some("quicksilver"),
+        .FramelessBidi | .RealtimeV2 => .None,
+    }
+}
+
+priv fn v1_session_json(
+    instructions: str,
+    session_id: Option<str>,
+    model: Option<str>,
+) -> std.json.Value {
+    let fmt = std.json.object()
+    fmt.push("type", .Str { value: "audio/pcm" })
+    fmt.push("rate", std.json.Value.from_u64(REALTIME_AUDIO_SAMPLE_RATE.to_u64()))
+    let input = std.json.object()
+    input.push("format", std.json.ObjectBuilder.finish(move fmt))
+    let output = std.json.object()
+    output.push("voice", .Str { value: @codex-protocol@.RealtimeVoice.Cove.wire_name() })
+    let audio = std.json.object()
+    audio.push("input", std.json.ObjectBuilder.finish(move input))
+    audio.push("output", std.json.ObjectBuilder.finish(move output))
+
+    let s = std.json.object()
+    if session_id is .Some(id) { s.push("id", .Str { value: id.clone() }) }
+    s.push("type", .Str { value: "quicksilver" })
+    if model is .Some(m) { s.push("model", .Str { value: m.clone() }) }
+    s.push("instructions", .Str { value: instructions.clone() })
+    s.push("audio", std.json.ObjectBuilder.finish(move audio))
+    std.json.ObjectBuilder.finish(move s)
+}
+
+priv fn v2_session_json(
+    instructions: str,
+    mode: RealtimeSessionMode,
+    modality: @codex-protocol@.RealtimeOutputModality,
+    session_id: Option<str>,
+    model: Option<str>,
+) -> std.json.Value {
+    let s = std.json.object()
+    if session_id is .Some(id) { s.push("id", .Str { value: id.clone() }) }
+    match mode {
+        .Conversational => {
+            s.push("type", .Str { value: "realtime" })
+            if model is .Some(m) { s.push("model", .Str { value: m.clone() }) }
+            s.push("instructions", .Str { value: instructions.clone() })
+            let mods = std.buf.new<std.json.Value>()
+            let mod_str: str = match modality { .Text => "text", .Audio => "audio" }
+            mods.push(.Str { value: mod_str })
+            s.push("output_modalities", .List { items: move mods })
+
+            let in_fmt = std.json.object()
+            in_fmt.push("type", .Str { value: "audio/pcm" })
+            in_fmt.push("rate", std.json.Value.from_u64(REALTIME_AUDIO_SAMPLE_RATE.to_u64()))
+            let nr = std.json.object()
+            nr.push("type", .Str { value: "near_field" })
+            let tr = std.json.object()
+            tr.push("model", .Str { value: REALTIME_V2_INPUT_TRANSCRIPTION_MODEL })
+            let td = std.json.object()
+            td.push("type", .Str { value: "server_vad" })
+            td.push("interrupt_response", .Bool { value: true })
+            td.push("create_response", .Bool { value: true })
+            td.push("silence_duration_ms", std.json.Value.from_u64(500))
+            let input = std.json.object()
+            input.push("format", std.json.ObjectBuilder.finish(move in_fmt))
+            input.push("noise_reduction", std.json.ObjectBuilder.finish(move nr))
+            input.push("transcription", std.json.ObjectBuilder.finish(move tr))
+            input.push("turn_detection", std.json.ObjectBuilder.finish(move td))
+
+            let out_fmt = std.json.object()
+            out_fmt.push("type", .Str { value: "audio/pcm" })
+            out_fmt.push("rate", std.json.Value.from_u64(REALTIME_AUDIO_SAMPLE_RATE.to_u64()))
+            let output = std.json.object()
+            output.push("format", std.json.ObjectBuilder.finish(move out_fmt))
+            output.push("voice", .Str { value: @codex-protocol@.RealtimeVoice.Marin.wire_name() })
+
+            let audio = std.json.object()
+            audio.push("input", std.json.ObjectBuilder.finish(move input))
+            audio.push("output", std.json.ObjectBuilder.finish(move output))
+            s.push("audio", std.json.ObjectBuilder.finish(move audio))
+
+            let prompt_prop = std.json.object()
+            prompt_prop.push("type", .Str { value: "string" })
+            prompt_prop.push("description", .Str { value: "The user request to delegate to the background agent." })
+            let bg_props = std.json.object()
+            bg_props.push("prompt", std.json.ObjectBuilder.finish(move prompt_prop))
+            let bg_req = std.buf.new<std.json.Value>()
+            bg_req.push(.Str { value: "prompt" })
+            let bg_params = std.json.object()
+            bg_params.push("type", .Str { value: "object" })
+            bg_params.push("properties", std.json.ObjectBuilder.finish(move bg_props))
+            bg_params.push("required", .List { items: move bg_req })
+            bg_params.push("additionalProperties", .Bool { value: false })
+            let bg_tool = std.json.object()
+            bg_tool.push("type", .Str { value: "function" })
+            bg_tool.push("name", .Str { value: REALTIME_V2_BACKGROUND_AGENT_TOOL_NAME })
+            bg_tool.push("description", .Str { value: REALTIME_V2_BACKGROUND_AGENT_TOOL_DESCRIPTION })
+            bg_tool.push("parameters", std.json.ObjectBuilder.finish(move bg_params))
+
+            let sil_props = std.json.object()
+            let sil_params = std.json.object()
+            sil_params.push("type", .Str { value: "object" })
+            sil_params.push("properties", std.json.ObjectBuilder.finish(move sil_props))
+            sil_params.push("additionalProperties", .Bool { value: false })
+            let sil_tool = std.json.object()
+            sil_tool.push("type", .Str { value: "function" })
+            sil_tool.push("name", .Str { value: REALTIME_V2_SILENCE_TOOL_NAME })
+            sil_tool.push("description", .Str { value: REALTIME_V2_SILENCE_TOOL_DESCRIPTION })
+            sil_tool.push("parameters", std.json.ObjectBuilder.finish(move sil_params))
+
+            let tools = std.buf.new<std.json.Value>()
+            tools.push(std.json.ObjectBuilder.finish(move bg_tool))
+            tools.push(std.json.ObjectBuilder.finish(move sil_tool))
+            s.push("tools", .List { items: move tools })
+            s.push("tool_choice", .Str { value: "auto" })
+        },
+        .Transcription => {
+            s.push("type", .Str { value: "transcription" })
+            if model is .Some(m) { s.push("model", .Str { value: m.clone() }) }
+            let in_fmt = std.json.object()
+            in_fmt.push("type", .Str { value: "audio/pcm" })
+            in_fmt.push("rate", std.json.Value.from_u64(REALTIME_AUDIO_SAMPLE_RATE.to_u64()))
+            let tr = std.json.object()
+            tr.push("model", .Str { value: REALTIME_V2_INPUT_TRANSCRIPTION_MODEL })
+            let input = std.json.object()
+            input.push("format", std.json.ObjectBuilder.finish(move in_fmt))
+            input.push("transcription", std.json.ObjectBuilder.finish(move tr))
+            let audio = std.json.object()
+            audio.push("input", std.json.ObjectBuilder.finish(move input))
+            s.push("audio", std.json.ObjectBuilder.finish(move audio))
+        },
+    }
+    std.json.ObjectBuilder.finish(move s)
+}
+
+priv fn frameless_session_json(
+    model: Option<str>,
+    instructions: str,
+    initial_items: Vec<@codex-protocol@.ConversationTextParams>,
+    delegation_ack_filler: Option<bool>,
+) -> std.json.Value {
+    let deleg = std.json.object()
+    deleg.push("type", .Str { value: "client" })
+    if delegation_ack_filler is .Some(ack) {
+        deleg.push("ack_filler", .Bool { value: ack })
+    }
+    let s = std.json.object()
+    s.push("instructions", .Str { value: instructions.clone() })
+    s.push("delegation", std.json.ObjectBuilder.finish(move deleg))
+    if model is .Some(m) {
+        s.push("model", .Str { value: m.clone() })
+    }
+    if !initial_items.is_empty() {
+        let items_buf = std.buf.new<std.json.Value>()
+        for item in initial_items {
+            let content_type: str = match item.role {
+                .User | .Developer => "input_text",
+                .Assistant => "output_text",
+            }
+            let c_obj = std.json.object()
+            c_obj.push("type", .Str { value: content_type })
+            c_obj.push("text", .Str { value: item.text.clone() })
+            let c_list = std.buf.new<std.json.Value>()
+            c_list.push(std.json.ObjectBuilder.finish(move c_obj))
+            let msg = std.json.object()
+            msg.push("type", .Str { value: "message" })
+            msg.push("role", .Str { value: item.role.wire_name() })
+            msg.push("content", .List { items: move c_list })
+            items_buf.push(std.json.ObjectBuilder.finish(move msg))
+        }
+        s.push("initial_items", .List { items: move items_buf })
+    }
+    std.json.ObjectBuilder.finish(move s)
+}
+
+pub fn session_update_session_json(config: RealtimeSessionConfig) -> std.json.Value {
+    match config.event_parser {
+        .V1 => v1_session_json(config.instructions, config.session_id, config.model),
+        .RealtimeV2 => v2_session_json(
+            config.instructions,
+            config.session_mode,
+            config.output_modality,
+            config.session_id,
+            config.model,
+        ),
+        .FramelessBidi => frameless_session_json(
+            config.model,
+            config.instructions,
+            config.initial_items,
+            config.delegation_ack_filler,
+        ),
+    }
+}
+
+pub fn context_append_chunks(text: str) -> Vec<str> {
+    if text.len() <= CONTEXT_APPEND_MAX_BYTES {
+        return [text.clone()]
+    }
+    let chunks = Vec.new<str>()
+    let start: u64 = 0
+    while start < text.len() {
+        let end = if start + CONTEXT_APPEND_MAX_BYTES < text.len() {
+            start + CONTEXT_APPEND_MAX_BYTES
+        } else {
+            text.len()
+        }
+        while end > start && !text.is_char_boundary(end) { end -= 1 }
+        chunks.push(text[start..end].clone())
+        start = end
+    }
+    move chunks
+}
+
+// --- Realtime event parsers (common, v1, v2, frameless_bidi) ---
+
+priv fn rt_parse_payload(payload: str) -> Option<(std.json.Value, str)> {
+    let parsed = std.json.Value.parse(payload) catch { _ => return .None }
+    let kind = json_str_field(parsed, "type")?
+    .Some((move parsed, move kind))
+}
+
+priv fn rt_parse_session_updated(parsed: std.json.Value) -> Option<@codex-protocol@.RealtimeEvent> {
+    let session = json_field(parsed, "session")?
+    if !(session is .Object { .. }) { return .None }
+    let session_id = json_str_field(session, "id")?
+    let instructions = json_str_field(session, "instructions")
+    .Some(.SessionUpdated {
+        realtime_session_id: move session_id,
+        instructions: move instructions,
+    })
+}
+
+priv fn rt_parse_error(parsed: std.json.Value) -> Option<@codex-protocol@.RealtimeEvent> {
+    if json_str_field(parsed, "message") is .Some(msg) {
+        return .Some(.Error(move msg))
+    }
+    if json_field(parsed, "error") is .Some(err) {
+        if json_str_field(err, "message") is .Some(msg) {
+            return .Some(.Error(move msg))
+        }
+        return .Some(.Error(err.encode()))
+    }
+    .None
+}
+
+priv fn parse_realtime_event_v1(payload: str) -> Option<@codex-protocol@.RealtimeEvent> {
+    let (parsed, kind) = rt_parse_payload(payload)?
+    match kind {
+        "session.updated" => rt_parse_session_updated(parsed),
+        "conversation.output_audio.delta" => {
+            let data = match json_str_field(parsed, "delta") {
+                .Some(d) => move d,
+                .None => json_str_field(parsed, "data")?,
+            }
+            let sr = json_u64_field(parsed, "sample_rate")?
+            if sr > 4294967295u64 { return .None }
+            let ch = match json_u64_field(parsed, "channels") {
+                .Some(c) => c,
+                .None => json_u64_field(parsed, "num_channels")?,
+            }
+            if ch > 65535u64 { return .None }
+            let spc: Option<u32> = match json_u64_field(parsed, "samples_per_channel") {
+                .Some(v) => if v <= 4294967295u64 { .Some(v.to_u32()) } else { .None },
+                .None => .None,
+            }
+            .Some(.AudioOut(@codex-protocol@.RealtimeAudioFrame {
+                data: move data,
+                sample_rate: sr.to_u32(),
+                num_channels: ch.to_u16(),
+                samples_per_channel: spc,
+                item_id: .None,
+            }))
+        },
+        "conversation.input_transcript.delta"
+        | "conversation.item.input_audio_transcription.delta" => {
+            let delta = json_str_field(parsed, "delta")?
+            .Some(.InputTranscriptDelta(@codex-protocol@.RealtimeTranscriptDelta { delta: move delta }))
+        },
+        "conversation.input_transcript.turn_marked"
+        | "conversation.item.input_audio_transcription.completed" => {
+            let text = json_str_field(parsed, "transcript")?
+            .Some(.InputTranscriptDone(@codex-protocol@.RealtimeTranscriptDone { text: move text }))
+        },
+        "conversation.output_transcript.delta"
+        | "response.output_text.delta"
+        | "response.output_audio_transcript.delta" => {
+            let delta = json_str_field(parsed, "delta")?
+            .Some(.OutputTranscriptDelta(@codex-protocol@.RealtimeTranscriptDelta { delta: move delta }))
+        },
+        "response.output_audio_transcript.done" => {
+            let text = json_str_field(parsed, "transcript")?
+            .Some(.OutputTranscriptDone(@codex-protocol@.RealtimeTranscriptDone { text: move text }))
+        },
+        "conversation.item.added" => {
+            let item = json_field(parsed, "item")?
+            .Some(.ConversationItemAdded(move item))
+        },
+        "conversation.item.done" => {
+            let item = json_field(parsed, "item")?
+            if !(item is .Object { .. }) { return .None }
+            let item_id = json_str_field(item, "id")?
+            .Some(.ConversationItemDone { item_id: move item_id })
+        },
+        "conversation.handoff.requested" => {
+            let handoff_id = json_str_field(parsed, "handoff_id")?
+            let item_id = json_str_field(parsed, "item_id")?
+            let input_transcript = json_str_field(parsed, "input_transcript")?
+            .Some(.HandoffRequested(@codex-protocol@.RealtimeHandoffRequested {
+                handoff_id: move handoff_id,
+                item_id: move item_id,
+                input_transcript: move input_transcript,
+                active_transcript: [],
+            }))
+        },
+        "error" => rt_parse_error(parsed),
+        _ => .None,
+    }
+}
+
+priv fn extract_v2_input_transcript(arguments: str) -> str {
+    if arguments.is_empty() { return "" }
+    if (try std.json.Value.parse(arguments)) is .Ok(val) {
+        if val is .Object { .. } {
+            let keys = ["input_transcript", "input", "text", "prompt", "query"]
+            for key in keys {
+                if json_str_field(val, key) is .Some(raw) {
+                    let trimmed = trim_str(raw)
+                    if !trimmed.is_empty() { return move trimmed }
+                }
+            }
+        }
+    }
+    arguments.clone()
+}
+
+priv fn v2_response_id(parsed: std.json.Value) -> Option<str> {
+    if json_field(parsed, "response") is .Some(resp) {
+        if json_str_field(resp, "id") is .Some(id) { return .Some(move id) }
+    }
+    json_str_field(parsed, "response_id")
+}
+
+priv fn parse_realtime_event_v2(payload: str) -> Option<@codex-protocol@.RealtimeEvent> {
+    let (parsed, kind) = rt_parse_payload(payload)?
+    match kind {
+        "session.updated" => rt_parse_session_updated(parsed),
+        "response.output_audio.delta" | "response.audio.delta" => {
+            let data = json_str_field(parsed, "delta")?
+            let sr: u32 = match json_u64_field(parsed, "sample_rate") {
+                .Some(v) => if v <= 4294967295u64 { v.to_u32() } else { REALTIME_AUDIO_SAMPLE_RATE },
+                .None => REALTIME_AUDIO_SAMPLE_RATE,
+            }
+            let ch_raw: Option<u64> = match json_u64_field(parsed, "channels") {
+                .Some(c) => .Some(c),
+                .None => json_u64_field(parsed, "num_channels"),
+            }
+            let ch: u16 = match ch_raw {
+                .Some(v) => if v <= 65535u64 { v.to_u16() } else { REALTIME_AUDIO_CHANNELS },
+                .None => REALTIME_AUDIO_CHANNELS,
+            }
+            let spc: Option<u32> = match json_u64_field(parsed, "samples_per_channel") {
+                .Some(v) => if v <= 4294967295u64 { .Some(v.to_u32()) } else { .None },
+                .None => .None,
+            }
+            .Some(.AudioOut(@codex-protocol@.RealtimeAudioFrame {
+                data: move data,
+                sample_rate: sr,
+                num_channels: ch,
+                samples_per_channel: spc,
+                item_id: json_str_field(parsed, "item_id"),
+            }))
+        },
+        "conversation.item.input_audio_transcription.delta" => {
+            let delta = json_str_field(parsed, "delta")?
+            .Some(.InputTranscriptDelta(@codex-protocol@.RealtimeTranscriptDelta { delta: move delta }))
+        },
+        "conversation.item.input_audio_transcription.completed" => {
+            let text = json_str_field(parsed, "transcript")?
+            .Some(.InputTranscriptDone(@codex-protocol@.RealtimeTranscriptDone { text: move text }))
+        },
+        "response.output_text.delta" | "response.output_audio_transcript.delta" => {
+            let delta = json_str_field(parsed, "delta")?
+            .Some(.OutputTranscriptDelta(@codex-protocol@.RealtimeTranscriptDelta { delta: move delta }))
+        },
+        "response.output_text.done" => {
+            let text = json_str_field(parsed, "text")?
+            .Some(.OutputTranscriptDone(@codex-protocol@.RealtimeTranscriptDone { text: move text }))
+        },
+        "response.output_audio_transcript.done" => {
+            let text = json_str_field(parsed, "transcript")?
+            .Some(.OutputTranscriptDone(@codex-protocol@.RealtimeTranscriptDone { text: move text }))
+        },
+        "input_audio_buffer.speech_started" => {
+            .Some(.InputAudioSpeechStarted(@codex-protocol@.RealtimeInputAudioSpeechStarted {
+                item_id: json_str_field(parsed, "item_id"),
+            }))
+        },
+        "conversation.item.added" | "conversation.item.created" => {
+            let item = json_field(parsed, "item")?
+            .Some(.ConversationItemAdded(move item))
+        },
+        "conversation.item.done" => {
+            let item = json_field(parsed, "item")?
+            if !(item is .Object { .. }) { return .None }
+            let item_type = json_str_field(item, "type")
+            let item_name = json_str_field(item, "name")
+            if item_type == .Some("function_call") && item_name == .Some(REALTIME_V2_BACKGROUND_AGENT_TOOL_NAME) {
+                let call_id = match json_str_field(item, "call_id") {
+                    .Some(c) => move c,
+                    .None => json_str_field(item, "id")?,
+                }
+                let item_id = json_str_field(item, "id") ?? call_id.clone()
+                let args = json_str_field(item, "arguments") ?? ""
+                return .Some(.HandoffRequested(@codex-protocol@.RealtimeHandoffRequested {
+                    handoff_id: move call_id,
+                    item_id: move item_id,
+                    input_transcript: extract_v2_input_transcript(args),
+                    active_transcript: [],
+                }))
+            }
+            if item_type == .Some("function_call") && item_name == .Some(REALTIME_V2_SILENCE_TOOL_NAME) {
+                let call_id = match json_str_field(item, "call_id") {
+                    .Some(c) => move c,
+                    .None => json_str_field(item, "id")?,
+                }
+                let item_id = json_str_field(item, "id") ?? call_id.clone()
+                return .Some(.NoopRequested(@codex-protocol@.RealtimeNoopRequested {
+                    call_id: move call_id,
+                    item_id: move item_id,
+                }))
+            }
+            let item_id = json_str_field(item, "id")?
+            .Some(.ConversationItemDone { item_id: move item_id })
+        },
+        "response.created" => .Some(.ResponseCreated(@codex-protocol@.RealtimeResponseCreated { response_id: v2_response_id(parsed) })),
+        "response.cancelled" => .Some(.ResponseCancelled(@codex-protocol@.RealtimeResponseCancelled { response_id: v2_response_id(parsed) })),
+        "response.done" => .Some(.ResponseDone(@codex-protocol@.RealtimeResponseDone { response_id: v2_response_id(parsed) })),
+        "error" => rt_parse_error(parsed),
+        _ => .None,
+    }
+}
+
+priv fn parse_frameless_bidi_event(payload: str) -> Option<@codex-protocol@.RealtimeEvent> {
+    let (parsed, kind) = rt_parse_payload(payload)?
+    match kind {
+        "session.started" | "session.updated" => rt_parse_session_updated(parsed),
+        "output_audio.delta" => {
+            let data = json_str_field(parsed, "audio")?
+            .Some(.AudioOut(@codex-protocol@.RealtimeAudioFrame {
+                data: move data,
+                sample_rate: REALTIME_AUDIO_SAMPLE_RATE,
+                num_channels: REALTIME_AUDIO_CHANNELS,
+                samples_per_channel: .None,
+                item_id: .None,
+            }))
+        },
+        "input_transcript.added" => {
+            let item = json_field(parsed, "item")?
+            let text = json_str_field(item, "text")?
+            .Some(.InputTranscriptDelta(@codex-protocol@.RealtimeTranscriptDelta { delta: move text }))
+        },
+        "output_transcript.added" => {
+            let item = json_field(parsed, "item")?
+            let text = json_str_field(item, "text")?
+            .Some(.OutputTranscriptDelta(@codex-protocol@.RealtimeTranscriptDelta { delta: move text }))
+        },
+        "turn.done" => {
+            let turn = json_field(parsed, "turn")?
+            let role = json_str_field(turn, "role")?
+            let text = json_str_field(turn, "transcript")?
+            match role {
+                "user" => .Some(.InputTranscriptDone(@codex-protocol@.RealtimeTranscriptDone { text: move text })),
+                "assistant" => .Some(.OutputTranscriptDone(@codex-protocol@.RealtimeTranscriptDone { text: move text })),
+                _ => .None,
+            }
+        },
+        "delegation.created" => {
+            let item = json_field(parsed, "item")?
+            if json_str_field(item, "type") != .Some("delegation")
+                || json_str_field(item, "target") != .Some("client")
+            {
+                return .None
+            }
+            let item_id = json_str_field(item, "id")?
+            let content_val = json_field(item, "content")?
+            let .List { items: content } = content_val else { return .None }
+            let transcript = ""
+            for c in std.buf.view_of(content) {
+                if json_str_field(c, "type") == .Some("input_text") {
+                    if json_str_field(c, "text") is .Some(t) { transcript.push(t) }
+                }
+            }
+            .Some(.HandoffRequested(@codex-protocol@.RealtimeHandoffRequested {
+                handoff_id: item_id.clone(),
+                item_id: move item_id,
+                input_transcript: move transcript,
+                active_transcript: [],
+            }))
+        },
+        "error" => rt_parse_error(parsed),
+        _ => .None,
+    }
+}
+
+pub fn parse_realtime_event(
+    payload: str,
+    event_parser: RealtimeEventParser,
+) -> Option<@codex-protocol@.RealtimeEvent> {
+    match event_parser {
+        .V1 => parse_realtime_event_v1(payload),
+        .FramelessBidi => parse_frameless_bidi_event(payload),
+        .RealtimeV2 => parse_realtime_event_v2(payload),
+    }
+}
+
+// --- Realtime URL normalization and WebRTC call helpers ---
+
+priv fn normalize_realtime_path_str(path: str, event_parser: RealtimeEventParser) -> str {
+    if event_parser == .FramelessBidi {
+        if path.is_empty() || path == "/" || path == "/v1" || path == "/v1/" {
+            return "/v1/live"
+        }
+        let no_trail = trim_end_slashes(path)
+        if no_trail.ends_with("/realtime") {
+            let prefix = no_trail[0..no_trail.len() - 9]
+            return "${prefix}/live"
+        }
+        if path.ends_with("/live/") {
+            return trim_end_slashes(path)
+        }
+        return path.clone()
+    }
+    if path.is_empty() || path == "/" { return "/v1/realtime" }
+    if path.ends_with("/realtime") { return path.clone() }
+    if path.ends_with("/realtime/") { return trim_end_slashes(path) }
+    if path.ends_with("/v1") { return "${path}/realtime" }
+    if path.ends_with("/v1/") { return "${path}realtime" }
+    path.clone()
+}
+
+priv fn rebuild_url_with_scheme_and_path(
+    url: std.url.Url,
+    new_scheme: str,
+    new_path: str,
+) -> str {
+    // Reconstruct authority + new_path + existing query + existing fragment from std.url.Url
+    let rest_after_scheme = url.text[url.scheme.len()..url.text.len()]
+    // rest_after_scheme starts with "://"
+    let after_slashes = if rest_after_scheme.starts_with("://") {
+        rest_after_scheme[3..rest_after_scheme.len()]
+    } else {
+        rest_after_scheme
+    }
+    let auth_end = after_slashes.len()
+    for i in 0..after_slashes.len() {
+        let b = after_slashes.byte(i)
+        if b == 47 || b == 63 || b == 35 { auth_end = i; break }
+    }
+    let authority = after_slashes[0..auth_end]
+    let suffix = after_slashes[auth_end..after_slashes.len()]
+    // Extract query + fragment from suffix (skip old path)
+    let qf_start = suffix.len()
+    for i in 0..suffix.len() {
+        let b = suffix.byte(i)
+        if b == 63 || b == 35 { qf_start = i; break }
+    }
+    let qf = suffix[qf_start..suffix.len()]
+    "${new_scheme}://${authority}${new_path}${qf}"
+}
+
+priv fn append_url_query_pair(raw_url: str, key: str, value: str) -> str {
+    let hash_pos = raw_url.find("#") ?? raw_url.len()
+    let base = raw_url[0..hash_pos]
+    let frag = raw_url[hash_pos..raw_url.len()]
+    let sep = if base.contains("?") { "&" } else { "?" }
+    "${base}${sep}${form_urlencode_component(key)}=${form_urlencode_component(value)}${frag}"
+}
+
+pub fn websocket_url_from_api_url(
+    api_url: str,
+    query_params: Option<Vec<(str, str)>>,
+    model: Option<str>,
+    event_parser: RealtimeEventParser,
+    _session_mode: RealtimeSessionMode,
+) -> std.url.Url fails { ApiError } {
+    let parsed = std.url.parse(api_url) catch {
+        e => fail .Stream("failed to parse realtime api_url: ${std.text.show(e)}")
+    }
+    let new_scheme: str = match parsed.scheme {
+        "ws" => "ws",
+        "wss" => "wss",
+        "http" => "ws",
+        "https" => "wss",
+        other => fail .Stream("unsupported realtime api_url scheme: ${other}"),
+    }
+    let new_path = normalize_realtime_path_str(parsed.path, event_parser)
+    let url_str = rebuild_url_with_scheme_and_path(parsed, new_scheme, new_path)
+
+    if realtime_websocket_intent(event_parser) is .Some(intent) {
+        url_str = append_url_query_pair(url_str, "intent", intent)
+    }
+    if model is .Some(m) {
+        url_str = append_url_query_pair(url_str, "model", m)
+    }
+    if query_params is .Some(params) {
+        for pair in params {
+            let (k, v) = pair
+            if k == "intent" || (k == "model" && model is .Some(_)) { continue }
+            url_str = append_url_query_pair(url_str, k, v)
+        }
+    }
+    std.url.parse(url_str) catch {
+        e => fail .Stream("failed to parse realtime api_url: ${std.text.show(e)}")
+    }
+}
+
+pub fn websocket_url_from_api_url_for_call(
+    api_url: str,
+    query_params: Option<Vec<(str, str)>>,
+    event_parser: RealtimeEventParser,
+    session_mode: RealtimeSessionMode,
+    call_id: str,
+) -> std.url.Url fails { ApiError } {
+    let url = websocket_url_from_api_url(api_url, query_params, .None, event_parser, session_mode)?
+    match event_parser {
+        .FramelessBidi => {
+            if call_id == "." || call_id == ".." {
+                fail .InvalidRequest { message: "invalid realtime call id: ${call_id}" }
+            }
+            let base_path = trim_end_slashes(url.path)
+            let new_path = "${base_path}/${call_id}"
+            let rebuilt = rebuild_url_with_scheme_and_path(url, url.scheme, new_path)
+            std.url.parse(rebuilt) catch {
+                _ => fail .Stream("realtime sideband URL cannot contain path segments")
+            }
+        },
+        .V1 | .RealtimeV2 => {
+            let next = append_url_query_pair(url.text, "call_id", call_id)
+            std.url.parse(next) catch {
+                e => fail .Stream("failed to parse realtime api_url: ${std.text.show(e)}")
+            }
+        },
+    }
+}
+
+// --- RealtimeCallClient & WebRTC call answer decoding ---
+
+@derive(std.Eq)
+pub struct RealtimeCallResponse {
+    pub sdp: str
+    pub call_id: str
+}
+
+pub fn is_realtime_call_id_segment(segment: str) -> bool {
+    if segment.starts_with("rtc_") && segment.len() > 4 { return true }
+    if segment.len() != 36 { return false }
+    for i in 0..36u64 {
+        let b = segment.byte(i)
+        if i == 8 || i == 13 || i == 18 || i == 23 {
+            if b != 45 { return false }
+        } else {
+            let is_hex = (b >= 48 && b <= 57) || (b >= 65 && b <= 70) || (b >= 97 && b <= 102)
+            if !is_hex { return false }
+        }
+    }
+    true
+}
+
+pub fn decode_call_id_from_location(
+    headers: @codex-http-client@.request_ids.CodexHeaderMap,
+) -> str fails { ApiError } {
+    if !codex_headers_contains_key(headers, "location") {
+        fail .Stream("realtime call response missing Location")
+    }
+    let .Some(location) = codex_headers_get_str(headers, "location") else {
+        fail .Stream("invalid realtime call Location: invalid header value")
+    }
+    let path_only = match try std.text.split_once(location, "?") {
+        .Ok(p) => p.before.clone(),
+        .Err(_) => location.clone(),
+    }
+    let segs = Vec.new<str>()
+    let start: u64 = 0
+    for i in 0..path_only.len() {
+        if path_only.byte(i) == 47 {
+            segs.push(path_only[start..i].clone())
+            start = i + 1
+        }
+    }
+    segs.push(path_only[start..path_only.len()].clone())
+    let idx = segs.len()
+    while idx > 0 {
+        idx -= 1
+        if is_realtime_call_id_segment(segs[idx]) {
+            return segs[idx].clone()
+        }
+    }
+    fail .Stream("realtime call Location does not contain a call id")
+}
+
+pub fn decode_local_voice_answer(body: [u8]) -> RealtimeCallResponse fails { ApiError } {
+    let text = std.text.from_utf8_slice(body) catch {
+        _ => fail .Stream("Invalid voice call answer")
+    }
+    let answer = std.json.Value.parse(text) catch {
+        _ => fail .Stream("Invalid voice call answer")
+    }
+    let .Some(transport) = json_field(answer, "transport") else {
+        fail .Stream("Invalid voice call answer")
+    }
+    if json_str_field(transport, "type") != .Some("webrtc") {
+        fail .Stream("Invalid voice call answer")
+    }
+    let .Some(call_id) = json_str_field(answer, "call_id") else {
+        fail .Stream("Invalid voice call answer")
+    }
+    let valid_id = call_id.starts_with("live_") && call_id.len() > 5 && call_id.len() <= 256
+    if valid_id {
+        for i in 0..call_id.len() {
+            let b = call_id.byte(i)
+            let ok = (b >= 48 && b <= 57) || (b >= 65 && b <= 90) || (b >= 97 && b <= 122) || b == 95 || b == 45
+            if !ok { valid_id = false; break }
+        }
+    }
+    if !valid_id { fail .Stream("Invalid voice call answer") }
+    let .Some(sdp) = json_str_field(transport, "sdp") else {
+        fail .Stream("Invalid voice call answer")
+    }
+    if trim_str(sdp).is_empty() || sdp.len() > 65536 {
+        fail .Stream("Invalid voice call answer")
+    }
+    RealtimeCallResponse { sdp: move sdp, call_id: move call_id }
+}
+
+pub struct RealtimeCallClient {
+    priv session: EndpointSession
+}
+
+pub fn RealtimeCallClient.new(provider: @codex-client@.Provider) -> RealtimeCallClient {
+    RealtimeCallClient { session: EndpointSession.new(provider) }
+}
+
+priv fn RealtimeCallClient.uses_backend_request_shape(c: RealtimeCallClient) -> bool {
+    c.session.provider.base_url.contains("/backend-api")
+}
+
+priv fn RealtimeCallClient.path_for_session(c: RealtimeCallClient, event_parser: RealtimeEventParser) -> str {
+    if c.uses_backend_request_shape() { return "realtime/calls" }
+    match event_parser {
+        .FramelessBidi => "live",
+        .V1 | .RealtimeV2 => "realtime/calls",
+    }
+}
+
+pub fn RealtimeCallClient.create_with_headers(
+    c: RealtimeCallClient,
+    sdp: str,
+    extra_headers: Vec<@codex-http-client@.request_body.Header>,
+) -> RealtimeCallResponse
+    needs { @codex-http-client@.transport.HttpTransport, AuthProvider, std.tasks.Tasks, std.sys.Clock, std.sys.Random }
+    fails { ApiError }
+{
+    let resp = c.session.execute_with(
+        "POST",
+        "realtime/calls",
+        extra_headers,
+        .None,
+        { mut req =>
+            insert_header(mut req.headers, "content-type", "application/sdp")
+            req.body = @codex-http-client@.request_body.raw(std.bytes.of_str(sdp))
+        },
+    )?
+    let resp_sdp = std.text.from_utf8_slice(resp.body.view_of()) catch {
+        e => fail .Stream("failed to decode realtime call SDP response: ${std.text.show(e)}")
+    }
+    let call_id = decode_call_id_from_location(resp.headers)?
+    RealtimeCallResponse { sdp: resp_sdp.clone(), call_id: move call_id }
+}
+
+pub fn RealtimeCallClient.create(
+    c: RealtimeCallClient,
+    sdp: str,
+) -> RealtimeCallResponse
+    needs { @codex-http-client@.transport.HttpTransport, AuthProvider, std.tasks.Tasks, std.sys.Clock, std.sys.Random }
+    fails { ApiError }
+{
+    c.create_with_headers(sdp, [])?
+}
+
+pub fn RealtimeCallClient.create_local_voice(
+    c: RealtimeCallClient,
+    sdp: str,
+    thread_id: str,
+    model: str,
+    headers: Vec<@codex-http-client@.request_body.Header>,
+) -> RealtimeCallResponse
+    needs { @codex-http-client@.transport.HttpTransport, AuthProvider, std.tasks.Tasks, std.sys.Clock, std.sys.Random }
+    fails { ApiError }
+{
+    let app = std.json.object()
+    app.push("product", .Str { value: "codex" })
+    app.push("execution_variant", .Str { value: "local" })
+    app.push("thread_id", .Str { value: thread_id.clone() })
+    app.push("model", .Str { value: model.clone() })
+    let tr = std.json.object()
+    tr.push("type", .Str { value: "webrtc" })
+    tr.push("sdp", .Str { value: sdp.clone() })
+    let payload = std.json.object()
+    payload.push("app", std.json.ObjectBuilder.finish(move app))
+    payload.push("transport", std.json.ObjectBuilder.finish(move tr))
+    let body = @codex-http-client@.request_body.encode(std.json.ObjectBuilder.finish(move payload))
+    body.omit_from_logs()
+
+    let resp = c.session.execute_with(
+        "POST",
+        "voice/connections",
+        headers,
+        .None,
+        { mut req =>
+            req.body = body.clone()
+            req.timeout_ns = .Some(LOCAL_VOICE_TIMEOUT_NS)
+        },
+    ) catch {
+        err => match err {
+            .Transport(.Timeout) => fail .Stream("Voice call activation timed out"),
+            _ => fail .Stream("Voice call activation failed"),
+        }
+    }
+    decode_local_voice_answer(resp.body.view_of())?
+}
+
+pub fn RealtimeCallClient.create_with_session_and_headers(
+    c: RealtimeCallClient,
+    sdp: str,
+    session_config: RealtimeSessionConfig,
+    extra_headers: Vec<@codex-http-client@.request_body.Header>,
+) -> RealtimeCallResponse
+    needs { @codex-http-client@.transport.HttpTransport, AuthProvider, std.tasks.Tasks, std.sys.Clock, std.sys.Random }
+    fails { ApiError }
+{
+    if session_config.event_parser == .RealtimeV2 {
+        fail .InvalidRequest { message: "AVAS realtime calls require realtime v1 or v3" }
+    }
+    let parser = session_config.event_parser
+    let path = c.path_for_session(parser)
+    let raw_session = session_update_session_json(session_config)
+    let (session, _) = remove_json_key(raw_session, "id")
+    let backend = c.uses_backend_request_shape()
+    let add_avas = parser == .V1 || (backend && parser == .FramelessBidi)
+
+    if backend {
+        let req_obj = std.json.object()
+        req_obj.push("sdp", .Str { value: sdp.clone() })
+        req_obj.push("session", session)
+        let resp = c.session.execute_with(
+            "POST",
+            path,
+            extra_headers,
+            .Some(std.json.ObjectBuilder.finish(move req_obj)),
+            { mut req =>
+                if add_avas {
+                    let sep = if req.url.contains("?") { "&" } else { "?" }
+                    req.url = "${req.url}${sep}intent=quicksilver&architecture=avas"
+                }
+            },
+        )?
+        let resp_sdp = std.text.from_utf8_slice(resp.body.view_of()) catch {
+            e => fail .Stream("failed to decode realtime call SDP response: ${std.text.show(e)}")
+        }
+        let call_id = decode_call_id_from_location(resp.headers)?
+        return RealtimeCallResponse { sdp: resp_sdp.clone(), call_id: move call_id }
+    }
+
+    let session_str = session.encode()
+    let mp = std.bytes.Bytes.new()
+    mp.push_str("--${REALTIME_MULTIPART_BOUNDARY}\r\n")
+    mp.push_str("Content-Disposition: form-data; name=\"sdp\"\r\n")
+    mp.push_str("Content-Type: application/sdp\r\n\r\n")
+    mp.push_str(sdp)
+    mp.push_str("\r\n--${REALTIME_MULTIPART_BOUNDARY}\r\n")
+    mp.push_str("Content-Disposition: form-data; name=\"session\"\r\n")
+    mp.push_str("Content-Type: application/json\r\n\r\n")
+    mp.push_str(session_str)
+    mp.push_str("\r\n--${REALTIME_MULTIPART_BOUNDARY}--\r\n")
+    let raw_bytes = std.bytes.Bytes.into_vec(move mp)
+
+    let resp = c.session.execute_with(
+        "POST",
+        path,
+        extra_headers,
+        .None,
+        { mut req =>
+            if add_avas {
+                let sep = if req.url.contains("?") { "&" } else { "?" }
+                req.url = "${req.url}${sep}intent=quicksilver&architecture=avas"
+            }
+            insert_header(mut req.headers, "content-type", REALTIME_MULTIPART_CONTENT_TYPE)
+            req.body = @codex-http-client@.request_body.raw(raw_bytes.clone())
+        },
+    )?
+    let resp_sdp = std.text.from_utf8_slice(resp.body.view_of()) catch {
+        e => fail .Stream("failed to decode realtime call SDP response: ${std.text.show(e)}")
+    }
+    let call_id = decode_call_id_from_location(resp.headers)?
+    RealtimeCallResponse { sdp: resp_sdp.clone(), call_id: move call_id }
+}
+
+// --- RealtimeTranscriptState & transcript accumulation ---
+
+priv struct ActiveTranscriptState {
+    entries: Vec<@codex-protocol@.RealtimeTranscriptEntry> = []
+    flushed_user_inputs: Map<str, bool>
+    new_input_entry: bool = false
+    new_output_entry: bool = false
+}
+
+pub struct RealtimeTranscriptState {
+    priv active: std.sync.Shared<std.sync.Mutex<ActiveTranscriptState>>
+}
+
+pub fn RealtimeTranscriptState.new() -> RealtimeTranscriptState {
+    RealtimeTranscriptState {
+        active: std.sync.Shared.new_mutex(ActiveTranscriptState {
+            entries: [],
+            flushed_user_inputs: Map.new<str, bool>(),
+            new_input_entry: false,
+            new_output_entry: false,
+        }),
+    }
+}
+
+pub fn RealtimeTranscriptState.share(s: RealtimeTranscriptState) -> RealtimeTranscriptState {
+    RealtimeTranscriptState { active: s.active.share() }
+}
+
+pub fn RealtimeTranscriptState.close(move s: RealtimeTranscriptState) {
+    std.sync.Shared.release_mutex(move s.active)
+}
+
+pub fn RealtimeTranscriptState.take_transcript_tail(
+    s: RealtimeTranscriptState,
+) -> Vec<@codex-protocol@.RealtimeTranscriptEntry> {
+    s.active.with_mutex { mut state =>
+        state.flushed_user_inputs.clear()
+        std.mem.replace(mut state.entries, [])
+    }
+}
+
+priv fn append_transcript_delta(
+    mut entries: Vec<@codex-protocol@.RealtimeTranscriptEntry>,
+    role: str,
+    delta: str,
+    force_new: bool,
+    event_parser: RealtimeEventParser,
+) {
+    if delta.is_empty() { return }
+    if !force_new {
+        if event_parser == .FramelessBidi {
+            let idx = entries.len()
+            while idx > 0 {
+                idx -= 1
+                if entries[idx].role == role {
+                    entries[idx].text.push(delta)
+                    return
+                }
+            }
+        } else if !entries.is_empty() && entries[entries.len() - 1].role == role {
+            entries[entries.len() - 1].text.push(delta)
+            return
+        }
+    }
+    entries.push(@codex-protocol@.RealtimeTranscriptEntry {
+        role: role.clone(),
+        text: delta.clone(),
+    })
+}
+
+priv fn apply_transcript_done(
+    mut entries: Vec<@codex-protocol@.RealtimeTranscriptEntry>,
+    role: str,
+    text: str,
+    force_new: bool,
+    event_parser: RealtimeEventParser,
+) {
+    if text.is_empty() { return }
+    if !force_new {
+        if event_parser == .FramelessBidi {
+            let idx = entries.len()
+            while idx > 0 {
+                idx -= 1
+                if entries[idx].role == role {
+                    if text.starts_with(entries[idx].text) {
+                        entries[idx].text = text.clone()
+                    }
+                    return
+                }
+            }
+        } else if !entries.is_empty() && entries[entries.len() - 1].role == role {
+            entries[entries.len() - 1].text = text.clone()
+            return
+        }
+    }
+    entries.push(@codex-protocol@.RealtimeTranscriptEntry {
+        role: role.clone(),
+        text: text.clone(),
+    })
+}
+
+priv fn contains_transcript_entry(
+    entries: Vec<@codex-protocol@.RealtimeTranscriptEntry>,
+    role: str,
+    text: str,
+) -> bool {
+    let target = trim_str(text)
+    for e in entries {
+        if e.role == role && trim_str(e.text) == target { return true }
+    }
+    false
+}
+
+pub fn RealtimeTranscriptState.update_for_event(
+    s: RealtimeTranscriptState,
+    mut event: @codex-protocol@.RealtimeEvent,
+    event_parser: RealtimeEventParser,
+) {
+    s.active.with_mutex { mut state =>
+        match event {
+            .InputAudioSpeechStarted(_) => { state.new_input_entry = true },
+            .InputTranscriptDelta(d) => {
+                let force_new = state.new_input_entry
+                append_transcript_delta(mut state.entries, "user", d.delta, force_new, event_parser)
+                if !d.delta.is_empty() || event_parser != .FramelessBidi {
+                    state.new_input_entry = false
+                }
+            },
+            .OutputTranscriptDelta(d) => {
+                let force_new = state.new_output_entry
+                append_transcript_delta(mut state.entries, "assistant", d.delta, force_new, event_parser)
+                if !d.delta.is_empty() || event_parser != .FramelessBidi {
+                    state.new_output_entry = false
+                }
+            },
+            .InputTranscriptDone(done) => {
+                let force_new = state.new_input_entry
+                apply_transcript_done(mut state.entries, "user", done.text, force_new, event_parser)
+                state.new_input_entry = event_parser == .FramelessBidi
+            },
+            .OutputTranscriptDone(done) => {
+                let force_new = state.new_output_entry
+                apply_transcript_done(mut state.entries, "assistant", done.text, force_new, event_parser)
+                state.new_output_entry = event_parser == .FramelessBidi
+            },
+            .HandoffRequested(handoff) => {
+                let trimmed = trim_str(handoff.input_transcript)
+                if !trimmed.is_empty()
+                    && !contains_transcript_entry(state.entries, "user", trimmed)
+                    && state.flushed_user_inputs.get_view(trimmed) is .None
+                {
+                    state.entries.push(@codex-protocol@.RealtimeTranscriptEntry {
+                        role: "user",
+                        text: move trimmed,
+                    })
+                }
+                state.flushed_user_inputs.clear()
+                let updated = handoff.clone()
+                updated.active_transcript = std.mem.replace(mut state.entries, [])
+                event = .HandoffRequested(move updated)
+                state.new_input_entry = true
+                state.new_output_entry = true
+            },
+            .ResponseCreated(_) => { state.new_output_entry = true },
+            _ => {},
+        }
+    }
+}
+
+pub fn RealtimeTranscriptState.take_completed_transcript(
+    s: RealtimeTranscriptState,
+    event: @codex-protocol@.RealtimeEvent,
+    event_parser: RealtimeEventParser,
+    threshold: u64,
+) -> Vec<@codex-protocol@.RealtimeTranscriptEntry> {
+    if event_parser != .FramelessBidi { return [] }
+    if !(event is .InputTranscriptDone(_) || event is .OutputTranscriptDone(_)) { return [] }
+    s.active.with_mutex { mut state =>
+        let open_role: Option<str> = match event {
+            .InputTranscriptDone(_) => if !state.new_output_entry { .Some("assistant") } else { .None },
+            .OutputTranscriptDone(_) => if !state.new_input_entry { .Some("user") } else { .None },
+            _ => .None,
+        }
+        let end = state.entries.len()
+        if open_role is .Some(role) {
+            let idx = state.entries.len()
+            while idx > 0 {
+                idx -= 1
+                if state.entries[idx].role == role { end = idx; break }
+            }
+        }
+        let total_bytes: u64 = 0
+        for e in state.entries { total_bytes += e.role.len() + e.text.len() + 3 }
+        if end == 0 || total_bytes <= threshold { return [] }
+        let completed = Vec.with_capacity<@codex-protocol@.RealtimeTranscriptEntry>(end)
+        let remaining = Vec.with_capacity<@codex-protocol@.RealtimeTranscriptEntry>(state.entries.len() - end)
+        let all = std.mem.replace(mut state.entries, [])
+        let pos: u64 = 0
+        for e in move all {
+            if pos < end {
+                if e.role == "user" {
+                    state.flushed_user_inputs.insert(trim_str(e.text), true)
+                }
+                completed.push(move e)
+            } else {
+                remaining.push(move e)
+            }
+            pos += 1
+        }
+        state.entries = move remaining
+        move completed
+    }
+}
+
+// --- Realtime WebSocket writer, events, connection, client ---
+
+priv fn map_realtime_ws_error(err: @codex-websocket-client@.WebSocketError) -> ApiError {
+    if @codex-websocket-client@.network_policy_denial(err) is .Some(denied) {
+        return .Transport(.Policy(denied))
+    }
+    match err {
+        .Http(resp) => .Api { status: resp.status, message: "realtime websocket handshake failed" },
+        .Closed | .AbnormalClose => .Stream("failed to connect realtime websocket: connection closed"),
+        .Timeout => .Stream("failed to connect realtime websocket: timeout"),
+        .Tls | .CustomCa => .Stream("failed to connect realtime websocket: TLS error"),
+        _ => .Stream("failed to connect realtime websocket: transport error"),
+    }
+}
+
+priv fn build_outbound_item_create_json(
+    parser: RealtimeEventParser,
+    text: str,
+    role: @codex-protocol@.ConversationTextRole,
+    channel: Option<RealtimeContextAppendChannel>,
+) -> Vec<str> {
+    if parser == .FramelessBidi {
+        let frames = Vec.new<str>()
+        for chunk in context_append_chunks(text) {
+            let c_obj = std.json.object()
+            c_obj.push("type", .Str { value: "input_text" })
+            c_obj.push("text", .Str { value: chunk.clone() })
+            let content = std.buf.new<std.json.Value>()
+            content.push(std.json.ObjectBuilder.finish(move c_obj))
+            let msg = std.json.object()
+            msg.push("type", .Str { value: "session.context.append" })
+            if channel is .Some(ch) {
+                let ch_s: str = match ch { .Speakable => "speakable", .Commentary => "commentary" }
+                msg.push("channel", .Str { value: ch_s })
+            }
+            msg.push("content", .List { items: move content })
+            frames.push(std.json.ObjectBuilder.finish(move msg).encode())
+        }
+        return move frames
+    }
+    let content_type: str = match role {
+        .Assistant => "output_text",
+        .User | .Developer => "input_text",
+    }
+    let c_obj = std.json.object()
+    c_obj.push("type", .Str { value: content_type })
+    c_obj.push("text", .Str { value: text.clone() })
+    let content = std.buf.new<std.json.Value>()
+    content.push(std.json.ObjectBuilder.finish(move c_obj))
+    let item = std.json.object()
+    item.push("type", .Str { value: "message" })
+    item.push("role", .Str { value: role.wire_name() })
+    item.push("content", .List { items: move content })
+    let msg = std.json.object()
+    msg.push("type", .Str { value: "conversation.item.create" })
+    msg.push("item", std.json.ObjectBuilder.finish(move item))
+    [std.json.ObjectBuilder.finish(move msg).encode()]
+}
+
+priv fn build_outbound_delegation_append_json(
+    delegation_item_id: str,
+    text: str,
+    channel: Option<RealtimeContextAppendChannel>,
+) -> Vec<str> {
+    let frames = Vec.new<str>()
+    for chunk in context_append_chunks(text) {
+        let c_obj = std.json.object()
+        c_obj.push("type", .Str { value: "input_text" })
+        c_obj.push("text", .Str { value: chunk.clone() })
+        let content = std.buf.new<std.json.Value>()
+        content.push(std.json.ObjectBuilder.finish(move c_obj))
+        let msg = std.json.object()
+        msg.push("type", .Str { value: "delegation.context.append" })
+        msg.push("delegation_item_id", .Str { value: delegation_item_id.clone() })
+        if channel is .Some(ch) {
+            let ch_s: str = match ch { .Speakable => "speakable", .Commentary => "commentary" }
+            msg.push("channel", .Str { value: ch_s })
+        }
+        msg.push("content", .List { items: move content })
+        frames.push(std.json.ObjectBuilder.finish(move msg).encode())
+    }
+    move frames
+}
+
+pub struct RealtimeWebsocketWriter {
+    priv conn: std.sync.Shared<std.sync.Mutex<Option<@codex-websocket-client@.WebSocketConnection>>>
+    priv is_closed: std.sync.Shared<std.sync.Atomic<bool>>
+    priv event_parser: RealtimeEventParser
+    priv context_append_channel: Option<RealtimeContextAppendChannel> = .None
+}
+
+pub fn RealtimeWebsocketWriter.with_context_append_channel(
+    move w: RealtimeWebsocketWriter,
+    channel: RealtimeContextAppendChannel,
+) -> RealtimeWebsocketWriter {
+    w.context_append_channel = .Some(channel)
+    move w
+}
+
+pub fn RealtimeWebsocketWriter.share(w: RealtimeWebsocketWriter) -> RealtimeWebsocketWriter {
+    RealtimeWebsocketWriter {
+        conn: w.conn.share(),
+        is_closed: w.is_closed.share(),
+        event_parser: w.event_parser,
+        context_append_channel: w.context_append_channel,
+    }
+}
+
+pub fn RealtimeWebsocketWriter.send_payload(
+    w: RealtimeWebsocketWriter,
+    payload: str,
+) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.tasks.Tasks } fails { ApiError } {
+    let closed = w.is_closed.with { a => a.load(.SeqCst) }
+    if closed { fail .Stream("failed to connect realtime websocket: connection closed") }
+    let res: Result<(), ApiError> = w.conn.with_mutex { mut slot =>
+        let taken = slot.take()
+        let .Some(ws) = move taken else {
+            return .Err(.Stream("failed to connect realtime websocket: connection closed"))
+        }
+        let sent = try ws.send(.Text(payload.clone()))
+        let old = std.mem.replace(mut slot, .Some(move ws))
+        if move old is .Some(prev) { @codex-websocket-client@.WebSocketConnection.abort(move prev) }
+        match move sent {
+            .Ok(_) => .Ok(()),
+            .Err(err) => .Err(map_realtime_ws_error(err)),
+        }
+    }
+    if move res is .Err(e) { fail move e }
+}
+
+pub fn RealtimeWebsocketWriter.send_audio_frame(
+    w: RealtimeWebsocketWriter,
+    frame: @codex-protocol@.RealtimeAudioFrame,
+) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.tasks.Tasks } fails { ApiError } {
+    let kind: str = match w.event_parser {
+        .V1 | .RealtimeV2 => "input_audio_buffer.append",
+        .FramelessBidi => "input_audio.append",
+    }
+    let msg = std.json.object()
+    msg.push("type", .Str { value: kind })
+    msg.push("audio", .Str { value: frame.data.clone() })
+    w.send_payload(std.json.ObjectBuilder.finish(move msg).encode())?
+}
+
+pub fn RealtimeWebsocketWriter.send_conversation_item_create(
+    w: RealtimeWebsocketWriter,
+    text: str,
+    role: @codex-protocol@.ConversationTextRole,
+) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.tasks.Tasks } fails { ApiError } {
+    for frame in build_outbound_item_create_json(w.event_parser, text, role, w.context_append_channel) {
+        w.send_payload(frame)?
+    }
+}
+
+pub fn RealtimeWebsocketWriter.send_conversation_function_call_output(
+    w: RealtimeWebsocketWriter,
+    call_id: str,
+    output_text: str,
+) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.tasks.Tasks } fails { ApiError } {
+    match w.event_parser {
+        .V1 => {
+            let msg = std.json.object()
+            msg.push("type", .Str { value: "conversation.handoff.append" })
+            msg.push("handoff_id", .Str { value: call_id.clone() })
+            msg.push("output_text", .Str { value: "${AGENT_FINAL_MESSAGE_PREFIX}${output_text}" })
+            w.send_payload(std.json.ObjectBuilder.finish(move msg).encode())?
+        },
+        .FramelessBidi => {
+            for frame in build_outbound_delegation_append_json(call_id, output_text, w.context_append_channel) {
+                w.send_payload(frame)?
+            }
+        },
+        .RealtimeV2 => {
+            let item = std.json.object()
+            item.push("type", .Str { value: "function_call_output" })
+            item.push("call_id", .Str { value: call_id.clone() })
+            item.push("output", .Str { value: output_text.clone() })
+            let msg = std.json.object()
+            msg.push("type", .Str { value: "conversation.item.create" })
+            msg.push("item", std.json.ObjectBuilder.finish(move item))
+            w.send_payload(std.json.ObjectBuilder.finish(move msg).encode())?
+        },
+    }
+}
+
+pub fn RealtimeWebsocketWriter.send_response_create(
+    w: RealtimeWebsocketWriter,
+) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.tasks.Tasks } fails { ApiError } {
+    w.send_payload("{\"type\":\"response.create\"}")?
+}
+
+pub fn RealtimeWebsocketWriter.send_session_update(
+    w: RealtimeWebsocketWriter,
+    instructions: str,
+    initial_items: Vec<@codex-protocol@.ConversationTextParams>,
+    session_mode: RealtimeSessionMode,
+    output_modality: @codex-protocol@.RealtimeOutputModality,
+    delegation_ack_filler: Option<bool>,
+) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.tasks.Tasks } fails { ApiError } {
+    let mode = normalized_realtime_session_mode(w.event_parser, session_mode)
+    let session = session_update_session_json(RealtimeSessionConfig {
+        instructions: instructions.clone(),
+        initial_items: initial_items.clone(),
+        delegation_ack_filler,
+        model: .None,
+        session_id: .None,
+        event_parser: w.event_parser,
+        session_mode: mode,
+        output_modality,
+    })
+    let msg = std.json.object()
+    msg.push("type", .Str { value: "session.update" })
+    msg.push("session", session)
+    w.send_payload(std.json.ObjectBuilder.finish(move msg).encode())?
+}
+
+pub fn RealtimeWebsocketWriter.close(
+    w: RealtimeWebsocketWriter,
+) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.tasks.Tasks } fails { ApiError } {
+    let already = w.is_closed.with { a => a.swap(true, .SeqCst) }
+    if already { return }
+    let err_out: Option<ApiError> = w.conn.with_mutex { mut slot =>
+        let .Some(ws) = move slot.take() else { return .None }
+        if w.event_parser == .FramelessBidi {
+            let _ = try ws.send(.Text("{\"type\":\"session.close\"}"))
+        }
+        let closed = try @codex-websocket-client@.WebSocketConnection.close(move ws)
+        match move closed {
+            .Ok(_) => .None,
+            .Err(.Closed) | .Err(.AbnormalClose) => .None,
+            .Err(_) => .Some(.Stream("failed to close websocket")),
+        }
+    }
+    if move err_out is .Some(e) { fail move e }
+}
+
+pub fn RealtimeWebsocketWriter.release(move w: RealtimeWebsocketWriter)
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock }
+{
+    std.sync.Shared.release_mutex_with(move w.conn) { move slot =>
+        if move slot is .Some(ws) { @codex-websocket-client@.WebSocketConnection.abort(move ws) }
+    }
+    std.sync.Shared.release_atomic(move w.is_closed)
+}
+
+pub struct RealtimeWebsocketEvents {
+    priv conn: std.sync.Shared<std.sync.Mutex<Option<@codex-websocket-client@.WebSocketConnection>>>
+    priv pending: std.sync.Shared<std.sync.Mutex<Vec<@codex-protocol@.RealtimeEvent>>>
+    priv transcript_state: RealtimeTranscriptState
+    priv event_parser: RealtimeEventParser
+    priv is_closed: std.sync.Shared<std.sync.Atomic<bool>>
+}
+
+pub fn RealtimeWebsocketEvents.transcript_state(e: RealtimeWebsocketEvents) -> RealtimeTranscriptState {
+    e.transcript_state.share()
+}
+
+pub fn RealtimeWebsocketEvents.take_transcript_tail(
+    e: RealtimeWebsocketEvents,
+) -> Vec<@codex-protocol@.RealtimeTranscriptEntry> {
+    e.transcript_state.take_transcript_tail()
+}
+
+pub fn RealtimeWebsocketEvents.next_event(
+    e: RealtimeWebsocketEvents,
+) -> Option<@codex-protocol@.RealtimeEvent>
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.tasks.Tasks }
+    fails { ApiError }
+{
+    let is_closed_now = e.is_closed.with { a => a.load(.SeqCst) }
+    if is_closed_now { return .None }
+    let queued: Option<@codex-protocol@.RealtimeEvent> = e.pending.with_mutex { mut q =>
+        if q.is_empty() { return .None }
+        try q.remove(0)
+    }
+    if move queued is .Some(ev) { return .Some(move ev) }
+
+    loop {
+        let msg_res: Result<Option<@codex-websocket-client@.Message>, @codex-websocket-client@.WebSocketError> = e.conn.with_mutex { mut slot =>
+            let taken = slot.take()
+            let .Some(ws) = move taken else { return .Ok(.None) }
+            let next = try ws.next()
+            let old = std.mem.replace(mut slot, .Some(move ws))
+            if move old is .Some(prev) { @codex-websocket-client@.WebSocketConnection.abort(move prev) }
+            move next
+        }
+        let msg = match move msg_res {
+            .Ok(.Some(m)) => move m,
+            .Ok(.None) => {
+                e.is_closed.with { a => a.store(true, .SeqCst) }
+                if e.event_parser == .FramelessBidi {
+                    fail .Stream("realtime websocket event stream ended unexpectedly")
+                }
+                return .None
+            },
+            .Err(err) => {
+                e.is_closed.with { a => a.store(true, .SeqCst) }
+                fail map_realtime_ws_error(err)
+            },
+        }
+        match move msg {
+            .Text(text) => {
+                if parse_realtime_event(text, e.event_parser) is .Some(ev) {
+                    e.transcript_state.update_for_event(mut ev, e.event_parser)
+                    return .Some(move ev)
+                }
+            },
+            .Close(reason) => {
+                e.is_closed.with { a => a.store(true, .SeqCst) }
+                if e.event_parser != .FramelessBidi { return .None }
+                match reason {
+                    .Status { code: 1000, .. } => return .None,
+                    .Status { code, .. } => fail .Stream("realtime websocket closed unexpectedly: code=${code}"),
+                    .NoStatus => fail .Stream("realtime websocket closed unexpectedly without a status code"),
+                }
+            },
+            .Binary(_) => return .Some(.Error("unexpected binary realtime websocket event")),
+            .Ping(_) | .Pong(_) => {},
+        }
+    }
+}
+
+pub fn RealtimeWebsocketEvents.release(move e: RealtimeWebsocketEvents)
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock }
+{
+    std.sync.Shared.release_mutex_with(move e.conn) { move slot =>
+        if move slot is .Some(ws) { @codex-websocket-client@.WebSocketConnection.abort(move ws) }
+    }
+    std.sync.Shared.release_mutex(move e.pending)
+    RealtimeTranscriptState.close(move e.transcript_state)
+    std.sync.Shared.release_atomic(move e.is_closed)
+}
+
+pub struct RealtimeWebsocketConnection {
+    pub writer: RealtimeWebsocketWriter
+    pub events: RealtimeWebsocketEvents
+}
+
+pub fn RealtimeWebsocketConnection.release(move c: RealtimeWebsocketConnection)
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock }
+{
+    RealtimeWebsocketWriter.release(move c.writer)
+    RealtimeWebsocketEvents.release(move c.events)
+}
+
+pub fn RealtimeWebsocketConnection.send_session_history(
+    c: RealtimeWebsocketConnection,
+    items: Vec<@codex-protocol@.ConversationTextParams>,
+) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.tasks.Tasks } fails { ApiError } {
+    let arr = std.buf.new<std.json.Value>()
+    for item in items {
+        let obj = std.json.object()
+        obj.push("role", .Str { value: item.role.wire_name() })
+        obj.push("text", .Str { value: item.text.clone() })
+        arr.push(std.json.ObjectBuilder.finish(move obj))
+    }
+    let frame = std.json.object()
+    frame.push("type", .Str { value: "session.history" })
+    frame.push("items", .List { items: move arr })
+    c.writer.send_payload(std.json.ObjectBuilder.finish(move frame).encode())?
+}
+
+pub fn RealtimeWebsocketConnection.close(
+    c: RealtimeWebsocketConnection,
+) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.tasks.Tasks } fails { ApiError } {
+    c.writer.close()?
+}
+
+pub fn RealtimeWebsocketConnection.next_event(
+    c: RealtimeWebsocketConnection,
+) -> Option<@codex-protocol@.RealtimeEvent>
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.tasks.Tasks }
+    fails { ApiError }
+{
+    c.events.next_event()?
+}
+
+pub struct RealtimeWebsocketClient {
+    pub provider: @codex-client@.Provider
+    priv http_client_factory: @codex-http-client@.factory.HttpClientFactory
+    pub webrtc_sideband_base_url: str
+}
+
+pub fn RealtimeWebsocketClient.new(
+    provider: @codex-client@.Provider,
+    http_client_factory: @codex-http-client@.factory.HttpClientFactory,
+) -> RealtimeWebsocketClient {
+    RealtimeWebsocketClient {
+        provider: provider.clone(),
+        http_client_factory: http_client_factory.share(),
+        webrtc_sideband_base_url: OPENAI_REALTIME_API_BASE_URL,
+    }
+}
+
+pub fn RealtimeWebsocketClient.with_webrtc_sideband_base_url(
+    move c: RealtimeWebsocketClient,
+    base_url: str,
+) -> RealtimeWebsocketClient {
+    c.webrtc_sideband_base_url = base_url.clone()
+    move c
+}
+
+pub fn RealtimeWebsocketClient.close(move c: RealtimeWebsocketClient) {
+    @codex-http-client@.factory.HttpClientFactory.close(move c.http_client_factory)
+}
+
+pub fn RealtimeWebsocketClient.connect(
+    c: RealtimeWebsocketClient,
+    config: RealtimeSessionConfig,
+    extra_headers: Vec<@codex-http-client@.request_body.Header>,
+    default_headers: Vec<@codex-http-client@.request_body.Header>,
+) -> RealtimeWebsocketConnection
+    needs { std.os.Libc, http.HostLookup, @codex-http-client@.factory.Resolver, AuthProvider, std.tasks.Tasks, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.TlsRoots, std.sys.Random, std.sys.Env, std.sys.Fs }
+    fails { ApiError }
+{
+    let qp: Option<Vec<(str, str)>> = if c.provider.query_params.is_empty() { .None } else { .Some(c.provider.query_params.clone()) }
+    let ws_url = websocket_url_from_api_url(
+        c.provider.base_url,
+        qp,
+        config.model,
+        config.event_parser,
+        config.session_mode,
+    )?
+    let merged_extra = extra_headers.clone()
+    if config.session_id is .Some(sid) {
+        if !insert_header_checked(mut merged_extra, "x-session-id", sid, false) {
+            fail .Stream("invalid realtime session id header")
+        }
+    }
+    let headers = merge_request_headers(c.provider.headers, merged_extra, default_headers)
+    let authed = AuthProvider.apply_auth_headers(move headers) catch { e => fail ApiError.from_auth_error(move e) }
+    let ws_headers = Vec.new<(str, str)>()
+    for h in authed {
+        if (try std.text.from_utf8_slice(h.value)) is .Ok(v) {
+            ws_headers.push((h.name.clone(), v.clone()))
+        }
+    }
+    let connector = @codex-websocket-client@.WebSocketConnector.new(c.http_client_factory) catch {
+        _ => fail .Stream("failed to configure websocket TLS")
+    }
+    defer @codex-websocket-client@.WebSocketConnector.close(move connector)
+    let (ws_conn, _resp) = connector.connect(
+        @codex-websocket-client@.Request { uri: ws_url.text.clone(), headers: move ws_headers },
+        @codex-websocket-client@.WebSocketConfig {},
+    ) catch { e => fail map_realtime_ws_error(e) }
+
+    let shared_conn = std.sync.Shared.new_mutex(Option<@codex-websocket-client@.WebSocketConnection>.Some(move ws_conn))
+    let closed_flag = std.sync.Shared.new_atomic(false)
+    let ts = RealtimeTranscriptState.new()
+    let writer = RealtimeWebsocketWriter {
+        conn: shared_conn.share(),
+        is_closed: closed_flag.share(),
+        event_parser: config.event_parser,
+        context_append_channel: .None,
+    }
+    let events = RealtimeWebsocketEvents {
+        conn: move shared_conn,
+        pending: std.sync.Shared.new_mutex(Vec.new<@codex-protocol@.RealtimeEvent>()),
+        transcript_state: move ts,
+        event_parser: config.event_parser,
+        is_closed: move closed_flag,
+    }
+    writer.send_session_update(
+        config.instructions,
+        config.initial_items,
+        config.session_mode,
+        config.output_modality,
+        config.delegation_ack_filler,
+    ) catch {
+        err => {
+            RealtimeWebsocketWriter.release(move writer)
+            RealtimeWebsocketEvents.release(move events)
+            fail move err
+        }
+    }
+    if config.event_parser == .FramelessBidi {
+        let first_opt = events.next_event() catch {
+            err => {
+                RealtimeWebsocketWriter.release(move writer)
+                RealtimeWebsocketEvents.release(move events)
+                fail move err
+            }
+        }
+        let .Some(first) = move first_opt else {
+            RealtimeWebsocketWriter.release(move writer)
+            RealtimeWebsocketEvents.release(move events)
+            fail .Stream("frameless realtime session ended before session.started")
+        }
+        match first {
+            .SessionUpdated { .. } => {
+                events.pending.with_mutex { mut q => q.push(move first) }
+            },
+            .Error(msg) => {
+                let err_msg = msg.clone()
+                RealtimeWebsocketWriter.release(move writer)
+                RealtimeWebsocketEvents.release(move events)
+                fail .Stream(move err_msg)
+            },
+            _ => {
+                RealtimeWebsocketWriter.release(move writer)
+                RealtimeWebsocketEvents.release(move events)
+                fail .Stream("frameless realtime session received an event before session.started")
+            },
+        }
+    }
+    RealtimeWebsocketConnection { writer: move writer, events: move events }
+}

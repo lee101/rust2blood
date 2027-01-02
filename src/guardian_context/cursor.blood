@@ -1,0 +1,62 @@
+
+// Selects full or incremental review evidence before profile retention.
+
+@derive(Copy, std.Eq)
+pub struct TranscriptCursor {
+    pub parent_history_version: u64,
+    pub transcript_entry_count: u64,
+}
+
+@derive(Copy, std.Eq)
+pub enum TranscriptMode {
+    Full,
+    Delta { cursor: TranscriptCursor },
+}
+
+@derive(std.Eq)
+pub enum TranscriptSelection {
+    Full(Vec<ConversationTranscriptEntry>),
+    Delta {
+        entries: Vec<ConversationTranscriptEntry>,
+        offset: u64,
+    },
+}
+
+pub fn TranscriptMode.select(
+    mode: TranscriptMode,
+    entries: [ConversationTranscriptEntry],
+    parent_history_version: u64,
+) -> (TranscriptSelection, TranscriptCursor) {
+    let next_cursor = TranscriptCursor {
+        parent_history_version,
+        transcript_entry_count: entries.len(),
+    }
+    let selection: TranscriptSelection = match mode {
+        .Delta { cursor } => {
+            if cursor.parent_history_version == parent_history_version
+                && cursor.transcript_entry_count <= entries.len()
+            {
+                let slice = Vec.with_capacity<ConversationTranscriptEntry>(
+                    entries.len() - cursor.transcript_entry_count
+                )
+                for i in cursor.transcript_entry_count..entries.len() {
+                    slice.push(entries[i].clone())
+                }
+                .Delta {
+                    entries: move slice,
+                    offset: cursor.transcript_entry_count,
+                }
+            } else {
+                let all = Vec.with_capacity<ConversationTranscriptEntry>(entries.len())
+                for e in entries { all.push(e.clone()) }
+                .Full(move all)
+            }
+        },
+        .Full => {
+            let all = Vec.with_capacity<ConversationTranscriptEntry>(entries.len())
+            for e in entries { all.push(e.clone()) }
+            .Full(move all)
+        },
+    }
+    (move selection, next_cursor)
+}

@@ -1,0 +1,720 @@
+priv const MAX_CONCURRENT_UNTRACKED_DIFFS: u64 = 8
+
+/// Repository metadata snapshot (commit hash, branch, origin URL).
+@derive(std.Eq)
+pub struct GitInfo {
+    pub commit_hash: Option<@codex-protocol@.GitSha> = .None
+    pub branch: Option<str> = .None
+    pub repository_url: Option<@codex-protocol@.SanitizedGitUrl> = .None
+}
+
+@derive(std.Json)
+priv struct IncomingGitInfo {
+    commit_hash: Option<@codex-protocol@.GitSha> = .None
+    branch: Option<str> = .None
+    repository_url: Option<@codex-protocol@.SanitizedGitUrl> = .None
+}
+
+impl std.Json for GitInfo {
+    fn to_json(x: Self, mut out: [u8], mut at: u64) {
+        std.json.put(mut out, mut at, "{")
+        let comma = false
+        if x.commit_hash is .Some(_) { write_json_field("commit_hash", x.commit_hash, mut comma, mut out, mut at) }
+        if x.branch is .Some(_) { write_json_field("branch", x.branch, mut comma, mut out, mut at) }
+        if x.repository_url is .Some(_) { write_json_field("repository_url", x.repository_url, mut comma, mut out, mut at) }
+        std.json.put(mut out, mut at, "}")
+    }
+    fn from_json(bytes: [u8], mut at: u64) -> Self fails { std.json.Bad } {
+        GitInfo.from_json_at(bytes, mut at, 0)?
+    }
+    fn from_json_at(bytes: [u8], mut at: u64, depth: u64) -> Self fails { std.json.Bad } {
+        let raw = IncomingGitInfo.from_json_at(bytes, mut at, depth)?
+        GitInfo {
+            commit_hash: move raw.commit_hash,
+            branch: move raw.branch,
+            repository_url: move raw.repository_url,
+        }
+    }
+    fn absent() -> Self fails { std.json.Bad } {
+        fail std.json.Bad { at: 0, expected: "GitInfo", found: .Missing }
+    }
+}
+
+/// Closest remote commit SHA and unified diff from that SHA to working tree.
+@derive(std.Eq, std.Json)
+pub struct GitDiffToRemote {
+    pub sha: @codex-protocol@.GitSha
+    pub diff: str
+}
+
+/// Distinguishes a missing HEAD reference from an unavailable Git lookup.
+@derive(std.Eq)
+pub enum GitHeadState {
+    Commit(@codex-protocol@.GitSha),
+    Missing,
+    Unavailable,
+}
+
+/// A minimal commit summary entry used for pickers (subject + timestamp + sha).
+@derive(std.Eq, std.Json)
+pub struct CommitLogEntry {
+    pub sha: str
+    pub timestamp: i64
+    pub subject: str
+}
+
+/// Walks up from `base_dir` looking for a `.git` file or valid `.git/HEAD` directory.
+pub fn get_git_repo_root(base_dir: str) -> Option<str> needs { std.sys.Fs } {
+    let st = std.sys.Fs.stat(base_dir) catch { _ => {
+        let parent = std.path.parent(base_dir) catch { _ => { return .None } }
+        return find_ancestor_git_root(parent)
+    } }
+    let base = if st.kind is .Dir {
+        base_dir.clone()
+    } else {
+        std.path.parent(base_dir) catch { _ => { return .None } }
+    }
+    find_ancestor_git_root(base)
+}
+
+priv fn find_ancestor_git_root(start: str) -> Option<str> needs { std.sys.Fs } {
+    let dir = start.clone()
+    loop {
+        let dot_git = std.path.join(dir, ".git")
+        let exists = std.sys.Fs.exists(dot_git) catch { _ => false }
+        if exists {
+            let is_dir = match try std.sys.Fs.stat(dot_git) {
+                .Ok(st) => st.kind is .Dir,
+                .Err(_) => false,
+            }
+            if !is_dir {
+                return .Some(move dir)
+            }
+            let head_exists = std.sys.Fs.exists(std.path.join(dot_git, "HEAD")) catch { _ => false }
+            if head_exists {
+                return .Some(move dir)
+            }
+        }
+        let parent = std.path.parent(dir) catch { _ => { break } }
+        if parent == dir { break }
+        dir = move parent
+    }
+    .None
+}
+
+priv fn local_git_command(
+    git: str,
+    args: [str],
+    cwd: str,
+    fsmonitor: FsmonitorOverride,
+    extra_env: [(str, str)],
+    unset_env: [str],
+) -> std.sys.Command needs { std.sys.Env } {
+    let full_args = Vec.with_capacity<str>(args.len + 6)
+    full_args.push("-c")
+    full_args.push(SAFE_BARE_REPOSITORY_CONFIG.clone())
+    full_args.push("-c")
+    let hooks = disabled_hooks_path()
+    full_args.push("core.hooksPath=$hooks")
+    full_args.push("-c")
+    full_args.push(fsmonitor.git_config_arg())
+    for a in args { full_args.push(a.clone()) }
+
+    let env_set = Vec.with_capacity<(str, str)>(extra_env.len + 1)
+    env_set.push(("GIT_OPTIONAL_LOCKS", "0"))
+    for p in extra_env { env_set.push((p.0.clone(), p.1.clone())) }
+    build_git_command(git, full_args, cwd, env_set, unset_env, GIT_COMMAND_TIMEOUT_NS)
+}
+
+priv fn run_git_command_with_timeout_from(
+    git: str,
+    args: [str],
+    cwd: str,
+    fsmonitor: FsmonitorOverride,
+) -> Option<std.sys.BytesOutput> needs { std.sys.Env, std.sys.Process } {
+    let cmd = local_git_command(git, args, cwd, fsmonitor, [], [])
+    let output = std.sys.run_bytes(cmd, GIT_OUTPUT_LIMIT) catch { _ => { return .None } }
+    if output.timed_out || output.spawn is .Some(_) {
+        return .None
+    }
+    .Some(move output)
+}
+
+priv fn run_git_command_with_timeout(args: [str], cwd: str) -> Option<std.sys.BytesOutput> needs { std.sys.Env, std.sys.Process } {
+    run_git_command_with_timeout_from("git", args, cwd, .Disabled)
+}
+
+/// Return the sanitized URL for the `origin` remote, if available.
+pub fn get_git_origin_url(cwd: str) -> Option<@codex-protocol@.SanitizedGitUrl> needs { std.sys.Env, std.sys.Process } {
+    let .Some(output) = run_git_command_with_timeout(["remote", "get-url", "origin"], cwd) else {
+        return .None
+    }
+    if !exit_success(output.status) { return .None }
+    let url = std.text.from_utf8_slice(output.stdout) catch { _ => { return .None } }
+    let parsed = @codex-protocol@.SanitizedGitUrl.parse(url.trim()) catch { _ => { return .None } }
+    .Some(move parsed)
+}
+
+/// Resolve HEAD and origin concurrently, keeping partial results if either lookup fails.
+/// Returns `None` if neither lookup establishes that `cwd` is in a repository.
+pub fn collect_git_info(cwd: str) -> Option<GitInfo> needs { std.sys.Env, std.sys.Process } {
+    let head_cmd = local_git_command(
+        "git",
+        ["rev-parse", "--revs-only", "HEAD", "--abbrev-ref", "HEAD"],
+        cwd,
+        .Disabled,
+        [],
+        [],
+    )
+    let origin_cmd = local_git_command(
+        "git",
+        ["remote", "get-url", "origin"],
+        cwd,
+        .Disabled,
+        [],
+        [],
+    )
+    let results = std.sys.run_capture_batch([move head_cmd, move origin_cmd], 2) catch { _ => {
+        let head = run_git_command_with_timeout(["rev-parse", "--revs-only", "HEAD", "--abbrev-ref", "HEAD"], cwd)
+        let origin = get_git_origin_url(cwd)
+        return git_info_from_probes(head, origin)
+    } }
+    let head_out: Option<std.sys.BytesOutput> = if results.len() >= 1 && !results[0].timed_out && results[0].spawn is .None {
+        .Some(results[0].clone())
+    } else {
+        .None
+    }
+    let origin_url: Option<@codex-protocol@.SanitizedGitUrl> = if results.len() >= 2 && !results[1].timed_out && results[1].spawn is .None && exit_success(results[1].status) {
+        let raw = std.text.from_utf8_slice(results[1].stdout) catch { _ => "" }
+        if !raw.is_empty() {
+            match try @codex-protocol@.SanitizedGitUrl.parse(raw.trim()) {
+                .Ok(u) => .Some(move u),
+                .Err(_) => .None,
+            }
+        } else {
+            .None
+        }
+    } else {
+        .None
+    }
+    git_info_from_probes(head_out, origin_url)
+}
+
+priv fn git_info_from_probes(
+    head: Option<std.sys.BytesOutput>,
+    repository_url: Option<@codex-protocol@.SanitizedGitUrl>,
+) -> Option<GitInfo> {
+    let head_ok: Option<std.sys.BytesOutput> = if head is .Some(out) && exit_success(out.status) {
+        .Some(out.clone())
+    } else {
+        .None
+    }
+    let .Some(out) = head_ok else {
+        let .Some(url) = repository_url else { return .None }
+        return .Some(GitInfo { commit_hash: .None, branch: .None, repository_url: .Some(url.clone()) })
+    }
+
+    // Split by '\n' on raw bytes so a non-UTF-8 branch name does not discard a valid SHA.
+    let first_end = bytes_find(out.stdout, 10u8) ?? out.stdout.len()
+    let line0 = out.stdout[0..first_end]
+    let commit_hash: Option<@codex-protocol@.GitSha> = match try std.text.from_utf8_slice(line0) {
+        .Ok(s) => {
+            let trimmed = s.trim()
+            if trimmed.is_empty() { .None } else { .Some(@codex-protocol@.GitSha.new(trimmed)) }
+        },
+        .Err(_) => .None,
+    }
+    let branch: Option<str> = if first_end < out.stdout.len() {
+        let rest = out.stdout[first_end + 1..out.stdout.len()]
+        let second_end = bytes_find(rest, 10u8) ?? rest.len
+        let line1 = rest[0..second_end]
+        match try std.text.from_utf8_slice(line1) {
+            .Ok(s) => {
+                let trimmed = s.trim()
+                if trimmed.is_empty() || trimmed == "HEAD" { .None } else { .Some(move trimmed) }
+            },
+            .Err(_) => .None,
+        }
+    } else {
+        .None
+    }
+
+    .Some(GitInfo { commit_hash, branch, repository_url: repository_url.clone() })
+}
+
+/// Return the current HEAD commit hash without checking whether `cwd` is in a git repo.
+pub fn get_head_commit_hash(cwd: str) -> Option<@codex-protocol@.GitSha> needs { std.sys.Env, std.sys.Process } {
+    match get_head_state(cwd) {
+        .Commit(hash) => .Some(move hash),
+        .Missing | .Unavailable => .None,
+    }
+}
+
+/// Distinguishes a valid HEAD commit, an unborn/missing HEAD, and an unavailable lookup.
+pub fn get_head_state(cwd: str) -> GitHeadState needs { std.sys.Env, std.sys.Process } {
+    let .Some(output) = run_git_command_with_timeout(["rev-parse", "--verify", "--quiet", "HEAD"], cwd) else {
+        return .Unavailable
+    }
+    if output.status is .Code { code: 1 } {
+        return .Missing
+    }
+    if exit_success(output.status) {
+        let text = std.text.from_utf8_slice(output.stdout) catch { _ => { return .Unavailable } }
+        let trimmed = text.trim()
+        if !trimmed.is_empty() {
+            return .Commit(@codex-protocol@.GitSha.new(trimmed))
+        }
+    }
+    .Unavailable
+}
+
+priv fn trim_end_slashes(s: str) -> str {
+    let end = s.len()
+    while end > 0 && s.byte(end - 1) == 47 { end -= 1 }
+    s[0..end].clone()
+}
+
+priv fn trim_both_slashes(s: str) -> str {
+    let start: u64 = 0
+    while start < s.len() && s.byte(start) == 47 { start += 1 }
+    let end = s.len()
+    while end > start && s.byte(end - 1) == 47 { end -= 1 }
+    s[start..end].clone()
+}
+
+priv fn trim_git_suffix(value: str) -> str {
+    std.text.strip_suffix(value, ".git") catch { _ => value.clone() }
+}
+
+priv fn rsplit_once_byte(s: str, target: u8) -> Option<(str, str)> {
+    let i = s.len()
+    while i > 0 {
+        i -= 1
+        if s.byte(i) == target {
+            return .Some((s[0..i].clone(), s[i + 1..s.len()].clone()))
+        }
+    }
+    .None
+}
+
+priv fn normalize_remote_host(host: str, default_port: Option<str>) -> str {
+    let lower = std.text.ascii_lower_str(host)
+    if default_port is .Some(dp) {
+        if rsplit_once_byte(lower, 58) is .Some(pair) {
+            if pair.1 == dp {
+                return pair.0
+            }
+        }
+    }
+    move lower
+}
+
+priv fn canonicalize_git_remote_host_path(host_part: str, path: str, default_port: Option<str>) -> Option<str> {
+    let after_at = match rsplit_once_byte(host_part, 64) {
+        .Some(pair) => pair.1,
+        .None => host_part.clone(),
+    }
+    let host = normalize_remote_host(trim_end_slashes(after_at.trim()), default_port)
+    if host.is_empty() { return .None }
+
+    let clean_path = trim_git_suffix(trim_both_slashes(path.trim()))
+    let components = Vec.new<str>()
+    for part in clean_path.split("/") {
+        if !part.is_empty() { components.push(part.clone()) }
+    }
+    if components.len() < 2 { return .None }
+    let owner = components[0]
+    let repo = components[1]
+    if owner == "." || owner == ".." || repo == "." || repo == ".." {
+        return .None
+    }
+    let joined = ""
+    for i in 0..components.len() {
+        if i > 0 { joined.push("/") }
+        joined.push(components[i])
+    }
+    if host == "github.com" {
+        let lower_path = std.text.ascii_lower_str(joined)
+        .Some("$host/$lower_path")
+    } else {
+        .Some("$host/$joined")
+    }
+}
+
+priv fn canonicalize_git_url_like_remote(scheme: str, rest: str) -> Option<str> {
+    let default_port: Option<str> = match scheme {
+        "git" => .Some("9418"),
+        "http" => .Some("80"),
+        "https" => .Some("443"),
+        "ssh" => .Some("22"),
+        _ => { return .None },
+    }
+    let cut = rest.len()
+    for i in 0..rest.len() {
+        let b = rest.byte(i)
+        if b == 63 || b == 35 { cut = i; break } // '?' or '#'
+    }
+    let trimmed = rest[0..cut].clone()
+    let pair = std.text.split_once(trimmed, "/") catch { _ => { return .None } }
+    canonicalize_git_remote_host_path(pair.before, pair.after, default_port)
+}
+
+priv fn parse_scp_like_remote(remote: str) -> Option<(str, str)> {
+    let slash_pos = std.text.find(remote, "/") catch { _ => remote.len() }
+    let colon_pos = std.text.find(remote, ":") catch { _ => { return .None } }
+    if slash_pos < remote.len() && slash_pos < colon_pos {
+        return .None
+    }
+    let host_part = remote[0..colon_pos].clone()
+    let path = remote[colon_pos + 1..remote.len()].clone()
+    if host_part.is_empty() || path.is_empty() { return .None }
+    .Some((move host_part, move path))
+}
+
+/// Canonicalizes a Git remote URL (SSH, HTTPS, SCP-like, or bare host/path) into `host/owner/repo`.
+pub fn canonicalize_git_remote_url(url: str) -> Option<str> {
+    let cleaned = trim_git_suffix(trim_end_slashes(url.trim()))
+    if cleaned.is_empty() { return .None }
+
+    if (try std.text.split_once(cleaned, "://")) is .Ok(pair) {
+        return canonicalize_git_url_like_remote(pair.before, pair.after)
+    }
+    if parse_scp_like_remote(cleaned) is .Some(pair) {
+        return canonicalize_git_remote_host_path(pair.0, pair.1, .None)
+    }
+    let pair = std.text.split_once(cleaned, "/") catch { _ => { return .None } }
+    canonicalize_git_remote_host_path(pair.before, pair.after, .None)
+}
+
+/// Return the last `limit` commits reachable from HEAD for the current branch.
+pub fn recent_commits(cwd: str, limit: u64) -> Vec<CommitLogEntry> needs { std.sys.Env, std.sys.Process } {
+    let .Some(out) = run_git_command_with_timeout(["rev-parse", "--git-dir"], cwd) else {
+        return Vec.new<CommitLogEntry>()
+    }
+    if !exit_success(out.status) {
+        return Vec.new<CommitLogEntry>()
+    }
+    let args = Vec.new<str>()
+    args.push("log")
+    if limit > 0 {
+        args.push("-n")
+        args.push("$limit")
+    }
+    args.push("--pretty=format:%H%x1f%ct%x1f%s")
+    let .Some(log_out) = run_git_command_with_timeout(args, cwd) else {
+        return Vec.new<CommitLogEntry>()
+    }
+    if !exit_success(log_out.status) {
+        return Vec.new<CommitLogEntry>()
+    }
+    let text = std.text.from_utf8_lossy(log_out.stdout)
+    let entries = Vec.new<CommitLogEntry>()
+    for line in std.text.lines(text) {
+        let p1 = std.text.split_once(line, "\u{001f}") catch { _ => { continue } }
+        let sha = p1.before.trim()
+        let rest = p1.after
+        let ts_s = ""
+        let subject = ""
+        match try std.text.split_once(rest, "\u{001f}") {
+            .Ok(p2) => {
+                ts_s = p2.before.trim()
+                subject = p2.after.trim()
+            },
+            .Err(_) => {
+                ts_s = rest.trim()
+                subject = ""
+            },
+        }
+        if sha.is_empty() || ts_s.is_empty() { continue }
+        let timestamp = std.text.parse_i64(ts_s) catch { _ => 0i64 }
+        entries.push(CommitLogEntry { sha, timestamp, subject })
+    }
+    move entries
+}
+
+/// Returns the closest git sha to HEAD that is on a remote as well as the diff to that sha.
+pub fn git_diff_to_remote(cwd: str) -> Option<GitDiffToRemote> needs { std.sys.Env, std.sys.Fs, std.sys.Process } {
+    let _ = get_git_repo_root(cwd)?
+    let remotes = get_git_remotes(cwd)?
+    let branches = branch_ancestry(cwd)?
+    let base_sha = find_closest_sha(cwd, branches, remotes)?
+    let diff = diff_against_sha("git", cwd, base_sha)?
+    .Some(GitDiffToRemote { sha: base_sha, diff })
+}
+
+priv fn get_git_remotes(cwd: str) -> Option<Vec<str>> needs { std.sys.Env, std.sys.Process } {
+    let .Some(output) = run_git_command_with_timeout(["remote"], cwd) else { return .None }
+    if !exit_success(output.status) { return .None }
+    let text = std.text.from_utf8_slice(output.stdout) catch { _ => { return .None } }
+    let remotes = Vec.new<str>()
+    let has_origin = false
+    for line in std.text.lines(text) {
+        if line == "origin" {
+            has_origin = true
+        } else {
+            remotes.push(line.clone())
+        }
+    }
+    if has_origin {
+        let ordered = Vec.with_capacity<str>(remotes.len() + 1)
+        ordered.push("origin")
+        for r in remotes { ordered.push(r.clone()) }
+        return .Some(move ordered)
+    }
+    .Some(move remotes)
+}
+
+priv fn get_default_branch_local(cwd: str) -> Option<str> needs { std.sys.Env, std.sys.Process } {
+    for candidate in ["main", "master"] {
+        if run_git_command_with_timeout(["rev-parse", "--verify", "--quiet", "refs/heads/$candidate"], cwd) is .Some(verify) {
+            if exit_success(verify.status) {
+                return .Some(candidate.clone())
+            }
+        }
+    }
+    .None
+}
+
+priv fn get_default_branch(cwd: str) -> Option<str> needs { std.sys.Env, std.sys.Process } {
+    let remotes = get_git_remotes(cwd) ?? Vec.new<str>()
+    for remote in remotes {
+        if run_git_command_with_timeout(["symbolic-ref", "--quiet", "refs/remotes/$remote/HEAD"], cwd) is .Some(sym_out) {
+            if exit_success(sym_out.status) {
+                if (try std.text.from_utf8_slice(sym_out.stdout)) is .Ok(sym) {
+                    let trimmed = sym.trim()
+                    if (try std.text.strip_prefix(trimmed, "refs/remotes/$remote/")) is .Ok(name) {
+                        return .Some(move name)
+                    }
+                }
+            }
+        }
+        if run_git_command_with_timeout(["remote", "show", remote.clone()], cwd) is .Some(show_out) {
+            if exit_success(show_out.status) {
+                if (try std.text.from_utf8_slice(show_out.stdout)) is .Ok(text) {
+                    for line in std.text.lines(text) {
+                        let trimmed = line.trim()
+                        if (try std.text.strip_prefix(trimmed, "HEAD branch:")) is .Ok(rest) {
+                            let name = rest.trim()
+                            if !name.is_empty() { return .Some(move name) }
+                        }
+                    }
+                }
+            }
+        }
+    }
+    get_default_branch_local(cwd)
+}
+
+/// Determine the repository's default branch name, if available.
+pub fn default_branch_name(cwd: str) -> Option<str> needs { std.sys.Env, std.sys.Process } {
+    get_default_branch(cwd)
+}
+
+priv fn branch_ancestry(cwd: str) -> Option<Vec<str>> needs { std.sys.Env, std.sys.Process } {
+    let current_branch: Option<str> = if run_git_command_with_timeout(["rev-parse", "--abbrev-ref", "HEAD"], cwd) is .Some(o) {
+        if exit_success(o.status) {
+            match try std.text.from_utf8_slice(o.stdout) {
+                .Ok(s) => {
+                    let t = s.trim()
+                    if t == "HEAD" || t.is_empty() { .None } else { .Some(move t) }
+                },
+                .Err(_) => .None,
+            }
+        } else {
+            .None
+        }
+    } else {
+        .None
+    }
+
+    let default_branch = get_default_branch(cwd)
+    let ancestry = Vec.new<str>()
+    let seen = Set.new<str>()
+    if current_branch is .Some(cb) {
+        let _ = seen.insert(cb.clone())
+        ancestry.push(move cb)
+    }
+    if default_branch is .Some(db) {
+        if !seen.contains(db) {
+            let _ = seen.insert(db.clone())
+            ancestry.push(move db)
+        }
+    }
+
+    let remotes = get_git_remotes(cwd) ?? Vec.new<str>()
+    for remote in remotes {
+        if run_git_command_with_timeout(
+            ["for-each-ref", "--format=%(refname:short)", "--contains=HEAD", "refs/remotes/$remote"],
+            cwd,
+        ) is .Some(output) {
+            if exit_success(output.status) {
+                if (try std.text.from_utf8_slice(output.stdout)) is .Ok(text) {
+                    let prefix = "$remote/"
+                    for line in std.text.lines(text) {
+                        let short = line.trim()
+                        if (try std.text.strip_prefix(short, prefix)) is .Ok(stripped) {
+                            if !stripped.is_empty() && !seen.contains(stripped) {
+                                let _ = seen.insert(stripped.clone())
+                                ancestry.push(move stripped)
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+    .Some(move ancestry)
+}
+
+priv fn branch_remote_and_distance(cwd: str, branch: str, remotes: [str]) -> Option<(Option<@codex-protocol@.GitSha>, u64)> needs { std.sys.Env, std.sys.Process } {
+    let found_remote_sha: Option<@codex-protocol@.GitSha> = .None
+    let found_remote_ref: Option<str> = .None
+    for remote in remotes {
+        let remote_ref = "refs/remotes/$remote/$branch"
+        let .Some(verify_output) = run_git_command_with_timeout(["rev-parse", "--verify", "--quiet", remote_ref.clone()], cwd) else {
+            return .None
+        }
+        if !exit_success(verify_output.status) { continue }
+        let sha = std.text.from_utf8_slice(verify_output.stdout) catch { _ => { return .None } }
+        found_remote_sha = .Some(@codex-protocol@.GitSha.new(sha.trim()))
+        found_remote_ref = .Some(move remote_ref)
+        break
+    }
+
+    let count_output = if run_git_command_with_timeout(["rev-list", "--count", "$branch..HEAD"], cwd) is .Some(local_count) {
+        if exit_success(local_count.status) {
+            move local_count
+        } else if found_remote_ref is .Some(rr) {
+            let .Some(rc) = run_git_command_with_timeout(["rev-list", "--count", "$rr..HEAD"], cwd) else { return .None }
+            move rc
+        } else {
+            return .None
+        }
+    } else if found_remote_ref is .Some(rr) {
+        let .Some(rc) = run_git_command_with_timeout(["rev-list", "--count", "$rr..HEAD"], cwd) else { return .None }
+        move rc
+    } else {
+        return .None
+    }
+
+    if !exit_success(count_output.status) { return .None }
+    let dist_str = std.text.from_utf8_slice(count_output.stdout) catch { _ => { return .None } }
+    let distance = std.text.parse_u64(dist_str.trim()) catch { _ => { return .None } }
+    .Some((move found_remote_sha, distance))
+}
+
+priv fn find_closest_sha(cwd: str, branches: [str], remotes: [str]) -> Option<@codex-protocol@.GitSha> needs { std.sys.Env, std.sys.Process } {
+    let best_sha: Option<@codex-protocol@.GitSha> = .None
+    let best_dist: u64 = 0
+    let has_best = false
+    for branch in branches {
+        let .Some(pair) = branch_remote_and_distance(cwd, branch, remotes) else { continue }
+        let .Some(remote_sha) = pair.0 else { continue }
+        let distance = pair.1
+        if distance == 0 { return .Some(move remote_sha) }
+        if !has_best || distance < best_dist {
+            best_sha = .Some(move remote_sha)
+            best_dist = distance
+            has_best = true
+        }
+    }
+    move best_sha
+}
+
+priv fn diff_against_sha(git: str, cwd: str, sha: @codex-protocol@.GitSha) -> Option<str> needs { std.sys.Env, std.sys.Process } {
+    let fsmonitor = detect_local_fsmonitor_override(git, cwd)
+    let .Some(output) = run_git_command_with_timeout_from(
+        git,
+        ["diff", "--no-textconv", "--no-ext-diff", sha.value.clone()],
+        cwd,
+        fsmonitor,
+    ) else {
+        return .None
+    }
+    let exit_ok = output.status is .Code { code: 0 } || output.status is .Code { code: 1 }
+    if !exit_ok { return .None }
+    let diff = std.text.from_utf8_slice(output.stdout) catch { _ => { return .None } }
+
+    if run_git_command_with_timeout_from(git, ["ls-files", "--others", "--exclude-standard"], cwd, fsmonitor) is .Some(untracked_out) {
+        if exit_success(untracked_out.status) {
+            let text = std.text.from_utf8_slice(untracked_out.stdout) catch { _ => { return .None } }
+            let untracked = Vec.new<str>()
+            for line in std.text.lines(text) {
+                if !line.is_empty() { untracked.push(line.clone()) }
+            }
+            if !untracked.is_empty() {
+                let null_dev = disabled_hooks_path()
+                let cmds = Vec.with_capacity<std.sys.Command>(untracked.len())
+                for file in untracked {
+                    cmds.push(local_git_command(
+                        git,
+                        [
+                            "diff",
+                            "--no-textconv",
+                            "--no-ext-diff",
+                            "--binary",
+                            "--no-index",
+                            "--",
+                            null_dev.clone(),
+                            file.clone(),
+                        ],
+                        cwd,
+                        fsmonitor,
+                        [],
+                        [],
+                    ))
+                }
+                let results = std.sys.run_capture_batch(cmds, MAX_CONCURRENT_UNTRACKED_DIFFS) catch { _ => Vec.new<std.sys.BytesOutput>() }
+                for extra in results {
+                    if !extra.timed_out && extra.spawn is .None && (extra.status is .Code { code: 0 } || extra.status is .Code { code: 1 }) {
+                        if (try std.text.from_utf8_slice(extra.stdout)) is .Ok(s) {
+                            diff.push(s)
+                        }
+                    }
+                }
+            }
+        }
+    }
+    .Some(move diff)
+}
+
+/// Returns a list of local git branches, with the default branch first if present.
+pub fn local_git_branches(cwd: str) -> Vec<str> needs { std.sys.Env, std.sys.Process } {
+    let branches = Vec.new<str>()
+    if run_git_command_with_timeout(["for-each-ref", "--format=%(refname:short)", "refs/heads"], cwd) is .Some(out) {
+        if exit_success(out.status) {
+            let text = std.text.from_utf8_lossy(out.stdout)
+            for line in std.text.lines(text) {
+                let trimmed = line.trim()
+                if !trimmed.is_empty() { branches.push(move trimmed) }
+            }
+        }
+    }
+    std.slice.sort_unstable(mut branches)
+    if get_default_branch_local(cwd) is .Some(base) {
+        let pos: Option<u64> = .None
+        for i in 0..branches.len() {
+            if branches[i] == base { pos = .Some(i); break }
+        }
+        if pos is .Some(idx) && idx > 0 {
+            let ordered = Vec.with_capacity<str>(branches.len())
+            ordered.push(branches[idx].clone())
+            for i in 0..branches.len() {
+                if i != idx { ordered.push(branches[i].clone()) }
+            }
+            return move ordered
+        }
+    }
+    move branches
+}
+
+/// Returns the current checked out branch name.
+pub fn current_branch_name(cwd: str) -> Option<str> needs { std.sys.Env, std.sys.Process } {
+    let .Some(out) = run_git_command_with_timeout(["branch", "--show-current"], cwd) else {
+        return .None
+    }
+    if !exit_success(out.status) { return .None }
+    let text = std.text.from_utf8_slice(out.stdout) catch { _ => { return .None } }
+    let trimmed = text.trim()
+    if trimmed.is_empty() { .None } else { .Some(move trimmed) }
+}

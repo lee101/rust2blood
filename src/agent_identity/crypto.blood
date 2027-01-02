@@ -1,0 +1,603 @@
+
+/// 32-byte Ed25519 verifying (public) key.
+@derive(Copy, std.Eq)
+pub struct Ed25519VerifyingKey {
+    pub bytes: [u8; 32]
+}
+
+pub fn Ed25519VerifyingKey.as_bytes(key: Ed25519VerifyingKey) -> [u8; 32] {
+    key.bytes
+}
+
+pub fn Ed25519VerifyingKey.verify(key: Ed25519VerifyingKey, message: [u8], signature: [u8]) -> bool {
+    std.crypto.ed25519_verify_bytes(key.bytes, message, signature) is .Valid
+}
+
+/// 32-byte X25519 / Curve25519 secret key compatible with `crypto_box::SecretKey`.
+@derive(Copy, std.Eq)
+pub struct Curve25519SecretKey {
+    pub bytes: [u8; 32]
+}
+
+pub fn Curve25519SecretKey.to_bytes(key: Curve25519SecretKey) -> [u8; 32] {
+    key.bytes
+}
+
+pub fn Curve25519SecretKey.public_key(key: Curve25519SecretKey) -> [u8; 32] {
+    std.crypto.x25519_public(key.bytes)
+}
+
+/// Unseals a NaCl/libsodium `crypto_box_seal` ciphertext (`ephemeral_pk || tag || ciphertext`).
+pub fn Curve25519SecretKey.unseal(key: Curve25519SecretKey, ciphertext: [u8]) -> Vec<u8> fails { AgentIdentityError } {
+    if ciphertext.len < 48 {
+        fail .Message("failed to decrypt encrypted task id")
+    }
+    let eph: [u8; 32] = [0u8; 32]
+    for i in 0..32u64 {
+        eph[i] = ciphertext[i]
+    }
+    let recip_pk = std.crypto.x25519_public(key.bytes)
+    let pk_concat: [u8; 64] = [0u8; 64]
+    for i in 0..32u64 {
+        pk_concat[i] = eph[i]
+        pk_concat[32 + i] = recip_pk[i]
+    }
+    let nonce: [u8; 24] = [0u8; 24]
+    std.crypto.blake2b_into(pk_concat, mut nonce) catch {
+        _ => fail .Message("failed to decrypt encrypted task id")
+    }
+    let shared = std.crypto.x25519(key.bytes, eph)
+    let zero_in: [u8; 16] = [0u8; 16]
+    let k_beforenm = hsalsa20(shared, zero_in)
+    let nonce16: [u8; 16] = [0u8; 16]
+    for i in 0..16u64 {
+        nonce16[i] = nonce[i]
+    }
+    let subkey = hsalsa20(k_beforenm, nonce16)
+    let nonce8: [u8; 8] = [0u8; 8]
+    for i in 0..8u64 {
+        nonce8[i] = nonce[16 + i]
+    }
+    let block0 = salsa20_block(subkey, nonce8, 0u64)
+    let poly_key: [u8; 32] = [0u8; 32]
+    for i in 0..32u64 {
+        poly_key[i] = block0[i]
+    }
+    let expected_tag: [u8; 16] = [0u8; 16]
+    let ct_body = ciphertext[48..ciphertext.len]
+    std.crypto.poly1305_mac(poly_key, ct_body, mut expected_tag)
+    let diff: u8 = 0
+    for i in 0..16u64 {
+        diff |= expected_tag[i] ^ ciphertext[32 + i]
+    }
+    if diff != 0 {
+        fail .Message("failed to decrypt encrypted task id")
+    }
+    let plain_len = ct_body.len
+    let plain = Vec.with_capacity<u8>(plain_len)
+    let pos: u64 = 0
+    let first_chunk = if plain_len < 32 { plain_len } else { 32u64 }
+    while pos < first_chunk {
+        plain.push(ct_body[pos] ^ block0[32 + pos])
+        pos += 1
+    }
+    let counter: u64 = 1
+    while pos < plain_len {
+        let block = salsa20_block(subkey, nonce8, counter)
+        counter += 1
+        let j: u64 = 0
+        while j < 64 && pos < plain_len {
+            plain.push(ct_body[pos] ^ block[j])
+            pos += 1
+            j += 1
+        }
+    }
+    move plain
+}
+
+/// Seals a message for a Curve25519 public key using NaCl `crypto_box_seal` (useful for tests/parity).
+pub fn curve25519_seal_with_ephemeral(
+    recipient_pk: [u8; 32],
+    ephemeral_sk: [u8; 32],
+    plaintext: [u8],
+) -> Vec<u8> {
+    let eph_pk = std.crypto.x25519_public(ephemeral_sk)
+    let pk_concat: [u8; 64] = [0u8; 64]
+    for i in 0..32u64 {
+        pk_concat[i] = eph_pk[i]
+        pk_concat[32 + i] = recipient_pk[i]
+    }
+    let nonce: [u8; 24] = [0u8; 24]
+    let _ = try std.crypto.blake2b_into(pk_concat, mut nonce)
+    let shared = std.crypto.x25519(ephemeral_sk, recipient_pk)
+    let zero_in: [u8; 16] = [0u8; 16]
+    let k_beforenm = hsalsa20(shared, zero_in)
+    let nonce16: [u8; 16] = [0u8; 16]
+    for i in 0..16u64 {
+        nonce16[i] = nonce[i]
+    }
+    let subkey = hsalsa20(k_beforenm, nonce16)
+    let nonce8: [u8; 8] = [0u8; 8]
+    for i in 0..8u64 {
+        nonce8[i] = nonce[16 + i]
+    }
+    let block0 = salsa20_block(subkey, nonce8, 0u64)
+    let poly_key: [u8; 32] = [0u8; 32]
+    for i in 0..32u64 {
+        poly_key[i] = block0[i]
+    }
+    let ct_body = Vec.with_capacity<u8>(plaintext.len)
+    let pos: u64 = 0
+    let first_chunk = if plaintext.len < 32 { plaintext.len } else { 32u64 }
+    while pos < first_chunk {
+        ct_body.push(plaintext[pos] ^ block0[32 + pos])
+        pos += 1
+    }
+    let counter: u64 = 1
+    while pos < plaintext.len {
+        let block = salsa20_block(subkey, nonce8, counter)
+        counter += 1
+        let j: u64 = 0
+        while j < 64 && pos < plaintext.len {
+            ct_body.push(plaintext[pos] ^ block[j])
+            pos += 1
+            j += 1
+        }
+    }
+    let tag: [u8; 16] = [0u8; 16]
+    std.crypto.poly1305_mac(poly_key, ct_body, mut tag)
+    let out = Vec.with_capacity<u8>(48 + ct_body.len())
+    for i in 0..32u64 { out.push(eph_pk[i]) }
+    for i in 0..16u64 { out.push(tag[i]) }
+    for b in ct_body { out.push(b) }
+    move out
+}
+
+priv fn u32_add_wrap(a: u32, b: u32) -> u32 {
+    ((a.to_u64() + b.to_u64()) & 4294967295u64).to_u32()
+}
+
+priv fn rotl32(v: u32, n: u32) -> u32 {
+    (v << n) | (v >> (32u32 - n))
+}
+
+priv fn load_u32_le(b: [u8], at: u64) -> u32 {
+    b[at].to_u32()
+        | (b[at + 1].to_u32() << 8u32)
+        | (b[at + 2].to_u32() << 16u32)
+        | (b[at + 3].to_u32() << 24u32)
+}
+
+priv fn store_u32_le(v: u32, mut out: [u8], at: u64) {
+    out[at] = (v & 255u32).to_u8()
+    out[at + 1] = ((v >> 8u32) & 255u32).to_u8()
+    out[at + 2] = ((v >> 16u32) & 255u32).to_u8()
+    out[at + 3] = ((v >> 24u32) & 255u32).to_u8()
+}
+
+priv fn salsa_qr(mut x: [u32; 16], a: u64, b: u64, c: u64, d: u64) {
+    x[b] ^= rotl32(u32_add_wrap(x[a], x[d]), 7u32)
+    x[c] ^= rotl32(u32_add_wrap(x[b], x[a]), 9u32)
+    x[d] ^= rotl32(u32_add_wrap(x[c], x[b]), 13u32)
+    x[a] ^= rotl32(u32_add_wrap(x[d], x[c]), 18u32)
+}
+
+priv fn salsa20_rounds(mut x: [u32; 16]) {
+    let r: u64 = 0
+    while r < 10 {
+        salsa_qr(mut x, 0, 4, 8, 12)
+        salsa_qr(mut x, 5, 9, 13, 1)
+        salsa_qr(mut x, 10, 14, 2, 6)
+        salsa_qr(mut x, 15, 3, 7, 11)
+        salsa_qr(mut x, 0, 1, 2, 3)
+        salsa_qr(mut x, 5, 6, 7, 4)
+        salsa_qr(mut x, 10, 11, 8, 9)
+        salsa_qr(mut x, 15, 12, 13, 14)
+        r += 1
+    }
+}
+
+priv fn hsalsa20(key: [u8; 32], input: [u8; 16]) -> [u8; 32] {
+    let x: [u32; 16] = [
+        1634760805u32,
+        load_u32_le(key, 0),
+        load_u32_le(key, 4),
+        load_u32_le(key, 8),
+        load_u32_le(key, 12),
+        857760878u32,
+        load_u32_le(input, 0),
+        load_u32_le(input, 4),
+        load_u32_le(input, 8),
+        load_u32_le(input, 12),
+        2036477234u32,
+        load_u32_le(key, 16),
+        load_u32_le(key, 20),
+        load_u32_le(key, 24),
+        load_u32_le(key, 28),
+        1797285236u32,
+    ]
+    salsa20_rounds(mut x)
+    let out: [u8; 32] = [0u8; 32]
+    store_u32_le(x[0], mut out, 0)
+    store_u32_le(x[5], mut out, 4)
+    store_u32_le(x[10], mut out, 8)
+    store_u32_le(x[15], mut out, 12)
+    store_u32_le(x[6], mut out, 16)
+    store_u32_le(x[7], mut out, 20)
+    store_u32_le(x[8], mut out, 24)
+    store_u32_le(x[9], mut out, 28)
+    out
+}
+
+priv fn salsa20_block(key: [u8; 32], nonce: [u8; 8], counter: u64) -> [u8; 64] {
+    let init: [u32; 16] = [
+        1634760805u32,
+        load_u32_le(key, 0),
+        load_u32_le(key, 4),
+        load_u32_le(key, 8),
+        load_u32_le(key, 12),
+        857760878u32,
+        load_u32_le(nonce, 0),
+        load_u32_le(nonce, 4),
+        (counter & 4294967295u64).to_u32(),
+        ((counter >> 32u64) & 4294967295u64).to_u32(),
+        2036477234u32,
+        load_u32_le(key, 16),
+        load_u32_le(key, 20),
+        load_u32_le(key, 24),
+        load_u32_le(key, 28),
+        1797285236u32,
+    ]
+    let x = init
+    salsa20_rounds(mut x)
+    let out: [u8; 64] = [0u8; 64]
+    for i in 0..16u64 {
+        store_u32_le(u32_add_wrap(x[i], init[i]), mut out, i * 4)
+    }
+    out
+}
+
+// RFC 8410 Ed25519 PKCS#8 v1 PrivateKeyInfo DER prefix (16 bytes) + 32-byte seed = 48 bytes.
+priv const ED25519_PKCS8_V1_PREFIX: [u8; 16] = [
+    48u8, 46u8,
+    2u8, 1u8, 0u8,
+    48u8, 5u8, 6u8, 3u8, 43u8, 101u8, 112u8,
+    4u8, 34u8,
+    4u8, 32u8,
+]
+
+priv fn ed25519_seed_to_pkcs8_der(seed: [u8; 32]) -> [u8; 48] {
+    let out: [u8; 48] = [0u8; 48]
+    for i in 0..16u64 { out[i] = ED25519_PKCS8_V1_PREFIX[i] }
+    for i in 0..32u64 { out[16 + i] = seed[i] }
+    out
+}
+
+priv fn der_read_len(bytes: [u8], mut at: u64) -> Option<u64> {
+    if at >= bytes.len { return .None }
+    let first = bytes[at]
+    at += 1
+    if (first & 128u8) == 0 {
+        return .Some(first.to_u64())
+    }
+    let count = (first & 127u8).to_u64()
+    if count == 0 || count > 4 || at + count > bytes.len { return .None }
+    let len: u64 = 0
+    for i in 0..count {
+        let b = bytes[at + i]
+        if i == 0 && b == 0 { return .None }
+        len = (len << 8u64) | b.to_u64()
+    }
+    if len < 128 { return .None }
+    at += count
+    .Some(len)
+}
+
+/// Parses RFC 8410 Ed25519 PKCS#8 v1 or v2 DER and returns the 32-byte Ed25519 seed.
+priv fn ed25519_seed_from_pkcs8_der(bytes: [u8]) -> [u8; 32] fails { AgentIdentityError } {
+    if bytes.len < 48 || bytes[0] != 48u8 {
+        fail .Message("stored agent identity private key is not valid PKCS#8")
+    }
+    let pos: u64 = 1
+    let .Some(seq_len) = der_read_len(bytes, mut pos) else {
+        fail .Message("stored agent identity private key is not valid PKCS#8")
+    }
+    if pos + seq_len != bytes.len {
+        fail .Message("stored agent identity private key is not valid PKCS#8")
+    }
+    // Version: INTEGER 0 (v1) or 1 (v2)
+    if pos + 3 > bytes.len || bytes[pos] != 2u8 || bytes[pos + 1] != 1u8 {
+        fail .Message("stored agent identity private key is not valid PKCS#8")
+    }
+    let version = bytes[pos + 2]
+    if version != 0u8 && version != 1u8 {
+        fail .Message("stored agent identity private key is not valid PKCS#8")
+    }
+    pos += 3
+    // AlgorithmIdentifier: SEQUENCE { OID 1.3.101.112 } (no parameters per RFC 8410)
+    if pos + 7 > bytes.len
+        || bytes[pos] != 48u8
+        || bytes[pos + 1] != 5u8
+        || bytes[pos + 2] != 6u8
+        || bytes[pos + 3] != 3u8
+        || bytes[pos + 4] != 43u8
+        || bytes[pos + 5] != 101u8
+        || bytes[pos + 6] != 112u8
+    {
+        fail .Message("stored agent identity private key is not valid PKCS#8")
+    }
+    pos += 7
+    // privateKey: OCTET STRING (34) { OCTET STRING (32) <seed> }
+    if pos + 36 > bytes.len
+        || bytes[pos] != 4u8
+        || bytes[pos + 1] != 34u8
+        || bytes[pos + 2] != 4u8
+        || bytes[pos + 3] != 32u8
+    {
+        fail .Message("stored agent identity private key is not valid PKCS#8")
+    }
+    pos += 4
+    let seed: [u8; 32] = [0u8; 32]
+    for i in 0..32u64 {
+        seed[i] = bytes[pos + i]
+    }
+    pos += 32
+    // Optional [0] attributes (allowed in v1/v2)
+    if pos < bytes.len && bytes[pos] == 160u8 {
+        pos += 1
+        let .Some(attr_len) = der_read_len(bytes, mut pos) else {
+            fail .Message("stored agent identity private key is not valid PKCS#8")
+        }
+        if pos + attr_len > bytes.len {
+            fail .Message("stored agent identity private key is not valid PKCS#8")
+        }
+        pos += attr_len
+    }
+    // Optional [1] publicKey BIT STRING (only in v2)
+    if pos < bytes.len {
+        if version != 1u8 || bytes[pos] != 129u8 {
+            fail .Message("stored agent identity private key is not valid PKCS#8")
+        }
+        pos += 1
+        let .Some(pub_len) = der_read_len(bytes, mut pos) else {
+            fail .Message("stored agent identity private key is not valid PKCS#8")
+        }
+        if pub_len != 33 || pos + 33 != bytes.len || bytes[pos] != 0u8 {
+            fail .Message("stored agent identity private key is not valid PKCS#8")
+        }
+        let expected_pub = std.crypto.ed25519_public(seed)
+        for i in 0..32u64 {
+            if bytes[pos + 1 + i] != expected_pub[i] {
+                fail .Message("stored agent identity private key is not valid PKCS#8")
+            }
+        }
+        pos += 33
+    }
+    if pos != bytes.len {
+        fail .Message("stored agent identity private key is not valid PKCS#8")
+    }
+    seed
+}
+
+priv fn signing_seed_from_pkcs8_base64(private_key_pkcs8_base64: str) -> [u8; 32] fails { AgentIdentityError } {
+    let raw = std.enc.base64_decode_vec(std.bytes.of_str(private_key_pkcs8_base64), .Standard) catch {
+        _ => fail .Message("stored agent identity private key is not valid base64")
+    }
+    ed25519_seed_from_pkcs8_der(raw)?
+}
+
+priv fn curve25519_secret_key_from_seed(seed: [u8; 32]) -> Curve25519SecretKey {
+    let digest = std.crypto.sha512(seed)
+    let sk: [u8; 32] = [0u8; 32]
+    for i in 0..32u64 {
+        sk[i] = digest[i]
+    }
+    sk[0] &= 248u8
+    sk[31] &= 127u8
+    sk[31] |= 64u8
+    Curve25519SecretKey { bytes: sk }
+}
+
+// RSASSA-PKCS1-v1_5 SHA-256 verification (supports RSA moduli up to 4096 bits).
+priv const RSA_MAX_LIMBS: u64 = 128
+priv const RSA_DIGEST_INFO_SHA256: [u8; 19] = [
+    48u8, 49u8, 48u8, 13u8, 6u8, 9u8, 96u8, 134u8, 72u8, 1u8, 101u8, 3u8, 4u8, 2u8, 1u8, 5u8, 0u8, 4u8, 32u8,
+]
+
+priv fn trim_leading_zeros(bytes: [u8]) -> [u8] {
+    let i: u64 = 0
+    while i < bytes.len && bytes[i] == 0u8 {
+        i += 1
+    }
+    bytes[i..bytes.len]
+}
+
+priv fn be_to_limbs(bytes: [u8], nl: u64) -> [u32; 128] {
+    let out: [u32; 128] = [0u32; 128]
+    let len = bytes.len
+    let idx: u64 = 0
+    while idx < len {
+        let b = bytes[len - 1 - idx].to_u32()
+        let limb = idx / 4
+        let shift = ((idx % 4) * 8).to_u32()
+        if limb < nl {
+            out[limb] |= b << shift
+        }
+        idx += 1
+    }
+    out
+}
+
+priv fn limbs_to_be(limbs: [u32; 128], out_len: u64) -> Vec<u8> {
+    let out = Vec.filled<u8>(out_len, 0u8)
+    let idx: u64 = 0
+    while idx < out_len {
+        let limb = idx / 4
+        let shift = ((idx % 4) * 8).to_u32()
+        let v = if limb < RSA_MAX_LIMBS { ((limbs[limb] >> shift) & 255u32).to_u8() } else { 0u8 }
+        out[out_len - 1 - idx] = v
+        idx += 1
+    }
+    move out
+}
+
+priv fn limbs_ge(a: [u32; 128], b: [u32; 128], nl: u64) -> bool {
+    let i = nl
+    while i > 0 {
+        i -= 1
+        if a[i] != b[i] {
+            return a[i] > b[i]
+        }
+    }
+    true
+}
+
+priv fn limbs_sub_in_place(mut a: [u32; 128], b: [u32; 128], nl: u64) {
+    let borrow: u64 = 0
+    for i in 0..nl {
+        let av = a[i].to_u64()
+        let bv = b[i].to_u64() + borrow
+        if av >= bv {
+            a[i] = (av - bv).to_u32()
+            borrow = 0
+        } else {
+            a[i] = ((4294967296u64 + av) - bv).to_u32()
+            borrow = 1
+        }
+    }
+}
+
+priv fn mont_n0_inv(n0: u32) -> u64 {
+    let n0_64 = n0.to_u64()
+    let inv: u64 = 1
+    for _ in 0..5u64 {
+        let prod = (n0_64 * inv) & 4294967295u64
+        let factor = (4294967298u64 - prod) & 4294967295u64
+        inv = (inv * factor) & 4294967295u64
+    }
+    (4294967296u64 - inv) & 4294967295u64
+}
+
+priv fn mont_mul(a: [u32; 128], b: [u32; 128], n: [u32; 128], n0_inv: u64, nl: u64) -> [u32; 128] {
+    let t: [u64; 130] = [0u64; 130]
+    for i in 0..nl {
+        let ai = a[i].to_u64()
+        let carry: u64 = 0
+        for j in 0..nl {
+            let sum = t[j] + ai * b[j].to_u64() + carry
+            t[j] = sum & 4294967295u64
+            carry = sum >> 32u64
+        }
+        let s1 = t[nl] + carry
+        t[nl] = s1 & 4294967295u64
+        t[nl + 1] = s1 >> 32u64
+
+        let m = (t[0] * n0_inv) & 4294967295u64
+        let carry2 = (t[0] + m * n[0].to_u64()) >> 32u64
+        for j in 1..nl {
+            let sum = t[j] + m * n[j].to_u64() + carry2
+            t[j - 1] = sum & 4294967295u64
+            carry2 = sum >> 32u64
+        }
+        let s2 = t[nl] + carry2
+        t[nl - 1] = s2 & 4294967295u64
+        t[nl] = t[nl + 1] + (s2 >> 32u64)
+        t[nl + 1] = 0
+    }
+    let out: [u32; 128] = [0u32; 128]
+    for i in 0..nl {
+        out[i] = t[i].to_u32()
+    }
+    if t[nl] != 0 || limbs_ge(out, n, nl) {
+        limbs_sub_in_place(mut out, n, nl)
+    }
+    out
+}
+
+priv fn mont_r2(n: [u32; 128], nl: u64) -> [u32; 128] {
+    let x: [u32; 128] = [0u32; 128]
+    x[0] = 1u32
+    let total_bits = nl * 64
+    let step: u64 = 0
+    while step < total_bits {
+        let carry: u32 = 0
+        for i in 0..nl {
+            let next_carry = x[i] >> 31u32
+            x[i] = (x[i] << 1u32) | carry
+            carry = next_carry
+        }
+        if carry != 0u32 || limbs_ge(x, n, nl) {
+            limbs_sub_in_place(mut x, n, nl)
+        }
+        step += 1
+    }
+    x
+}
+
+priv fn rsa_pkcs1_v15_sha256_verify(n_raw: [u8], e_raw: [u8], sig_raw: [u8], digest: [u8; 32]) -> bool {
+    let n_bytes = trim_leading_zeros(n_raw)
+    let e_bytes = trim_leading_zeros(e_raw)
+    let k = n_bytes.len
+    if k < 128 || k > 512 || e_bytes.len == 0 || e_bytes.len > 32 {
+        return false
+    }
+    if (n_bytes[k - 1] & 1u8) == 0u8 || (e_bytes[e_bytes.len - 1] & 1u8) == 0u8 {
+        return false
+    }
+    if e_bytes.len == 1 && e_bytes[0] < 3u8 {
+        return false
+    }
+    if sig_raw.len != k {
+        return false
+    }
+    let nl = (k + 3) / 4
+    let n = be_to_limbs(n_bytes, nl)
+    let s = be_to_limbs(sig_raw, nl)
+    if limbs_ge(s, n, nl) {
+        return false
+    }
+    let n0_inv = mont_n0_inv(n[0])
+    let r2 = mont_r2(n, nl)
+    let one: [u32; 128] = [0u32; 128]
+    one[0] = 1u32
+    let base = mont_mul(s, r2, n, n0_inv, nl)
+    let acc = mont_mul(one, r2, n, n0_inv, nl)
+    let started = false
+    for bi in 0..e_bytes.len {
+        let byte = e_bytes[bi]
+        let bit_idx: u8 = 8
+        while bit_idx > 0u8 {
+            bit_idx -= 1u8
+            let bit = (byte >> bit_idx) & 1u8
+            if !started {
+                if bit == 0u8 { continue }
+                started = true
+                acc = base
+            } else {
+                acc = mont_mul(acc, acc, n, n0_inv, nl)
+                if bit != 0u8 {
+                    acc = mont_mul(acc, base, n, n0_inv, nl)
+                }
+            }
+        }
+    }
+    let em_limbs = mont_mul(acc, one, n, n0_inv, nl)
+    let em = limbs_to_be(em_limbs, k)
+    // Verify EMSA-PKCS1-v1_5 SHA-256: 00 01 FF..FF 00 DigestInfo(19) digest(32)
+    let t_len: u64 = 51
+    if k < t_len + 11 { return false }
+    if em[0] != 0u8 || em[1] != 1u8 { return false }
+    let sep = k - t_len - 1
+    for i in 2..sep {
+        if em[i] != 255u8 { return false }
+    }
+    if em[sep] != 0u8 { return false }
+    let diff: u8 = 0
+    for i in 0..19u64 {
+        diff |= em[sep + 1 + i] ^ RSA_DIGEST_INFO_SHA256[i]
+    }
+    for i in 0..32u64 {
+        diff |= em[sep + 20 + i] ^ digest[i]
+    }
+    diff == 0u8
+}

@@ -1,0 +1,213 @@
+
+pub struct WsTunnel {
+    priv wire: Wire
+    priv client: http.WsClient
+    priv events: Vec<http.WsEvent>
+    priv event_idx: u64
+}
+
+pub fn WsTunnel.close(move ws: WsTunnel) needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
+    let WsTunnel { wire, .. } = move ws
+    Wire.close(move wire)
+}
+
+/// WebSocket transport requires native OAuth (`x-portals-auth-mode: oauth`).
+pub fn is_native_oauth(req: ConnectRequest) -> bool {
+    req.header("x-portals-auth-mode") == .Some("oauth")
+}
+
+priv fn ws_mask() -> [u8; 4] needs { std.sys.Random } fails { TunnelError } {
+    let b = std.sys.Random.bytes(4) catch { _ => fail .Transport("random entropy unavailable") }
+    if b.len() != 4 { fail .Transport("random entropy short") }
+    [b[0], b[1], b[2], b[3]]
+}
+
+priv fn ws_flush(mut client: http.WsClient, mut wire: Wire, until: u64)
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random } fails { TunnelError } {
+    loop {
+        if client.has_tx() {
+            let n = client.tx_view().len
+            wire.write_all(client.tx_view(), until)?
+            client.consume_tx(n)
+        }
+        if !client.has_pending_reply() || !client.encode_next_reply(ws_mask()?) {
+            return
+        }
+    }
+}
+
+priv fn read_upgrade_head(mut wire: Wire, mut raw: std.bytes.Bytes, cap: u64, until: u64) -> http.ReplyHead
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { TunnelError } {
+    let cursor: u64 = 0
+    while raw.len() < cap {
+        let n = wire.read_some(mut raw, 4096, until)?
+        if n == 0 { fail .Transport("WebSocket handshake failed") }
+        while cursor + 4 <= raw.len() && !std.bytes.eq(raw.view_of()[cursor..cursor + 4], b"\r\n\r\n") {
+            cursor += 1
+        }
+        if cursor + 4 > raw.len() { continue }
+        if cursor + 4 > cap { fail .Transport("WebSocket handshake failed") }
+        return http.parse_reply_head(raw, true) catch { _ => fail .Transport("WebSocket handshake failed") }
+    }
+    fail .Transport("WebSocket handshake failed")
+}
+
+/// Perform HTTP/1.1 WebSocket upgrade on an already TLS-verified socket. Never follows redirects.
+pub fn WsTunnel.admit(move wire: Wire, req: ConnectRequest, until: u64) -> WsTunnel
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random } fails { TunnelError } {
+    if !is_native_oauth(req) {
+        Wire.close(move wire)
+        fail .InvalidArgs("WebSocket requires native OAuth")
+    }
+    if req.authority.is_empty() {
+        Wire.close(move wire)
+        fail .InvalidTarget("missing gateway authority")
+    }
+    let nonce_bytes = std.sys.Random.bytes(16) catch { _ => { Wire.close(move wire); fail .Transport("WebSocket handshake failed") } }
+    if nonce_bytes.len() != 16 {
+        Wire.close(move wire)
+        fail .Transport("WebSocket handshake failed")
+    }
+    let nonce = [0u8; 16]
+    for i in 0u64..16u64 { nonce[i] = nonce_bytes[i] }
+    let extra = Vec.new<(str, str)>()
+    for h in req.headers {
+        extra.push((h.name.clone(), h.value.clone()))
+    }
+    let cfg = http.WsClientConfig {
+        max_frame_bytes: COPY_BUFFER_SIZE,
+        max_message_bytes: COPY_BUFFER_SIZE,
+        max_header_bytes: MAX_FIELD_SECTION_SIZE,
+        auto_pong: true,
+    }
+    let client = http.WsClient.connect(req.authority, "/v1/tcp-tunnel", nonce, extra.view_of(), .Some(WS_PROTOCOL), cfg) catch { _ => {
+        Wire.close(move wire)
+        fail .Transport("WebSocket handshake failed")
+    } }
+    let fl = try ws_flush(mut client, mut wire, until)
+    if fl is .Err(e) { Wire.close(move wire); fail move e }
+    let raw = std.bytes.Bytes.new()
+    let head = read_upgrade_head(mut wire, mut raw, MAX_FIELD_SECTION_SIZE, until) catch { e => {
+        Wire.close(move wire)
+        fail move e
+    } }
+    if head.status != 101 {
+        Wire.close(move wire)
+        fail .Setup(.UpgradeRejected(head.status))
+    }
+    let events = Vec.new<http.WsEvent>()
+    client.receive(raw, mut events) catch { _ => {
+        Wire.close(move wire)
+        fail .Transport("WebSocket handshake failed")
+    } }
+    if events.is_empty() || !(events[0] is .Opened { .. }) {
+        Wire.close(move wire)
+        fail .Transport("WebSocket handshake failed")
+    }
+    let fl2 = try ws_flush(mut client, mut wire, until)
+    if fl2 is .Err(e) { Wire.close(move wire); fail move e }
+    WsTunnel { wire: move wire, client: move client, events: move events, event_idx: 1 }
+}
+
+/// Relay bytes over the WebSocket binary framing protocol (`portals-tcp-v1`).
+/// Non-empty binary messages carry bytes; an empty binary message half-closes that direction.
+pub fn WsTunnel.relay(
+    mut ws: WsTunnel,
+    read_local: (mut std.bytes.Bytes, u64) -> Result<Option<u64>, TunnelError>,
+    write_local: ([u8]) -> Result<(), TunnelError>,
+    shutdown_local: () -> Result<(), TunnelError>,
+    io_timeout_ns: u64,
+) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random } fails { TunnelError } {
+    let upload_done = false
+    let download_eof = false
+    let peer_closed = false
+    let up_buf = std.bytes.Bytes.new()
+    let raw = std.bytes.Bytes.new()
+
+    while !(upload_done && peer_closed) {
+        let until = std.u64.saturating_add(std.sys.Clock.now(), io_timeout_ns)
+        // Step 1: drain any queued WS events first.
+        while ws.event_idx < ws.events.len() {
+            let ev = std.mem.replace(mut ws.events[ws.event_idx], http.WsEvent.Pong([]))
+            ws.event_idx += 1
+            match move ev {
+                .Opened { .. } => continue,
+                .Message(.Binary(data)) => {
+                    if data.is_empty() {
+                        if download_eof { fail .Transport("duplicate tunnel EOF") }
+                        download_eof = true
+                        match shutdown_local() { .Ok(_) => {}, .Err(e) => fail move e }
+                    } else {
+                        if download_eof { fail .Transport("tunnel data after EOF") }
+                        match write_local(data.view_of()) { .Ok(_) => {}, .Err(e) => fail move e }
+                    }
+                },
+                .Ping(_) => {
+                    // auto_pong already queued a Pong reply; flush it promptly.
+                    ws_flush(mut ws.client, mut ws.wire, until)?
+                },
+                .Pong(_) => {},
+                .Closed(.Clean(close_info)) => {
+                    let normal = match close_info {
+                        .NoStatus => true,
+                        .Status { code, .. } => code == 1000,
+                    }
+                    if !download_eof || !normal {
+                        fail .Transport("unexpected tunnel message")
+                    }
+                    ws_flush(mut ws.client, mut ws.wire, until)?
+                    if !upload_done {
+                        fail .Transport("tunnel closed before upload EOF")
+                    }
+                    peer_closed = true
+                    break
+                },
+                .Closed(.Abnormal) => fail .Transport("tunnel closed without EOF"),
+                .Message(.Text(_)) => fail .Transport("unexpected tunnel message"),
+            }
+        }
+        if peer_closed { break }
+        ws.events.clear()
+        ws.event_idx = 0
+
+        // Step 2: check local upload if upload isn't finished yet.
+        if !upload_done {
+            up_buf.clear()
+            let r = match read_local(mut up_buf, COPY_BUFFER_SIZE) {
+                .Ok(v) => v,
+                .Err(e) => fail move e,
+            }
+            if r is .Some(n) {
+                ws.client.send_binary(up_buf.view_of(), ws_mask()?) catch { _ => fail .Transport("WebSocket send failed") }
+                ws_flush(mut ws.client, mut ws.wire, until)?
+                if n == 0 {
+                    upload_done = true
+                }
+                continue
+            }
+        }
+
+        // Step 3: read inbound WS frames from network.
+        let poll_until = if !upload_done {
+            std.u64.saturating_add(std.sys.Clock.now(), 20_000_000)
+        } else {
+            until
+        }
+        raw.clear()
+        let read_net = try ws.wire.read_some(mut raw, 16384, poll_until)
+        match move read_net {
+            .Ok(0) => fail .Transport("tunnel closed without EOF"),
+            .Ok(_) => {
+                ws.client.receive(raw, mut ws.events) catch { _ => fail .Transport("WebSocket frame error") }
+                ws_flush(mut ws.client, mut ws.wire, until)?
+            },
+            .Err(.Setup(.Timeout)) => {
+                if !upload_done { continue }
+                fail .Setup(.Timeout)
+            },
+            .Err(e) => fail move e,
+        }
+    }
+    let until = std.u64.saturating_add(std.sys.Clock.now(), io_timeout_ns)
+    ws_flush(mut ws.client, mut ws.wire, until)?
+}

@@ -1,0 +1,65 @@
+
+/// Read and delete a one-use private token file, checking regular-file type, size limit, and 0o077 mode bits.
+pub fn read_private_token_file(path: str) -> str needs { std.sys.Fs } fails { TunnelError } {
+    let fd = std.sys.Fs.open(path, std.sys.OpenHow.Read) catch { _ => fail .Io("opening private token file") }
+    defer std.sys.Fs.close_quiet(move fd)
+    let st = std.sys.Fs.stat_fd(fd) catch { _ => fail .Io("stating private token file") }
+    if !(st.kind is .File) || st.len >= MAX_TOKEN_BYTES {
+        fail .InvalidCredential("invalid private token file")
+    }
+    if std.os.target() != .Windows {
+        if (st.mode & 63u16) != 0u16 {
+            fail .InvalidCredential("token file must be private")
+        }
+    }
+    std.sys.Fs.remove(path) catch { _ => fail .Io("removing one-use token file") }
+    let raw = std.sys.Fs.read_regular_bounded_fd(fd, MAX_TOKEN_BYTES) catch { _ => fail .Io("reading private token file") }
+    let token = raw.to_str() catch { _ => { raw.zeroize(); fail .InvalidCredential("invalid private token file") } }
+    raw.zeroize()
+    move token
+}
+
+/// Relay one SSH session using an explicit token provider and I/O callbacks.
+/// Polls `access_token` only after the gateway passes route and TLS verification.
+pub fn run_ssh_proxy(
+    args: Args,
+    access_token: () -> Result<str, TunnelError>,
+    read_stdin: (mut std.bytes.Bytes, u64) -> Result<Option<u64>, TunnelError>,
+    write_stdout: ([u8]) -> Result<(), TunnelError>,
+    shutdown_stdout: () -> Result<(), TunnelError>,
+) needs { http.HostLookup, std.sys.Env, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots } fails { TunnelError } {
+    let (target, headers) = args.ssh_destination()?
+    let mode = select_transport_mode(args)?
+    let cfg = TransportConfig.system()?
+    defer TransportConfig.close(move cfg)
+    let tunnel = cfg.open(
+        target,
+        || -> Result<ConnectRequest, TunnelError> {
+            let tok = match access_token() { .Ok(v) => move v, .Err(e) => return .Err(move e) }
+            let bearer = match try oauth_bearer(tok) { .Ok(v) => move v, .Err(e) => return .Err(move e) }
+            .Ok(target.build_request(headers.clone(), bearer))
+        },
+        mode,
+    ) catch { err => fail safe_tunnel_error(err) }
+    Tunnel.relay(move tunnel, read_stdin, write_stdout, shutdown_stdout) catch { err => fail safe_tunnel_error(err) }
+}
+
+/// Relay one SSH session using a one-use private token file (`--token-file`).
+pub fn run_ssh_proxy_from_file(
+    args: Args,
+    read_stdin: (mut std.bytes.Bytes, u64) -> Result<Option<u64>, TunnelError>,
+    write_stdout: ([u8]) -> Result<(), TunnelError>,
+    shutdown_stdout: () -> Result<(), TunnelError>,
+) needs { http.HostLookup, std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots } fails { TunnelError } {
+    let .Some(path) = args.token_file else {
+        fail .InvalidArgs("missing token file")
+    }
+    let token_path = path.clone()
+    run_ssh_proxy(
+        args,
+        || -> Result<str, TunnelError> { try read_private_token_file(token_path) },
+        read_stdin,
+        write_stdout,
+        shutdown_stdout,
+    )?
+}
